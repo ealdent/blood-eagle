@@ -1,0 +1,101 @@
+namespace controller
+
+/// Named templates for application media types. T is chosen by the
+/// application, e.g. Template<Page, Frame> or a prepared representation.
+pub struct MediaRendering<T> {
+    priv actions: Map<str, MediaAction<T>>,
+}
+
+priv struct MediaAction<T> {
+    length: u64,
+    offers: Offers<T>,
+    names: Vec<str>,
+}
+
+/// All fields borrow from the registered action, never from the request.
+@derive(Copy)
+pub struct SelectedMedia<T> {
+    pub action: view str,
+    pub name: view str,
+    pub format: view str,
+    pub media: view str,
+    pub plan: view T,
+}
+
+pub fn MediaRendering.new<T>() -> MediaRendering<T> {
+    MediaRendering { actions: Map.new() }
+}
+
+/// Register a complete set of templates atomically. The final dot separates
+/// the action from the format, so only the action may contain dots.
+pub fn MediaRendering.add<T>(mut pages: MediaRendering<T>, action: str, move offers: Offers<T>)
+    fails { RenderingError } {
+    if !action_name(action) { fail .InvalidName }
+    if offers.choices.is_empty() { fail .EmptyAction }
+    if pages.actions.get_view_str(action).is_some() { fail .DuplicateAction }
+    let names: Vec<str> = Vec.with_capacity(offers.choices.len())
+    for choice in offers.choices {
+        if choice.name.contains(".") { fail .InvalidName }
+        names.push("$action.${choice.name}")
+    }
+    pages.actions.insert(action.clone(), MediaAction<T> { length: action.len(), offers, names })
+}
+
+priv fn selected_media<T>(row: MediaAction<T>, i: u64) -> SelectedMedia<T> from { row } {
+    SelectedMedia {
+        action: row.names[i][0..row.length], name: row.names[i],
+        format: row.offers.choices[i].name, media: row.offers.choices[i].media,
+        plan: row.offers.choices[i].value,
+    }
+}
+
+/// Look up a checked action and format without negotiating or allocating.
+@budget(max_heap_allocs: 0)
+pub fn MediaRendering.lookup<T>(pages: MediaRendering<T>, action: str, format: str)
+    -> Option<SelectedMedia<T>> from { pages } {
+    let row = pages.actions.get_view_str(action) ?? return .None
+    for i in 0..row.offers.choices.len() {
+        if row.offers.choices[i].name == format { return .Some(selected_media<T>(row, i)) }
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+pub fn MediaRendering.named<T>(pages: MediaRendering<T>, name: str) -> Option<SelectedMedia<T>> from { pages } {
+    let dot = name.rfind(".") ?? return .None
+    pages.lookup(name[0..dot], name[dot + 1..])
+}
+
+priv fn for_media<T>(
+    pages: MediaRendering<T>, action: str, choose: (Offers<T>) -> Result<u64, Error>,
+) -> SelectedMedia<T> from { pages } fails { RenderingError } {
+    let row = pages.actions.get_view_str(action) ?? fail RenderingError.UnknownAction
+    let i = match choose(row.offers) {
+        .Ok(found) => found,
+        .Err(err) => fail RenderingError.Request(err),
+    }
+    selected_media<T>(row, i)
+}
+
+/// Choose the action in application code. Client preferences apply only to
+/// that action's offers. An exact name bypasses all request preferences.
+pub fn MediaRendering.resolve<T>(pages: MediaRendering<T>, req: http.Request, target: RenderTarget)
+    -> SelectedMedia<T> from { pages } fails { RenderingError } {
+    match target {
+        .Action(name) => for_media<T>(pages, name, { choices => try choices.accepts(req) })?,
+        .Query(name, params) => for_media<T>(pages, name, { choices => try choices.accepts_query(req, params) })?,
+        .Merged(name, inputs) => for_media<T>(pages, name, { choices => try choices.accepts_params(req, inputs) })?,
+        .Named(name) => pages.named(name) ?? fail RenderingError.UnknownTemplate,
+    }
+}
+
+/// The renderer owns status, content type and body. Only negotiated
+/// responses add Accept to Vary, including selection errors.
+pub fn MediaRendering.respond<T>(pages: MediaRendering<T>, req: http.Request, target: RenderTarget,
+    render_view: (SelectedMedia<T>) -> http.Response) -> http.Response {
+    let reply = try { render_view(pages.resolve(req, target)?) } catch {
+        err => problem(.Text, err.status()),
+    }
+    if target is .Named(_) { return move reply }
+    vary_accept(move reply)
+}

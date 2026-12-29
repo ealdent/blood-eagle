@@ -1,0 +1,118 @@
+namespace streams
+
+@derive(Copy)
+pub struct Limits {
+    pub concurrent: u64 = 64
+    pub max_chunk_bytes: u64 = 65_536
+    pub max_total_bytes: u64 = 268_435_456
+    pub timeout_ms: u64 = 60_000
+}
+
+@derive(Copy, Eq, Show)
+pub struct Cursor {
+    pub key: u64
+    pub offset: u64 = 0
+    pub chunks: u64 = 0
+    pub remaining: u64
+}
+
+/// Keep inline callbacks short. Use a worker body plan for ordinary blocking
+/// requests. Each chunk callback runs when its connection can accept output.
+pub service App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict }
+    fn check_head(_meta: http.RequestMeta, _req: http.Request) -> http.ExchangeHeadVerdict { .Proceed }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome
+    fn chunk(_meta: http.RequestMeta, _cursor: Cursor, mut _out: std.bytes.Bytes) -> http.PullStep { .Done }
+    fn on_send(_meta: http.RequestMeta, mut _head: http.ResponseHead) {}
+    fn closed(_meta: http.RequestMeta, _cursor: Cursor, _reason: http.StreamCloseReason) {}
+}
+
+/// The key identifies a source within the application. The exchange tracks
+/// the byte offset and chunk count separately for each accepted connection.
+pub fn stream(content_type: str, key: u64 = 0) -> http.Outcome {
+    let head = http.ResponseHead.ok().with_content_type(content_type) ?? {
+        return .Reply(http.Response.status(500))
+    }
+    .Pull { head, flight: http.FlightId.new(key) }
+}
+
+priv struct Active {
+    cursors: Map<u64, Cursor> = Map.new()
+}
+
+priv fn claim(table: std.sync.Mutex<Active>, id: u64, key: u64, limits: Limits) -> bool {
+    std.sync.Mutex.with<Active, bool>(table, { mut state =>
+        if state.cursors.len() >= limits.concurrent || state.cursors.contains(id) {
+            false
+        } else {
+            state.cursors.insert(id, Cursor { key, remaining: limits.max_total_bytes })
+            true
+        }
+    })
+}
+
+priv fn next(
+    table: std.sync.Mutex<Active>, meta: http.RequestMeta, flight: http.FlightId, limits: Limits,
+    mut out: std.bytes.Bytes,
+) -> http.PullStep needs { App, std.sys.Clock } {
+    let id = meta.conn_id.raw()
+    let prior = std.sync.Mutex.with<Active, Option<Cursor>>(table, { mut state =>
+        state.cursors.get_cloned(id)
+    })
+    let .Some(cursor) = prior else { return .Abort }
+    let elapsed = std.sys.Clock.now().saturating_sub(meta.start_ns) / 1_000_000
+    if cursor.key != flight.raw() || meta.cancelled || elapsed >= limits.timeout_ms { return .Abort }
+    let step = App.chunk(meta, cursor, mut out)
+    let n = out.len()
+    if step == .Abort || (step == .More && n == 0) || n > limits.max_chunk_bytes || n > cursor.remaining {
+        return .Abort
+    }
+    if n > 0 {
+        std.sync.Mutex.with<Active, ()>(table, { mut state =>
+            state.cursors.insert(id, Cursor {
+                key: cursor.key, offset: cursor.offset + n, chunks: cursor.chunks + 1,
+                remaining: cursor.remaining - n,
+            })
+        })
+    }
+    step
+}
+
+priv fn release(move table: std.sync.Mutex<Active>) {
+    let _ = std.sync.Mutex.into_inner<Active>(move table)
+}
+
+pub layer Inline(limits: Limits): http.Exchange needs { App, std.sys.Clock } {
+    let table: std.sync.Mutex<Active> = std.sync.Mutex.new<Active>(Active {})
+    defer release(move table)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { App.routes(mut b)? }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        App.check_head(meta, req)
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let answer = App.handle(meta, mut req, body)
+        if answer is .Pull { head: _, flight } {
+            if !claim(table, meta.conn_id.raw(), flight.raw(), limits) {
+                App.closed(meta, Cursor { key: flight.raw(), remaining: limits.max_total_bytes }, .Overflow)
+                return .Reply(http.Response.status(503))
+            }
+        }
+        answer
+    }
+
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        next(table, meta, flight, limits, mut out)
+    }
+
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) { App.on_send(meta, mut head) }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        let cursor = std.sync.Mutex.with<Active, Option<Cursor>>(table, { mut state =>
+            state.cursors.remove(meta.conn_id.raw())
+        })
+        if cursor is .Some(value) { App.closed(meta, value, reason) }
+    }
+}

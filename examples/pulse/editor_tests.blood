@@ -1,0 +1,79 @@
+namespace reading
+
+priv fn edit_request(token: str, body: str) -> http.TestReq {
+    http.TestReq.post("/edit")
+        .header("Cookie", "reading=$token")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body_text(body)
+}
+
+priv fn sample_edits() -> str {
+    let second = "books[_order][]=2&books[2][title]=B&books[2][author]=Double&books[2][finished]=no"
+    let first = "books[_order][]=1&books[1][title]=A+%26+A&books[1][author]=Single&books[1][finished]=no&books[1][finished]=yes"
+    let third = "books[_order][]=3&books[3][title]=C&books[3][author]=&books[3][finished]=no"
+    "$second&$first&$third"
+}
+
+test "only an authorized, complete nested save can commit the edited shelf" {
+    let token = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let store = pulse.Owners.new<Reader>(2, 20)?
+    defer store.release()
+    store.open(token, 0, reader(mount(initial("sample", .All)?)?)?)?
+    let owner = std.sync.Shared.new_mutex(store.share())
+    defer std.sync.Shared.release_mutex_with(move owner, |move handle: pulse.Owners<Reader>| { handle.release() })
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, Pages(owner, "", Scripts {}), TestPages } {
+        let editor = http.TestReq.get("/edit").header("Cookie", "reading=$token")
+        let initial = http.call_req(editor)
+        assert initial.status == 200
+        assert !initial.body_text()?.contains("<script")
+        assert initial.body_text()?.contains("name=\"books[1][title]\"")
+        let data = sample_edits()
+        let prefix = "_csrf_token=sample&version=0"
+        assert http.call_req(edit_request(token, "_csrf_token=bad&version=0&intent=save&$data")).status == 403
+        assert http.call_req(edit_request(token, "$prefix&intent=save")).status == 400
+        assert http.call_req(edit_request(token, "$prefix&intent=save&$data&books[99][title]=X")).status == 400
+        assert http.call_req(edit_request(token, "$prefix&intent=save&$data&books[2][title]=X")).status == 400
+        assert http.call_req(edit_request(token, "$prefix&intent=up%3A1&$data")).status == 200
+        assert http.call_req(edit_request(token, "$prefix&intent=up%3A2&$data")).status == 400
+        let post = edit_request(token, "$prefix&intent=save&$data")
+        assert http.call_req(post).status == 303
+        assert http.call_req(post).status == 409
+        let saved = http.call_req(http.TestReq.get("/").header("Cookie", "reading=$token"))
+        assert saved.body_text()?.contains("A &amp; A")
+        assert saved.body_text()?.contains("data-live-version=\"1\"")
+    }
+    let verified = store.with(token, 0, { mut user =>
+        let shelf = user.shelf.state()
+        let .Some(book) = shelf.books.get("book-1") else { return false }
+        book.finished && book.author == "Single" && shelf.books.index("book-2") == .Some(0)
+    })?
+    assert verified
+}
+
+test "an editor reset preserves unmodified regions and reports only the changed cells and moves" {
+    let session = mount(initial("sample", .All)?)?
+    let rows: Vec<Editable> = []
+    session.state().books.for_each { _, book => rows.push(Editable { book: book.clone() }) }
+    rows[1].book.author = "New author"
+    rows.swap(0, 1)
+    let patch = commit_edits(mut session, 0, rows)?
+    assert patch.changes.remove.is_empty() && patch.changes.place.len() == 1
+    assert patch.changes.write.len() == 2
+    assert patch.changes.write[0].key == "note" && patch.changes.write[1].key == "book-2"
+    assert patch.changes.write[1].markup.contains("New author")
+    assert !patch.reset
+}
+
+test "invalid replacement files preserve every key and valid replacements use fresh IDs" {
+    let session = mount(initial("sample", .All)?)?
+    let invalid = validate_titles("First\nInvalid\x00title")
+    let skipped = import_titles(mut session, 0, invalid, true)?
+    assert skipped.changes.remove.is_empty() && session.state().books.len() == 3
+    let valid = validate_titles("New shelf\nOne more")
+    let changed = import_titles(mut session, 1, valid, true)?
+    assert changed.changes.remove == ["book-1", "book-2", "book-3"]
+    assert session.state().books.len() == 2
+    assert session.state().books.index("book-4") == .Some(0)
+    assert session.state().books.index("book-5") == .Some(1)
+    assert !changed.reset
+}

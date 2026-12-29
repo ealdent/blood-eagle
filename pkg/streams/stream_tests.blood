@@ -1,0 +1,74 @@
+namespace streams
+
+priv layer Demo: App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/rows", 1)?
+    }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(reply) { return .Reply(move reply) }
+        stream("text/plain", 42)
+    }
+    fn chunk(_meta: http.RequestMeta, cursor: Cursor, mut out: std.bytes.Bytes) -> http.PullStep {
+        out.push_str("${cursor.key}.${cursor.offset}\n")
+        if cursor.chunks == 2 { .Done } else { .More }
+    }
+}
+
+test "offsets advance by emitted bytes and connections release capacity on completion" {
+    provide { std.sys.Clock.Fixed, Demo, Inline(Limits { concurrent: 1 }) } {
+        let server = http.TestServer.new()?
+        for _ in 0..2 {
+            let res = server.get("/rows")
+            assert res.status == 200
+            assert res.body_text()? == "42.0\n42.5\n42.10\n"
+        }
+    }
+    provide { std.sys.Clock.Fixed, Demo, Inline(Limits { concurrent: 0 }) } {
+        assert http.call_exchange(http.TestReq.get("/rows")).status == 503
+    }
+}
+
+test "a size or time limit aborts before excess bytes can be sent" {
+    provide { std.sys.Clock.Fixed, Demo } {
+        for limits in [Limits { max_chunk_bytes: 4 }, Limits { max_total_bytes: 4 }, Limits { timeout_ms: 0 }] {
+            let table = std.sync.Mutex.new<Active>(Active {})
+            defer release(move table)
+            let meta = http.RequestMeta {}
+            assert claim(table, meta.conn_id.raw(), 42, limits)
+            let out = std.bytes.Bytes.new()
+            assert next(table, meta, http.FlightId.new(42), limits, mut out) == .Abort
+        }
+    }
+}
+
+test "replay retains complete ordered frames and rejects stale cursors or injection" {
+    let log = History.new(2)
+    let _ = log.record("changed", "one")?
+    let _ = log.record("changed", "two")?
+    let _ = log.record("changed", "three\nlines")?
+    assert (try log.record("bad\nname", "no")).err() == .Some(.InvalidFrame)
+    assert (try log.record("changed", "x", EventOptions { max_frame_bytes: 1 })).err() == .Some(.InvalidFrame)
+    assert log.cursor() == 3
+    assert (try log.after("0")).err() == .Some(.MissingHistory)
+    assert (try log.after("6")).err() == .Some(.InvalidCursor)
+    let frames = log.after("1")?
+    assert frames.len() == 2
+    assert frames[0].id == "2" && frames[1].data == "three\nlines"
+    assert log.after("3")?.len() == 0
+}
+
+test "initial overflow unsubscribes and a full peer never blocks other subscribers" {
+    provide { std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 1 }) } {
+        let a = http.RequestMeta { conn_id: http.ConnId { slot: 1, gen: 1 } }
+        let b = http.RequestMeta { conn_id: http.ConnId { slot: 2, gen: 1 } }
+        let frame = http.SseFrame.data("hi")
+        assert events(a, "topic", [frame.clone(), frame.clone()]) is .Reply(_)
+        assert http.SseHub.subscriber_count("topic") == 0
+        assert events(a, "topic", [frame.clone()]) is .Sse { .. }
+        assert events(b, "topic", []) is .Sse { .. }
+        assert publish("topic", frame)? == 1
+        assert http.SseHub.drain_pending().len() == 2
+        assert publish("topic", frame)? == 2
+        assert (try publish("", frame)).err() == .Some(.InvalidTopic)
+    }
+}

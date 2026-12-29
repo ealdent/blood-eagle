@@ -1,0 +1,315 @@
+namespace channels
+
+/// The order in which a private group offers one notice to its members.
+@derive(Copy, Eq, Show)
+pub enum NotificationOrder { Membership, Rotating }
+
+pub struct Limits {
+    pub peers: u64 = 1024
+    pub identity_bytes: u64 = 1024
+    pub message_bytes: u64 = 65536
+    /// Per incoming text frame, including the envelope, containers and keys.
+    /// Set a finite limit to preflight dense JSON before materializing it.
+    pub json_values: u64 = std.u64.MAX
+    pub codec: Option<Codec> = .None
+    /// Handling of binary application broadcasts on JSON-only V1 joins.
+    pub legacy_binary_broadcasts: LegacyBinary = .Filter
+    pub queue_bytes: u64 = 262144
+    pub queue_packets: u64 = 128
+    pub membership: pubsub.Limits = pubsub.Limits {}
+    /// Separate quotas for memberships following other broadcast topics.
+    pub subscriptions: pubsub.Limits = pubsub.Limits { per_subscriber: 16 }
+    /// Private notification groups. Each subscriber is one join generation.
+    pub info_groups: pubsub.Limits = pubsub.Limits { per_subscriber: 16, per_topic: 64 }
+    /// Rotating advances the starting member once per group selection.
+    /// It does not change ordinary broadcasts or membership order.
+    pub notification_order: NotificationOrder = .Membership
+    pub metadata_bytes: u64 = 2048
+    pub fetch: Option<presence.Fetch> = .None
+    pub assign_bytes: u64 = 2048
+    pub socket_assign_bytes: u64 = 2048
+    pub state_bytes: u64 = 2048
+    pub intercept_events: u64 = 16
+}
+
+@derive(Copy, Eq, Show)
+pub enum Access { Denied, Capacity }
+
+/// Ignored means a valid but stale message or an absent inbox action.
+/// A full outbound mailbox is terminal. Server inbox admission can also
+/// report Full while the socket stays usable. Check Hub.full(id) before
+/// treating a server-side refusal as a reason to disconnect.
+@derive(Copy, Eq, Show)
+pub enum Received { Accepted, Ignored, Offline, Malformed, TooLarge, Full }
+
+priv struct Binding {
+    generation: u64
+    reference: Option<str>
+}
+
+priv struct Peer {
+    transport: Transport
+    full: bool = false
+    identity: str
+    channel_limit: u64
+    joins: Map<str, Binding> = Map.new()
+    queue: std.VecDeque<Queued> = std.VecDeque.new()
+    bytes: u64 = 0
+}
+
+priv struct Mailboxes {
+    watch: Watch = Watch {}
+    peers: Map<u64, Peer> = Map.new()
+    alternatives: Map<u64, Serializer> = Map.new()
+    custom_count: u64 = 0
+    changed: Set<u64> = Set.new()
+    next_buffer: u64 = 0
+    buffers: Map<u64, Buffer> = Map.new()
+}
+
+/// Owned by the transport or by a test. A single owner orders membership
+/// changes, application callbacks and mailbox insertion for all peers.
+pub struct Hub {
+    priv limits: Limits
+    priv serial: u64
+    priv generation: u64 = 0
+    priv openings: PendingConnections = PendingConnections {}
+    priv preparing: PendingJoins = PendingJoins {}
+    priv mail: Mailboxes
+    priv bus: pubsub.Bus
+    priv presence: presence.Tracker
+    priv metadata: MetaJournal = MetaJournal {}
+    priv bridge: Bridge = Bridge {}
+    priv feed: pubsub.Feed = pubsub.Feed.empty()
+    priv leases: TaskLeases = TaskLeases {}
+    priv sources: Sources
+    priv groups: InfoGroups
+    priv hooks: Map<str, Hooks> = Map.new()
+    priv states: Map<u64, MemberState> = Map.new()
+    priv connection_data: Map<u64, SocketAssigns> = Map.new()
+    priv departed: u64 = 0
+}
+
+pub fn Hub.new(limits: Limits) -> Hub {
+    Hub {
+        limits: limits.clone(), serial: 0, mail: Mailboxes {},
+        bus: pubsub.Bus.new(limits.membership),
+        sources: Sources { routes: pubsub.Bus.new(limits.subscriptions) },
+        groups: InfoGroups { routes: pubsub.Bus.new(limits.info_groups) },
+        presence: presence.Tracker.new(presence.Limits {
+            membership: limits.membership, metadata_bytes: limits.metadata_bytes,
+        }),
+    }
+}
+
+/// A cheap change counter for adapters that own pending per-join work.
+/// Every departure corresponds to one distinct, bounded join generation.
+pub fn Hub.departures(h: Hub) -> u64 { h.departed }
+
+pub fn Hub.count(h: Hub) -> u64 { h.mail.peers.len() }
+pub fn Hub.connected(h: Hub, id: u64) -> bool { h.mail.peers.contains(id) }
+pub fn Hub.joined(h: Hub, id: u64, topic: str) -> bool { h.bus.joined(topic, id) }
+pub fn Hub.members(h: Hub, topic: str) -> [u64] from { h } { h.bus.members(topic) }
+
+pub fn Hub.connect(mut h: Hub, request: Connect) -> u64 needs { SocketHandler } fails { Access } {
+    let transport = request.transport
+    if request.serializer == .Custom && !custom_allowed(h.limits, transport) {
+        h.refusal(transport, .Denied)
+        fail .Denied
+    }
+    if !room_for_connect(h) {
+        h.refusal(transport, .Capacity, 0, true)
+        fail .Capacity
+    }
+    let .Some(identity) = SocketHandler.connect(request) else {
+        h.refusal(transport, .Denied)
+        fail .Denied
+    }
+    if identity.len() > h.limits.identity_bytes {
+        h.refusal(transport, .Denied)
+        fail .Denied
+    }
+    let setup = SocketSetup { limit: h.limits.socket_assign_bytes }
+    SocketHandler.assign_socket(request, identity, mut setup)
+    if setup.failed {
+        h.refusal(transport, .Metadata, 0, true)
+        fail .Capacity
+    }
+    h.serial += 1
+    let socket = Connection {
+        id: h.serial, identity, transport, serializer: request.serializer, socket_assigns: move setup.values,
+    }
+    SocketHandler.after_connect(socket)
+    if !socket.socket_assigns.is_empty() { h.connection_data.insert(h.serial, move socket.socket_assigns) }
+    h.mail.peers.insert(h.serial, Peer {
+        identity: move socket.identity, transport, channel_limit: setup.channel_limit,
+    })
+    if request.serializer != .V2 {
+        h.mail.alternatives.insert(h.serial, request.serializer)
+        if request.serializer == .Custom { h.mail.custom_count += 1 }
+    }
+    observe(mut h.mail, .Connect, h.serial)
+    h.serial
+}
+
+/// The serializer is fixed for an entire connection, including each
+/// resumption of the same long-poll token. Check connected(id) separately.
+pub fn Hub.serializer(h: Hub, id: u64) -> Serializer { selected(h.mail, id) }
+
+priv fn selected(mail: Mailboxes, id: u64) -> Serializer {
+    if mail.alternatives.is_empty() { return .V2 }
+    mail.alternatives.get(id) ?? .V2
+}
+
+pub fn Hub.full(h: Hub, id: u64) -> bool {
+    let .Some(peer) = h.mail.peers.get_view(id) else { return false }
+    peer.full
+}
+
+pub fn Hub.queued_bytes(h: Hub, id: u64) -> u64 {
+    let .Some(peer) = h.mail.peers.get_view(id) else { return 0 }
+    peer.bytes
+}
+
+priv fn refuse_mailbox(mut mail: Mailboxes, id: u64) {
+    let .Some(i) = mail.peers.index_of_opt(id) else { return }
+    let clients = mail.peers.values_view_mut()
+    if clients[i].full { return }
+    clients[i].full = true
+    let _ = mail.changed.insert(id)
+    observe(mut mail, .Overload, id, "", .Mailbox)
+}
+
+priv fn enqueue(mut mail: Mailboxes, id: u64, move packet: Packet, limits: Limits) -> bool {
+    queue_entry(mut mail, id, .Direct(move packet), limits)
+}
+
+priv fn queue_entry(mut mail: Mailboxes, id: u64, move entry: Queued, limits: Limits) -> bool {
+    let .Some(i) = mail.peers.index_of_opt(id) else { return false }
+    let _ = mail.changed.insert(id)
+    let clients = mail.peers.values_view_mut()
+    if clients[i].full { return false }
+    let bytes = queued_size(entry)
+    if clients[i].queue.len() >= limits.queue_packets
+        || bytes > limits.queue_bytes - clients[i].bytes {
+        refuse_mailbox(mut mail, id)
+        return false
+    }
+    clients[i].bytes += bytes
+    clients[i].queue.push_back(move entry)
+    true
+}
+
+pub fn Hub.broadcast(mut h: Hub, topic: str, except: Option<u64>, event: Push) -> pubsub.Receipt fails { Invalid } {
+    let effects = BroadcastEffects {}
+    publish_event(mut h, topic, except, event, .All, mut effects)?
+}
+
+priv fn deliver(mut h: Hub, topic: str, except: Option<u64>, event: Push) -> pubsub.Receipt fails { Invalid } {
+    let effects = BroadcastEffects {}
+    deliver_all(mut h, topic, except, event, mut effects)?
+}
+
+priv fn deliver_all(mut h: Hub, topic: str, except: Option<u64>, event: Push,
+    mut effects: BroadcastEffects) -> pubsub.Receipt fails { Invalid } {
+    // Both audiences inspect the unmodified event. Keep the decoded
+    // body only through this call, independent of per-reader decisions.
+    let decoded: Option<Message> = .None
+    let receipt = deliver_joined(mut h, topic, except, event, mut effects, mut decoded)?
+    if !h.sources.destinations.is_empty() {
+        // One direct membership per (peer, topic). A destination may
+        // never follow itself, so every external listener is distinct.
+        let skip: Option<u64> = if effects.sender == .Socket { except } else { .None }
+        deliver_sources(mut h.mail, mut h.sources, mut h.states, topic, skip, event,
+            h.limits, mut effects, mut receipt, mut decoded)?
+    }
+    receipt
+}
+
+priv fn deliver_joined(mut h: Hub, topic: str, except: Option<u64>, event: Push,
+    mut effects: BroadcastEffects, mut decoded: Option<Message>) -> pubsub.Receipt fails { Invalid } {
+    let recipients = h.bus.members(topic)
+    let count = recipients.len()
+    if count != 0 && except == .Some(recipients[count - 1]) { count -= 1 }
+    if count == 0 {
+        // Even a topic with no local readers can have remote subscribers.
+        // Check the wire shape before recording it for other owners.
+        check_broadcast(topic, event)?
+        return pubsub.Receipt {}
+    }
+    if !h.hooks.is_empty() {
+        if h.hooks.index_of_opt(topic) is .Some(slot) && h.hooks.values_view()[slot].counts.contains(event.event) {
+            let groups = h.hooks.values_view_mut()
+            return varied(mut h.mail, mut groups[slot], mut h.states, recipients, h.limits,
+                except, topic, event, mut effects, mut decoded)?
+        }
+    }
+    // A homogeneous audience needs just one wire representation. Pay
+    // for per-reader selection only while versions coexist on a listener.
+    let wire: Serializer = .V2
+    if !h.mail.alternatives.is_empty() {
+        if h.mail.custom_count != 0 || h.mail.alternatives.len() != h.mail.peers.len() || event.payload.bytes.is_some() {
+            let empty = Hooks {}
+            return varied(mut h.mail, mut empty, mut h.states, recipients, h.limits,
+                except, topic, event, mut effects, mut decoded)?
+        }
+        wire = .V1
+    }
+    let packet = encode_broadcast(topic, event, wire)?
+    let key = buffer_key(mut h.mail, count, packet.bytes.len())
+    if key != 0 {
+        let receipt = pubsub.Receipt {}
+        let bytes = packet.bytes.len()
+        for id in recipients[0..count] {
+            if except == .Some(id) { continue }
+            if queue_entry(mut h.mail, id, .Shared { key, bytes }, h.limits) { receipt.delivered += 1 }
+            else { receipt.refused += 1 }
+        }
+        retain(mut h.mail, key, move packet, receipt.delivered)
+        return receipt
+    }
+    // The last eligible subscriber takes the encoded buffer. A room with
+    // one local recipient needs no packet copies, even for a peer relay.
+    let receipt = pubsub.Receipt {}
+    for id in recipients[0..count - 1] {
+        if except == .Some(id) { continue }
+        if enqueue(mut h.mail, id, packet.clone(), h.limits) { receipt.delivered += 1 }
+        else { receipt.refused += 1 }
+    }
+    if enqueue(mut h.mail, recipients[count - 1], move packet, h.limits) { receipt.delivered += 1 }
+    else { receipt.refused += 1 }
+    receipt
+}
+
+/// Refuse pushes to absent channel joins. A full mailbox is terminal for
+/// that transport, so never silently drop a diff and continue the stream.
+pub fn Hub.push(mut h: Hub, id: u64, topic: str, event: Push) -> bool fails { Invalid } {
+    let .Some(peer) = h.mail.peers.get_view(id) else { return false }
+    let .Some(binding) = peer.joins.get_view(topic) else { return false }
+    let wire = h.serializer(id)
+    if wire == .V1 && event.payload.bytes.is_some() {
+        observe(mut h.mail, .Failure, id, topic, .Application)
+        return false
+    }
+    let packet = if wire == .Custom {
+        wire_push(topic, binding.reference, event, wire, h.limits) ?? {
+            encoder_failed(mut h.mail, id, topic)
+            return false
+        }
+    } else { encode_push(topic, binding.reference, event, wire)? }
+    enqueue(mut h.mail, id, move packet, h.limits)
+}
+
+/// Peer IDs with one or more mailbox notifications since the last call to
+/// acknowledge. An owner can schedule only these peers for output. A full
+/// mailbox raises a notification too, even if it rejected the first packet.
+/// Requested disconnections also notify the owner so it can close idle
+/// transports. Those IDs no longer have memberships or a mailbox.
+pub fn Hub.changed(h: Hub) -> [u64] from { h } { h.mail.changed.items_view() }
+
+/// Clear notifications after scheduling the affected peers. This leaves the
+/// packets themselves untouched. Drain those via pop, then check full.
+pub fn Hub.acknowledge(mut h: Hub) {
+    h.mail.changed.clear()
+    h.openings.ready.clear()
+}

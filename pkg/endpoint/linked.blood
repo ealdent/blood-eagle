@@ -1,0 +1,161 @@
+namespace endpoint
+
+/// Register before admission. A worker may wake before try_submit
+/// returns. Release the entry on rejection, close or normal completion.
+pub layer Track(links: Links, limits: Limits): http.WorkerLane needs { http.WorkerLane } {
+    fn claim_reactor(id: u64, move wake: http.OffloadWake) -> bool {
+        let queue = wake.share()
+        if !http.WorkerLane.claim_reactor(id, move wake) { queue.release(); return false }
+        attach_queue(links, id, move queue)
+        true
+    }
+    fn release_reactor(id: u64) {
+        detach_queue(links, id)
+        http.WorkerLane.release_reactor(id)
+    }
+    fn try_submit(id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request,
+        move body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        if !links.tracks(req.method()) {
+            return http.WorkerLane.try_submit(id, conn, meta, move req, move body)
+        }
+        if conn != meta.conn_id || !links.admit(Client.from_http(meta)) {
+            return .Err((http.Overloaded { in_flight: http.WorkerLane.in_flight(),
+                max_in_flight: limits.max_in_flight, retry_after_secs: .Some(limits.retry_after_secs) }, move req))
+        }
+        let result = http.WorkerLane.try_submit(id, conn, meta, move req, move body)
+        if result is .Err(_) { links.retire(Client.from_http(meta)) }
+        move result
+    }
+    ..
+}
+
+/// Use the same route table, request IDs, site and observer on both paths.
+/// A linked client identity is additional context, never another handler.
+pub struct LinkedSite {
+    priv declarations: Vec<routes.Route>
+    priv slots: routes.Index
+    priv serial: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1)
+}
+
+pub fn LinkedSite.new(move declarations: Vec<routes.Route>) -> LinkedSite {
+    let slots = routes.index(declarations)
+    LinkedSite { declarations, slots }
+}
+
+/// Provide this application to the transport, Track to the lane and
+/// LinkedWorker to its pool. Both dispatch paths borrow the same site.
+pub layer LinkedApplication(site: LinkedSite, links: Links): Application needs { Site, Observer } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        routes.register_bounded(mut b, site.declarations)?
+    }
+
+    fn watches(method: http.Method) -> bool { links.tracks(method) }
+    fn abandoned(id: Client) { links.abandon(id) }
+    fn closed(reason: http.StreamCloseReason) { Observer.closed(reason) }
+    fn pending_refused(event: PendingBodyRefusal) { Observer.pending_refused(event) }
+    fn expired(method: str, route: str, age: Expiry) { Observer.expired(method, route, age) }
+    fn reply(req: http.Request) -> http.Response {
+        respond(site.declarations, site.slots, site.serial.fetch_add(1, .Relaxed), req)
+    }
+}
+
+pub layer LinkedWorker(site: LinkedSite, links: Links, limits: Limits): http.WorkerHandler
+    needs { Site, Observer, std.sys.Clock } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let client: Option<Client> = if links.tracks(req.method()) { .Some(Client.from_http(meta)) } else { .None }
+        defer { if client is .Some(id) { links.retire(id) } }
+        if client is .Some(id) {
+            if meta.cancelled || !links.connected(id) { return .Abort }
+        }
+        if expiration(limits, meta.start_ns) is .Some(age) {
+            Observer.expired(http.method_name(req.method()), req.pattern, age)
+            return .Reply(age.reply())
+        }
+        .Reply(respond(site.declarations, site.slots, site.serial.fetch_add(1, .Relaxed), req,
+            meta.start_ns, client))
+    }
+}
+
+/// Buffered HTTP/1 workers with cooperative client disconnect notification.
+/// Each listener owns its admission table. A non-cooperative operation
+/// still requires an application deadline.
+pub fn serve_linked(port: u16, move declarations: Vec<routes.Route>, limits: Limits, links: Links) needs {
+    Site, Observer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, InvalidLimits } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    serve_linked_on_signals(port, move declarations, limits, links, signals)?
+}
+
+pub fn serve_linked_on_signals(port: u16, move declarations: Vec<routes.Route>, limits: Limits,
+    links: Links, signals: std.sys.SignalWatcher) needs {
+    Site, Observer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, InvalidLimits } {
+    let pool = worker_pool(limits)?
+    defer pool.release()
+    provide { http.SseHub.None, http.WorkerLane.FromPool(pool) } {
+        let group = Vec.new_linear<http.WorkerPool>()
+        group.push_linear(pool.share())
+        run_linked(http.ServerConfig { port, drain_ms: limits.drain_ms }, move declarations,
+            limits, links, signals, move group)?
+    }
+}
+
+/// Bind a buffered linked site to a caller-provided lane. Pass one
+/// shared handle per distinct pool used by the lane. This function
+/// consumes those handles and joins the workers before returning.
+pub fn run_linked(move config: http.ServerConfig, move declarations: Vec<routes.Route>, limits: Limits,
+    links: Links, signals: std.sys.SignalWatcher, move pools: Vec<http.WorkerPool>) needs {
+    http.WorkerLane, http.SseHub, Site, Observer,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks
+} fails { std.sys.IoError, http.RouteConflict, InvalidLimits } {
+    defer { for pool in move pools { pool.release() } }
+    if pools.len_linear() == 0 || pools.len_linear() > limits.workers ||
+        !links.start(limits.max_in_flight) { fail InvalidLimits {} }
+    let site = LinkedSite.new(move declarations)
+    linked_on(site, links, pools.view_linear(), move config, limits, signals)?
+}
+
+priv fn linked_on(site: LinkedSite, links: Links, pools: [http.WorkerPool], move config: http.ServerConfig,
+    limits: Limits, signals: std.sys.SignalWatcher) needs {
+    http.WorkerLane, http.SseHub, Site, Observer,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks
+} fails { std.sys.IoError, http.RouteConflict } {
+    provide { Track(links, limits), LinkedApplication(site, links), Inline,
+        LinkedWorker(site, links, limits), http.Ticker.None, http.PipeLane.None } {
+        let (server, handle) = http.BoundServer.bind(move config) catch {
+            err => { links.stop(); fail err },
+        }
+        defer handle.release()
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for i in 0..pools.len() {
+                let task = fork { pools[i].run() }
+                tasks.push_linear(move task)
+            }
+            defer {
+                links.stop()
+                for pool in pools { pool.close() }
+                for task in move tasks { std.tasks.Task.join_ok<()>(move task) }
+            }
+            server.run_on_signals(signals)?
+        }
+    }
+}
+
+/// Preserve independent class budgets under one disconnect registry.
+pub fn serve_reserved_linked_on_signals(port: u16, move declarations: Vec<routes.Route>, limits: Limits,
+    reservation: Reservation, links: Links, signals: std.sys.SignalWatcher) needs {
+    Classifier, Site, Observer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, InvalidLimits } {
+    let (common, separate) = reserved_pools(limits, reservation)?
+    defer common.release()
+    defer separate.release()
+    provide { http.SseHub.None, Split(common, separate) } {
+        let group = Vec.new_linear<http.WorkerPool>()
+        group.push_linear(common.share())
+        group.push_linear(separate.share())
+        run_linked(http.ServerConfig { port, drain_ms: limits.drain_ms }, move declarations,
+            limits, links, signals, move group)?
+    }
+}

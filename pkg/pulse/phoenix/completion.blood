@@ -1,0 +1,62 @@
+/// Taking a snapshot and applying a result each hold a short page visit.
+/// Perform any slow work between them. No connection remains reserved.
+namespace phxview
+
+/// Local to this runtime. The fields include the private owner key. Keep
+/// this value in server memory alongside the application work item.
+pub struct PageRef {
+    priv key: str
+    priv id: u64
+    priv stamp: u64
+    priv version: u64
+}
+
+/// Select only the data needed by a worker. Captures of the same revision
+/// remain valid together until a transition commits or the peer rejoins.
+pub fn Pages.capture<S: std.Portable + std.Storable, T>(
+    pages: Pages<S>, key: str, id: u64, now_ms: u64,
+    select: (S) -> T from {} fails E,
+) -> (PageRef, T) fails { pulse.Error, Error, E } {
+    pages.owners.handle(key, id, now_ms, { mut page =>
+        let value = select(page.session.state())?
+        // Only pages starting work need an identity. A peer id and a
+        // revision alone can recur after closing and opening a new owner.
+        if page.stamp == 0 {
+            page.stamp = std.sync.next_unique_id()
+            if page.stamp == 0 { fail Error.CounterLimit }
+        }
+        (PageRef { key: key.clone(), id, stamp: page.stamp, version: page.session.version() }, move value)
+    })?
+}
+
+/// Commit the result only to the captured membership and revision.
+/// The callback can recheck application policy before changing the page.
+/// Deliver the returned packets in order to this same membership.
+pub fn Pages.complete<S: std.Portable + std.Storable>(
+    pages: Pages<S>, target: PageRef, id: u64, now_ms: u64,
+    update: (S, pulse.Frame) -> pulse.Transition<S> from {} fails E,
+) -> Vec<channels.Push> fails { pulse.Error, Error, E } {
+    if id != target.id { fail pulse.Error.NotJoined }
+    pages.owners.handle(target.key, id, now_ms, { mut page =>
+        if target.stamp != page.stamp { fail pulse.Error.NotJoined }
+        push_batch(mut page.projection, mut page.session, target.version, update)?
+    })?
+}
+
+/// For immediate work with a known active peer and revision. A navigation
+/// command and its diff occupy separate packets in the LiveSocket protocol.
+pub fn Pages.pushes<S: std.Portable + std.Storable>(
+    pages: Pages<S>, key: str, id: u64, now_ms: u64, expected: u64,
+    update: (S, pulse.Frame) -> pulse.Transition<S> from {} fails E,
+) -> Vec<channels.Push> fails { pulse.Error, Error, E } {
+    pages.owners.handle(key, id, now_ms, { mut page =>
+        push_batch(mut page.projection, mut page.session, expected, update)?
+    })?
+}
+
+priv fn push_batch<S: std.Storable>(
+    mut projection: Projection, mut session: pulse.Session<S>, expected: u64,
+    update: (S, pulse.Frame) -> pulse.Transition<S> from {} fails E,
+) -> Vec<channels.Push> fails { pulse.Error, Error, E } {
+    session.dispatch_with(expected, update, { next, patch => projection.pushes(next, patch)? })?
+}

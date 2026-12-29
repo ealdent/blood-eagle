@@ -1,0 +1,126 @@
+namespace phxview
+
+test "a managed page requires a fixed web origin without userinfo, path or query" {
+    for origin in ["file://local", "https://", "http://user@pulse.local", "https://pulse.local/",
+        "https://pulse.local/page", "https://pulse.local?query", "https://pulse.local#fragment"] {
+        let denied = try {
+            let pages = Pages.new<u64>(origin, 1, 5000)?
+            pages.release()
+            false
+        } catch { Error.InvalidRoute => true, _ => ? }
+        assert denied
+    }
+    let pages = Pages.new<u64>("http://127.0.0.1:4201", 1, 5000)?
+    pages.release()
+}
+
+test "one managed page accepts a native post, authorized join, event, push and reconnect" {
+    let pages = Pages.new<u64>("https://pulse.local", 1, 5000)?
+    defer pages.release()
+    let worker = pages.share()
+    defer worker.release()
+    let body = pages.open("owner-key", 0, "counter", "ticket", sample_session()?, "Counts")?
+    assert body.as_str().contains("data-phx-session=\"ticket\"") && !body.as_str().contains("owner-key")
+    let result = worker.post("owner-key", 1, 0, { n, _ => sample_change(n + 1)? })?
+    assert result.as_str().contains("<output>2</output>")
+    assert pages.document("owner-key", 2)? == result
+    let client = TestClient.new("counter")?
+    let request = client.join("ticket", "https://pulse.local/count")?
+    let join = worker.join("owner-key", 9, 3, request, { input, connection, session =>
+        input.path == "/count" && connection.phase == .First && session.version() == 1
+    })?
+    let _ = client.accept(join)?
+    assert client.title() == "Counts" && client.markup("value") == .Some("<output>2</output>")
+    let event = client.event("hook", "increment", "value")?
+    let action = pages.handle("owner-key", 9, 4, event, { input, n, _ =>
+        assert input.name == "increment" && input.target == "value"
+        sample_change(n + 1)?
+    })?
+    let _ = client.action(action)?
+    assert client.markup("value") == .Some("<output>3</output>")
+    let push = worker.push("owner-key", 9, 5, 2, { n, _ => sample_change(n + 7)? })?
+    let _ = client.push(push)?
+    assert client.markup("value") == .Some("<output>10</output>")
+    assert pages.leave("owner-key", 9) == .Some(0)
+    let next = pages.join("owner-key", 10, 6, request, { _, connection, session =>
+        connection.phase == .Reconnect && connection.peers == 0 && session.version() == 3
+    })?
+    let other = TestClient.new("counter")?
+    let _ = other.accept(next)?
+    assert other.markup("value") == .Some("<output>10</output>")
+    assert worker.metrics().clients == 1 && worker.close("owner-key")?
+    assert pages.metrics().sessions == 0 && pages.metrics().clients == 0
+}
+
+test "join policy and overlap cannot displace a page until the full admission succeeds" {
+    let pages = Pages.new<u64>("https://pulse.local", 1, 5000)?
+    defer pages.release()
+    let _ = pages.open("a", 0, "counter", "ticket", sample_session()?)?
+    let client = TestClient.new("counter")?
+    let correct = client.join("ticket", "https://pulse.local/count")?
+    let wrong = client.join("badkey", "https://pulse.local/count")?
+    let different = client.join("ticket", "https://pulse.local.example/count")?
+    let away = try {
+        let _ = pages.join("a", 4, 1, different, { _, _, _ => true })?
+        false
+    } catch { Error.InvalidRoute => true, _ => ? }
+    assert away
+    let denied = try {
+        let _ = pages.join("a", 4, 1, wrong, { _, _, _ => true })?
+        false
+    } catch { Error.InvalidTicket => true, _ => ? }
+    assert denied && pages.metrics().clients == 0
+    let accepted = pages.join("a", 4, 2, correct, { _, _, _ => true })?
+    let _ = client.accept(accepted)?
+    let different = try {
+        let _ = pages.join("a", 5, 3, correct, { _, _, _ => true })?
+        false
+    } catch { pulse.Error.Full => true, _ => ? }
+    let refuse = try {
+        let _ = pages.join("a", 5, 4, correct, { _, _, _ => false }, .Resume)?
+        false
+    } catch { Error.InvalidTicket => true, _ => ? }
+    assert different && refuse && pages.metrics().clients == 1
+    let _ = client.push(pages.push("a", 4, 5, 0, { n, _ => sample_change(n + 9)? })?)?
+    let _ = pages.join("a", 5, 6, correct, { _, connection, _ =>
+        connection.phase == .Reconnect && connection.peers == 1
+    }, .Resume)?
+    let old = try {
+        let _ = pages.push("a", 4, 7, 1, { _, _ => sample_change(0)? })?
+        false
+    } catch { pulse.Error.NotJoined => true, _ => ? }
+    assert old && pages.leave("a", 4).is_none()
+    assert pages.metrics().clients == 1 && pages.metrics().joined == 2
+    assert pages.leave("a", 5) == .Some(0)
+}
+
+test "native forms respect the current revision and do not silently consume connected commands" {
+    let pages = Pages.new<u64>("https://pulse.local", 1, 10)?
+    defer pages.release()
+    let failed = try {
+        let _ = pages.open("a", 0, "counter", "", sample_session()?)?
+        false
+    } catch { Error.InvalidTicket => true, _ => ? }
+    assert failed && pages.metrics().sessions == 0
+    let original = pages.open("a", 0, "counter", "ticket", sample_session()?)?
+    let client = TestClient.new("counter")?
+    let request = client.join("ticket", "https://pulse.local/count")?
+    let _ = pages.join("a", 9, 1, request, { _, _, _ => true })?
+    let busy = try {
+        let _ = pages.post("a", 2, 0, { _, _ => sample_change(10)? })?
+        false
+    } catch { Error.Occupied => true, _ => ? }
+    assert busy && pages.leave("a", 9) == .Some(0)
+    let bad = try {
+        let _ = pages.post("a", 3, 0, { _, _ => sample_change(20)?.send(pulse.Command.title("pending")) })?
+        false
+    } catch { Error.InvalidCommand => true, _ => ? }
+    assert bad && pages.document("a", 4)? == original
+    let updated = pages.post("a", 5, 0, { _, _ => sample_change(30)? })?
+    let replay = try {
+        let _ = pages.post("a", 6, 0, { _, _ => sample_change(40)? })?
+        false
+    } catch { pulse.Error.Stale { .. } => true, _ => ? }
+    assert replay && pages.document("a", 7)? == updated
+    assert pages.prune(18) == 1 && pages.metrics().expired == 1
+}

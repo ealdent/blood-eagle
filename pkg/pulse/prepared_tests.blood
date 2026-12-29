@@ -1,0 +1,108 @@
+namespace pulse
+
+priv fn staged_note(value: u64) -> Component<u64> fails { html.Error } {
+    Component.rendered<u64>(value, { current => pulse.rendered"<p>$current</p>"? })?
+}
+
+test "a prepared region previews a single edit and its fields before publishing the reply" {
+    let session = note_session()?
+    let before = session.snapshot()
+    let bytes = session.frame().bytes()
+    let calls = 0u64
+    let candidate = session.prepare_region(0, "status", staged_note(24)?, { preview, patch =>
+        calls += 1
+        assert preview.version() == 1 && preview.state() == 24
+        assert preview.frame().bytes() == bytes + 1 && preview.frame().has_slots()
+        assert preview.frame().keys()[1] == "other" && preview.frame().slots("status").is_some()
+        assert patch.base == 0 && patch.version == 1
+        assert patch.commands == [Command.title("New")]
+        assert patch.changes.write == [Write { key: "status", markup: "<p>24</p>" }]
+        patch.clone()
+    }, [Command.title("New")])?
+    assert calls == 1 && session.version() == 0 && session.state() == 1
+    assert session.snapshot() == before && !session.frame().has_slots()
+    assert session.frame().bytes() == bytes
+    let response = session.commit_region(move candidate)?
+    assert response.version == session.version() && response.commands == [Command.title("New")]
+    assert calls == 1 && session.state() == 24 && session.frame().bytes() == bytes + 1
+    assert session.frame().slots("status").is_some() && session.frame().keys()[1] == "other"
+    let body = session.frame().body("other") ?? fail Error.MissingKey
+    assert body.as_str() == "Unchanged"
+}
+
+test "a failed preview restores prior field ranges, state, revision and byte budget" {
+    let session = note_session()?
+    let _ = session.dispatch_region(0, "status", { _ => staged_note(10)? })?
+    let before = session.snapshot()
+    let bytes = session.frame().bytes()
+    let prior = session.frame().slots("status") ?? fail Error.InvalidPatch
+    let ranges = prior.to_vec()
+    let plain = Component.render<u64>(2, { _ => html.strict"OK"? })?
+    let failed = try session.prepare_region(1, "status", move plain, { preview, _ =>
+        assert preview.state() == 2 && preview.frame().slots("status").is_none()
+        if preview.version() == 2 { fail Error.InvalidPatch }
+        0u64
+    })
+    assert failed is .Err(.InvalidPatch)
+    assert session.state() == 10 && session.version() == 1 && session.snapshot() == before
+    assert session.frame().bytes() == bytes
+    let restored = session.frame().slots("status") ?? fail Error.InvalidPatch
+    assert restored.to_vec() == ranges
+    let _ = session.prepare_region(1, "status", staged_note(999)?, { preview, _ => preview.version() })?
+    assert session.state() == 10 && session.version() == 1 && session.snapshot() == before
+    let current = session.frame().slots("status") ?? fail Error.InvalidPatch
+    assert current.to_vec() == ranges
+}
+
+test "preparing validates revision, region and frame capacity before invoking the encoder" {
+    let session = note_session()?
+    let calls = 0u64
+    let stale = try session.prepare_region(1, "status", staged_note(7)?, { _, _ => calls += 1 })
+    let missing = try session.prepare_region(0, "other-id", staged_note(7)?, { _, _ => calls += 1 })
+    let huge = Component.render<u64>(4, { _ => html.strict"<p>Too large for this frame</p>"? })?
+    let rejected = try session.prepare_region(0, "status", move huge, { _, _ => calls += 1 })
+    assert stale is .Err(.Stale { .. }) && missing is .Err(.MissingKey) && rejected is .Err(.FrameTooLarge)
+    assert calls == 0 && session.state() == 1 && session.version() == 0
+}
+
+test "a later revision supersedes a prepared region even when its output did not change" {
+    let session = note_session()?
+    let first = session.prepare_region(0, "status", staged_note(4)?, { _, _ => 4u64 })?
+    let cell = Component.render<u64>(5, { _ => html.strict"<p>1</p>"? })?
+    let next = session.prepare_region(0, "status", move cell, { _, patch => patch.changes.is_empty() })?
+    assert session.commit_region(move next)?
+    assert (try session.commit_region(move first)) == .Err(.Stale(1))
+    assert session.state() == 5 && session.version() == 1
+    assert !session.frame().has_slots()
+}
+
+test "expiry during reply encoding discards an asynchronous candidate without a second transition" {
+    let session = note_session()?
+    let queue = Jobs.new<u64, u64>(1, 10)?
+    defer queue.release()
+    let ticket = queue.start(27, 1)?
+    assert queue.step({ _, n => n })
+    let delivery = queue.consume(ticket, 2, { answer =>
+        session.prepare_region(0, "status", staged_note(answer)?, { preview, _ =>
+            assert preview.state() == 27 && queue.prune(11) == 1
+            99u64
+        })?
+    })?
+    assert delivery is .Gone
+    assert session.state() == 1 && session.version() == 0 && !session.frame().has_slots()
+}
+
+test "preparation respects a session without structured field retention" {
+    let session = Session.mount<u64>(1, { _ =>
+        let frame = Frame.new(Limits { max_slots_per_region: 0 })
+        frame.add("status", html.strict"<p>1</p>"?)?
+        frame
+    })?
+    let prepared = session.prepare_region(0, "status", staged_note(2)?, { preview, patch =>
+        assert !preview.frame().has_slots()
+        std.json.encode(patch)
+    })?
+    let encoded = session.commit_region(move prepared)?
+    assert !encoded.is_empty() && session.state() == 2
+    assert !session.frame().has_slots()
+}

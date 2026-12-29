@@ -1,0 +1,192 @@
+namespace publisher_chat
+
+priv fn result(admission: publisher.Admission) -> http.Response {
+    match admission {
+        .Queued(n) => http.Response.text(202, "$n"),
+        .Full => http.Response.empty(429),
+        .Closed => http.Response.empty(503),
+        .Invalid => http.Response.empty(400),
+        .TooLarge => http.Response.empty(413),
+        .Unavailable => http.Response.empty(409),
+    }
+}
+
+priv fn answer(move outcome: publisher.CallResult) -> http.Response {
+    match move outcome {
+        .Answer(value) => http.Response.json(200, value).with_header("Cache-Control", "no-store"),
+        .Rejected(admission) => result(admission),
+        .Closed => http.Response.empty(503),
+        .Timeout => http.Response.empty(504),
+        .Failed(.Stale) => http.Response.empty(410),
+        .Failed(.TooLarge) => http.Response.empty(413),
+        .Failed(.Busy) => http.Response.empty(429),
+        .Failed(.Unhandled) => http.Response.empty(404),
+        .Failed(.Invalid) => http.Response.empty(400),
+    }
+}
+
+@derive(Copy, std.Json)
+priv struct Counts {
+    delivered: u64
+    refused: u64
+    filtered: u64
+}
+
+priv fn reported(move outcome: publisher.BroadcastResult) -> http.Response {
+    match move outcome {
+        .Applied(r) => http.Response.json(200, Counts {
+            delivered: r.delivered, refused: r.refused, filtered: r.filtered,
+        }),
+        .Rejected(admission) => result(admission),
+        .Failed(reason) => answer(.Failed(reason)),
+        .Closed => http.Response.empty(503),
+        .Timeout => http.Response.empty(504),
+    }
+}
+
+priv fn snapshot(move outcome: publisher.PresenceResult) -> http.Response {
+    match move outcome {
+        .State(text) => http.Response.text(200, move text).with_header("Content-Type", "application/json")
+            .with_header("Cache-Control", "no-store"),
+        .Rejected(admission) => result(admission),
+        .Closed => http.Response.empty(503),
+        .Timeout => http.Response.empty(504),
+        .Failed(reason) => answer(.Failed(reason)),
+    }
+}
+
+priv fn audience(req: http.Request) -> Option<publisher.Scope> {
+    match req.param(0) ?? "" {
+        "local" => .Some(.Local),
+        "cluster" => .Some(.Cluster),
+        _ => .None,
+    }
+}
+
+priv layer Pages(p: publisher.Publisher, book: Address, key: str): socket.Requests needs { std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 1)?
+        b.add(.Get, "/stats", 2)?
+        b.add(.Post, "/publish/{scope}", 3)?
+        b.add(.Post, "/publish/from/{scope}", 36)?
+        b.add(.Post, "/receipts/{scope}", 38)?
+        b.add(.Post, "/receipts/from/{scope}", 39)?
+        if book.feed_readers != 0 { b.add(.Post, "/feed/emit", 40)? }
+        b.add(.Post, "/disconnect/{scope}/{name}", 4)?
+        b.add(.Post, "/private/push", 5)?
+        b.add(.Post, "/private/reply", 6)?
+        b.add(.Post, "/private/info", 7)?
+        b.add(.Post, "/private/notify", 32)?
+        b.add(.Post, "/private/call", 8)?
+        b.add(.Post, "/private/cast", 28)?
+        if book.groups { b.add(.Post, "/disconnect/{scope}/{name}/{kind}", 29)? }
+        b.add(.Get, "/presence", 9)?
+        b.add(.Get, "/presence/{name}", 10)?
+        b.add(.Get, "/destinations", 19)?
+        b.add(.Get, "/destinations/books", 26)?
+        b.add(.Post, "/destinations/{node}/{incarnation}", 20)?
+        if book.watch != 0 { b.add(.Get, "/presence-events", 11)? }
+        if book.leases != 0 {
+            b.add(.Get, "/leases", 21)?
+            b.add(.Post, "/leases/start/{name}/{ms}", 22)?
+            b.add(.Post, "/leases/update/{slot}/{ticket}/{ms}", 23)?
+            b.add(.Post, "/leases/patch/{slot}/{ticket}/{ms}", 27)?
+            b.add(.Post, "/leases/renew/{slot}/{ticket}/{ms}", 24)?
+            b.add(.Post, "/leases/release/{slot}/{ticket}", 25)?
+        }
+        if book.timers != 0 {
+            b.add(.Post, "/private/later/{ms}", 12)?
+            b.add(.Post, "/private/cancel/{ticket}", 13)?
+            b.add(.Post, "/private/replace/{ticket}/{ms}", 33)?
+            b.add(.Get, "/timer-stats", 14)?
+        }
+    }
+    fn reply(req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(response) { return move response }
+        if req.route_id == 1 { return http.Response.text(200, "ok") }
+        if key.is_empty() || !std.crypto.ct_eq(req.bearer() ?? "", key) { return http.Response.empty(403) }
+        if req.route_id == 2 { return http.Response.json(200, p.stats()).with_header("Cache-Control", "no-store") }
+        if (req.route_id >= 21 && req.route_id <= 25) || req.route_id == 27 {
+            return task_request(p, book, req).with_header("Cache-Control", "no-store")
+        }
+        if req.route_id == 19 { return destinations(p.destinations(3000)) }
+        if req.route_id == 26 { return destinations(p.destinations_for("room:books", 3000)) }
+        if req.route_id == 14 {
+            return http.Response.json(200, p.timer_stats()).with_header("Cache-Control", "no-store")
+        }
+        if req.route_id == 13 {
+            let ticket = std.num.parse_u64(req.param(0) ?? "") ?? return http.Response.empty(400)
+            return cancel(p, book, ticket)
+        }
+        if req.route_id == 11 {
+            return http.Response.json(200, activity(book)).with_header("Cache-Control", "no-store")
+        }
+        if req.route_id == 9 { return snapshot(p.presence("room:books", .None, 3000)) }
+        if req.route_id == 10 {
+            let name = req.param(0) ?? return http.Response.empty(400)
+            if name.is_empty() || name.len() > 32 { return http.Response.empty(400) }
+            return snapshot(p.presence("room:books", .Some(name.clone()), 3000))
+        }
+        if req.route_id == 4 || req.route_id == 29 {
+            let scope = audience(req) ?? return http.Response.empty(400)
+            let name = req.param(1) ?? ""
+            if name.is_empty() || name.len() > 32 { return http.Response.empty(400) }
+            if req.route_id == 29 {
+                let kind = req.param(2) ?? ""
+                if kind != "ws" && kind != "poll" { return http.Response.empty(400) }
+                return result(p.disconnect(scope, "socket:$kind:$name"))
+            }
+            return result(p.disconnect(scope, "user:$name"))
+        }
+        let raw = std.bytes.to_str(req.body_bytes()) ?? return http.Response.empty(400)
+        let value = std.json.decode<std.json.Value>(raw) ?? return http.Response.empty(400)
+        let payload = channels.Payload.json(value)
+        if req.route_id == 32 {
+            return result(p.notify("room:books", channels.Push { event: "refresh", payload }))
+        }
+        if req.route_id == 20 { return direct(p, req, move payload) }
+        if req.route_id == 33 {
+            let ticket = std.num.parse_u64(req.param(0) ?? "") ?? return http.Response.empty(400)
+            let delay = std.num.parse_u64(req.param(1) ?? "") ?? return http.Response.empty(400)
+            if delay == 0 || delay > 86_400_000 || !value.is_object() { return http.Response.empty(400) }
+            return replace_later(p, book, ticket, delay, move payload)
+        }
+        if req.route_id == 12 {
+            let delay = std.num.parse_u64(req.param(0) ?? "") ?? return http.Response.empty(400)
+            return later(p, book, delay, move payload)
+        }
+        if req.route_id == 3 {
+            let scope = audience(req) ?? return http.Response.empty(400)
+            return result(p.broadcast(scope, "room:books", channels.Push { event: "message", payload }))
+        }
+        if req.route_id == 38 || req.route_id == 39 {
+            let scope = audience(req) ?? return http.Response.empty(400)
+            let event = channels.Push { event: "message", payload }
+            let outcome = if req.route_id == 38 {
+                p.broadcast_wait(scope, "room:books", move event, .None, 3000)
+            } else {
+                let .Some(sender) = read_address(book) else { return http.Response.empty(409) }
+                p.broadcast_from_wait(scope, sender, "room:books", move event, 3000)
+            }
+            return reported(move outcome).with_header("Cache-Control", "no-store")
+        }
+        if req.route_id == 36 {
+            let scope = audience(req) ?? return http.Response.empty(400)
+            let .Some(sender) = read_address(book) else { return http.Response.empty(409) }
+            return result(p.broadcast_from(scope, sender, "room:books", channels.Push { event: "message", payload }))
+        }
+        if req.route_id == 6 {
+            let .Some(status) = answer_once(p, book, move payload) else { return http.Response.empty(409) }
+            return result(status)
+        }
+        let .Some(to) = read_address(book) else { return http.Response.empty(409) }
+        match req.route_id {
+            5 => result(p.push(to, channels.Push { event: "notice", payload })),
+            7 => result(p.info(to, channels.Push { event: "change", payload })),
+            40 => result(p.info(to, feed_trigger(book.subscribers))),
+            28 => result(p.cast(to, channels.Push { event: "change", payload })),
+            8 => answer(p.call(to, channels.Push { event: "inspect", payload }, 3000)),
+            _ => http.Response.empty(404),
+        }
+    }
+}

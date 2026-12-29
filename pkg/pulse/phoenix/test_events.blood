@@ -1,0 +1,141 @@
+/// Build test messages for application callbacks. Channel generations,
+/// join references, cookies and server identity belong to the transport.
+namespace phxview
+
+priv fn test_message(client: TestClient, event: str, move body: std.json.Value) -> channels.Message {
+    channels.Message { topic: "lv:${client.root}", event: event.clone(), payload: move body }
+}
+
+priv fn test_object(value: std.json.Value) -> std.json.Value fails { Error } {
+    if value.is_null() { return std.json.object().finish() }
+    if !value.is_object() { fail .InvalidMessage }
+    value.clone()
+}
+
+pub fn TestClient.join(
+    client: TestClient, token: str, url: str, params: std.json.Value = .Null,
+    navigating: bool = false, flash: str = "",
+) -> channels.Message fails { Error } {
+    let payload = std.json.object()
+    put(mut payload, "session", string(token))
+    put(mut payload, "params", test_object(params)?)
+    put(mut payload, if navigating { "redirect" } else { "url" }, string(url))
+    if !flash.is_empty() { put(mut payload, "flash", string(flash)) }
+    test_message(client, "phx_join", payload.finish())
+}
+
+pub fn TestClient.child_join(
+    client: TestClient, token: str, params: std.json.Value = .Null, mode: ChildMode = .Nested,
+) -> channels.Message fails { Error } {
+    let payload = std.json.object()
+    put(mut payload, "session", string(token))
+    put(mut payload, "params", test_object(params)?)
+    put(mut payload, "sticky", .Bool { value: mode == .Sticky })
+    test_message(client, "phx_join", payload.finish())
+}
+
+pub fn TestClient.patch(client: TestClient, url: str) -> channels.Message fails { Error } {
+    if !client.mounted { fail .NotJoined }
+    test_message(client, "live_patch", member("url", string(url)))
+}
+
+priv fn test_event(
+    client: TestClient, kind: str, name: str, key: str, move value: std.json.Value,
+    changed: str, uploads: std.json.Value, meta: std.json.Value = .Null,
+    explicit: std.json.Value = .Null,
+) -> channels.Message fails { Error } {
+    if !client.mounted { fail .NotJoined }
+    if name.is_empty() || name.len() > 128 { fail .InvalidMessage }
+    let payload = std.json.object()
+    put(mut payload, "event", string(name))
+    put(mut payload, "type", if kind == "exec" { .Null } else { string(kind) })
+    put(mut payload, "value", move value)
+    if !key.is_empty() {
+        let cid = client.id(key) ?? fail .UnknownTarget
+        put(mut payload, "cid", std.json.Value.from_u64(cid))
+    }
+    if !explicit.is_null() {
+        // LiveSocket adds explicit JS.push values to form metadata.
+        // Only the successful controls belong in the URL-encoded value.
+        let data = Map.new<str, std.json.Value>()
+        overlay(mut data, meta)?
+        overlay(mut data, explicit)?
+        put(mut payload, "meta", finish_meta(move data))
+    } else if !meta.is_null() { put(mut payload, "meta", test_object(meta)?) }
+    else if !changed.is_empty() { put(mut payload, "meta", member("_target", string(changed))) }
+    if !uploads.is_null() { put(mut payload, "uploads", test_object(uploads)?) }
+    test_message(client, "event", payload.finish())
+}
+
+/// Use a region key for targeted events. Omit it for the root.
+pub fn TestClient.event(
+    client: TestClient, kind: str, name: str, key: str = "", value: std.json.Value = .Null,
+) -> channels.Message fails { Error } {
+    match kind {
+        "hook" => {
+            let body = if hook_truthy(value) { value.clone() } else { std.json.object().finish() }
+            test_event(client, kind, name, key, move body, "", .Null)?
+        },
+        "click" | "keydown" | "keyup" | "focus" | "blur" | "js" | "exec" | "remove" =>
+            test_event(client, kind, name, key, test_object(value)?, "", .Null)?,
+        _ => fail .Unsupported,
+    }
+}
+
+/// Preserve successful controls in order, including duplicate names and
+/// the clicked submitter. Set changed for a phx-change input event.
+pub fn TestClient.form(
+    client: TestClient, name: str, fields: [(str, str)], key: str = "", changed: str = "",
+    uploads: std.json.Value = .Null,
+) -> channels.Message fails { Error } {
+    test_event(client, "form", name, key, encoded_fields(fields), changed, uploads)?
+}
+
+priv fn encoded_fields(fields: [(str, str)]) -> std.json.Value {
+    let body = ""
+    for (field_name, value) in fields {
+        if !body.is_empty() { body.push("&") }
+        std.url.encode_form(mut body, field_name)
+        body.push("=")
+        std.url.encode_form(mut body, value)
+    }
+    .Str { value: move body }
+}
+
+/// Build the message for one declared binding. Automatic recovery uses
+/// the ordinary change event. An ignored form has no recovery message.
+pub fn TestClient.bound_form(
+    client: TestClient, events: FormEvents, phase: FormPhase, fields: [(str, str)],
+    key: str = "", changed: str = "", uploads: std.json.Value = .Null,
+) -> channels.Message fails { Error } {
+    check_form_route(events, key)?
+    if events.target_cid.is_some() && events.target_cid != client.id(key) { fail .UnknownTarget }
+    let name = match phase {
+        .Submit => events.submit.clone(),
+        .Change => events.change.clone(),
+        .Recover => match events.recovery {
+            .Auto => events.change.clone(),
+            .Ignore => fail .InvalidCommand,
+            .Event(event) => event.clone(),
+        },
+    }
+    if name.is_empty() { fail .InvalidCommand }
+    client.form(name, fields, key, changed, uploads)?
+}
+
+/// Build a matching non-form event. An explicit value must include the
+/// declared key press. Use event directly to exercise malformed messages.
+pub fn TestClient.bound_control(
+    client: TestClient, control: Control, target: str = "", value: std.json.Value = .Null,
+) -> channels.Message fails { Error } {
+    check_control_route(control, target)?
+    if control.target_cid.is_some() && control.target_cid != client.id(target) { fail .UnknownTarget }
+    let kind = trigger_kind(control.trigger)
+    if value.is_null() {
+        let data = if control.key.is_empty() { std.json.object().finish() }
+            else { member("key", string(control.key)) }
+        return test_event(client, kind, control.event, target, move data, "", .Null)?
+    }
+    check_pressed(control, value)?
+    client.event(kind, control.event, target, value)?
+}

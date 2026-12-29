@@ -1,0 +1,93 @@
+namespace channels
+
+priv fn put_status(value: str, expected: Option<str> = .None) -> PresencePatch {
+    PresencePatch { put: task_fields(value), expected_ref: expected.clone() }
+}
+
+test "a patch rejects ambiguous and reserved fields and charges both lists and the revision to deferred work" {
+    assert !PresencePatch {}.valid()
+    assert !PresencePatch { remove: ["phx_ref"] }.valid()
+    assert !PresencePatch { remove: ["phx_ref_prev"] }.valid()
+    assert !PresencePatch { remove: [""] }.valid()
+    assert !PresencePatch { remove: ["same", "same"] }.valid()
+    assert !PresencePatch { remove: ["state"], put: task_fields("one") }.valid()
+    assert !put_status("one", .Some("")).valid()
+    let many = PresencePatch {}
+    for i in 0..128 { many.put.insert("key-$i", .Null) }
+    assert many.valid()
+    many.remove.push("extra")
+    assert !many.valid()
+    let patch = put_status("🌿", .Some("2"))
+    patch.remove = ["previous"]
+    assert patch.valid()
+    let size = std.json.encode(patch.put).len() + std.json.encode(patch.remove).len() + 1
+    assert patch.size() == size
+    let action = Action { tracking: .Patch(move patch) }
+    assert action.fits(size, 0) && !action.fits(size - 1, 0)
+}
+
+test "a channel applies a patch to its own device and an obsolete reference suppresses all other outputs" {
+    provide { Observers } {
+        let h = Hub.new(Limits {})
+        let a = observer(mut h, "reader")?
+        let b = observer(mut h, "reader")?
+        change(mut h, a, "track")
+        let _ = h.pop(a)
+        let _ = h.pop(b)
+        change(mut h, b, "track")
+        let _ = h.pop(a)
+        let _ = h.pop(b)
+        change(mut h, a, "away")
+        let _ = h.pop(a)
+        let _ = h.pop(b)
+        change(mut h, a, "patch")
+        let updated = next_text(mut h, a)
+        assert updated == next_text(mut h, b)
+        assert updated.contains("presence_diff") && updated.contains("reading")
+        let fields = h.presence.metadata("room", a)?
+        assert fields.contains("state") && fields.contains("away")
+        assert h.presence.metadata("room", b)?.is_empty()
+        change(mut h, a, "stale_patch", false)
+        assert h.pop(a).is_none() && h.pop(b).is_none()
+        assert std.json.encode(h.presence.metadata("room", a)?) == std.json.encode(fields)
+        change(mut h, a, "erase")
+        for peer in [a, b] { assert next_text(mut h, peer).contains("phx_ref_prev") }
+        let later = h.presence.metadata("room", a)?
+        assert later.len() == 1 && later.contains("state")
+    }
+}
+
+test "lease patches validate merged bytes and reference before renewing, updating the observer or notifying a replica" {
+    let h = Hub.new(Limits {})
+    let peer = Hub.new(Limits {})
+    assert h.replicate(1, 11) && peer.replicate(2, 22)
+    assert h.enable_leases(LeaseIssuer { first: 1, second: 2 }, LeaseLimits { entries: 1, bytes: 35 })
+    assert h.watch_presence(PresenceWatch { topics: ["room:1"] })
+    assert h.attach(2, 22) && peer.attach(1, 11)
+    let .Tracked(lease) = h.lease(begin_task("task", 50), 0)? else { assert false; return }
+    let before = h.presence_by_key("room:1", "task")
+    let reference = before.metas[0].get("phx_ref")?.as_str() ?? ""
+    assert !reference.is_empty()
+    let patch = put_status("on", .Some(reference.clone()))
+    let request = LeaseRequest.Patch { lease, patch: patch.clone(), ttl_ms: 100 }
+    assert request.size() == patch.size() + 40
+    assert h.lease(move request, 10)? is .Updated
+    let cost = h.lease_stats().bytes
+    assert cost == 10 + presence.metadata_size(patch.put)
+    assert observed(mut h).len() == 2
+    transfer(mut peer, 1, 11, h.publications() ?? [])
+    let current = h.presence_json("room:1", 1000)
+    assert current == peer.presence_json("room:1", 1000)
+    assert (try h.lease(.Patch { lease, patch, ttl_ms: 1 }, 11)).err() == .Some(.Conflict)
+    let oversized = PresencePatch {}
+    oversized.put.insert("extra", .Str { value: "large" })
+    assert (try h.lease(.Patch { lease, patch: oversized, ttl_ms: 1 }, 12)).err() == .Some(.TooLarge)
+    assert h.until_expiry(12) == 98_000_000
+    assert !h.has_presence_events() && h.lease_stats().updated == 1 && h.lease_stats().bytes == cost
+    assert h.presence_json("room:1", 1000) == current && !h.has_publications()
+    let clear = PresencePatch { remove: ["state"] }
+    assert h.lease(.Patch { lease, patch: clear.clone(), ttl_ms: 1 }, 13)? is .Updated
+    assert h.lease_stats().bytes == 12
+    assert (try h.lease(.Patch { lease, patch: clear, ttl_ms: 1 }, 14)).err() == .Some(.Stale)
+    assert h.lease_stats().active == 0
+}

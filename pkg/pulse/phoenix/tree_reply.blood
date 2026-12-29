@@ -1,0 +1,206 @@
+/// Rebuild child references when a branch changes. The stock client may
+/// skip any component missing from a full DOM update. Mention every visible
+/// ID in that case, but only send bodies that actually changed.
+namespace phxview
+
+priv fn tree_change<P, S>(
+    tree: TreeProjection, page: pulse.Session<pulse.ComponentTree<P, S>>, patch: pulse.Patch,
+) -> Option<Vec<u8>> fails { Error } {
+    check_revision(tree.base, page.version(), patch)?
+    let force = !patch.changes.place.is_empty() || !patch.changes.remove.is_empty() ||
+        tree_body_switch(tree.base, page, patch)
+    tree_shape(tree.base, tree.levels, page, force)?
+}
+
+/// The editable and direct encoders validate the same writes. An
+/// unchanged body keeps its last transmitted wrapper and field layout
+/// even if the renderer happened to split identical markup differently.
+@derive(Copy)
+priv struct TreeWrite {
+    changed: bool = false
+    omit: bool = false
+    structured: bool = false
+    wrapper: bool = false
+    reset_seed: bool = false
+    base: u64 = 0
+    selection: Selection = Selection {}
+}
+
+priv fn tree_writes(
+    old: Projection, next: Projection, frame: pulse.Frame, patch: pulse.Patch, levels: [u8],
+) -> Vec<TreeWrite> fails { Error } {
+    if patch.changes.write.len() > frame.len() { fail .OutOfSync }
+    let items = Vec.with_capacity<TreeWrite>(frame.len())
+    for key in frame.keys() {
+        items.push(TreeWrite { structured: old.layouts.contains_str(key) })
+    }
+    for edit in patch.changes.write {
+        let i = next.ids.index_of_str_opt(edit.key) ?? fail Error.OutOfSync
+        let body = frame.bodies()[i].as_str()
+        if items[i].changed || body != edit.markup { fail .OutOfSync }
+        let slots = frame.slots(edit.key)
+        let wrapper = old.id(edit.key).is_none() || slots.is_some() != items[i].structured
+        let selection = if slots is .Some(ranges) {
+            select_fields(Fields { body, slots: ranges, groups: frame.repeats(edit.key) }, old.layouts.get_view_str(edit.key))
+        } else { Selection {} }
+        items[i] = TreeWrite { changed: true, structured: slots.is_some(), wrapper, selection }
+    }
+    // A new group can borrow a previous group's statics even with
+    // unchanged descendants between them. Only refer to a complete new
+    // component from this diff, so references never form a chain.
+    let sources = TreeSources {}
+    for i in 0..items.len() {
+        if !items[i].changed && next.ids.values_view()[i] >= old.next { fail .OutOfSync }
+        if !items[i].wrapper || !items[i].structured { continue }
+        for anchor in tree_candidates(sources, levels[i]) {
+            if anchor >= i { continue }
+            let left = frame.slots(frame.keys()[i]) ?? fail Error.OutOfSync
+            let right = frame.slots(frame.keys()[anchor]) ?? fail Error.OutOfSync
+            // These are fresh wrappers. Share unchanged fields from this
+            // diff only. A list cannot move rows from a sibling's history.
+            let shape = compare_fields(
+                Fields { body: frame.bodies()[i].as_str(), slots: left, groups: frame.repeats(frame.keys()[i]) },
+                Fields { body: frame.bodies()[anchor].as_str(), slots: right, groups: frame.repeats(frame.keys()[anchor]) },
+            )
+            if !shape.full {
+                items[i].base = next.ids.values_view()[anchor]
+                items[i].selection = shape
+                break
+            }
+        }
+        if items[i].base == 0 { remember_source(mut sources, levels[i], i) }
+    }
+    items
+}
+
+priv fn tree_edits<P, S>(
+    old: Projection, next: Projection, page: pulse.Session<pulse.ComponentTree<P, S>>, edits: [TreeWrite],
+    streams: [StreamBatch], regions: Map<str, u64>,
+) -> std.json.Value fails { Error } {
+    let frame = page.frame()
+    let components = std.json.object()
+    let keys = next.ids.keys_view()
+    for i in 0..keys.len() {
+        if edits[i].omit { continue }
+        let key = keys[i]
+        let cid = next.ids.values_view()[i]
+        let edit = edits[i]
+        let value: Option<std.json.Value> = .None
+        if edit.changed {
+            let body = frame.bodies()[i].as_str()
+            value = if frame.slots(key) is .Some(ranges) {
+                let active = Fields { body, slots: ranges, groups: frame.repeats(key), prior: old.layouts.get_view_str(key) }
+                .Some(field_body(active, edit.selection))
+            } else if !streams.is_empty() && regions.get_cloned_str(key) is .Some(index) {
+                .Some(stream_body(streams[index], edit.reset_seed))
+            } else { .Some(.Str { value: body.to_owned() }) }
+        }
+        let children = tree_children(next, page.state(), key)?
+        put(mut components, "$cid", tree_cell(next.root, key, edit.structured, edit.wrapper, edit.base, move value, move children))
+    }
+    components.finish()
+}
+
+priv fn tree_commit(
+    mut tree: TreeProjection, move next: Projection, frame: pulse.Frame, patch: pulse.Patch, move levels: Vec<u8>,
+) {
+    retain_layouts(mut tree.base, mut next)
+    for edit in patch.changes.write { remember(mut next, frame, edit.key) }
+    next.version = patch.version
+    tree = TreeProjection { base: next, levels }
+}
+
+priv fn tree_reply<P, S>(
+    mut tree: TreeProjection, page: pulse.Session<pulse.ComponentTree<P, S>>, patch: pulse.Patch,
+    move levels: Vec<u8>, move reply: Option<std.json.Value>, streams: [StreamBatch],
+) -> std.json.Value fails { Error } {
+    let response = std.json.object()
+    let diff = std.json.object()
+    effects(mut response, mut diff, patch.commands.view_of(), move reply)?
+    let next = reorder(tree.base, page.frame(), mut diff, false)?
+    let edits = tree_writes(tree.base, next, page.frame(), patch, levels)?
+    let regions = tree_batches(next, page.frame(), streams, mut edits)?
+    if !scope_tree(tree, next, levels, mut edits)? {
+        put(mut diff, "0", tree_ids(next, page.state().roots())?)
+    }
+    put(mut diff, "c", tree_edits(tree.base, next, page, edits, streams, regions)?)
+    put(mut response, "diff", diff.finish())
+    tree_commit(mut tree, move next, page.frame(), patch, move levels)
+    response.finish()
+}
+
+pub fn TreeProjection.reply<P, S>(
+    mut tree: TreeProjection, page: pulse.Session<pulse.ComponentTree<P, S>>, patch: pulse.Patch,
+    move hook_reply: Option<std.json.Value> = .None,
+) -> std.json.Value fails { Error } {
+    tree.reply_with_streams(page, patch, [], move hook_reply)?
+}
+
+pub fn TreeProjection.reply_with_streams<P, S>(
+    mut tree: TreeProjection, page: pulse.Session<pulse.ComponentTree<P, S>>, patch: pulse.Patch,
+    streams: [StreamBatch], move hook_reply: Option<std.json.Value> = .None,
+) -> std.json.Value fails { Error } {
+    let .Some(levels) = tree_change(tree, page, patch)? else {
+        return tree.base.reply_with_streams(page, patch, streams, move hook_reply)?
+    }
+    tree_reply(mut tree, page, patch, move levels, move hook_reply, streams)?
+}
+
+pub fn TreeProjection.reply_payload<P, S>(
+    mut tree: TreeProjection, page: pulse.Session<pulse.ComponentTree<P, S>>, patch: pulse.Patch,
+    move hook_reply: Option<std.json.Value> = .None,
+) -> channels.Payload fails { Error } {
+    tree.reply_stream_payload(page, patch, [], move hook_reply)?
+}
+
+pub fn TreeProjection.reply_stream_payload<P, S>(
+    mut tree: TreeProjection, page: pulse.Session<pulse.ComponentTree<P, S>>, patch: pulse.Patch,
+    streams: [StreamBatch], move hook_reply: Option<std.json.Value> = .None,
+) -> channels.Payload fails { Error } {
+    let .Some(levels) = tree_change(tree, page, patch)? else {
+        return tree.base.reply_stream_payload(page, patch, streams, move hook_reply)?
+    }
+    tree_payload(mut tree, page, patch, move levels, true, move hook_reply, streams)?
+}
+
+pub fn TreeProjection.push<P, S>(
+    mut tree: TreeProjection, page: pulse.Session<pulse.ComponentTree<P, S>>, patch: pulse.Patch,
+) -> channels.Push fails { Error } {
+    tree.push_with_streams(page, patch, [])?
+}
+
+pub fn TreeProjection.push_with_streams<P, S>(
+    mut tree: TreeProjection, page: pulse.Session<pulse.ComponentTree<P, S>>, patch: pulse.Patch,
+    streams: [StreamBatch],
+) -> channels.Push fails { Error } {
+    let .Some(levels) = tree_change(tree, page, patch)? else {
+        return tree.base.push_with_streams(page, patch, streams)?
+    }
+    if bare_navigation(patch.commands) { fail .Unsupported }
+    let payload = tree_payload(mut tree, page, patch, move levels, false, .None, streams)?
+    channels.Push { event: "diff", payload }
+}
+
+/// Send a server-driven history change with a nested component diff.
+/// Ordinary structural edits retain the direct channel writer.
+pub fn TreeProjection.pushes<P, S>(
+    mut tree: TreeProjection, page: pulse.Session<pulse.ComponentTree<P, S>>, patch: pulse.Patch,
+    streams: [StreamBatch] = [],
+) -> Vec<channels.Push> fails { Error } {
+    let .Some(levels) = tree_change(tree, page, patch)? else {
+        return tree.base.pushes(page, patch, streams)?
+    }
+    if bare_navigation(patch.commands) {
+        return server_packets(tree_reply(mut tree, page, patch, move levels, .None, streams)?)?
+    }
+    let payload = tree_payload(mut tree, page, patch, move levels, false, .None, streams)?
+    [channels.Push { event: "diff", payload }]
+}
+
+pub fn TreeProjection.advance_detached<P, S>(
+    mut tree: TreeProjection, page: pulse.Session<pulse.ComponentTree<P, S>>, patch: pulse.Patch,
+) fails { Error } {
+    let update = tree_change(tree, page, patch)?
+    tree.base.advance_detached(page, patch)?
+    if move update is .Some(levels) { tree.levels = move levels }
+}

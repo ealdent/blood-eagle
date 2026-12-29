@@ -1,0 +1,129 @@
+/// Read-only browser sessions for Phoenix socket admission and polling.
+/// Always require an existing session and proof bound to that session.
+namespace socket_session
+
+@derive(Copy, Eq, Show)
+pub enum Proof { AuthToken, Query }
+
+priv struct Input {
+    cookie: view str
+    submitted: Option<str>
+}
+
+priv fn csrf_param(target: str) -> Option<str> fails { session.Error } {
+    let question = target.find("?") ?? return .None
+    let query: view str = target[question + 1..target.len()]
+    let value: Option<str> = .None
+    let at = 0u64
+    let fields = 0u64
+    while at < query.len() {
+        let pair = try { std.url.next_param(query, mut at)? } catch {
+            std.NotFound => break,
+            std.Malformed => fail session.Error.Forbidden,
+        }
+        fields += 1
+        if fields > 64 { fail session.Error.Forbidden }
+        if pair.key != "_csrf_token" { continue }
+        if value.is_some() || pair.value.is_empty() { fail session.Error.Forbidden }
+        value = .Some(move pair.value)
+    }
+    move value
+}
+
+// Reject ambiguous browser cookies before the session reader picks
+// the first value. Bound workspace independently of separator count.
+@budget(max_heap_allocs: 0)
+priv fn unique_cookie(line: str, name: str) -> bool {
+    let seen = false
+    let start = 0u64
+    while start < line.len() {
+        let end = line.find_sub_in(start, line.len(), ";") ?? line.len()
+        if line.find_sub_in(start, end, "=") is .Some(eq) {
+            if std.text.trim_view(line[start..eq]) == name {
+                if seen { return false }
+                seen = true
+            }
+        }
+        start = end + 1
+    }
+    seen
+}
+
+priv fn browser(req: channels.Connect, config: session.Config, source: Proof, resume: bool)
+    -> Input from { req } fails { session.Error } {
+    let .Some(origin) = config.origin else { fail session.Error.Configuration }
+    let scheme = origin.find("://") ?? fail session.Error.Configuration
+    if config.secure && !origin.starts_with("https://") { fail session.Error.Configuration }
+    if req.transport == .Application || (resume && req.transport != .LongPoll) { fail session.Error.Forbidden }
+    if req.target.len() > 8192 || !req.target.starts_with("/") || req.target.contains("#") {
+        fail session.Error.Forbidden
+    }
+    let host = req.headers.get_view_str("host") ?? fail session.Error.Forbidden
+    if host.len() > 512 || !std.text.eq_ignore_ascii_case(host, origin[scheme + 3..origin.len()]) {
+        fail session.Error.Forbidden
+    }
+    if req.origin.is_empty() {
+        // Same-origin browser polling GETs can omit Origin. Never accept
+        // a missing WebSocket origin or trust a forwarded host.
+        if req.transport != .LongPoll || req.headers.lookup_str("sec-fetch-site") != .Some("same-origin") {
+            fail session.Error.Forbidden
+        }
+    } else if req.origin != origin { fail session.Error.Forbidden }
+    let cookie = req.headers.get_view_str("cookie") ?? fail session.Error.Forbidden
+    if cookie.len() > 8192 || !unique_cookie(cookie, config.name) { fail session.Error.Forbidden }
+    let query = csrf_param(req.target)?
+    let submitted = if source == .Query {
+        if req.auth_token.is_some() || query.is_none() { fail session.Error.Forbidden }
+        move query
+    } else {
+        if query.is_some() || (!resume && req.auth_token.is_none()) { fail session.Error.Forbidden }
+        req.auth_token.clone()
+    }
+    if submitted is .Some(token) && (token.is_empty() || token.len() > 256) { fail session.Error.Forbidden }
+    Input { cookie, submitted }
+}
+
+priv fn verified(move state: session.Session, proof: Option<str>, bound: Option<str>)
+    -> session.Session fails { session.Error } {
+    // Opening a socket authorizes state-changing messages even though
+    // the handshake itself uses GET. Always apply the write-side check.
+    if bound.is_some() { state.check(.Post, bound)? }
+    if bound.is_none() || proof.is_some() { state.check(.Post, proof)? }
+    move state
+}
+
+/// Admit an encrypted cookie with the CSRF token supplied to the client.
+pub fn open(req: channels.Connect, config: session.Config, keys: session.Keys, now: u64,
+    source: Proof = .AuthToken) -> session.Session fails { session.Error } {
+    let input = browser(req, config, source, false)?
+    let state = session.existing(config, keys, input.cookie, now)? ?? fail session.Error.Forbidden
+    verified(move state, input.submitted, .None)?
+}
+
+/// Pass the original session.csrf() retained by the server. Stock
+/// Phoenix polling POSTs omit authToken. Every resume still checks the
+/// live cookie against that original binding and checks any new proof.
+pub fn resume(req: channels.Connect, bound: str, config: session.Config, keys: session.Keys, now: u64,
+    source: Proof = .AuthToken) -> session.Session fails { session.Error } {
+    let input = browser(req, config, source, true)?
+    let state = session.existing(config, keys, input.cookie, now)? ?? fail session.Error.Forbidden
+    verified(move state, input.submitted, .Some(bound.clone()))?
+}
+
+/// Load a server-backed session. Avoid blocking stores on the socket
+/// owner. Use a bounded admission worker when a lookup can block.
+pub fn open_stored(req: channels.Connect, config: session.Config, keys: session.Keys, now: u64,
+    source: Proof = .AuthToken) -> session.Session needs { session.Store }
+    fails { session.Error, session.StoreError } {
+    let input = browser(req, config, source, false)?
+    let state = session.existing_stored(config, keys, input.cookie, now)? ?? fail session.Error.Forbidden
+    verified(move state, input.submitted, .None)?
+}
+
+pub fn resume_stored(req: channels.Connect, bound: str, config: session.Config, keys: session.Keys, now: u64,
+    source: Proof = .AuthToken) -> session.Session needs { session.Store }
+    fails { session.Error, session.StoreError } {
+    let input = browser(req, config, source, true)?
+    let state = session.existing_stored(config, keys, input.cookie, now)? ?? fail session.Error.Forbidden
+    verified(move state, input.submitted, .Some(bound.clone()))?
+}

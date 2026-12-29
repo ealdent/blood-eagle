@@ -1,0 +1,91 @@
+namespace socket
+
+/// Fragment state for one client-to-server WebSocket. A control frame may
+/// interrupt a fragmented message without resetting it.
+pub struct Fragments {
+    priv opcode: u8 = 0
+    priv count: u64 = 0
+    priv deflate: bool = false
+    priv inflating: Option<bool> = .None
+    priv body: Vec<u8> = []
+}
+
+pub fn Fragments.new() -> Fragments { Fragments {} }
+
+pub enum Event {
+    More,
+    Continue,
+    Data(channels.Packet),
+    Ping(Vec<u8>),
+    Close(Vec<u8>),
+    Reject(u16),
+}
+
+pub struct Step {
+    pub consumed: u64
+    pub event: Event
+}
+
+priv fn receive(mut state: Fragments, move frame: http.WsFrame, limit: u64, max_fragments: u64,
+    mut pong: Option<Vec<u8>>) -> Event {
+    if !frame.masked { return .Reject(1002) }
+    match frame.opcode {
+        http.WS_OPCODE_PING => return .Ping(move frame.payload),
+        http.WS_OPCODE_PONG => { pong = .Some(move frame.payload); return .Continue },
+        http.WS_OPCODE_CLOSE => return .Close(move frame.payload),
+        _ => (),
+    }
+    if frame.opcode == 0 {
+        if state.opcode == 0 { return .Reject(1002) }
+    } else {
+        if state.opcode != 0 { return .Reject(1002) }
+        if frame.fin {
+            return .Data(channels.Packet { binary: frame.opcode == 2, bytes: move frame.payload })
+        }
+        state.opcode = frame.opcode
+    }
+    if state.count >= max_fragments { return .Reject(1008) }
+    state.count += 1
+    if state.body.len() > limit || frame.payload.len() > limit - state.body.len() { return .Reject(1009) }
+    if state.count == 1 { state.body = move frame.payload }
+    else { state.body.push_bytes(frame.payload) }
+    if !frame.fin { return .Continue }
+    let binary = state.opcode == 2
+    state.opcode = 0
+    state.count = 0
+    let bytes = std.mem.take(mut state.body)
+    if !binary && !std.bytes.is_valid_utf8(bytes) { return .Reject(1007) }
+    .Data(channels.Packet { binary, bytes })
+}
+
+/// Decode at most one masked frame. Consume only the returned byte count.
+/// More means retain all bytes. Reject and Close terminate the session.
+/// The optional frame limit counts only data payload bytes on the wire,
+/// independent of the cumulative message limit and control frames.
+pub fn Fragments.step(mut state: Fragments, bytes: [u8], limit: u64, max_fragments: u64 = 128,
+    frame_bytes: u64 = std.u64.MAX) -> Step {
+    let ignored: Option<Vec<u8>> = .None
+    frame_step(mut state, bytes, limit, max_fragments, frame_bytes, mut ignored)
+}
+
+// Keep the public Step/Event representation stable. The listener can take
+// a validated Pong payload without decoding the frame a second time.
+priv fn frame_step(mut state: Fragments, bytes: [u8], limit: u64, max_fragments: u64,
+    frame_bytes: u64, mut pong: Option<Vec<u8>>) -> Step {
+    if bytes.len() >= 2 && bytes[1] & 128 == 0 {
+        return Step { consumed: 0, event: .Reject(1002) }
+    }
+    // Reserve control frames independently and reject a continuation
+    // exceeding the remaining message budget as soon as its header arrives.
+    let control = bytes.len() >= 2 && bytes[0] & 8 != 0
+    let remaining = if bytes.len() >= 2 && bytes[0] & 15 == 0 {
+        limit.saturating_sub(state.body.len())
+    } else { limit }
+    let capacity = if control { 125u64 } else { std.num.min(frame_bytes, remaining) }
+    match move http.ws_decode_frame(bytes, capacity) {
+        .Incomplete => Step { consumed: 0, event: .More },
+        .TooLarge { .. } => Step { consumed: 0, event: .Reject(1009) },
+        .Malformed => Step { consumed: 0, event: .Reject(1002) },
+        .Frame { frame, consumed } => Step { consumed, event: receive(mut state, move frame, limit, max_fragments, mut pong) },
+    }
+}

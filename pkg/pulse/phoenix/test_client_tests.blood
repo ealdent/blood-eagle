@@ -1,0 +1,153 @@
+namespace phxview
+
+test "a test client replays editable and encoded replies and preserves component identity during moves" {
+    let session = mounted()?
+    let wire = Projection.mount("shelf", session)?
+    let client = TestClient.new("shelf")?
+    assert (try client.event("click", "select")) is .Err(.NotJoined)
+    let initial = wire.join(session, "Books")?
+    client.mount(initial.get("rendered")?)?
+    assert client.title() == "Books" && client.keys().len() == 2
+    let first = client.markup("first") ?? fail Error.UnknownTarget
+    assert first == "<p>&lt;One&gt;</p>" && client.id("first") == .Some(1)
+    let change = step_forward(mut session)?
+    let _ = client.reply(wire.reply_payload(session, change)?)?
+    let edited = client.markup("first") ?? fail Error.UnknownTarget
+    assert edited == "<p>Two</p>"
+    let remove = step_forward(mut session)?
+    let _ = client.push(wire.push(session, remove)?)?
+    assert client.id("first").is_none() && client.keys()[0] == "third"
+    assert (try client.event("click", "select", "first")) is .Err(.UnknownTarget)
+    let reordered = step_forward(mut session)?
+    let reply = wire.reply(session, reordered)?
+    client.apply(reply.get("diff")?)?
+    assert client.keys().len() == 3 && client.keys()[0] == "first" && client.keys()[2] == "third"
+    assert client.id("first") == .Some(4) && client.id("third") == .Some(3)
+    let request = client.event("click", "select", "first")?
+    let .Event(event) = wire.read(request, "")? else { fail Error.InvalidMessage }
+    assert event.target == .Some("first") && event.name == "select"
+    let join = channels.Join { accept: true, response: wire.join_payload(session, "Again")? }
+    let _ = client.accept(join)?
+    assert client.title() == "Again" && client.keys()[2] == "third"
+}
+
+test "test event helpers preserve form order, repeated controls, Unicode, hook data and authorized routing" {
+    let session = mounted()?
+    let wire = Projection.mount("shelf", session)?
+    let client = TestClient.new("shelf")?
+    let params = std.json.Value.parse(r#"{"_csrf_token":"secret"}"#)?
+    let request = client.join("ticket", "https://books.test/library?all=1", params)?
+    let start = join_request(request, "https://books.test")?
+    assert start.root == "shelf" && start.path == "/library?all=1" && start.token == "ticket"
+    let visit = client.join("ticket", "https://books.test/all", params, true)?
+    assert join_request(visit, "https://books.test", true)?.navigating
+    let gate = Child.new("library", "shelf", "other", .Sticky)?
+    let join = client.child_join("other", params, .Sticky)?
+    let data = gate.join_payload(9, "library", join, wire, session, { _ => true })?
+    let _ = client.accept(channels.Join { accept: true, response: data })?
+    let change = client.form("validate", [
+        ("book[title]", "A & Ω"), ("category[]", "a"), ("category[]", "b"), ("submit", "record"),
+    ], "first", "book[title]")?
+    let .Event(event) = gate.read(9, "library", change, wire)? else { fail Error.InvalidMessage }
+    assert event.target == .Some("first") && event.kind == "form" && event.name == "validate"
+    assert event.value.as_str() == .Some("book%5Btitle%5D=A+%26+%CE%A9&category%5B%5D=a&category%5B%5D=b&submit=record")
+    assert event.meta.get("_target")?.as_str() == .Some("book[title]")
+    let hook = client.event("hook", "ready", "", params)?
+    let .Event(ready) = wire.read(hook, "")? else { fail Error.InvalidMessage }
+    assert ready.value.get("_csrf_token")?.as_str() == .Some("secret") && ready.target.is_none()
+    let patch = client.patch("https://books.test/all")?
+    assert wire.read(patch, "https://books.test")? is .Patch("/all")
+    assert (try gate.read(9, "library", patch, wire)) is .Err(.InvalidRoute)
+}
+
+test "a test client preserves stream semantics for one-shot edits and complete remounts" {
+    let stream = Stream.new("weather", "observations", "records")?
+    let session = stream_fixture(stream)?
+    let wire = Projection.mount("weather", session)?
+    let client = TestClient.new("weather")?
+    let initial = stream.batch()
+    initial.insert("a", html.strict"First"?)?
+    initial.insert("b", html.strict"Second"?)?
+    let join = wire.join_stream_payload(session, [initial])?
+    let _ = client.accept(channels.Join { accept: true, response: join.clone() })?
+    let start = client.stream("observations") ?? fail Error.InvalidStream
+    assert start.len() == 2 && start.keys()[0] == "a" && client.markup("observations").is_none()
+    let edit = stream.batch()
+    edit.insert("a", html.strict"Updated"?, .Some(1))?
+    edit.update("missing", html.strict"Ignore"?)?
+    edit.insert("c", html.strict"Third"?, .Some(0))?
+    let _ = client.reply(wire.stream_payload(session, [edit])?)?
+    let before = client.stream("observations") ?? fail Error.InvalidStream
+    assert before.len() == 3 && before.keys()[0] == "c" && before.keys()[1] == "a"
+    let text = before.get("a") ?? fail Error.InvalidStream
+    assert text == "Updated"
+    let moved = stream.batch()
+    moved.move_to("b", html.strict"Second"?, .Some(0), .First(2))?
+    let _ = client.push(wire.stream_push(session, [moved])?)?
+    let partial = client.stream("observations") ?? fail Error.InvalidStream
+    assert partial.len() == 2 && partial.keys()[0] == "b" && partial.keys()[1] == "c"
+    let next = stream.batch()
+    next.delete("b")?
+    next.insert("d", html.strict"Fourth"?, .None, .Last(1))?
+    let _ = client.reply(wire.stream_payload(session, [next])?)?
+    let last = client.stream("observations") ?? fail Error.InvalidStream
+    assert last.len() == 1 && last.keys()[0] == "d"
+    let _ = client.reply(wire.stream_payload(session, [stream.batch(true)])?)?
+    let empty = client.stream("observations") ?? fail Error.InvalidStream
+    assert empty.len() == 0
+    let _ = client.accept(channels.Join { accept: true, response: join })?
+    let restored = client.stream("observations") ?? fail Error.InvalidStream
+    assert restored.len() == 2 && restored.keys()[1] == "b"
+}
+
+test "invalid messages leave the previous test view and its title intact" {
+    let session = mounted()?
+    let wire = Projection.mount("shelf", session)?
+    let client = TestClient.new("shelf")?
+    let initial = wire.join(session, "Books")?
+    client.mount(initial.get("rendered")?)?
+    let broken = std.json.Value.parse(r#"{"c":{"1":{"0":"mutated"},"9":{"0":"missing"}},"t":"No"}"#)?
+    assert (try client.apply(broken)) is .Err(.UnknownTarget)
+    let duplicate = std.json.Value.parse(r#"{"0":{"k":{"kc":2,"1":0}}}"#)?
+    assert (try client.apply(duplicate)) is .Err(.OutOfSync)
+    let malformed = std.json.Value.parse(r#"{"0":{"k":{"kc":3}}}"#)?
+    assert (try client.apply(malformed)) is .Err(.InvalidMessage)
+    let wrong = TestClient.new("elsewhere")?
+    let other = initial.get("rendered")?
+    assert (try wrong.mount(other)) is .Err(.InvalidMessage)
+    assert client.title() == "Books" && client.keys().len() == 2
+    let text = client.markup("first") ?? fail Error.InvalidMessage
+    assert text == "<p>&lt;One&gt;</p>"
+}
+
+test "test client resolves targeted changes after reorders and rejects a malformed later body atomically" {
+    let session = mounted()?
+    let wire = Projection.mount("shelf", session)?
+    let client = TestClient.new("shelf")?
+    client.mount(wire.join(session, "Shelf")?.get("rendered")?)?
+    let removed = client.id("first") ?? fail Error.InvalidMessage
+    for _ in 0..3 {
+        let patch = step_forward(mut session)?
+        let _ = client.reply(wire.reply_payload(session, patch)?)?
+    }
+    let first = client.id("first") ?? fail Error.InvalidMessage
+    let third = client.id("third") ?? fail Error.InvalidMessage
+    assert first != removed && client.keys()[0] == "first" && client.keys()[2] == "third"
+    let old = std.json.Value.parse("{\"c\":{\"$removed\":{\"0\":\"stale\"}}}")?
+    assert (try client.apply(old)) is .Err(.UnknownTarget)
+    let duplicate = std.json.Value.parse("{\"c\":{\"$first\":{\"0\":\"one\"},\"$first\":{\"0\":\"two\"}}}")?
+    assert (try client.apply(duplicate)) is .Err(.UnknownTarget)
+    let leading = std.json.Value.parse("{\"c\":{\"0$first\":{\"0\":\"wrong\"}}}")?
+    assert (try client.apply(leading)) is .Err(.UnknownTarget)
+    let bad = std.json.Value.parse("{\"t\":\"Wrong\",\"c\":{\"$third\":{\"0\":\"new\"},\"$first\":{\"0\":false}}}")?
+    assert (try client.apply(bad)) is .Err(.InvalidMessage)
+    assert client.title() == "Shelf" && client.markup("third") == .Some("<p>Inserted</p>")
+    let changed = std.json.Value.parse("{\"t\":\"Next\",\"c\":{\"$third\":{\"0\":\"B\"},\"$first\":{\"0\":\"A\"}}}")?
+    client.apply(changed)?
+    assert client.title() == "Next" && client.markup("first") == .Some("A")
+    assert client.markup("second") == .Some("<strong>Fixed</strong>") && client.markup("third") == .Some("B")
+    let broken = std.json.Value.parse(r#"{"diff":{"t":"Rejected","e":true}}"#)?
+    let reply = channels.Action { reply: .Ok(channels.Payload.json(broken)) }
+    assert (try client.action(reply)) is .Err(.InvalidMessage)
+    assert client.title() == "Next"
+}

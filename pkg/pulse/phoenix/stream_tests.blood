@@ -1,0 +1,136 @@
+namespace phxview
+
+priv fn stream_fixture(stream: Stream) -> pulse.Session<u64> fails { html.Error, pulse.Error } {
+    pulse.Session.mount<u64>(0, { _ =>
+        let frame = pulse.Frame.new()
+        frame.add("heading", html.strict"<h1>Weather</h1>"?)?
+        frame.add("observations", stream.placeholder())?
+        frame
+    })?
+}
+
+test "one-shot stream seeds supply the same escaped rows in native HTML and a fresh join" {
+    let stream = Stream.new("weather", "observations", "records")?
+    let session = stream_fixture(stream)?
+    let wire = Projection.mount("weather", session)?
+    let text = "<Wind> & snow"
+    let seed = stream.batch()
+    seed.insert("n-1", html.strict"<span>$text</span>"?)?
+    seed.insert("n-2", html.strict"<span>Sun</span>"?)?
+    let page = wire.document_with_streams(session, [seed.clone()])?
+    assert page.as_str().contains(r#"<ul id="records" phx-update="stream"><li id="records-n-1"><span>&lt;Wind&gt; &amp; snow</span></li><li id="records-n-2"><span>Sun</span></li></ul>"#)
+    assert !page.as_str().contains("data-phx-session")
+    let connected = wire.document_with_streams(session, [seed.clone()], "a\"b")?
+    assert connected.as_str().contains("data-phx-session=\"a&quot;b\"")
+    let join = wire.join_with_streams(session, [seed], "Weather", "/log")?
+    let render = join.get("rendered")?
+    assert render.get("t")?.as_str() == .Some("Weather")
+    assert join.get("live_patch")?.get("to")?.as_str() == .Some("/log")
+    let list = render.get("c")?.get("2")?.get("0")?.get("0")?
+    assert list.get("stream")?.encode() == r#"["records",[["records-n-1",-1,null,false],["records-n-2",-1,null,false]],[]]"#
+    assert list.get("k")?.get("0")?.get("1")?.as_str() == .Some("<span>&lt;Wind&gt; &amp; snow</span>")
+    assert list.get("k")?.get("kc")?.as_u64() == .Some(2)
+    assert !wire.join(session)?.encode().contains("records-n-1")
+    assert !wire.document(session)?.as_str().contains("Sun")
+    let body = session.frame().body("observations") ?? fail Error.UnknownTarget
+    assert body.as_str() == r#"<ul id="records" phx-update="stream"></ul>"#
+}
+
+test "stream edits produce explicit move, prune, delete, update-only and reset descriptors" {
+    let stream = Stream.new("weather", "observations", "readings", StreamOptions { kind: .Ordered })?
+    let session = stream_fixture(stream)?
+    let wire = Projection.mount("weather", session)?
+    let batch = stream.batch()
+    assert wire.stream_reply(session, [batch.clone()])?.encode() == r#"{"diff":{}}"#
+    batch.insert("a", html.Html.empty(), .Some(2), .Last(30))?
+    batch.move_to("b", html.Html.empty(), .Some(0), .First(20))?
+    batch.delete("c")?
+    batch.update("d", html.strict"<span>New</span>"?)?
+    assert batch.len() == 4
+    let diff = wire.stream_reply(session, [batch.clone()])?.get("diff")?
+    let value = diff.get("c")?.get("2")?.get("0")?
+    assert value.get("s")?.encode().contains("</ol>")
+    let list = value.get("0")?
+    assert list.get("k")?.get("kc")?.as_u64() == .Some(3)
+    assert list.get("stream")?.encode() == r#"["readings",[["readings-a",2,-30,false],["readings-b",0,20,false],["readings-d",-1,null,true]],["readings-b","readings-c"]]"#
+    let update = wire.stream_push(session, [batch.clone()])?
+    assert update.event == "diff" && update.payload.size() == diff.encode().len()
+    assert (try wire.join_with_streams(session, [batch.clone()])) is .Err(.InvalidStream)
+    let invalid: Option<html.Html> = try wire.document_with_streams(session, [batch.clone()])
+    assert invalid.is_none()
+    batch.reset()
+    assert batch.len() == 0 && batch.bytes() == 0
+    let empty = wire.stream_reply(session, [batch])?.get("diff")?.get("c")?.get("2")?.get("0")?.get("0")?
+    assert empty.get("k")?.encode() == r#"{"kc":0}"#
+    assert empty.get("stream")?.encode() == r#"["readings",[],[],true]"#
+    assert wire.version() == 0 && session.version() == 0
+}
+
+test "invalid stream edits leave size accounting and the existing batch untouched" {
+    assert (try Stream.new("weather", "bad/key", "readings")) is .Err(.InvalidStream)
+    assert (try Stream.new("weather", "list", "weather-other")) is .Err(.InvalidStream)
+    assert (try Stream.new("weather", "list", "3 bad")) is .Err(.InvalidStream)
+    assert (try Stream.new("weather", "list", "data", StreamOptions { rows: 0 })) is .Err(.InvalidStream)
+    let stream = Stream.new("weather", "observations", "data", StreamOptions { rows: 2, bytes: 3 })?
+    let batch = stream.batch()
+    assert (try batch.delete("bad/key")) is .Err(.InvalidStream)
+    assert (try batch.insert("a", html.Html.empty(), .None, .First(0))) is .Err(.InvalidStream)
+    assert (try batch.move_to("a", html.Html.empty(), .Some(std.u64.MAX))) is .Err(.InvalidStream)
+    assert batch.len() == 0 && batch.bytes() == 0
+    batch.delete("a")?
+    assert (try batch.update("a", html.Html.empty())) is .Err(.DuplicateItem)
+    assert (try batch.insert("b", html.strict"<p>Too long</p>"?)) is .Err(.StreamCapacity)
+    assert batch.len() == 1 && batch.bytes() == 1
+    batch.delete("b")?
+    assert (try batch.delete("c")) is .Err(.StreamCapacity)
+    assert batch.len() == 2 && batch.bytes() == 2
+}
+
+test "stream edits bind to an exact placeholder, root and current revision" {
+    let stream = Stream.new("weather", "observations", "data", StreamOptions { kind: .Group })?
+    let session = stream_fixture(stream)?
+    let wire = Projection.mount("weather", session)?
+    let correct = stream.batch()
+    let wrong = Stream.new("other", "observations", "data")?.batch()
+    let renamed = Stream.new("weather", "observations", "other")?.batch()
+    let stale = Stream.new("weather", "old", "data")?.batch()
+    assert (try wire.stream_reply(session, [wrong])) is .Err(.UnknownTarget)
+    assert (try wire.stream_reply(session, [renamed])) is .Err(.InvalidStream)
+    assert (try wire.stream_reply(session, [stale])) is .Err(.UnknownTarget)
+    assert (try wire.join_with_streams(session, [correct.clone(), correct.clone()])) is .Err(.InvalidStream)
+    let change = step_forward(mut session)?
+    assert (try wire.stream_push(session, [correct.clone()])) is .Err(.OutOfSync)
+    let _ = wire.reply(session, change)?
+    assert (try wire.stream_reply(session, [correct])) is .Err(.UnknownTarget)
+}
+
+test "multiple streams route by region independent of batch order and reject overlapping IDs" {
+    let first = Stream.new("weather", "north", "n")?
+    let second = Stream.new("weather", "south", "s", StreamOptions { kind: .Group })?
+    let bad = Stream.new("weather", "overlap", "n-item")?
+    let session = pulse.Session.mount<u64>(0, { _ =>
+        let frame = pulse.Frame.new()
+        frame.add("north", first.placeholder())?
+        frame.add("south", second.placeholder())?
+        frame
+    })?
+    let wire = Projection.mount("weather", session)?
+    let north = first.batch()
+    let south = second.batch()
+    north.insert("item", html.strict"<p>Cold</p>"?)?
+    south.insert("item", html.strict"<p>Warm</p>"?)?
+    let join = wire.join_with_streams(session, [south.clone(), north.clone()])?
+    let parts = join.get("rendered")?.get("c")?
+    assert parts.get("1")?.encode().contains("Cold")
+    assert parts.get("2")?.encode().contains("Warm")
+    assert wire.stream_reply(session, [south, north.clone()])?.get("diff")?.get("c")?.len() == 2
+    let conflicting = pulse.Session.mount<u64>(0, { _ =>
+        let frame = pulse.Frame.new()
+        frame.add("north", first.placeholder())?
+        frame.add("overlap", bad.placeholder())?
+        frame
+    })?
+    let other = Projection.mount("weather", conflicting)?
+    let invalid = bad.batch()
+    assert (try other.stream_reply(conflicting, [north, invalid])) is .Err(.InvalidStream)
+}

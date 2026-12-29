@@ -1,0 +1,209 @@
+namespace pulse
+
+priv fn indexed_page() -> Session<StreamPage<str, u64>> fails { html.Error, Error } {
+    let items = Stream.new<u64>(3)?
+    let _ = items.reset([("a", 1), ("b", 2), ("hidden", 3)])?
+    let page = StreamPage<str, u64> { model: "Count", items }
+    Session.mount<StreamPage<str, u64>>(move page, { current =>
+        let frame = Frame.new(Limits { max_bytes: 29 })
+        frame.add("title", html.strict"<h1>${current.model}</h1>"?)?
+        current.items.for_each { key, count =>
+            if key != "hidden" { frame.add(key, html.strict"$count"?)? }
+        }?
+        frame
+    })?
+}
+
+priv fn item_value(page: Session<StreamPage<str, u64>>, key: str) -> Option<u64> {
+    let item = page.state().items.get(key)?
+    .Some(item.to_owned())
+}
+
+test "item dispatch updates one visible region and preserves stream order and siblings" {
+    let page = indexed_page()?
+    let simulated = TestClient.mount(page)?
+    let reply = page.dispatch_item(0, "b", { model, old =>
+        Component.render<u64>(old + 1, { count => html.strict"$model $count"? })?
+    }, [Command.title("Count")])?
+    assert reply.changes.write == [Write { key: "b", markup: "Count 3" }]
+    assert reply.commands == [Command.title("Count")]
+    simulated.apply(reply)?
+    let .Some(body) = simulated.markup("b") else { fail Error.MissingKey }
+    assert body == "Count 3"
+    assert page.state().items.keys()[0] == "a" && page.state().items.keys()[1] == "b"
+    assert item_value(page, "a") == .Some(1) && item_value(page, "b") == .Some(3)
+    let bytes = page.frame().bytes()
+    let same = page.dispatch_item(1, "b", { _, old =>
+        Component.render<u64>(old + 1, { _ => html.strict"Count 3"? })?
+    })?
+    assert same.changes.is_empty() && same.version == 2 && page.frame().bytes() == bytes
+    assert item_value(page, "b") == .Some(4)
+}
+
+test "a stream event must match both a visible region and a typed item" {
+    let page = indexed_page()?
+    let before = page.snapshot()
+    let calls = 0u64
+    for key in ["hidden", "title", "missing"] {
+        let result = try page.dispatch_item(0, key, { _, _ => calls += 1; fail Error.Full })
+        assert result == .Err(.MissingKey)
+    }
+    let stale = try page.dispatch_item(1, "a", { _, _ => calls += 1; fail Error.Full })
+    assert stale == .Err(.Stale(0)) && calls == 0
+    let failed = try page.dispatch_item(0, "a", { _, _ => fail Error.Full })
+    assert failed == .Err(.Full)
+    let huge = try page.dispatch_item(0, "a", { _, old =>
+        Component.render<u64>(old + 1, { _ => html.strict"a value larger than the entire frame" ?? fail Error.InvalidPatch })?
+    })
+    assert huge == .Err(.FrameTooLarge)
+    assert page.snapshot() == before
+    assert item_value(page, "a") == .Some(1)
+}
+
+test "page-owned changes read the stream and cannot claim a stream region" {
+    let page = indexed_page()?
+    let before = page.snapshot()
+    let calls = 0u64
+    let bad = try page.dispatch_model(0, "a", { _, _ => calls += 1; fail Error.Full })
+    assert bad == .Err(.InvalidPatch) && calls == 0
+    let missing = try page.dispatch_model(0, "unknown", { _, _ => calls += 1; fail Error.Full })
+    assert missing == .Err(.MissingKey) && calls == 0
+    let rejected = try page.dispatch_model(0, "title", { _, _ => fail Error.Full })
+    assert rejected == .Err(.Full) && page.snapshot() == before
+    let reply = page.dispatch_model(0, "title", { _, items =>
+        Component.render<str>("${items.len()} rows", { label => html.strict"<h1>$label</h1>"? })?
+    })?
+    assert reply.changes.write == [Write { key: "title", markup: "<h1>3 rows</h1>" }]
+    assert page.state().model == "3 rows"
+    assert item_value(page, "b") == .Some(2)
+    assert page.version() == 1
+}
+
+test "stream reply restores an item, field ranges and revision on encoding failure" {
+    let page = indexed_page()?
+    let first = page.dispatch_item_with(0, "b", { _, previous =>
+        Component.rendered<u64>(previous + 1, { n => pulse.rendered"[$n]"? })?
+    }, { candidate, patch =>
+        assert item_value(candidate, "b") == .Some(3) && patch.version == candidate.version()
+        assert patch.commands[0].value == "Changed"
+        std.json.encode(patch)
+    }, [Command.announce("Changed")])?
+    assert first.contains("Changed") && page.version() == 1
+    let before = page.snapshot()
+    let bytes = page.frame().bytes()
+    let fields = (page.frame().slots("b") ?? fail Error.InvalidPatch).to_vec()
+    let refused = try page.dispatch_item_with(1, "b", { _, _ =>
+        Component.render<u64>(42, { _ => html.Html.empty() })
+    }, { candidate, _ =>
+        assert item_value(candidate, "b") == .Some(42) && !candidate.frame().has_slots()
+        fail Error.InvalidPatch
+    })
+    assert refused is .Err(.InvalidPatch)
+    assert page.snapshot() == before && page.frame().bytes() == bytes
+    assert item_value(page, "b") == .Some(3) && item_value(page, "hidden") == .Some(3)
+    assert (page.frame().slots("b") ?? fail Error.InvalidPatch).to_vec() == fields
+}
+
+test "stream reply retains a page-owned edit only when the encoder succeeds" {
+    let page = indexed_page()?
+    let original = page.snapshot()
+    let failed = try page.dispatch_model_with(0, "title", { _, rows =>
+        assert rows.len() == 3
+        Component.render<str>("Other", { _ => html.Html.empty() })
+    }, { proposed, patch =>
+        assert proposed.state().model == "Other" && patch.changes.write.len() == 1
+        fail Error.Full
+    })
+    assert failed is .Err(.Full)
+    assert page.state().model == "Count" && page.snapshot() == original
+    let changed = page.dispatch_model_with(0, "title", { _, rows =>
+        Component.rendered<str>("Items", { label => pulse.rendered"$label ${rows.len()}"? })?
+    }, { proposed, patch =>
+        assert proposed.state().items.keys()[1] == "b"
+        patch.version
+    })?
+    assert page.version() == changed && changed == 1 && page.state().model == "Items"
+}
+
+test "stream reply validates membership, revision and capacity before calling the encoder" {
+    let page = indexed_page()?
+    let calls = 0u64
+    let stale = try page.dispatch_model_with(1, "title", { _, _ => fail Error.Full }, { _, _ => calls += 1 })
+    let wrong = try page.dispatch_model_with(0, "a", { _, _ => fail Error.Full }, { _, _ => calls += 1 })
+    let hidden = try page.dispatch_item_with(0, "hidden", { _, _ => fail Error.Full }, { _, _ => calls += 1 })
+    let label = try page.dispatch_item_with(0, "title", { _, _ => fail Error.Full }, { _, _ => calls += 1 })
+    let large = try page.dispatch_item_with(0, "b", { _, _ =>
+        Component.render<u64>(4, { _ => html.strict"A row larger than the remaining budget" ?? fail Error.InvalidPatch })?
+    }, { _, _ => calls += 1 })
+    assert stale is .Err(.Stale { .. }) && wrong is .Err(.InvalidPatch)
+    assert hidden is .Err(.MissingKey) && label is .Err(.MissingKey)
+    assert large is .Err(.FrameTooLarge) && calls == 0 && page.version() == 0
+}
+
+priv fn filtered_rows(
+    items: Stream<u64>, prior: Frame, threshold: u64,
+) -> Transition<str> from {} fails { html.Error, Error } {
+    let tx = Transition.render<str>("At least $threshold", { label =>
+        let frame = Frame.new()
+        frame.add_rendered("title", pulse.rendered"<h1>$label</h1>"?)?
+        items.for_each { key, number =>
+            if number < threshold { return }
+            if !frame.reuse(prior, key)? { frame.add(key, html.strict"$number"?)? }
+        }?
+        frame
+    })?
+    tx.send(Command.title("Filter $threshold"))
+}
+
+test "page dispatch changes the visible subset without editing or removing the hidden records" {
+    let page = indexed_page()?
+    let browser = TestClient.mount(page)?
+    let changed = page.dispatch_page(0, { model, items, prior =>
+        assert model == "Count" && items.len() == 3
+        filtered_rows(items, prior, 2)?
+    })?
+    browser.apply(changed)?
+    assert changed.commands == [Command.title("Filter 2")]
+    assert browser.markup("a").is_none() && browser.markup("hidden") == .Some("3")
+    assert page.state().model == "At least 2" && page.state().items.len() == 3
+    assert item_value(page, "a") == .Some(1) && page.frame().slots("title").is_some()
+    let restored = page.dispatch_page_with(1, { _, items, prior =>
+        filtered_rows(items, prior, 1)?
+    }, { candidate, patch =>
+        assert candidate.frame().len() == 4 && patch.version == 2
+        patch.clone()
+    })?
+    browser.apply(restored)?
+    assert browser.markup("a") == .Some("1") && browser.markup("hidden") == .Some("3")
+    assert page.state().items.keys()[0] == "a" && page.version() == 2
+}
+
+test "page dispatch keeps the old model, frame and field ranges when rendering or encoding fails" {
+    let page = indexed_page()?
+    let _ = page.dispatch_page(0, { _, items, prior => filtered_rows(items, prior, 2)? })?
+    let original = page.snapshot()
+    let bytes = page.frame().bytes()
+    let slots = (page.frame().slots("title") ?? fail Error.MissingKey).to_vec()
+    let calls = 0u64
+    let stale = try page.dispatch_page_with(0, { _, _, _ =>
+        calls += 1
+        fail Error.InvalidPatch
+    }, { _, _ => fail Error.Busy })
+    assert stale is .Err(.Stale { .. }) && calls == 0
+    let failed = try page.dispatch_page_with(1, { _, _, _ =>
+        fail Error.FrameTooLarge
+    }, { _, _ => calls += 1 })
+    assert failed is .Err(.FrameTooLarge) && calls == 0
+    let rejected = try page.dispatch_page_with(1, { _, items, prior =>
+        filtered_rows(items, prior, 4) ?? fail Error.InvalidPatch
+    }, { candidate, patch =>
+        calls += 1
+        assert candidate.frame().len() == 1 && candidate.state().model == "At least 4"
+        assert candidate.state().items.len() == 3 && patch.changes.remove.len() == 2
+        fail Error.Busy
+    })
+    assert rejected is .Err(.Busy) && calls == 1
+    assert page.snapshot() == original && page.frame().bytes() == bytes
+    assert page.state().model == "At least 2" && item_value(page, "a") == .Some(1)
+    assert (page.frame().slots("title") ?? fail Error.InvalidPatch).to_vec() == slots
+}

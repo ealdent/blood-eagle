@@ -1,0 +1,190 @@
+namespace socket
+
+priv fn poll_member(mut server: Server, token: str, serializer: channels.Serializer = .V2)
+    -> u64 needs { channels.SocketHandler } fails { channels.Access } {
+    let peer = server.hub.connect(channels.Connect { target: "/", transport: .LongPoll, serializer })?
+    let join = if serializer == .V1 { r#"{"topic":"room","event":"phx_join","ref":"1","payload":{}}"# }
+        else { r#"["1","1","room","phx_join",{}]"# }
+    assert server.hub.receive(peer, join, false) == .Accepted
+    assert server.hub.pop(peer).is_some()
+    add_session(mut server, token.clone(), Session { peer, audience: "localhost", until_ms: 1000 })
+    peer
+}
+
+@derive(std.Json)
+priv struct SharedText { text: str }
+
+priv fn quoted_event() -> channels.Push {
+    let data = SharedText { text: std.text.repeat("🌱\"\\\n", 150) }
+    channels.Push { event: "note", payload: channels.Payload.json(data) }
+}
+
+test "a poll fragment excludes private neighbors, delimiters and tokens at exact page boundaries" {
+    provide { Accepted } {
+        let server = start(Options { poll_shared_bytes: 65536 })
+        let a = poll_member(mut server, "private-session")?
+        let token = "second\"🌱\n"
+        let b = poll_member(mut server, token)?
+        let control = poll_member(mut server, "control")?
+        let private = channels.Push { event: "private", payload: channels.Payload.json(SharedText {
+            text: std.text.repeat("only-for-a", 300),
+        }) }
+        assert server.hub.push(a, "room", private)?
+        assert server.hub.broadcast("room", .None, quoted_event())?.delivered == 3
+        assert server.hub.push(b, "room", bulk(10))?
+        let expected = drain_poll(mut server.hub, control, token)
+        let initial = listener_page(mut server, a, "private-session", PollOutput {}) ?? []
+        let reply = std.json.decode<PollBody>(std.bytes.to_str(initial)?)?
+        assert reply.messages.len() == 2 && reply.token == "private-session"
+        assert server.poll_cache.parts.len() == 1
+        let body = std.bytes.to_str(server.poll_cache.parts[0].data)?
+        assert !body.contains("only-for-a") && !body.contains("private-session")
+        assert body.starts_with("\"[") && body.ends_with("]\"")
+        assert server.poll_cache.used == body.len()
+        let pending = server.hub.mailbox_usage()
+        assert listener_page(mut server, b, token, PollOutput { bytes: expected.len() - 1 }).is_none()
+        assert server.hub.mailbox_usage() == pending
+        let exact = listener_page(mut server, b, token, PollOutput { bytes: expected.len() }) ?? []
+        assert exact == expected && server.poll_cache.parts.len() == 1
+        assert server.hub.mailbox_usage().packets == 1
+        let last = listener_page(mut server, b, token, PollOutput {}) ?? []
+        assert std.bytes.to_str(last)?.contains("binary") && server.poll_cache.parts.len() == 1
+        assert server.hub.mailbox_usage() == channels.MailboxUsage {}
+        discard_poll_cache(mut server.poll_cache)
+        assert server.poll_cache.used == 0 && server.poll_cache.parts.is_empty()
+    }
+}
+
+test "shared base64 fragments keep every final padding length and consume one reader per hit" {
+    provide { Accepted } {
+        let server = start(Options { poll_shared_bytes: 65536 })
+        let a = poll_member(mut server, "a")?
+        let b = poll_member(mut server, "b")?
+        let control = poll_member(mut server, "control")?
+        for n in 8192..8195 {
+            let event = channels.Push { event: "bytes", payload: channels.Payload.binary(Vec.filled<u8>(n, 254)) }
+            assert server.hub.broadcast("room", .None, event)?.delivered == 3
+            let expected = drain_poll(mut server.hub, control, "b")
+            let first = listener_page(mut server, a, "a", PollOutput {}) ?? []
+            assert expected.len() == first.len()
+            let saved = server.poll_cache.used
+            let exact = PollOutput { bytes: expected.len(), packets: 1 }
+            let before = std.perf.heap_allocs()
+            let start = std.perf.heap_bytes()
+            let cached = listener_page(mut server, b, "b", exact) ?? []
+            let spent = std.perf.heap_bytes() - start
+            let calls = std.perf.heap_allocs() - before
+            assert cached == expected && server.poll_cache.used == saved
+            let fragment = cached.len() - poll_envelope(1)
+            assert server.poll_cache.parts[n - 8192].data.cap() == fragment
+            if std.perf.steps() == 0 {
+                // Allow small bookkeeping but no second copy of the
+                // bounded fragment on the hit path.
+                assert calls <= 2 && spent <= cached.len() + 512
+            }
+            assert server.hub.mailbox_usage() == channels.MailboxUsage {}
+        }
+        assert server.poll_cache.parts.len() == 3
+    }
+}
+
+test "each page still pays for commas and may stop before a cached packet" {
+    provide { Accepted } {
+        let server = start(Options { poll_shared_bytes: 65536 })
+        let a = poll_member(mut server, "a")?
+        let b = poll_member(mut server, "b")?
+        let c = poll_member(mut server, "c")?
+        assert server.hub.broadcast("room", .None, bulk(6))?.delivered == 3
+        assert server.hub.broadcast("room", .None, bulk(7))?.delivered == 3
+        let both = listener_page(mut server, a, "a", PollOutput {}) ?? []
+        let limit = PollOutput { bytes: both.len() - 1 }
+        let initial = listener_page(mut server, b, "b", limit) ?? []
+        let expected = drain_poll_page(mut server.hub, c, "b", PollOutput { packets: 1 }) ?? []
+        assert initial == expected && server.hub.mailbox_usage().packets == 2
+        let last = listener_page(mut server, b, "b", PollOutput {}) ?? []
+        assert last != initial && last == drain_poll(mut server.hub, c, "b")
+        assert server.poll_cache.parts.len() == 2
+    }
+}
+
+test "tiny, oversize and legacy output bypass the sweep cache and both limits are strict" {
+    provide { Accepted } {
+        for budget in [0u64, 256u64, 2048u64, 65536u64] {
+            let server = start(Options { poll_shared_bytes: budget })
+            let a = poll_member(mut server, "a")?
+            let b = poll_member(mut server, "b")?
+            for byte in 0..20 {
+                let item = bulk(byte.to_u8())
+                assert server.hub.broadcast("room", .None, item)?.delivered == 2
+                let expected = drain_poll(mut server.hub, b, "a")
+                let result = listener_page(mut server, a, "a", PollOutput {}) ?? []
+                assert result == expected && server.poll_cache.used <= budget
+            }
+            let count = if budget == 65536 { 16u64 } else if budget == 2048 { 1u64 } else { 0u64 }
+            assert server.poll_cache.parts.len() == count
+        }
+        let server = start(Options { poll_shared_bytes: 65536 })
+        let older = poll_member(mut server, "legacy", .V1)?
+        let readers: Vec<u64> = []
+        for i in 0..8 { readers.push(poll_member(mut server, "reader-$i")?) }
+        let small = channels.Push { event: "n" }
+        assert server.hub.broadcast("room", .None, small)?.delivered == 9
+        assert server.hub.broadcast("room", .None, quoted_event())?.delivered == 9
+        let old = listener_page(mut server, older, "legacy", PollOutput {}) ?? []
+        assert std.json.decode<PollBody>(std.bytes.to_str(old)?)?.messages[1].is_object()
+        for id in readers {
+            let _ = listener_page(mut server, id, "t", PollOutput { packets: 1 })
+            assert server.hub.shared_packet_key(id).is_some()
+        }
+        assert server.poll_cache.used == 0
+        for id in readers { assert listener_page(mut server, id, "t", PollOutput {}).is_some() }
+        assert server.poll_cache.parts.len() == 1
+    }
+}
+
+test "a warm fragment never bypasses stream cancellation, revocation or the HTTP response limit" {
+    provide { Accepted, Access(true), std.sys.Random.Fixed } {
+        let server = start(Options { poll_shared_bytes: 65536 })
+        server.guarded = true
+        let a = poll_member(mut server, "a")?
+        let b = poll_member(mut server, "b")?
+        let c = poll_member(mut server, "c")?
+        let d = poll_member(mut server, "d")?
+        let rb = poll_request("GET", "session=reader", "", "b")?
+        let rc = poll_request("GET", "session=reader", "", "c")?
+        let .Waiting(cancelled) = server.begin_poll(10, rb, tick(2)) else { fail std.Malformed { at: 1 } }
+        let .Waiting(tight) = server.begin_poll(10, rc, tick(2)) else { fail std.Malformed { at: 2 } }
+        assert server.hub.broadcast("room", .None, bulk(5))?.delivered == 4
+        let first = listener_page(mut server, a, "a", PollOutput {}) ?? []
+        let expected = std.json.decode<PollBody>(std.bytes.to_str(first)?)?
+        assert expected.token == "a" && expected.messages.len() == 1
+        assert server.poll_cache.parts.len() == 1
+        server.cancel_poll(move cancelled)
+        assert server.hub.queued_bytes(b) > 0
+        let .Waiting(resumed) = server.begin_poll(11, rb, tick(3)) else { fail std.Malformed { at: 3 } }
+        provide { Access(false) } {
+            let .Some(reply) = server.take_poll(mut resumed, tick(4)) else { fail std.Malformed { at: 4 } }
+            let denied = std.json.decode<PollBody>(std.bytes.to_str(reply.body.as_bytes())?)?
+            assert denied.status == 403 && denied.messages.is_empty() && denied.token.is_empty()
+        }
+        let .Some(small) = server.take_poll(mut tight, tick(4), 500) else { fail std.Malformed { at: 5 } }
+        let rejected = std.json.decode<PollBody>(std.bytes.to_str(small.body.as_bytes())?)?
+        assert rejected.status == 500 && rejected.token.is_empty() && rejected.messages.is_empty()
+        assert !server.hub.connected(c)
+        let last = listener_page(mut server, d, "d", PollOutput {}) ?? []
+        let delivered = std.json.decode<PollBody>(std.bytes.to_str(last)?)?
+        assert delivered.token == "d" && delivered.messages == expected.messages
+        assert server.poll_cache.parts.len() == 1
+    }
+}
+
+test "a shared poll budget requires a poll endpoint and fits a bounded number of bytes" {
+    Options { poll_shared_bytes: 256 }.validate()?
+    Options { poll_shared_bytes: 1_048_576 }.validate()?
+    for size in [1u64, 255u64, 1_048_577u64] {
+        let config = Options { poll_shared_bytes: size }
+        assert (try config.validate()).err() == .Some(.InvalidLimit)
+    }
+    let off = Options { longpoll: "", poll_shared_bytes: 65536 }
+    assert (try off.validate()).err() == .Some(.InvalidLimit)
+}

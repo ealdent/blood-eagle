@@ -1,0 +1,159 @@
+namespace keyed
+
+/// At most parallel requests from one key can enter the worker pool
+/// together. max_in_flight also counts those still waiting for that key.
+@derive(Copy)
+pub struct Policy {
+    pub parallel: u64 = 1
+    pub max_in_flight: u64 = 2
+}
+
+pub fn Policy.validate(policy: Policy, limits: endpoint.Limits) fails { endpoint.InvalidLimits } {
+    if policy.parallel == 0 || policy.parallel > limits.workers ||
+       policy.max_in_flight < policy.parallel || policy.max_in_flight > limits.max_in_flight {
+        fail endpoint.InvalidLimits {}
+    }
+}
+
+/// Classify a matched worker request without blocking. None admits it under
+/// the global budget only. A key can span different routes and methods.
+pub service Partition {
+    fn key(route_id: u32, req: http.Request) -> Option<u64>
+    /// Optional lifecycle for a waiting slot.
+    fn watching() -> bool { false }
+    fn parked(_client: endpoint.Client) {}
+    /// Checked under the scheduler lock. Leave this to the worker by default.
+    fn expiration(_received_ns: u64) -> Option<endpoint.Expiry> { .None }
+    /// Called on the listener after the lock is released.
+    fn expired(_method: str, _pattern: str, _age: endpoint.Expiry) {}
+    /// An expired parked job never reaches a worker to release its link.
+    fn retire(_client: endpoint.Client) {}
+    fn withdrawn() -> Option<(u64, endpoint.Client)> { .None }
+}
+
+/// Forward partition selection and attach a disconnect registry to the
+/// holding queue. Provide this between the partition and Lane or Reserved.
+pub layer Watching(links: endpoint.Links): Partition needs { Partition } {
+    fn watching() -> bool { true }
+    fn parked(client: endpoint.Client) { links.park(client) }
+    fn retire(client: endpoint.Client) { links.retire(client); Partition.retire(client) }
+    fn withdrawn() -> Option<(u64, endpoint.Client)> { links.withdrawn() }
+    ..
+}
+
+pub layer ByRoute: Partition {
+    fn key(route_id: u32, _req: http.Request) -> Option<u64> { .Some(route_id.to_u64()) }
+}
+
+priv struct Job {
+    conn: http.ConnId
+    meta: http.RequestMeta
+    req: http.Request
+    body: http.CompletedBody
+    key: u64 = 0
+    previous: Option<u64> = .None
+    next: Option<u64> = .None
+}
+
+@derive(Copy)
+priv struct Line {
+    running: u64 = 0
+    count: u64 = 0
+    first: Option<u64> = .None
+    last: Option<u64> = .None
+}
+
+/// One map for all waiting jobs avoids retaining a peak-sized allocation
+/// for every key. A key disappears on collection of its last reply.
+priv struct Schedule {
+    owner: Option<u64> = .None
+    lines: Map<u64, Line> = Map.new()
+    sent: Map<u64, Option<u64>> = Map.new()
+    waiting: Map<u64, Job> = Map.new()
+}
+
+priv fn used(s: Schedule) -> u64 { s.sent.len() + s.waiting.len() }
+
+priv fn put(mut s: Schedule, key: Option<u64>, move job: Job, policy: Policy,
+    maximum: u64) -> Result<Option<Job>, http.Request> {
+    let id = job.conn.raw()
+    if used(s) >= maximum || s.sent.contains(id) || s.waiting.contains(id) {
+        return .Err(move job.req)
+    }
+    if key is .Some(k) {
+        let line = s.lines.get_cloned(k) ?? Line {}
+        if line.count >= policy.max_in_flight { return .Err(move job.req) }
+        line.count += 1
+        if line.running >= policy.parallel {
+            job.key = k
+            job.previous = line.last
+            if line.last is .Some(prev) {
+                let at = s.waiting.index_of_opt(prev) ?? return .Err(move job.req)
+                let waiting = s.waiting.values_view_mut()
+                waiting[at].next = .Some(id)
+            } else { line.first = .Some(id) }
+            line.last = .Some(id)
+            s.waiting.insert(id, move job)
+            s.lines.insert(k, line)
+            return .Ok(.None)
+        }
+        line.running += 1
+        s.lines.insert(k, line)
+    }
+    s.sent.insert(id, key)
+    .Ok(.Some(move job))
+}
+
+/// Called on collection, or when the underlying pool rejects a submission.
+priv fn collect(mut s: Schedule, conn: http.ConnId) -> Option<Job> {
+    let .Some(.Some(k)) = s.sent.remove(conn.raw()) else { return .None }
+    let line = s.lines.remove(k) ?? return .None
+    line.count -= 1
+    if line.count == 0 { return .None }
+    if line.first is .Some(id) {
+        let next = s.waiting.remove(id) ?? return .None
+        line.first = next.next
+        if line.first is .Some(after) {
+            if s.waiting.index_of_opt(after) is .Some(at) {
+                let waiting = s.waiting.values_view_mut()
+                waiting[at].previous = .None
+            }
+        } else { line.last = .None }
+        s.lines.insert(k, line)
+        s.sent.insert(id, .Some(k))
+        return .Some(move next)
+    }
+    line.running -= 1
+    s.lines.insert(k, line)
+    .None
+}
+
+/// Remove only a still-parked visit. Neither the active count nor
+/// the order of the surviving jobs changes. Slot reuse is harmless.
+priv fn withdraw(mut s: Schedule, id: u64, client: endpoint.Client) -> Option<http.ConnId> {
+    let at = s.waiting.index_of_opt(id) ?? return .None
+    if endpoint.Client.from_http(s.waiting.values_view()[at].meta) != client { return .None }
+    let job = s.waiting.remove(id) ?? return .None
+    job.req.rx.zeroize()
+    let line = s.lines.get_cloned(job.key) ?? return .None
+    if job.previous is .Some(before) {
+        let i = s.waiting.index_of_opt(before) ?? return .None
+        let waiting = s.waiting.values_view_mut()
+        waiting[i].next = job.next
+    } else { line.first = job.next }
+    if job.next is .Some(after) {
+        let i = s.waiting.index_of_opt(after) ?? return .None
+        let waiting = s.waiting.values_view_mut()
+        waiting[i].previous = job.previous
+    } else { line.last = job.previous }
+    line.count -= 1
+    s.lines.insert(job.key, line)
+    .Some(job.conn)
+}
+
+priv fn wipe(move s: Schedule) {
+    while !s.waiting.is_empty() {
+        let key = s.waiting.keys_view()[0]
+        if s.waiting.remove(key) is .Some(job) { job.req.rx.zeroize() }
+    }
+}

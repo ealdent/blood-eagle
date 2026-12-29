@@ -1,0 +1,205 @@
+namespace phxview
+
+/// Rendering a body-only edit needs no new key map. For structural changes,
+/// use the authoritative frame order, so moving an unchanged item transmits
+/// only its old position and dropping the final item only the new count.
+priv fn reorder(
+    p: Projection, frame: pulse.Frame, mut diff: std.json.ObjectBuilder, emit: bool,
+) -> Projection fails { Error } {
+    let next = Projection { root: p.root.clone(), next: p.next, version: p.version }
+    next.ids.reserve(frame.len())
+    let rows = std.json.object()
+    if emit { put(mut rows, "kc", std.json.Value.from_u64(frame.len())) }
+    let keys = frame.keys()
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if p.ids.index_of_str_opt(key) is .Some(old) {
+            next.ids.insert_str_view(key, p.ids.values_view()[old])
+            if emit && i != old { put(mut rows, "$i", std.json.Value.from_u64(old)) }
+        } else {
+            if next.next > 9007199254740991 { fail .CounterLimit }
+            next.ids.insert_str_view(key, next.next)
+            if emit { put(mut rows, "$i", member("0", std.json.Value.from_u64(next.next))) }
+            next.next += 1
+        }
+    }
+    if emit { put(mut diff, "0", comprehension(move rows, false)) }
+    index_positions(mut next)
+    next
+}
+
+priv fn navigation(command: pulse.Command, flash: str = "") -> std.json.Value fails { Error } {
+    let path = html.Url.parse_local(command.value) ?? fail .InvalidCommand
+    let nav = std.json.object()
+    put(mut nav, "to", .Str { value: path.into_str() })
+    if command.kind != "redirect" { put(mut nav, "kind", string(command.kind)) }
+    if !flash.is_empty() { put(mut nav, "flash", string(flash)) }
+    nav.finish()
+}
+
+priv fn hook_event(command: pulse.Command) -> std.json.Value fails { Error } {
+    let kind = command.kind
+    if kind == "focus" || kind == "announce" {
+        return pair("eagle:$kind", member("value", string(command.value)))
+    }
+    if kind != "event" && kind != "event-before" { fail .InvalidCommand }
+    let data = std.json.Value.parse(command.value) ?? fail .InvalidCommand
+    let items = std.buf.new<std.json.Value>()
+    items.push(string(command.name))
+    items.push(move data)
+    if kind == "event-before" { items.push(.Bool { value: true }) }
+    .List { items }
+}
+
+/// A mount can deliver fresh hook data even though the session has no
+/// patch. Its optional title and destination are supplied separately.
+priv fn join_events(commands: [pulse.Command]) -> std.json.Value fails { Error } {
+    if commands.is_empty() { return .Null }
+    let items = std.buf.new<std.json.Value>()
+    items.reserve(commands.len())
+    for command in commands { items.push(hook_event(command)?) }
+    .List { items }
+}
+
+priv fn effects(
+    mut reply: std.json.ObjectBuilder, mut diff: std.json.ObjectBuilder,
+    commands: [pulse.Command], move hook_reply: Option<std.json.Value>,
+) fails { Error } {
+    let events = std.buf.new<std.json.Value>()
+    let title: Option<str> = .None
+    let navigating = false
+    for command in commands {
+        let kind = command.kind
+        if kind == "title" {
+            title = .Some(command.value.clone())
+        } else if kind == "push" || kind == "replace" || kind == "redirect" {
+            if navigating { fail .InvalidCommand }
+            navigating = true
+            let member_name = if kind == "redirect" { "redirect" } else { "live_patch" }
+            put(mut reply, member_name, navigation(command)?)
+        } else {
+            events.push(hook_event(command)?)
+        }
+    }
+    if title is .Some(text) { put(mut diff, "t", string(text)) }
+    if events.len() > 0 { put(mut diff, "e", .List { items: events }) }
+    if hook_reply is .Some(value) { put(mut diff, "r", value.clone()) }
+}
+
+priv fn writes(
+    old: Projection, current: Projection, frame: pulse.Frame, changes: pulse.Changes,
+    streams: [StreamBatch], mut diff: std.json.ObjectBuilder, emit: bool,
+) fails { Error } {
+    if changes.write.is_empty() && streams.is_empty() { return }
+    let pending = if streams.is_empty() { Map.new<str, u64>() } else {
+        frame_streams(current, frame, streams, false)?
+    }
+    let components = std.json.object()
+    let prior = std.u64.MAX
+    for change in changes.write {
+        let key = change.key
+        let cid = current.id(key) ?? fail .OutOfSync
+        // Always read trusted, sealed markup from the session. A decoded
+        // patch containing arbitrary text is never a source of rendered HTML.
+        let body = frame.body(key) ?? fail .OutOfSync
+        if body.as_str() != change.markup { fail .OutOfSync }
+        if !emit { continue }
+        let full = old.id(key).is_none()
+        if pending.remove(key) is .Some(index) {
+            // A new or replaced placeholder must carry its complete seed.
+            // Write one component with the seed in place of its empty shell.
+            let batch = streams[index]
+            let _ = check_stream(current, frame, batch, true)?
+            let replace = full || old.layouts.contains_str(key)
+            // A retained container can keep its DOM ID when the shell
+            // changes. Even an empty replacement seed must clear old rows.
+            let rows = stream_body(batch, !replace)
+            put(mut components, "$cid", component_value(current.root, key, move rows, replace))
+        } else if frame.slots(key) is .Some(slots) {
+            let previous = old.layouts.get_view_str(key)
+            let parts = Fields { body: body.as_str(), slots, groups: frame.repeats(key), prior: previous }
+            let (selection, base) = if full {
+                prior_template(old, current, key, parts, mut prior)
+            } else { (select_fields(parts, previous), 0i64) }
+            put(mut components, "$cid", field_component(current.root, key, parts, selection, full || previous.is_none(), base))
+        } else {
+            let replace = full || (!old.layouts.is_empty() && old.layouts.contains_str(key))
+            put(mut components, "$cid", component(current.root, key, body, replace))
+        }
+    }
+    for batch in streams {
+        let key = batch.stream.region_key
+        if !pending.contains_str(key) { continue }
+        if old.id(key).is_none() { fail .OutOfSync }
+        if old.layouts.contains_str(key) { fail .InvalidStream }
+        if batch.edits.is_empty() && !batch.clearing { continue }
+        let cid = current.id(key) ?? fail .OutOfSync
+        put(mut components, "$cid", member("0", stream_body(batch)))
+    }
+    if components.keys.len() != 0 { put(mut diff, "c", components.finish()) }
+}
+
+priv fn check_revision(p: Projection, version: u64, patch: pulse.Patch) fails { Error } {
+    if patch.reset || p.version != patch.base || version != patch.version { fail .OutOfSync }
+    if patch.version == patch.base {
+        if !patch.changes.is_empty() || !patch.commands.is_empty() { fail .OutOfSync }
+    } else if patch.version < patch.base || patch.version - patch.base != 1 {
+        fail .OutOfSync
+    }
+}
+
+/// Encode the change returned by a successful pulse.Session dispatch. Never
+/// feed browser-provided diffs to this API. On a revision mismatch the caller
+/// must start a new projection and have the browser join again.
+pub fn Projection.reply<S>(
+    mut p: Projection, session: pulse.Session<S>, patch: pulse.Patch,
+    move hook_reply: Option<std.json.Value> = .None,
+) -> std.json.Value fails { Error } {
+    p.reply_with_streams(session, patch, [], move hook_reply)?
+}
+
+/// Emit a single diff carrying ordinary changes and one-shot stream edits.
+/// The projection advances only after all bodies, streams and effects have
+/// been checked against the resulting frame.
+pub fn Projection.reply_with_streams<S>(
+    mut p: Projection, session: pulse.Session<S>, patch: pulse.Patch, streams: [StreamBatch],
+    move hook_reply: Option<std.json.Value> = .None,
+) -> std.json.Value fails { Error } {
+    check_revision(p, session.version(), patch)?
+    let response = std.json.object()
+    let diff = std.json.object()
+    effects(mut response, mut diff, patch.commands.view_of(), move hook_reply)?
+    advance_frame(mut p, session.frame(), patch, streams, mut diff, true)?
+    put(mut response, "diff", diff.finish())
+    response.finish()
+}
+
+/// Advance an inactive projection without constructing a browser reply.
+/// Use only when the next browser render is a full document or join.
+/// The application handles any HTTP navigation or other effects itself.
+/// Commands are neither interpreted nor queued for a later connection.
+pub fn Projection.advance_detached<S>(
+    mut p: Projection, session: pulse.Session<S>, patch: pulse.Patch,
+) fails { Error } {
+    check_revision(p, session.version(), patch)?
+    let unused = std.json.object()
+    advance_frame(mut p, session.frame(), patch, [], mut unused, false)?
+}
+
+priv fn advance_frame(
+    mut p: Projection, frame: pulse.Frame, patch: pulse.Patch, streams: [StreamBatch],
+    mut diff: std.json.ObjectBuilder, emit: bool,
+) fails { Error } {
+    if frame.len() != p.ids.len() || !patch.changes.place.is_empty() || !patch.changes.remove.is_empty() {
+        let next = reorder(p, frame, mut diff, emit)?
+        writes(p, next, frame, patch.changes, streams, mut diff, emit)?
+        retain_layouts(mut p, mut next)
+        p = move next
+    } else {
+        writes(p, p, frame, patch.changes, streams, mut diff, emit)?
+    }
+    if !p.layouts.is_empty() || frame.has_slots() {
+        for change in patch.changes.write { remember(mut p, frame, change.key) }
+    }
+    p.version = patch.version
+}

@@ -1,0 +1,202 @@
+namespace endpoint
+
+/// Both lanes share a single immutable declaration table and ID sequence.
+pub shareable service Application {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict }
+    fn reply(req: http.Request) -> http.Response
+    /// The default lets a replacement application use the ordinary reply path.
+    fn worker_reply(_req: http.Request, _received_ns: u64) -> Option<http.Response> { .None }
+    /// A buffered worker lost its stream before a reply was delivered.
+    /// Ignore late notifications for a finished request. Never block here.
+    fn abandoned(_id: Client) {}
+    /// Lets a serial protocol watch for peer departure while waiting
+    /// for the worker, even when it cannot parse another request yet.
+    fn watches(_method: http.Method) -> bool { false }
+    fn closed(_reason: http.StreamCloseReason) {}
+    /// Listener-wide input pressure. No worker offer or route label.
+    fn pending_refused(_event: PendingBodyRefusal) {}
+    /// Rejected by a worker before application dispatch. The route is a
+    /// declared pattern. There is no request ID or start/finish pair.
+    fn expired(_method: str, _route: str, _age: Expiry) {}
+}
+
+pub layer SharedSite(move declarations: Vec<routes.Route>): Application needs { Site, Observer } {
+    let slots: routes.Index = routes.index(declarations)
+    let serial: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        routes.register_bounded(mut b, declarations)?
+    }
+
+    fn closed(reason: http.StreamCloseReason) { Observer.closed(reason) }
+    fn pending_refused(event: PendingBodyRefusal) { Observer.pending_refused(event) }
+    fn expired(method: str, route: str, age: Expiry) { Observer.expired(method, route, age) }
+
+    fn worker_reply(req: http.Request, received_ns: u64) -> Option<http.Response> {
+        .Some(respond(declarations, slots, serial.fetch_add(1, .Relaxed), req, received_ns))
+    }
+
+    fn reply(req: http.Request) -> http.Response {
+        respond(declarations, slots, serial.fetch_add(1, .Relaxed), req)
+    }
+}
+
+pub layer Inline: http.Exchange needs { Application } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        Application.routes(mut b)?
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        if meta.body_plan is .Worker { .. } { Application.abandoned(Client.from_http(meta)) }
+        Application.closed(reason)
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(Application.reply(req))
+    }
+}
+
+/// Dispatch exactly once. A replacement queue can preserve the transport
+/// timestamp without coupling its handler to the observer implementation.
+pub fn dispatch_worker(req: http.Request, received_ns: u64) -> http.Response needs { Application } {
+    Application.worker_reply(req, received_ns) ?? Application.reply(req)
+}
+
+pub layer Worker: http.WorkerHandler needs { Application } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(dispatch_worker(req, meta.start_ns))
+    }
+}
+
+pub const MAX_IN_FLIGHT: u64 = 65536
+
+/// Workers execute concurrently. The admission limit includes queued requests,
+/// active handlers and complete replies awaiting collection by the reactor.
+@derive(Copy)
+pub struct Limits {
+    pub workers: u64 = 8,
+    pub max_in_flight: u64 = 32,
+    pub retry_after_secs: u64 = 1,
+    pub drain_ms: u64 = 5000,
+    pub max_response_bytes: u64 = 0,
+    /// Zero accepts jobs of any age. Includes transport buffering time.
+    pub max_worker_delay_ms: u64 = 0,
+}
+
+pub fn defaults() -> Limits needs { std.tasks.Tasks } {
+    let max = http.WorkerPool.max_workers()
+    Limits { workers: std.num.min(max, Limits {}.workers) }
+}
+
+@derive(Copy, Show)
+pub struct InvalidLimits {}
+
+/// Run one listener until SIGINT or SIGTERM. A running handler must bound
+/// its own I/O. The pool joins running jobs even after the wire drain deadline.
+pub fn serve_bounded(port: u16, move declarations: Vec<routes.Route>, limits: Limits) needs {
+    Site, Observer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, InvalidLimits } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    serve_on_signals(port, move declarations, limits, signals)?
+}
+
+/// Pass a watcher opened before the application's first fork. On Linux a
+/// process signal may otherwise reach an unmasked background thread directly.
+pub fn serve_on_signals(port: u16, move declarations: Vec<routes.Route>, limits: Limits, signals: std.sys.SignalWatcher) needs {
+    Site, Observer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, InvalidLimits } {
+    let pool = worker_pool(limits)?
+    defer pool.release()
+    provide { SharedSite(move declarations), Inline, http.Ticker.None, http.SseHub.None, http.PipeLane.None,
+        http.WorkerLane.FromPool(pool) } {
+        run_application_pool(http.ServerConfig { port, drain_ms: limits.drain_ms }, pool, limits, signals)?
+    }
+}
+
+/// Build an independent bounded lane for another transport. Its owner starts
+/// pool.run(), closes the pool, joins the task and releases the pool.
+pub fn worker_pool(limits: Limits) -> http.WorkerPool needs { std.tasks.Tasks }
+    fails { http.WorkerLimitExceeded, InvalidLimits } {
+    if limits.workers == 0 || limits.max_in_flight < limits.workers || limits.max_in_flight > MAX_IN_FLIGHT {
+        fail InvalidLimits {}
+    }
+    http.WorkerPool.new(http.WorkerConfig {
+        workers: limits.workers, max_response_bytes: limits.max_response_bytes,
+        offload: http.OffloadOptions {
+            max_in_flight: limits.max_in_flight, retry_after_secs: .Some(limits.retry_after_secs),
+        },
+    })?
+}
+
+/// A custom exchange may stream data or override lifecycle hooks. The caller
+/// supplies the services around the whole server, including all worker tasks.
+/// The server config owns connection and drain limits in this API.
+pub fn run(move config: http.ServerConfig, limits: Limits, signals: std.sys.SignalWatcher) needs {
+    http.Exchange, http.WorkerHandler, http.Ticker, http.SseHub, http.PipeLane,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, InvalidLimits } {
+    let pool = worker_pool(limits)?
+    defer pool.release()
+    provide { http.WorkerLane.FromPool(pool) } {
+        run_pool(move config, pool, limits, signals)?
+    }
+}
+
+/// Run a single pool with an application-provided worker lane. Supply
+/// FromPool or a custom lane wired to this same pool. The caller retains
+/// the handle and must release it. This function starts, closes and joins
+/// the workers after binding the listener.
+pub fn run_pool(move config: http.ServerConfig, pool: http.WorkerPool, limits: Limits, signals: std.sys.SignalWatcher) needs {
+    http.WorkerLane, http.Exchange, http.WorkerHandler, http.Ticker, http.SseHub, http.PipeLane,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict } {
+    provide { CheckAge(limits) } { run_handlers(move config, pool, signals)? }
+}
+
+/// The same lifetime as run_pool for a buffered Application. The built-in
+/// worker can notify the application when a request ages out before dispatch.
+pub fn run_application_pool(move config: http.ServerConfig, pool: http.WorkerPool, limits: Limits, signals: std.sys.SignalWatcher) needs {
+    Application, http.WorkerLane, http.Exchange, http.Ticker, http.SseHub, http.PipeLane,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict } {
+    provide { CheckedWorker(limits) } { run_handlers(move config, pool, signals)? }
+}
+
+priv fn run_handlers(move config: http.ServerConfig, pool: http.WorkerPool, signals: std.sys.SignalWatcher) needs {
+    http.WorkerLane, http.Exchange, http.WorkerHandler, http.Ticker, http.SseHub, http.PipeLane,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict } {
+    let (server, handle) = http.BoundServer.bind(move config)?
+    defer handle.release()
+    scope {
+        let workers = fork { pool.run() }
+        defer {
+            pool.close()
+            std.tasks.Task.join_ok<()>(move workers)
+        }
+        server.run_on_signals(signals)?
+    }
+}
+
+/// Bind to an application-owned Unix socket path. The caller is responsible
+/// for selecting a private directory and removing the socket after shutdown.
+pub fn run_unix(path: str, move config: http.ServerConfig, limits: Limits, signals: std.sys.SignalWatcher) needs {
+    http.Exchange, http.WorkerHandler, http.Ticker, http.SseHub, http.PipeLane,
+    std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, InvalidLimits } {
+    let pool = worker_pool(limits)?
+    defer pool.release()
+    provide { CheckAge(limits), http.WorkerLane.FromPool(pool) } {
+        let (server, handle) = http.BoundServer.bind_unix(path, move config)?
+        defer handle.release()
+        scope {
+            let workers = fork { pool.run() }
+            defer {
+                pool.close()
+                std.tasks.Task.join_ok<()>(move workers)
+            }
+            server.run_unix_on_signals(signals)?
+        }
+    }
+}

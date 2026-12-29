@@ -1,0 +1,70 @@
+namespace channels
+
+/// An application reply belongs only to the process which made the call.
+/// Its optional channel action is applied separately on the owner.
+pub struct Answer {
+    pub value: std.json.Value
+    pub action: Action = Action {}
+}
+
+@derive(Copy, Eq, Show)
+pub enum CallError { Stale, Busy, Unhandled, Invalid, TooLarge }
+
+pub service Calls default Calls.Ignore {
+    /// Used by request_call. The ordinary synchronous Hub.call stays local.
+    fn start_call(_peer: u64, _identity: str, _message: Message, move port: CallSender) -> CallStart {
+        .Inline(move port)
+    }
+    fn handle_call(peer: u64, identity: str, message: Message) -> Option<Answer>
+}
+
+pub layer channels.Calls.Ignore: Calls {
+    fn handle_call(_id: u64, _identity: str, _message: Message) -> Option<Answer> { .None }
+}
+
+priv fn call_message(mut h: Hub, peer: u64, reference: Message, event: Push)
+    -> Message needs { Guard } fails { CallError } {
+    try { local_message(mut h, peer, reference, event)? } catch {
+        reason => match reason {
+            .Offline => fail CallError.Stale,
+            .Ignored => fail CallError.Stale,
+            .Full => fail CallError.Busy,
+            .TooLarge => fail CallError.TooLarge,
+            _ => fail CallError.Invalid,
+        },
+    }
+}
+
+/// Invoke a local request on the owner. Keep the handler inexpensive.
+/// This entry point is intentionally separate from incoming client frames.
+pub fn Hub.call(mut h: Hub, peer: u64, reference: Message, event: Push, response_bytes: u64)
+    -> std.json.Value needs { SocketHandler, Guard, Calls } fails { CallError } {
+    let message = call_message(mut h, peer, reference, event)?
+    let .Some(connection) = h.mail.peers.get_view(peer) else { fail .Stale }
+    let slots = lend_fields(mut h.connection_data, mut h.states, peer, mut message)
+    let delivery = Calls.handle_call(peer, connection.identity, message)
+    exchange_fields(mut h.connection_data, mut h.states, slots, mut message)
+    apply_answer(mut h, peer, message, move delivery, response_bytes)?
+}
+
+priv fn apply_answer(mut h: Hub, peer: u64, message: Message, move delivery: Option<Answer>, response_bytes: u64)
+    -> std.json.Value needs { SocketHandler, Guard } fails { CallError } {
+    let .Some(answer) = move delivery else { fail .Unhandled }
+    if !(answer.action.reply is .None) {
+        observe(mut h.mail, .Failure, peer, message.topic, .Application)
+        fail .Invalid
+    }
+    if wire_size(answer.value) > response_bytes {
+        observe(mut h.mail, .Failure, peer, message.topic, .MessageBytes)
+        fail .TooLarge
+    }
+    if !h.active(peer) {
+        observe(mut h.mail, .Failure, peer, message.topic, .Session)
+        let _ = h.mail.changed.insert(peer)
+        fail .Stale
+    }
+    observe(mut h.mail, .Dispatch, peer, message.topic)
+    let Answer { value, action } = move answer
+    apply_action(mut h, peer, message, move action, true) ?? fail .Invalid
+    move value
+}

@@ -1,0 +1,152 @@
+namespace testkit
+
+priv fn check_origin(client: Client, request: http.TestReq) fails { Error } {
+    if !local(request.req_target()) { fail Error.InvalidTarget }
+    if request.host_header() is .Some(host) {
+        let parsed = authority(host, client.secure) ?? fail Error.InvalidTarget
+        if !same_origin(client, host, client.secure, parsed) { fail Error.InvalidTarget }
+    }
+}
+
+/// An explicit list replaces the default names. Keep every value in wire order.
+pub fn Client.recycle(mut client: Client, previous: http.TestReq,
+    headers: [str] = ["Accept", "Accept-Language", "Authorization"]) fails { Error } {
+    check_origin(client, previous)?
+    let (bytes, req) = checked_wire(previous)?
+    client.defaults = selected(bytes, req, headers, [])?
+}
+
+/// Accepted covers 2xx and 3xx. Completed also carries headers from an
+/// error response, as in Phoenix.ConnTest. Neither applies to a failed call.
+@derive(Copy, Eq, Show)
+pub enum RecycleOn { Accepted, Completed }
+
+/// Send once. Select headers from the effective request, including inherited
+/// values where there is no override. The policy only controls header reuse.
+/// Cookie acceptance and expiry follow the same rules as Client.send.
+pub fn Client.send_and_recycle(mut client: Client, move request: http.TestReq,
+    headers: [str] = ["Accept", "Accept-Language", "Authorization"], policy: RecycleOn = .Accepted)
+    -> http.TestRes needs { http.Exchange } fails { Error } {
+    check_origin(client, request)?
+    let (bytes, req) = checked_wire(request)?
+    let next = selected(bytes, req, headers, client.defaults)?
+    let ready = add_defaults(request.host(client.host), bytes, req, client.defaults)
+    let reply = transmit(mut client, move ready)?
+    if policy == .Completed || (reply.status >= 200 && reply.status < 400) {
+        client.defaults = move next
+    }
+    reply
+}
+
+pub fn Client.clear_headers(mut client: Client) { client.defaults.clear() }
+
+/// Check whether a cookie would be accepted at the client's origin without
+/// updating or evicting anything from its jar.
+pub fn Client.check_cookie(client: Client, line: str, path: str = "/") fails { Error } {
+    if !local(path) || path.contains("?") { fail Error.InvalidTarget }
+    let probe = http.CookieJar.with_key(std.crypto.SipKey.from_bytes([11; 16]))
+    let host: view str = client.host[0..client.authority.end]
+    if !probe.store_set_cookie(host, path, client.secure, line, client.now_secs) {
+        fail Error.InvalidCookie
+    }
+}
+
+/// Seed a response cookie through the same validation and expiry rules as
+/// a dispatched request. Use an origin-form path without a query.
+pub fn Client.set_cookie(mut client: Client, line: str, path: str = "/") fails { Error } {
+    if !local(path) || path.contains("?") { fail Error.InvalidTarget }
+    let host: view str = client.host[0..client.authority.end]
+    if !client.cookies.store_set_cookie(host, path, client.secure, line, client.now_secs) {
+        fail Error.InvalidCookie
+    }
+}
+
+/// Expire one test cookie at the current host and exact cookie path.
+/// A cookie on a different path is a different entry, even with the same name.
+pub fn Client.delete_cookie(mut client: Client, name: str, path: str = "/") fails { Error } {
+    // The HTTP jar ignores an oversized Path attribute. Falling back to
+    // the request's parent directory could delete the wrong entry.
+    if !local(path) || path.contains("?") || path.len() > 1024 { fail Error.InvalidTarget }
+    let attrs = http.CookieOptions { path: path.clone(), secure: client.secure, max_age: .Some(0) }
+    let line = http.Cookie.format(name, "", attrs) ?? fail Error.InvalidCookie
+    client.set_cookie(line, path)?
+}
+
+// Keep authority, cookies, framing and connection state under the control
+// of the test client and the current request.
+priv fn reusable_field(name: str) -> bool {
+    if name.is_empty() || http.token_end(name, 0, name.len()) != name.len() { return false }
+    for reserved in ["Host", "Cookie", "Content-Length", "Transfer-Encoding", "Connection",
+        "Proxy-Connection", "Keep-Alive", "TE", "Trailer", "Upgrade", "Expect"] {
+        if std.text.eq_ignore_ascii_case(name, reserved) { return false }
+    }
+    true
+}
+
+priv fn checked_wire(request: http.TestReq) -> (Vec<u8>, http.WireRequest) fails { Error } {
+    let bytes = request.to_http1_bytes() ?? fail Error.InvalidRequest
+    let cursor = 0u64
+    let .Whole { req } = http.next_request(bytes.view_of(), mut cursor, bytes.len()) else {
+        fail Error.InvalidRequest
+    }
+    if req.wire_len() != bytes.len() { fail Error.InvalidRequest }
+    (move bytes, req)
+}
+
+priv fn selected(bytes: Vec<u8>, req: http.WireRequest, headers: [str], defaults: [(str, str)])
+    -> Vec<(str, str)> fails { Error } {
+    let result: Vec<(str, str)> = []
+    for name in headers {
+        if !reusable_field(name) { fail Error.InvalidRequest }
+        let copied = for (key, _) in result {
+            if std.text.eq_ignore_ascii_case(key, name) { break true }
+        } else { false }
+        if copied { continue }
+        let before = result.len()
+        let lines = req.head.headers
+        let end = lines.off.to_u64() + lines.len.to_u64()
+        while lines.len != 0 {
+            let span = http.header_in(bytes.view_of(), lines, name) ?? break
+            let start = span.off.to_u64()
+            let stop = start + span.len.to_u64()
+            let value = http.text(bytes.view_of(), start, stop) ?? fail Error.InvalidRequest
+            result.push((name.clone(), move value))
+            // The parser trims optional whitespace before the line ending.
+            let next = std.bytes.find_byte(bytes.view_of(), stop, end, '\n') + 1
+            if next >= end { break }
+            lines = std.bytes.Span { off: next.to_u32(), len: (end - next).to_u32() }
+        }
+        if result.len() == before {
+            for (key, value) in defaults {
+                if std.text.eq_ignore_ascii_case(key, name) { result.push((name.clone(), value.clone())) }
+            }
+        }
+    }
+    result
+}
+
+// Check the current request before adding anything so one explicit header
+// overrides the entire recycled list without changing the next request.
+priv fn add_defaults(move request: http.TestReq, bytes: Vec<u8>, req: http.WireRequest, defaults: [(str, str)])
+    -> http.TestReq {
+    for (name, value) in defaults {
+        if (try http.header(bytes.view_of(), req.head, name)).is_err() {
+            request = request.header(name, value)
+        }
+    }
+    move request
+}
+
+pub fn Client.put_json<T: std.Json>(mut client: Client, path: str, data: T)
+    -> http.TestRes needs { http.Exchange } fails { Error } {
+    submit(mut client, http.TestReq.put(path).json<T>(data), .ContentType)?
+}
+
+pub fn Client.patch_json<T: std.Json>(mut client: Client, path: str, data: T)
+    -> http.TestRes needs { http.Exchange } fails { Error } {
+    submit(mut client, http.TestReq.patch(path).json<T>(data), .ContentType)?
+}
+
+pub fn Client.delete(mut client: Client, path: str) -> http.TestRes needs { http.Exchange } fails { Error } {
+    submit(mut client, http.TestReq.delete(path), .Empty)?
+}

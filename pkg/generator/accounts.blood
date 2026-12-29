@@ -1,0 +1,393 @@
+namespace generator
+
+priv fn browser_enabled(p: Project) -> bool { contains_kind(p, "html") || contains_kind(p, "auth") }
+
+priv fn add_account_features(mut next: Project, f: Feature) {
+    let found = false
+    for other in next.features {
+        if other.kind == "notifier" && other.context == f.context && other.model == f.model { found = true }
+    }
+    if !found {
+        next.features.push(Feature {
+            kind: "notifier", context: f.context.clone(), model: f.model.clone(),
+            options: ["sign_in", "confirm_email"], delivery: f.delivery.clone(),
+        })
+    }
+    next.features.push(f.clone())
+}
+
+priv fn validate_auth(p: Project, f: Feature) fails { Error } {
+    let options = f.options.is_empty() || f.options == ["persistent"] || f.options == ["default_scope"] ||
+        f.options == ["persistent", "default_scope"]
+    if !allowed_type(f.context) || !allowed_type(f.model) || !identifier(f.plural) ||
+        !f.fields.is_empty() || !options || contains_kind(p, "auth") {
+        fail reject("expected one authentication service with CONTEXT MODEL URL_PREFIX")
+    }
+    for other in p.features {
+        if other.kind == "notifier" && other.context == f.context && other.model == f.model {
+            if f.delivery == "mailer" && other.delivery != "mailer" {
+                fail reject("the existing notifier uses a JSON outbox. Its delivery layer is application-owned")
+            }
+            return
+        }
+    }
+    fail reject("missing notifier for accounts")
+}
+
+priv fn auth_setup(p: Project) -> str {
+    if !contains_kind(p, "auth") { return "" }
+    let source = r#"    let directory = @open_accounts@(auth.Config {}) ?? return startup_failed("cannot initialize accounts")
+    let accounts = std.sync.Shared.new_mutex(move directory)
+    defer std.sync.Shared.release_mutex(move accounts)
+    let mailbox = std.sys.Env.var("BLOOD_MAIL_PATH") ?? "build/mail"
+    if mailbox.is_empty() { return startup_failed("empty BLOOD_MAIL_PATH") }
+"#
+    if socket_session_reads(p) {
+        let state = if socket_session_grants(p) { "SocketGrants {}" } else { "()" }
+        source.push(r#"    let socket_reads = std.sync.Shared.new_mutex(@state@)
+    defer std.sync.Shared.release_mutex(move socket_reads)
+"#.replace("@state@", state))
+    }
+    source.replace("@open_accounts@", if persistent_accounts(p) { "auth.Durable.open" } else { "auth.Directory.new" })
+}
+
+priv fn account_route_specs() -> Vec<(str, str, str)> {
+    [
+        ("Get", "log-in", "login"), ("Post", "log-in", "request"),
+        ("Get", "confirm", "confirm_form"), ("Post", "confirm", "confirm"),
+        ("Post", "password/login", "sign_in"), ("Get", "settings", "settings"),
+        ("Post", "settings/password", "password"), ("Post", "settings/email", "email"),
+        ("Get", "confirm-email", "email_form"), ("Post", "confirm-email", "confirm_email"),
+        ("Post", "renew", "renew"), ("Post", "log-out", "logout"), ("Post", "log-out-all", "logout_all"),
+        ("Get", "reauthenticate", "verify_form"), ("Post", "reauthenticate", "verify"),
+    ]
+}
+
+priv fn auth_routes(p: Project, f: Feature, first: u64) -> str {
+    let actions = account_route_specs()
+    let rows = ""
+    for i in 0..actions.len() {
+        let (verb, path, action) = actions[i]
+        rows.push("        accounts.route(routes.Route { id: ${first + i}, method: .$verb, pattern: \"/$path\", handler: \"@table@.$action\" })?,\n")
+    }
+    let source = r#"priv fn @key@_auth_routes() -> Vec<routes.Route> fails { routes.DeclarationError } {
+    let accounts = routes.Scope {
+        prefix: "@mount_prefix@/@table@", presentation: "html", max_body: .Some(8192),
+        through: [routes.Pipeline {
+            name: "accounts", steps: ["headers"], services: ["auth.Accounts", "session", "@notice@Notifier"],
+        }],
+    }
+    let records: Vec<routes.Route> = [
+@rows@    ]
+    let result: Vec<routes.Route> = []
+    for route in move records {
+        let row = move route
+        row.source = "@file@"
+        row.sources.push(routes.Source { stage: "controller", file: "@file@", symbol: "@key@_account_action" })
+        if row.handler == "@table@.verify" || row.handler == "@table@.verify_form" {
+            let symbol = if row.handler == "@table@.verify" { "@key@_reauthenticate" } else { "@key@_verify_form" }
+            row.sources.push(routes.Source { stage: "authorization", file: "@verification@", symbol })
+        }
+        if row.handler == "@table@.request" || row.handler == "@table@.email" || row.handler == "@table@.verify" {
+            row.sources.push(routes.Source { stage: "delivery", file: "@delivery@", symbol: "@notice@Notifier" })
+        }
+        row.focused_test = "blood test -k @table@"
+        result.push(move row)
+    }
+    result
+}
+"#
+    let verification = p.file("${snake(f.model)}_verification.blood")
+    let notifier = p.file("${notifier_name(f)}_notifier.blood")
+    let source_file = p.file("${snake(f.model)}_auth.blood")
+    notifier_source(p, f, source.replace("@rows@", rows).replace("@file@", source_file)
+        .replace("@verification@", verification).replace("@delivery@", notifier))
+}
+
+priv fn auth_pages(p: Project, f: Feature) -> str {
+    let source = r#"namespace @app@
+
+priv fn @key@_auth_page(title: str, body: html.Html, status: u16 = 200) -> http.Response fails { html.Error } {
+    let style = html.strict"""
+      <style>
+        body {font: 1rem/1.55 system-ui,sans-serif; max-width: 33rem; margin: 3rem auto; padding: 0 1.4rem; color: #1e2634;}
+        input,button {font: inherit; padding: .55rem; border-radius: .25rem; border: 1px solid #64748b;}
+        input,label {display: block; box-sizing: border-box; width: 100%;}
+        form {padding: 1rem 0; border-top: 1px solid #d5dbe2;}
+        label {margin-bottom: .8rem;}
+        button {background: #224e88; color: white; cursor: pointer;}
+        h1 {font: 2.4rem Georgia,serif; overflow-wrap: anywhere;}
+        :focus-visible {outline: 3px solid #aa6314; outline-offset: .25rem;}
+      </style>
+      """?
+    let body_html = html.strict"<main><h1>$title</h1>$body</main>"?
+    let doc = views.document(views.Page { title: title.clone(), head: style }, body_html)?
+    http.Response.html(status, move doc)
+}
+
+priv fn @key@_post(csrf: str, path: str, fields: html.Html) -> html.Html fails { views.Error, html.Error } {
+    views.form(views.Form { action: "@mount_prefix@/@table@/$path", method: .Post, csrf: csrf.clone() }, fields)?
+}
+
+priv fn @key@_account_error(status: u16, title: str, message: str) -> http.Response {
+    let body = html.strict"""
+      <p role="alert">$message</p>
+      <p><a href="@mount_prefix@/@table@/log-in">Sign in</a> or <a href="@mount_prefix@/@table@/settings">return to settings</a>.</p>
+      """ ?? return controller.problem(.Html, status)
+    @key@_auth_page(title, body, status) ?? controller.problem(.Html, status)
+}
+
+priv fn @key@_login(csrf: str) -> http.Response fails { views.Error, html.Error } {
+    let email = html.strict"""
+      <label>Email<input type="email" name="email" autocomplete="email" required></label>
+      <button type="submit">Email me a link</button>
+      """?
+    let password = html.strict"""
+      <label>Email<input type="email" name="email" autocomplete="username" required></label>
+      <label>Password<input type="password" name="password" autocomplete="current-password" required></label>
+      <button type="submit">Sign in with password</button>
+      """?
+    let link = @key@_post(csrf, "log-in", email)?
+    let login = @key@_post(csrf, "password/login", password)?
+    @key@_auth_page("Sign in or create an account", html.strict"$link<h2>Have a password?</h2>$login"?)?
+}
+
+priv fn @key@_confirm(csrf: str, proof: str, changing: bool) -> http.Response fails { views.Error, html.Error } {
+    let title = if changing { "Confirm email change" } else { "Confirm sign in" }
+    let path = if changing { "confirm-email" } else { "confirm" }
+    let hidden = html.strict"""
+      <input type="hidden" name="token" value="$proof">
+      <button type="submit">$title</button>
+      """?
+    @key@_auth_page(title, @key@_post(csrf, path, hidden)?)?
+}
+
+priv fn @key@_settings(csrf: str, who: auth.Scope) -> http.Response fails { views.Error, html.Error } {
+    let email = @key@_post(csrf, "settings/email", html.strict"""
+      <label>New email<input type="email" name="email" autocomplete="email" required></label>
+      <button type="submit">Send confirmation</button>
+      """?)?
+    let password = @key@_post(csrf, "settings/password", html.strict"""
+      <label>New password<input type="password" name="password" autocomplete="new-password" minlength="12" required></label>
+      <label>Repeat new password<input type="password" name="password_confirmation" autocomplete="new-password" minlength="12" required></label>
+      <button type="submit">Save password</button>
+      """?)?
+    let renew = @key@_post(csrf, "renew", html.strict"<button type=\"submit\">Rotate session token</button>"?)?
+    let logout = @key@_post(csrf, "log-out", html.strict"<button type=\"submit\">Sign out</button>"?)?
+    let all = @key@_post(csrf, "log-out-all", html.strict"<button type=\"submit\">Sign out everywhere</button>"?)?
+    let details = html.strict"""
+      <p>Changing your email or password signs out your other sessions.</p>
+      <p><a href="@mount_prefix@/@table@/reauthenticate">Verify your identity</a> before changing settings if you signed in more than twenty minutes ago.</p>
+      """?
+    @key@_auth_page(who.user.email, html.strict"$details$email$password$renew$logout$all"?)?
+}
+"#
+    template(source, p, f)
+}
+
+priv fn account_actions(p: Project, f: Feature, first: u64) -> str {
+    let source = r#"namespace @app@
+
+@routes@
+/// Read the authoritative scope on every protected action. The browser's
+/// encrypted cookie alone does not grant access to persisted records.
+priv fn current_@key@(state: session.Session, now: u64) -> auth.Scope needs { auth.Accounts } fails { auth.Error } {
+    auth.Accounts.resume(state.get("account_token") ?? fail auth.Error.InvalidCredentials, now)?
+}
+
+priv fn save_@key@_grant(mut state: session.Session, move grant: auth.Grant) -> http.Response
+    needs { auth.Accounts, std.sys.Random } fails { controller.Error, session.Error, auth.Error } {
+    // Keep the browser's previous state until reset and revocation
+    // succeed. Retire the new grant if it cannot be installed.
+    let previous = state.clone()
+    state.reset() ?? {
+        let _ = auth.Accounts.logout(grant.token)?
+        fail session.Error.Unavailable
+    }
+    if previous.get("account_token") is .Some(old) {
+        let _ = auth.Accounts.logout(old) catch {
+            err => {
+                state = move previous
+                let _ = auth.Accounts.logout(grant.token) ?? false
+                fail err
+            },
+        }
+    }
+    state.put("account_token", move grant.token)
+    controller.redirect("@mount_prefix@/@table@/settings", 303)?
+}
+
+priv fn @key@_send(origin: str, links: routes.Links, delivery: auth.Delivery, changing: bool, verifying: bool = false)
+    needs { @notice@Notifier } fails { @notice@Delivery, routes.LinkError } {
+    let route: u32 = if changing { @change@ } else if verifying { @verify@ } else { @confirm@ }
+    let path = links.path(route, [], [("token", delivery.token.clone())])?
+    let subject = if changing { "Confirm your email change" } else if verifying { "Verify your identity for @app@" } else { "Sign in to @app@" }
+    @notice@Notifier.deliver(@notice@Message {
+        address: delivery.address.clone(), subject, body: "$origin$path",
+    })?
+}
+
+priv fn @key@_account_action(handler: str, req: http.Request, links: routes.Links, config: session.Config,
+    mut state: session.Session, now: u64) -> http.Response needs { auth.Accounts, @notice@Notifier, std.sys.Random }
+    fails { auth.Error, @notice@Delivery, session.Error, controller.Error, routes.LinkError, views.Error, html.Error } {
+    let query = controller.query(req)?
+    let _ = query.accepts(req, [.Html])?
+    if handler == "@table@.login" { return @key@_login(state.csrf())? }
+    if handler == "@table@.settings" { return @key@_settings(state.csrf(), current_@key@(state, now)?)? }
+    if handler == "@table@.verify_form" {
+        return @key@_verify_form(state, query, current_@key@(state, now)?)?
+    }
+    if handler == "@table@.confirm_form" || handler == "@table@.email_form" {
+        let proof = query.require("token")?
+        if proof.is_empty() || proof.len() > 128 { fail controller.Error.BadInput }
+        // Following an email link only renders a confirmation form.
+        return @key@_confirm(state.csrf(), proof, handler == "@table@.email_form")?
+    }
+    let form = controller.form(req)?
+    state.protect(config, req, form.optional("_csrf_token")?)?
+    let origin = config.origin.clone() ?? fail session.Error.Configuration
+    if handler == "@table@.verify" {
+        return @key@_reauthenticate(mut state, form, origin, links, now)?
+    }
+    if handler == "@table@.request" {
+        let requested = auth.Accounts.request(form.require("email")?, now, true)?
+        if requested is .Some(delivery) { @key@_send(origin, links, delivery, false)? }
+        return @key@_auth_page("Check your email", html.strict"<p>If a link is available, it will arrive shortly.</p>"?)?
+    }
+    if handler == "@table@.confirm" {
+        return save_@key@_grant(mut state, auth.Accounts.consume(form.require("token")?, now)?)?
+    }
+    if handler == "@table@.sign_in" {
+        let grant = auth.Accounts.sign_in(form.require("email")?, form.require("password")?, now)?
+        return save_@key@_grant(mut state, move grant)?
+    }
+    let token = state.get("account_token") ?? fail auth.Error.InvalidCredentials
+    if handler == "@table@.logout" || handler == "@table@.logout_all" {
+        if handler == "@table@.logout_all" { let _ = auth.Accounts.logout_all(token, now)? }
+        else { let _ = auth.Accounts.logout(token)? }
+        state.discard()
+        return controller.redirect("@mount_prefix@/@table@/log-in", 303)?
+    }
+    if handler == "@table@.renew" {
+        return save_@key@_grant(mut state, auth.Accounts.renew(token, now)?)?
+    }
+    if handler == "@table@.password" {
+        let password = form.require("password")?
+        if !std.crypto.ct_eq(password, form.require("password_confirmation")?) {
+            return @key@_account_error(422, "Passwords do not match", "Enter the same new password twice.")
+        }
+        let grant = auth.Accounts.set_password(token, password, now)?
+        return save_@key@_grant(mut state, move grant)?
+    }
+    if handler == "@table@.email" {
+        let delivery = auth.Accounts.change_email(token, form.require("email")?, now)?
+        @key@_send(origin, links, delivery, true)?
+        return @key@_auth_page("Confirm the new address", html.strict"<p>Check your new inbox for a link.</p>"?)?
+    }
+    if handler == "@table@.confirm_email" {
+        let grant = auth.Accounts.confirm_email(token, form.require("token")?, now)?
+        return save_@key@_grant(mut state, move grant)?
+    }
+    controller.problem(.Html, 404)
+}
+
+/// Retire a grant created for a response we already know cannot reach
+/// this browser. Do not revoke an unchanged grant on a failed request.
+priv fn @key@_unpublished(state: session.Session, prior: Option<str>, status: u16)
+    -> http.Response needs { auth.Accounts } {
+    let current = state.get("account_token")
+    if current != prior && current is .Some(token) {
+        let _ = auth.Accounts.logout(token) ?? return controller.problem(.Html, 503)
+    }
+    controller.problem(.Html, status)
+}
+
+priv fn @key@_auth(handler: str, req: http.Request, links: routes.Links, config: session.Config, keys: session.Keys,
+    response_ms: Option<u64> = .None) -> http.Response needs { auth.Accounts, @notice@Notifier, std.sys.Clock, std.sys.Random } {
+    let start = std.sys.Clock.now()
+    let time = std.sys.Clock.wall().ns
+    if time < 0 { return controller.problem(.Html, 500) }
+    let now = time.to_u64() / 1000000000
+    let state = session.load(req, config, keys, now) ?? return controller.problem(.Html, 500)
+    let prior = state.get("account_token")
+    let result: Result<http.Response, u16> = try {
+        .Ok(@key@_account_action(handler, req, links, config, mut state, now)?)
+    } catch {
+        auth.Error.InvalidCredentials | auth.Error.Expired => .Ok(@key@_account_error(
+            401, "Sign-in required", "Check your credentials or request a new sign-in link.")),
+        auth.Error.RecentRequired => .Ok(@key@_verification_required(state, now)),
+        session.Error.Forbidden => .Err(403),
+        auth.Error.AddressTaken => .Ok(@key@_account_error(409, "Address unavailable", "Choose another email address.")),
+        auth.Error.InvalidPassword => .Ok(@key@_account_error(
+            422, "Choose another password", "Use at least 12 characters and at most 256 bytes.")),
+        auth.Error.InvalidEmail => .Ok(@key@_account_error(422, "Check your email address", "Enter a valid email address.")),
+@mail_errors@        @notice@Delivery.Unavailable => .Ok(@key@_account_error(503, "Mail unavailable", "Try again in a few minutes.")),
+        auth.Error.Storage | auth.Error.Capacity | auth.Error.RandomUnavailable | auth.Error.PasswordUnavailable => .Err(503),
+        controller.Error.Unsupported => .Err(415),
+        controller.Error.NotAcceptable => .Err(406),
+        controller.Error.TooLarge => .Err(413),
+        controller.Error.BadInput | controller.Error.Duplicate | controller.Error.Missing => .Err(400),
+        _ => .Err(500),
+    }
+    let response = controller.action<u16>(move result, { code => controller.problem(.Html, code) })
+    // Keep the proof URL out of referrers. Chromium sends an opaque Origin
+    // on native form POSTs under no-referrer, which breaks the origin check.
+    let secured = controller.browser_headers(move response)
+        .with_header("Referrer-Policy", "strict-origin")
+        .with_header("Cache-Control", "private, no-store")
+    let reply = state.commit(config, keys, now, move secured) ?? return @key@_unpublished(state, prior, 500)
+    if response_ms is .Some(limit) {
+        let elapsed = std.sys.Clock.now().saturating_sub(start) / 1_000_000
+        if elapsed >= limit { return @key@_unpublished(state, prior, 504) }
+    }
+    reply
+}
+"#
+    let out = source.replace("@routes@", auth_routes(p, f, first))
+        .replace("@change@", "${first + 8}").replace("@confirm@", "${first + 2}").replace("@verify@", "${first + 13}")
+    let errors = if uses_mailer(p, f) {
+        r#"        @notice@Delivery.Invalid => .Ok(@key@_account_error(422, "Invalid message", "Check the email address.")),
+        @notice@Delivery.Rejected => .Ok(@key@_account_error(502, "Delivery refused", "Check the destination.")),
+        @notice@Delivery.Unconfirmed => .Ok(@key@_account_error(502, "Delivery uncertain", "Check your inbox before requesting another message.")),
+"#
+    } else { "" }
+    notifier_source(p, f, out.replace("@mail_errors@", errors))
+}
+
+priv fn add_auth(mut plan: Plan, p: Project, f: Feature, first: u64) {
+    let tests = r#"namespace @app@
+
+test "@table@ sign in rotates browser state and scopes require a live grant" {
+    provide { std.sys.Host } {
+        let directory = std.sync.Shared.new_mutex(auth.Directory.new(auth.Config {})?)
+        defer std.sync.Shared.release_mutex(move directory)
+        provide { auth.Memory(directory) } {
+            let config = session.Config { secure: false }
+            let keys = session.Keys.fresh()?
+            let state = session.open(config, keys, "", 100)?
+            let original = state.csrf()
+            state.put("prelogin", "anonymous")
+            let .Some(delivery) = auth.Accounts.request("reader@example.test", 100, true)? else {
+                fail auth.Error.InvalidCredentials
+            }
+            let grant = auth.Accounts.consume(delivery.token, 101)?
+            assert (try auth.Accounts.consume(delivery.token, 101)).is_err()
+            let response = save_@key@_grant(mut state, move grant)?
+            assert response.status == 303 && state.get("prelogin").is_none() && state.csrf() != original
+            let account = current_@key@(state, 102)?
+            assert account.user.email == delivery.address
+            let token = state.get("account_token") ?? fail auth.Error.InvalidCredentials
+            assert auth.Accounts.logout(token)?
+            assert (try current_@key@(state, 103)).is_err()
+        }
+    }
+}
+"#
+    let name = snake(f.model)
+    if persistent_accounts(p) { plan.create("var/${p.name}/.gitignore", "accounts/\n") }
+    plan.create(p.file("${name}_auth.blood"), account_actions(p, f, first))
+    plan.create(p.file("${name}_auth_pages.blood"), auth_pages(p, f))
+    plan.create(p.file("${name}_auth_tests.blood"), template(tests, p, f))
+    plan.create(p.file("${name}_verification.blood"), verification_source(p, f))
+    plan.create(p.file("${name}_verification_tests.blood"), verification_tests(p, f))
+}

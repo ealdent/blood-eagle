@@ -1,0 +1,133 @@
+namespace phxview
+
+test "numeric form and field targets follow LiveSocket command precedence" {
+    let command = Actions.new()
+    command.push_component("save", 2, member("source", string("direct")))?
+    let direct = command.encode()
+    let selector = form_command("submit", "shelf-toolbar", "{}")?
+    let binding = FormEvents { submit: "save", change: "check", target_cid: .Some(2) }
+    let attrs = binding.bind()?.attributes()?
+    let body = html.strict"""
+        <form id="entry" method="post" action="/books" $attrs>
+          <input name="species" value="Egret">
+          <input name="site" value="North" phx-change="place">
+          <input name="notes" value="Sun" phx-change="record" phx-target="1">
+        </form>
+        <form id="direct" phx-submit="$direct"><input name="key" value="3"></form>
+        <form id="mixed" phx-submit="$selector" phx-change="$selector" phx-target="2"><input name="key" value="2"></form>
+        <form id="override" phx-submit="$direct" phx-target="1"><input name="key" value="1"></form>
+        """?
+    let client = controls_client(body)?
+    let post = client.submit_form("entry")?
+    let plain = read_form(body, "entry")?
+    assert plain.action == "/books" && plain.method == "POST" && post.payload.get("value")?.as_str() == .Some(plain.encoded()?)
+    assert post.payload.get("cid")?.as_u64() == .Some(2)
+    assert client.change_form("entry", "species")?.payload.get("cid")?.as_u64() == .Some(2)
+    assert client.change_form("entry", "site")?.payload.get("cid")?.as_u64() == .Some(2)
+    let field = client.change_form("entry", "notes")?
+    assert field.payload.get("cid")?.as_u64() == .Some(1)
+    assert field.payload.get("value")?.as_str() == .Some("notes=Sun")
+    assert client.submit_form("override")?.payload.get("cid")?.as_u64() == .Some(2)
+    let sent = client.submit_form("direct")?
+    assert sent.payload.get("cid")?.as_u64() == .Some(2)
+    assert sent.payload.get("meta")?.get("source")?.as_str() == .Some("direct")
+    // A selector in JS.push overrides the numeric binding on change.
+    // Submit resolves the selector, then consults the form's own CID.
+    assert client.submit_form("mixed")?.payload.get("cid")?.as_u64() == .Some(2)
+    assert client.change_form("mixed", "key")?.payload.get("cid")?.as_u64() == .Some(1)
+    assert (try client.bound_form(binding, .Submit, [], "toolbar")) is .Err(.UnknownTarget)
+}
+
+test "numeric recovery resolves the current destination after a fresh projection" {
+    let actions = Actions.new()
+    actions.push_component("restore", 1)?
+    let command = actions.encode()
+    let original = editor_page("old", false, "check", command, "1")?
+    let first = Projection.mount("shelf", original)?
+    let client = TestClient.new("shelf")?
+    client.mount(first.join(original)?.get("rendered")?)?
+    let draft = client.capture_form("book", FormFill { values: [("book[title]", "Local edit")] })?
+    let next = editor_page("new", true, "check", command, "2")?
+    let current = Projection.mount("shelf", next)?
+    client.mount(current.join(next)?.get("rendered")?)?
+    let post = client.recover_form(draft)?
+    assert post.payload.get("cid")?.as_u64() == .Some(2)
+    let .Event(event) = current.read(post, "")? else { fail Error.InvalidMessage }
+    let events = FormEvents { change: "check", recovery: .Event("restore"), target_cid: current.id("editor") }
+    let read = events.read(event, "editor")?
+    assert read.phase == .Recover && read.body.contains("Local+edit")
+    events.target_cid = .Some(1)
+    assert (try events.read(event, "editor")) is .Err(.UnknownTarget)
+    let second = client.capture_form("book")?
+    let final = pulse.Session.mount<u64>(0, { _ =>
+        let frame = pulse.Frame.new()
+        frame.add("other", html.strict"<p>Other</p>"?)?
+        frame.add("editor", html.strict"""
+            <form id="book" phx-change="check" phx-auto-recover="$command">
+              <input name="book[title]">
+            </form>
+            """?)?
+        frame
+    })?
+    let last = Projection.mount("shelf", final)?
+    client.mount(last.join(final)?.get("rendered")?)?
+    let direct = client.recover_form(second)?
+    assert direct.payload.get("cid")?.as_u64() == client.id("other")
+}
+
+test "numeric picker authorization and progress resolve their own current contexts" {
+    let command = Actions.new()
+    command.push_component("send", 2)?
+    let send = command.encode()
+    let body = html.strict"""
+        <form id="auto" phx-change="$send">
+          <input id="pick" type="file" name="photo" data-phx-upload-ref="image" data-phx-auto-upload
+            data-phx-active-refs="1" data-phx-preflighted-refs="">
+        </form>
+        <form id="manual" phx-change="offer" phx-target="1" phx-submit="$send">
+          <input id="choose" type="file" name="photo" data-phx-upload-ref="cover"
+            data-phx-active-refs="2" data-phx-preflighted-refs="">
+        </form>
+        """?
+    let client = controls_client(body)?
+    let (auto, change) = client.select_files("auto", "pick", [(1u64, test_file("one.txt", 1))])?
+    assert change.payload.get("cid")?.as_u64() == .Some(2)
+    assert auto.preflight(client)?.payload.get("cid")?.as_u64() == .Some(2)
+    let (manual, offer) = client.select_files("manual", "choose", [(2u64, test_file("two.txt", 1))])?
+    assert offer.payload.get("cid")?.as_u64() == .Some(1)
+    assert manual.preflight(client)?.payload.get("cid")?.as_u64() == .Some(2)
+    auto.accept(client, std.json.Value.parse(r#"{"ref":"image","config":{"chunk_size":3},"entries":{"1":"ticket"}}"#)?)?
+    assert auto.progress(client, 1, 20)?.payload.get_view("cid").is_none()
+    let changed = std.text.replace(body.as_str().to_owned(), "id=\"auto\"", "id=\"auto\" phx-target=\"2\"")
+    client.apply(member("c", member("1", member("0", string(changed)))))?
+    assert auto.progress(client, 1, 60)?.payload.get("cid")?.as_u64() == .Some(2)
+    let absent = std.text.replace(changed, "phx-target=\"2\"", "phx-target=\"99\"")
+    client.apply(member("c", member("1", member("0", string(absent)))))?
+    assert (try auto.progress(client, 1, 100)) is .Err(.OutOfSync)
+}
+
+test "recovery without a new target reads the original target against the incoming form" {
+    let old = controls_client(html.strict"""
+        <form id="direct" phx-change="check" phx-target="2"><input name="name"></form>
+        <form id="selector" phx-change="check" phx-target="#notice"><input name="name"></form>
+        <form id="plain" phx-change="check"><input name="name"></form>
+        """?)?
+    let direct = old.capture_form("direct")?
+    let selector = old.capture_form("selector")?
+    let plain = old.capture_form("plain")?
+    let next = pulse.Session.mount<u64>(0, { _ =>
+        let frame = pulse.Frame.new()
+        frame.add("toolbar", html.strict"""
+            <form id="direct" phx-change="check"><input name="name"></form>
+            <form id="selector" phx-change="check"><input name="name"></form>
+            <form id="plain" phx-change="check"><input name="name"></form>
+            """?)?
+        frame.add("editor", html.strict"<p>New editor</p>"?)?
+        frame
+    })?
+    let wire = Projection.mount("shelf", next)?
+    old.mount(wire.join(next)?.get("rendered")?)?
+    assert old.recover_form(direct)?.payload.get("cid")?.as_u64() == old.id("editor")
+    assert old.recover_form(selector)?.payload.get("cid")?.as_u64() == old.id("toolbar")
+    assert old.recover_form(plain)?.payload.get_view("cid").is_none()
+}

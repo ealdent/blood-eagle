@@ -1,0 +1,85 @@
+/// The recipient may edit quantities without the sender's session.
+/// Preserve submitted text until every row passes.
+namespace postage
+
+@derive(Copy, http.Query)
+priv struct CoverChoice {
+    service: DeliveryService,
+    insured: bool,
+}
+
+priv fn checked_choice(draft: controller.RecordDraft<SharedChoice>)
+    -> (DeliveryService, bool, Option<u64>) fails { controller.Error } {
+    match draft.result {
+        .Ok(choice) => (choice.service, choice.insured, .Some(choice.units)),
+        .Err(problem) => {
+            // Only the quantity is editable. Reject a missing or duplicate
+            // value and re-check both hidden fields independently.
+            if problem.kind != .BadInput || problem.column != .Some("units") { fail controller.Error.BadInput }
+            let hidden = http.Query.from_query_pairs<CoverChoice>(draft.input.pairs) ?? fail controller.Error.BadInput
+            (hidden.service, hidden.insured, .None)
+        },
+    }
+}
+
+priv fn quantity_control(
+    row: views.Path, option: Delivery, insured: bool, move text: str, problem: str,
+) -> html.Html fails { views.Error, html.Error } {
+    let service = row.child("service")?.hidden(option.code)?
+    let coverage = row.child("insured")?.hidden(if insured { "true" } else { "false" })?
+    // A number input discards malformed text before the user can fix it.
+    let units = views.Field {
+        path: row.child("units")?, label: "Units for ${option.label}",
+        value: move text, required: true,
+        rest: views.Globals { attrs: [("inputmode", "numeric")] },
+    }
+    if !problem.is_empty() { units.errors.push(problem.clone()) }
+    let input = units.input(.Text)?
+    html.strict"$service$coverage$input"?
+}
+
+priv fn review_prices(
+    prices: PricingTable, action: str, drafts: [controller.RecordDraft<SharedChoice>],
+) -> http.Response fails { std.NotFound, views.TemplateError, views.Error, html.Error } {
+    let config = views.Form { action: action.clone(), method: .Get, id: "adjust" }
+    let root = config.path("choice")?
+    let seen: Vec<DeliveryService> = []
+    let lines: Vec<DeliveryLine> = []
+    let controls = html.Buffer.new()
+    let invalid = false
+    for i in 0..drafts.len() {
+        let draft: view controller.RecordDraft<SharedChoice> = drafts[i]
+        let (kind, insured, units) = checked_choice(draft) ?? return http.Response.empty(400)
+        if seen.contains(kind) { return http.Response.empty(422) }
+        seen.push(kind)
+        let service = lookup(prices.rates_by_route, kind, units, insured)?
+        let text = draft.input.require("units") ?? return http.Response.empty(400)
+        // Native single-line inputs would silently strip these characters.
+        if text.contains("\r") || text.contains("\n") || text.contains("\0") { return http.Response.empty(400) }
+        let problem = if units.is_none() { "Enter a whole number." }
+            else if service.cents.is_none() {
+                "Choose between 1 and ${service.max_units} units."
+            } else { "" }
+        controls.html(quantity_control(root.at(i), service, insured, move text, problem)?)
+        if !problem.is_empty() { invalid = true; continue }
+        let cents = service.cents ?? fail std.NotFound {}
+        let quantity = units ?? fail std.NotFound {}
+        let covered = if insured { "with cover" } else { "without cover" }
+        let count = if quantity == 1 { "one unit" } else { "$quantity units" }
+        lines.push(DeliveryLine { label: "${service.label}, $count $covered", cents: "$cents" })
+    }
+    let fields = controls.finish_strict()?
+    let edit = views.form(config, html.strict"$fields<button type=\"submit\">Recalculate</button>"?)?
+    let results = if invalid { html.strict"<p>Correct the quantities to recalculate every service.</p>"? }
+        else {
+            let items = prices.item.render_many(lines)?
+            html.strict"<ol>$items</ol>"?
+        }
+    let page = html.strict"""
+        <main><h1>Shared delivery estimate</h1>
+        <p>Quantities and options are public. Prices are recalculated on each visit.</p>
+        $results$edit</main>
+        """?
+    let status: u16 = if invalid { 422 } else { 200 }
+    controller.browser_headers(http.Response.html(status, move page))
+}

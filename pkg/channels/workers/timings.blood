@@ -1,0 +1,100 @@
+namespace channelwork
+
+/// Cumulative elapsed time on the monotonic worker clock. A callback that
+/// ran still contributes if its result was rejected, stale or too late.
+@derive(Copy, std.Json)
+pub struct Timing {
+    pub callbacks: u64 = 0
+    pub callback_ns: u64 = 0
+    pub max_callback_ns: u64 = 0
+    pub worker_samples: u64 = 0
+    pub worker_delay_ms: u64 = 0
+    pub max_worker_delay_ms: u64 = 0
+}
+
+/// Only three phases are labels. Events include client and inbox
+/// callbacks. No input, peer,
+/// identity, message reference or application event name is retained.
+@derive(std.Json)
+pub struct Timings {
+    pub connect: Timing = Timing {}
+    pub join: Timing = Timing {}
+    pub event: Timing = Timing {}
+}
+
+/// Snapshot only the enabled measurements. The ordinary pool stats
+/// remain available independently of measurement and reporting.
+pub fn Pool.timings(pool: Pool) -> Option<Timings> {
+    if !pool.config.timings { return .None }
+    .Some(pool.state.with_mutex { state => state.timings.clone() })
+}
+
+// Dispatch stamps both kinds of job before admission using
+// Clock.now() / 1_000_000, then adds this pool's fixed timeout with
+// saturation. An ambiguous deadline cannot give a valid delay.
+priv fn worker_delay(deadline_ms: u64, timeout_ms: u64, entered_ns: u64) -> Option<u64> {
+    if deadline_ms == std.u64.MAX || deadline_ms < timeout_ms { return .None }
+    let offered_ms = deadline_ms - timeout_ms
+    let entered_ms = entered_ns / 1_000_000
+    if entered_ms < offered_ms { return .None }
+    .Some(entered_ms - offered_ms)
+}
+
+priv fn add_timing(mut row: Timing, elapsed_ns: u64, delay: Option<u64>) {
+    row.callbacks = row.callbacks.saturating_add(1)
+    row.callback_ns = row.callback_ns.saturating_add(elapsed_ns)
+    row.max_callback_ns = std.num.max(row.max_callback_ns, elapsed_ns)
+    if delay is .Some(ms) {
+        row.worker_samples = row.worker_samples.saturating_add(1)
+        row.worker_delay_ms = row.worker_delay_ms.saturating_add(ms)
+        row.max_worker_delay_ms = std.num.max(row.max_worker_delay_ms, ms)
+    }
+}
+
+@derive(Copy)
+priv enum Phase { Connect, Join, Event }
+
+priv fn measured(ctx: Context, phase: Phase, timeout_ms: u64, entered_ns: u64) needs { std.sys.Clock } {
+    let ended_ns = std.sys.Clock.now()
+    if ended_ns < entered_ns { return }
+    let elapsed = ended_ns - entered_ns
+    let delay = worker_delay(ctx.deadline_ms, timeout_ms, entered_ns)
+    ctx.state.with_mutex { mut state =>
+        match phase {
+            .Connect => add_timing(mut state.timings.connect, elapsed, delay),
+            .Join => add_timing(mut state.timings.join, elapsed, delay),
+            .Event => add_timing(mut state.timings.event, elapsed, delay),
+        }
+    }
+}
+
+// Wrap only application callbacks. Queueing includes compact input
+// decoding. Result checks, completion delivery and owner decisions follow
+// the callback and stay outside the measured interval.
+priv layer Timed(timeout_ms: u64): Handler needs { Handler, std.sys.Clock } {
+    fn connect(ctx: Context, request: channels.Connect) -> channels.ConnectDecision {
+        let entered = std.sys.Clock.now()
+        defer measured(ctx, .Connect, timeout_ms, entered)
+        Handler.connect(ctx, request)
+    }
+    fn join(ctx: Context, identity: str, message: channels.Message) -> channels.JoinDecision {
+        let entered = std.sys.Clock.now()
+        defer measured(ctx, .Join, timeout_ms, entered)
+        Handler.join(ctx, identity, message)
+    }
+    fn call(ctx: Context, identity: str, message: channels.Message) -> Option<channels.Answer> {
+        let entered = std.sys.Clock.now()
+        defer measured(ctx, .Event, timeout_ms, entered)
+        Handler.call(ctx, identity, message)
+    }
+    fn inbox(ctx: Context, identity: str, message: channels.Message, kind: channels.InboxKind) -> channels.Action {
+        let entered = std.sys.Clock.now()
+        defer measured(ctx, .Event, timeout_ms, entered)
+        Handler.inbox(ctx, identity, message, kind)
+    }
+    fn perform(ctx: Context, identity: str, message: channels.Message) -> channels.Action {
+        let entered = std.sys.Clock.now()
+        defer measured(ctx, .Event, timeout_ms, entered)
+        Handler.perform(ctx, identity, message)
+    }
+}

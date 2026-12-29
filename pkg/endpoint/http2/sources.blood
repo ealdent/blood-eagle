@@ -1,0 +1,208 @@
+namespace http2
+
+/// Supply this exchange when an adapter needs only buffered response routes.
+pub layer NoStreams: http.Exchange {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(http.Response.status(501))
+    }
+}
+
+@derive(Copy)
+priv enum Producer { Pull(http.FlightId), Events(http.SseConfig) }
+
+priv struct Source {
+    meta: http.RequestMeta
+    producer: Producer
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+    offset: u64 = 0
+    end: bool = false
+    /// When a waiting producer or heartbeat should run again.
+    next: u64 = 0
+    /// Absolute lifetime for a pull, or an outstanding event write deadline.
+    until: u64 = std.u64.MAX
+}
+
+priv struct Sources {
+    open: Map<u32, Source> = Map.new()
+    /// Bytes retained in application chunks, before DATA framing.
+    held: u64 = 0
+    cursor: u64 = 0
+    ready: bool = false
+    waiting_credit: bool = false
+    order: Vec<u32> = []
+    due: u64 = std.u64.MAX
+}
+
+priv fn closed(meta: http.RequestMeta, reason: http.StreamCloseReason) needs { http.Exchange, http.SseHub } {
+    if http.SseHub.is_active() { http.SseHub.unsubscribe_all(meta.conn_id) }
+    http.Exchange.on_close(meta, reason)
+}
+
+priv fn close_stream(mut sources: Sources, mut tickets: Tickets, stream: u32, reason: http.StreamCloseReason)
+    needs { http.Exchange, http.SseHub } {
+    let .Some(body) = sources.open.remove(stream) else { return }
+    sources.held -= body.data.len()
+    if body.producer is .Events(_) { let _ = tickets.feeds.remove(body.meta.conn_id.raw()) }
+    closed(body.meta, reason)
+    if sources.open.is_empty() {
+        sources.ready = false
+        sources.waiting_credit = false
+        sources.due = std.u64.MAX
+    }
+}
+
+priv fn close_streams(mut sources: Sources, mut tickets: Tickets, reason: http.StreamCloseReason)
+    needs { http.Exchange, http.SseHub } {
+    while !sources.open.is_empty() {
+        let id = sources.open.keys_view()[0]
+        close_stream(mut sources, mut tickets, id, reason)
+    }
+}
+
+priv fn cancel_stream(mut p: Peer, mut tickets: Tickets, id: u32, reason: http.StreamCloseReason)
+    needs { http.Exchange, http.SseHub } {
+    if p.http1 { p.dead = true } else { p.conn.reset(id, .Cancel, mut p.tx) }
+    close_stream(mut p.sources, mut tickets, id, reason)
+}
+
+priv fn heartbeat(now: u64, config: http.SseConfig) -> u64 {
+    if config.heartbeat_ms == 0 { std.u64.MAX } else { now.saturating_add(config.heartbeat_ms) }
+}
+
+priv fn write_limit(config: http.SseConfig, options: Options) -> u64 {
+    if config.write_timeout_ms == 0 { options.write_ms } else { config.write_timeout_ms }
+}
+
+/// Content length belongs to the buffered writer. An incremental response
+/// finishes with END_STREAM. Never forward HTTP/1 connection framing.
+priv fn fields(head: http.ResponseHead, date: [u8], limit: u64, length: Option<u64> = .None)
+    -> Option<Vec<http.H2Field>> {
+    if head.status < 200 || head.status > 599 { return .None }
+    let result: Vec<http.H2Field> = [http.H2Field.new(":status", "${head.status}")]
+    // Now.date contains the entire HTTP/1 field including the final CRLF.
+    if date.len == 37 && std.bytes.eq(date[0..6], "Date: ") && date[35] == 13 && date[36] == 10 {
+        result.push(http.H2Field.new("date", date[6..35]))
+    }
+    let bytes = date.len + 32
+    if length.is_some() { bytes += 40 }
+    if bytes > limit { return .None }
+    for header in head.headers.entries() {
+        let name = std.text.ascii_lower_str(header.name)
+        if excluded(name) || name == "content-length" || name == "date" { continue }
+        bytes += name.len() + header.value.len() + 4
+        if bytes > limit { return .None }
+        result.push(http.H2Field.new(name, header.value.view_of()))
+    }
+    if length is .Some(n) {
+        if head.status != 204 && head.status != 304 { result.push(http.H2Field.new("content-length", "$n")) }
+    }
+    .Some(move result)
+}
+
+/// Build the same application-visible response head for buffered refusals
+/// and ordinary replies returned by the streaming exchange.
+priv fn reply_head(message: http.H2Message) -> http.ResponseHead fails { http.InvalidHeader } {
+    let h = http.ResponseHead.new(500)
+    for f in message.headers {
+        let name = std.bytes.to_str(f.name.view_of()) ?? continue
+        if name == ":status" {
+            h.status = (std.num.parse_u64(std.bytes.to_str(f.value.view_of()) ?? "") ?? 500).to_u16()
+        } else if name != "date" && name != "content-length" {
+            h.headers.append_bytes(name, f.value.view_of())?
+        }
+    }
+    h
+}
+
+priv fn exchange_reply(mut p: Peer, stream: u32, meta: http.RequestMeta, move answer: http.Response,
+    head_only: bool, now: http.Now, options: Options) needs { http.Exchange, http.SseHub } {
+    defer closed(meta, .Closed)
+    let length = answer.body.len()
+    let message = encode(move answer, head_only, now.date, options.response_bytes)
+    let head = reply_head(message) ?? {
+        respond(mut p, stream, http.Response.status(500), head_only, now, options)
+        return
+    }
+    http.Exchange.on_send(meta, mut head)
+    let no_body = head.status == 204 || head.status == 205 || head.status == 304
+    if no_body || head_only { message.body = [] }
+    let n = if no_body { 0u64 } else if head_only { length } else { message.body.len() }
+    let remaining = options.response_bytes.saturating_sub(message.body.len())
+    let headers = fields(head, now.date, remaining, .Some(n)) ?? {
+        respond(mut p, stream, http.Response.status(500), head_only, now, options)
+        return
+    }
+    message.headers = move headers
+    write_message(mut p, stream, move message, options)
+}
+
+priv fn sse_headers(mut h: http.ResponseHead) fails { http.InvalidHeader } {
+    h.headers.set("content-type", "text/event-stream; charset=utf-8")?
+    h.headers.set("cache-control", "no-cache")?
+    h.headers.set("x-accel-buffering", "no")?
+}
+
+priv fn start_body(mut p: Peer, mut tickets: Tickets, stream: u32, meta: http.RequestMeta,
+    move head: http.ResponseHead, producer: Producer, head_only: bool, now: http.Now, options: Options)
+    needs { http.Exchange, http.SseHub } {
+    http.Exchange.on_send(meta, mut head)
+    if producer is .Events(_) { sse_headers(mut head) ?? { head.status = 0 } }
+    let headers = fields(head, now.date, options.response_bytes) ?? {
+        closed(meta, .IoError)
+        respond(mut p, stream, http.Response.status(500), head_only, now, options)
+        return
+    }
+    let end = head_only || head.status == 204 || head.status == 205 || head.status == 304
+    try {
+        p.conn.send_headers(stream, move headers, end, mut p.tx)?
+    } catch {
+        http.H2Error { stream: 0, .. } => { p.closing = true; closed(meta, .IoError); return },
+        http.H2Error { .. } => { p.conn.reset(stream, .Internal, mut p.tx); closed(meta, .IoError); return },
+    }
+    if end { closed(meta, .Closed); return }
+    register_source(mut p.sources, mut tickets, p.token, stream, meta, producer, now.ms, options)
+}
+
+priv fn register_source(mut sources: Sources, mut tickets: Tickets, peer: u64, stream: u32, meta: http.RequestMeta,
+    producer: Producer, now: u64, options: Options) {
+    let body = Source { meta, producer }
+    if producer is .Events(config) {
+        tickets.feeds.insert(meta.conn_id.raw(), Target { peer, stream })
+        body.next = heartbeat(now, config)
+    } else { body.until = now.saturating_add(options.pull_timeout_ms) }
+    sources.open.insert(stream, move body)
+    sources.ready = true
+}
+
+/// Assign a distinct exchange ID even across reused HTTP/1 connections.
+priv fn open_exchange(mut tickets: Tickets, move req: http.Request, now: http.Now)
+    -> Option<(http.RequestMeta, http.Outcome)> needs { http.Exchange } {
+    if tickets.serial == std.u64.MAX { return .None }
+    tickets.serial += 1
+    let key = tickets.serial
+    let id = http.ConnId { slot: (key & 0xffffffff).to_u32(), gen: (key >> 32).to_u32() }
+    let meta = http.RequestMeta.from_request(req, id, key, now.ms.saturating_mul(1000000), .Buffer {})
+    let body: http.CompletedBody = if req.body_bytes().len() == 0 { .Empty } else { .Buffered }
+    let result = match http.Exchange.check_head(meta, req) {
+        .Reply(response) => http.Outcome.Reply(move response),
+        _ => http.Exchange.handle(meta, mut req, body),
+    }
+    req.rx.zeroize()
+    .Some((meta, move result))
+}
+
+priv fn begin_stream(mut p: Peer, mut tickets: Tickets, stream: u32, move req: http.Request,
+    now: http.Now, options: Options) needs { http.Exchange, http.SseHub } {
+    let head_only = req.method() == .Head
+    let .Some((meta, result)) = open_exchange(mut tickets, move req, now) else {
+        respond(mut p, stream, http.Response.status(503), head_only, now, options)
+        return
+    }
+    match move result {
+        .Pull { head, flight } => start_body(mut p, mut tickets, stream, meta, move head, .Pull(flight), head_only, now, options),
+        .Sse { head, config, .. } => start_body(mut p, mut tickets, stream, meta, move head, .Events(config), head_only, now, options),
+        .Reply(response) => exchange_reply(mut p, stream, meta, move response, head_only, now, options),
+        _ => exchange_reply(mut p, stream, meta, http.Response.status(501), head_only, now, options),
+    }
+}

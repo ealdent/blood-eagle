@@ -1,0 +1,87 @@
+namespace controller
+
+/// The unfiltered HTTP decoder is our reference for query spelling,
+/// escaping, and the order in which invalid inputs fail.
+priv fn expected(raw: str, limits: Limits) -> Vec<(str, str)> fails { Error } {
+    if raw.len() > limits.bytes { fail Error.TooLarge }
+    let fields = 0u64
+    let bytes: [u8] = raw
+    for byte in bytes {
+        if byte == '&' {
+            fields += 1
+            if fields >= limits.fields { fail Error.TooLarge }
+        }
+    }
+    let pairs = http.parse_query_pairs(raw) ?? fail Error.BadInput
+    if pairs.len() > limits.fields { fail Error.TooLarge }
+    for (name, _) in pairs {
+        if name.is_empty() { fail Error.BadInput }
+        if name.len() > limits.name_bytes { fail Error.TooLarge }
+    }
+    move pairs
+}
+
+test "single fields and complete forms agree on decoded pairs and failure order" {
+    let queries: Vec<str> = [
+        "", "&", "&&", "a", "x=", "=", "=value", "a=1&x=2&bb=3", "a=1&&x=2&",
+        "%78=one+two", "%78=%3D%2B%26", "x=a=b&y=z", "x=1&x=2", "x=1&%78=2&bad=%",
+        "long=1&=%", "long=1&=no", "x=1&x=2&long=3", "x=foo&b=%FF", "bad%0=0",
+        "α=雪&x=%E2%82%AC", "q=%C2%80&%78=%C0%80", "%78=a%00b&&b=%26%3D",
+        "x=abcdefghijklmnopqrstuvwxyz&tag=one&tag=two&long_field_name_in_a_query=value",
+        "author=Ali+Khan&tag=maps&tag=atlas&scope%5Byear%5D=2026&after=183&_format=json",
+    ]
+    for limits in [Limits {}, Limits { fields: 0 }, Limits { fields: 1 }, Limits { fields: 3 },
+        Limits { bytes: 5 }, Limits { name_bytes: 1 }, Limits { name_bytes: 0 }] {
+        for raw in queries {
+            let actual = try parse(raw, limits)
+            let ignored = Params {}
+            let single = try decode(raw, limits, mut ignored, Option<view str>.Some("x"[..]))
+            assert ignored.pairs.is_empty()
+            match (try expected(raw, limits)) {
+                .Err(err) => {
+                    let .Err(reason) = actual else { fail Error.Missing }
+                    assert reason == err
+                    assert single == .Err(err)
+                },
+                .Ok(pairs) => {
+                    let .Ok(fields) = actual else { fail Error.Missing }
+                    assert fields.pairs == pairs
+                    assert single == (try fields.optional("x"))
+                },
+            }
+        }
+    }
+}
+
+priv layer QueryReader: http.App {
+    fn routes(mut table: http.RouterBuilder) fails { http.RouteConflict } {
+        table.add(.Get, "/", 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let direct = try accepts(req, [.Html, .Json])
+        let fields = query(req) ?? return http.Response.empty(400)
+        let repeated = try fields.accepts(req, [.Html, .Json])
+        if direct != repeated { return http.Response.empty(500) }
+        if (try query_field(req, "after")) != (try fields.optional("after")) { return http.Response.empty(500) }
+        let status: u16 = match direct {
+            .Ok(.Json) => 200,
+            .Ok(.Html) => 201,
+            .Ok(_) => 500,
+            .Err(.Duplicate) => 409,
+            .Err(err) => err.status(),
+        }
+        http.Response.empty(status)
+    }
+}
+
+test "negotiation can reuse query fields and still prefers an override to Accept" {
+    provide { QueryReader } {
+        assert http.call(.Get, "/", "Accept: text/html").status == 201
+        assert http.call(.Get, "/?after=3&after=4", "Accept: application/json").status == 200
+        assert http.call(.Get, "/?%5fformat=json&after=3&tag=a&tag=b", "Accept: text/html").status == 200
+        assert http.call(.Get, "/?_format=csv", "Accept: text/html").status == 406
+        assert http.call(.Get, "/?_format=html&%5Fformat=html", "").status == 409
+        assert http.call(.Get, "/?_format=html&tag=%ff", "").status == 400
+    }
+}

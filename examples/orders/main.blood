@@ -1,0 +1,79 @@
+namespace orders
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("orders migrate | place ID CENTS [--mail] | deliver [--hold] | prune BEFORE_MS")
+    std.sys.Stdio.eprintln("orders send [--hold] | reviews [AFTER_ID] | resolve ID ATTEMPT delivered|retry|discard | prune-mail BEFORE_MS")
+    2
+}
+
+priv fn connected(args: Vec<str>, capacity: u64, lease: u64) -> u8
+    needs { sql.Db, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll } fails { sql.Error, durable.Error, std.sys.IoError } {
+    if args.len() == 1 && args[0] == "migrate" {
+        let n = migrate()?
+        std.sys.Stdio.write_out("migrations $n\n")?
+        return 0
+    }
+    if args[0] == "send" || args[0] == "reviews" || args[0] == "resolve" || args[0] == "prune-mail" {
+        let queue = outbox.Queue.open("order-mail", capacity)?
+        return mail_command(queue, args, lease)?
+    }
+    let q = outbox.Queue.open("orders", capacity)?
+    if args[0] == "place" && (args.len() == 3 || (args.len() == 4 && args[3] == "--mail")) {
+        let id = std.num.parse_i64(args[1]) ?? return usage()
+        let cents = std.num.parse_i64(args[2]) ?? return usage()
+        if id <= 0 || cents <= 0 { return usage() }
+        let mail: Option<outbox.Queue> = if args.len() == 4 {
+            .Some(outbox.Queue.open("order-mail", capacity)?)
+        } else { .None }
+        let fresh = try { place(q, Order { id, cents }, mail)? } catch {
+            durable.Error.Full => { std.sys.Stdio.write_out("full\n")?; return 4 },
+            durable.Error.Conflict => { std.sys.Stdio.write_out("conflict\n")?; return 5 },
+            _ => ?,
+        }
+        let status = if fresh { "accepted" } else { "replayed" }
+        std.sys.Stdio.write_out("$status $id\n")?
+        return 0
+    }
+    if args.len() == 2 && args[0] == "prune" {
+        let before = std.num.parse_u64(args[1]) ?? return usage()
+        let removed = q.prune(before, 64)?
+        std.sys.Stdio.write_out("pruned $removed\n")?
+        return 0
+    }
+    if args[0] == "deliver" && (args.len() == 1 || (args.len() == 2 && args[1] == "--hold")) {
+        provide { outbox.Consumer(q) } { return deliver(lease, args.len() == 2)? }
+    }
+    usage()
+}
+
+pub fn main() -> u8 fails { sql.Error, durable.Error, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.is_empty() { return usage() }
+        let capacity = std.num.parse_u64(std.sys.Env.var("BLOOD_ORDERS_CAPACITY") ?? "4096") ?? 0
+        let lease = std.num.parse_u64(std.sys.Env.var("BLOOD_ORDERS_LEASE_MS") ?? "30000") ?? 0
+        if capacity == 0 || capacity > 1000000 || lease == 0 || lease > 60000 {
+            std.sys.Stdio.eprintln("Set a capacity of 1 to 1000000 and a lease of 1 to 60000 ms.")
+            return 2
+        }
+        if std.sys.Env.var("BLOOD_ORDERS_POSTGRES") is .Some(url) {
+            if std.sys.Env.var("BLOOD_ORDERS_PATH").is_some() {
+                std.sys.Stdio.eprintln("Choose one of BLOOD_ORDERS_PATH and BLOOD_ORDERS_POSTGRES.")
+                return 2
+            }
+            let db = pg.Config.from_url(url) ?? {
+                std.sys.Stdio.eprintln("BLOOD_ORDERS_POSTGRES must be a PostgreSQL URL.")
+                return 2
+            }
+            db.application_name = "blood-eagle-orders"
+            if db.options.is_empty() { db.options = "-c lock_timeout=3000 -c statement_timeout=5000" }
+            let pool = sql.pg.PoolConfig.from_pg(db)
+            pool.max_size = 1
+            pool.acquire_timeout_ms = 3000
+            provide { sql.pg.Open(pool) } { return connected(args, capacity, lease)? }
+        }
+        let path = std.sys.Env.var("BLOOD_ORDERS_PATH") ?? "build/orders.sqlite3"
+        if path.is_empty() { return usage() }
+        provide { sql.sqlite.Open(path, busy_ms: 3000) } { connected(args, capacity, lease)? }
+    }
+}

@@ -1,0 +1,81 @@
+namespace publisher
+
+@derive(Copy)
+pub enum LeaseResult {
+    Done(channels.LeaseChange),
+    Rejected(Admission),
+    Failed(channels.LeaseError),
+    Timeout,
+    Closed,
+}
+
+priv fn issuer(owner: Owner) -> channels.LeaseIssuer {
+    channels.LeaseIssuer { first: owner.first, second: owner.second }
+}
+
+/// A shared reply port preserves ordering with presence queries and other
+/// application commands. Never block the socket owner waiting for itself.
+pub fn Publisher.lease(p: Publisher, move change: channels.LeaseRequest, timeout_ms: u64 = 1000) -> LeaseResult {
+    let bytes = change.size()
+    let valid = change.valid()
+    let response = request(p, .Lease(move change), bytes, valid, timeout_ms)
+    match move response {
+        .Lease(result) => result,
+        .Regular(result) => match result {
+            .Rejected(reason) => .Rejected(reason),
+            .Timeout => .Timeout,
+            .Closed => .Closed,
+            _ => .Failed(.Invalid),
+        },
+        _ => .Failed(.Invalid),
+    }
+}
+
+/// Track one independent task with a finite deadline. Several tasks or
+/// sockets may share the same public key. Keep each returned lease private.
+pub fn Publisher.track(p: Publisher, topic: str, move entry: channels.Tracking, ttl_ms: u64,
+    timeout_ms: u64 = 1000) -> LeaseResult {
+    let name = if topic.len() <= 255 { topic.clone() } else { "" }
+    p.lease(.Track { topic: name, entry, ttl_ms }, timeout_ms)
+}
+
+pub fn Publisher.update_presence(p: Publisher, lease: channels.Lease, move meta: Map<str, std.json.Value>,
+    ttl_ms: u64, timeout_ms: u64 = 1000) -> LeaseResult {
+    p.lease(.Update { lease, meta, ttl_ms }, timeout_ms)
+}
+
+/// Merge only these fields with the latest device state on the owner.
+/// A failed comparison or budget check also leaves the old deadline intact.
+pub fn Publisher.patch_presence(p: Publisher, lease: channels.Lease, move patch: channels.PresencePatch,
+    ttl_ms: u64, timeout_ms: u64 = 1000) -> LeaseResult {
+    p.lease(.Patch { lease, patch, ttl_ms }, timeout_ms)
+}
+
+pub fn Publisher.renew(p: Publisher, lease: channels.Lease, ttl_ms: u64, timeout_ms: u64 = 1000) -> LeaseResult {
+    p.lease(.Renew { lease, ttl_ms }, timeout_ms)
+}
+
+pub fn Publisher.untrack(p: Publisher, lease: channels.Lease, timeout_ms: u64 = 1000) -> LeaseResult {
+    p.lease(.Untrack(lease), timeout_ms)
+}
+
+priv fn apply_lease(mut hub: channels.Hub, move command: Command, move port: Port, now_ms: u64) -> Outcome {
+    let .Lease(change) = move command else { finish(move port, .Closed); return .Failed }
+    let outcome = try { hub.lease(move change, now_ms)? } catch {
+        error => {
+            let _ = port.sender.try_send(.Lease(.Failed(error)))
+            release_port(move port)
+            if error == .Stale { return .Stale }
+            return .Failed
+        },
+    }
+    let sent = port.sender.try_send(.Lease(.Done(outcome))).is_ok()
+    release_port(move port)
+    if !sent {
+        if outcome is .Tracked(lease) {
+            if (try hub.lease(.Untrack(lease), now_ms)).is_err() { return .Failed }
+        }
+        return .Stale
+    }
+    .Answered
+}

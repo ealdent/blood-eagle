@@ -1,0 +1,124 @@
+namespace presence
+
+priv fn state(label: str) -> Map<str, std.json.Value> {
+    let m: Map<str, std.json.Value> = Map.new()
+    m.insert("status", .Str { value: label.clone() })
+    m
+}
+
+test "presence groups devices by public key and emits replacement references" {
+    let t = Tracker.new(Limits {})
+    let first = t.track("a", 7, "reader", state("away"))?
+    assert std.json.encode(first) == r#"{"joins":{"reader":{"metas":[{"status":"away","phx_ref":"1"}]}},"leaves":{}}"#
+    let _ = t.track("a", 8, "reader", state("online"))?
+    let _ = t.track("b", 7, "reader", state("busy"))?
+    assert t.list("a").len() == 1
+    assert t.get_by_key("a", "reader").metas.len() == 2
+    let changed = t.update("a", 7, state("here"))?
+    assert std.json.encode(changed.leaves) == std.json.encode(first.joins)
+    assert std.json.encode(changed.joins) == r#"{"reader":{"metas":[{"status":"here","phx_ref":"4","phx_ref_prev":"1"}]}}"#
+    let diffs = t.disconnect(7)
+    assert diffs.len() == 2
+    assert std.json.encode(diffs.get("a")?.leaves) == std.json.encode(changed.joins)
+    assert t.disconnect(7).is_empty()
+    assert t.list("b").is_empty()
+    assert t.get_by_key("a", "reader").metas.len() == 1
+    assert t.untrack("a", 7).is_none()
+    assert t.untrack("a", 8).is_some()
+    assert t.list("a").is_empty()
+}
+
+test "a refused mutation preserves both membership and references" {
+    let t = Tracker.new(Limits { metadata_bytes: 16, membership: pubsub.Limits { per_topic: 1 } })
+    assert (try t.track("a", 1, "", Map.new())).err() == .Some(.InvalidKey)
+    assert (try t.update("a", 1, Map.new())).err() == .Some(.Untracked)
+    let first = t.track("a", 1, "key", state("yes"))?
+    assert (try t.track("a", 1, "key", Map.new())).err() == .Some(.AlreadyTracked)
+    assert (try t.track("a", 2, "key", Map.new())).err() == .Some(.Capacity)
+    assert (try t.update("a", 1, state("very long"))).err() == .Some(.MetadataTooLarge)
+    let reserved = state("no")
+    reserved.insert("phx_ref", .Null)
+    assert (try t.update("a", 1, move reserved)).err() == .Some(.ReservedField)
+    assert std.json.encode(t.list("a")) == std.json.encode(first.joins)
+    let second = t.update("a", 1, Map.new())?
+    assert std.json.encode(second.joins).contains(r#""phx_ref":"2""#)
+}
+
+test "metadata byte counting includes escaped keys, nested values and exact UTF-8 data" {
+    let wire = r#"{"\"α":{"text":["エスケープ","new\nline","🦅",null,1.5,true]}}"#
+    let meta = std.json.decode<Map<str, std.json.Value>>(wire)?
+    let size = std.json.encode(meta).len()
+    assert metadata_size(meta) == size
+    let t = Tracker.new(Limits { metadata_bytes: size })
+    let _ = t.track("demo", 1, "user", meta.clone())?
+    let tight = Tracker.new(Limits { metadata_bytes: size - 1 })
+    assert (try tight.track("demo", 1, "user", move meta)).err() == .Some(.MetadataTooLarge)
+    assert tight.list("demo").is_empty()
+}
+
+test "owner transformations preserve other fields, fence revisions and never expose protocol fields for editing" {
+    let t = Tracker.new(Limits { metadata_bytes: 36 })
+    let _ = t.track("books", 7, "reader", state("here"))?
+    let _ = t.track("books", 8, "reader", state("away"))?
+    let changed = t.update_with("books", 7, { mut fields =>
+        assert fields.len() == 1 && fields.contains("status")
+        fields.insert("tab", .Str { value: "browser" })
+    }, .Some("1"))?
+    assert std.json.encode(changed.joins).contains(r#""phx_ref_prev":"1""#)
+    let called = false
+    let stale = try t.update_with("books", 7, { mut _ => called = true }, .Some("1"))
+    assert stale.err() == .Some(.StaleReference) && !called
+    let absent = try t.update_with("other", 7, { mut _ => called = true })
+    assert absent.err() == .Some(.Untracked) && !called
+    let invalid = try t.update_with("books", 7, { mut fields => fields.insert("phx_ref", .Null) })
+    assert invalid.err() == .Some(.ReservedField)
+    let large = try t.update_with("books", 7, { mut fields => fields.insert("extra", .Null) })
+    assert large.err() == .Some(.MetadataTooLarge)
+    let current = t.metadata("books", 7, .Some("3"))?
+    assert current.len() == 2 && current.contains("tab") && current.contains("status")
+    let next = t.update_with("books", 7, { mut fields =>
+        assert fields.len() == 2
+        let _ = fields.remove("tab")
+    })?
+    assert std.json.encode(next.joins).contains(r#""phx_ref":"4""#)
+    assert std.json.encode(next.leaves) == std.json.encode(changed.joins)
+    assert std.json.encode(t.metadata("books", 7)?) == std.json.encode(state("here"))
+    assert std.json.encode(t.metadata("books", 8)?) == std.json.encode(state("away"))
+}
+
+test "discarding a final device without emitting a leave releases both quotas" {
+    let t = Tracker.new(Limits { membership: pubsub.Limits { per_topic: 1, per_subscriber: 1 } })
+    let _ = t.track("a", 1, "reader", state("away"))?
+    assert !t.forget("a", 2) && !t.forget("b", 1)
+    assert t.forget("a", 1) && !t.forget("a", 1)
+    assert t.list("a").is_empty() && t.topics().is_empty() && t.disconnect(1).is_empty()
+    let _ = t.track("a", 2, "reader", state("here"))?
+    let _ = t.track("b", 1, "reader", state("here"))?
+    assert t.untrack("a", 2).is_some()
+    assert t.forget("b", 1) && t.topics().is_empty()
+}
+
+test "retiring a device transfers every public field and the prior reference once" {
+    let t = Tracker.new(Limits {})
+    assert t.set_origin(2, 9)
+    let first = t.track("room", 1, "sam", state("online"))?
+    let second = t.update("room", 1, state("away"))?
+    assert std.json.encode(first.joins) == std.json.encode(second.leaves)
+    let _ = t.track("room", 2, "sam", state("another device"))?
+    let _ = t.track("room", 3, "lee", state("online"))?
+    let other = t.track("books", 1, "sam", state("reading"))?
+    let room = t.list("room")
+    let remote = Replica.new(2, 9)
+    remote.apply_owned("room", Diff { joins: room.clone() })?
+    remote.apply("books", other)?
+    let departures = remote.departures()
+    assert departures.len() == 2
+    assert std.json.encode(departures.get("room")?.leaves) == std.json.encode(room)
+    assert std.json.encode(departures.get("books")?.leaves) == std.json.encode(other.joins)
+    let gone = t.untrack("room", 1) ?? Diff {}
+    let sent = std.json.encode(gone.leaves)
+    assert sent == std.json.encode(second.joins)
+    assert sent.contains("away") && sent.contains("phx_ref_prev") && sent.contains("2.9.1")
+    assert t.get_by_key("room", "sam").metas.len() == 1
+    assert t.get_by_key("books", "sam").metas.len() == 1
+}

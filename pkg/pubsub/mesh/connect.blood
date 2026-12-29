@@ -1,0 +1,119 @@
+namespace mesh
+
+/// Register before transferring descriptor ownership to the link table.
+/// Poll tokens increase monotonically across reconnects and OS descriptor reuse.
+priv fn adopt(
+    mut m: Mesh, mut poll: std.sys.Poller, move stream: std.os.Fd,
+    expected: u64, connecting: bool, now: u64,
+) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    if m.serial + 1 >= TOKEN_END || m.links.len() >= m.config.peers.len() + m.config.max_pending {
+        std.sys.Net.close_quiet(move stream)
+        m.stats.rejected += 1
+        return 0
+    }
+    m.serial += 1
+    let token = m.serial
+    let read = std.sys.Interest.of(.Readable)
+    let flags = if connecting { read.with(.Writable) } else { read }
+    std.sys.Poll.register_fd(mut poll, stream.borrow(), std.sys.Token { raw: token }, flags)
+        ?? { std.sys.Net.close_quiet(move stream); m.stats.rejected += 1; return 0 }
+    let link = Link {
+        fd: std.os.into_raw(move stream), token, expected, connecting,
+        last_rx: now, last_tx: now, blocked: connecting,
+    }
+    if m.config.security == .Authenticated { link.protected = allocate(m.links) }
+    hello(mut link.tx, m.source)
+    m.links.insert(token, move link)
+    token
+}
+
+/// Use a stable offset from this process's random incarnation and remote
+/// ID. No extra I/O or timer is needed. Independent processes keep their
+/// offsets even at the cap instead of synchronizing every retry.
+priv fn retry(mut target: Target, now: u64, config: Config, source: Origin, remote: u64) {
+    let delay = config.retry_ms
+    if config.backoff is .Some(policy) {
+        if target.window_ms != 0 { delay = std.num.min(policy.maximum_ms, target.window_ms * 2) }
+        target.window_ms = delay
+        let spread = std.num.min(delay - config.retry_ms, delay * policy.spread_percent / 100)
+        if spread != 0 { delay -= source.incarnation.wrapping_add(remote) % (spread + 1) }
+    }
+    target.token = 0
+    target.retry_at = now.saturating_add(delay)
+}
+
+priv fn dial(mut m: Mesh, mut poll: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    for i in 0..m.config.peers.len() {
+        let peer = m.config.peers[i]
+        if peer.node < m.source.node { continue }
+        let .Some(index) = m.targets.index_of_opt(peer.node) else { continue }
+        let targets = m.targets.values_view_mut()
+        if targets[index].token != 0 || targets[index].retry_at > now { continue }
+        let endpoint = std.sys.SocketAddr.v4(peer.ip, peer.port)
+        let result = std.sys.Net.connect_start(endpoint) ?? {
+            retry(mut targets[index], now, m.config, m.source, peer.node)
+            continue
+        }
+        let token = match move result {
+            .Connected { fd } => adopt(mut m, mut poll, move fd, peer.node, false, now),
+            .InProgress { fd } => adopt(mut m, mut poll, move fd, peer.node, true, now),
+        }
+        let entries = m.targets.values_view_mut()
+        if token == 0 { retry(mut entries[index], now, m.config, m.source, peer.node) }
+        else { entries[index].token = token }
+    }
+}
+
+priv fn accept(mut m: Mesh, mut poll: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll } {
+    let pending: u64 = 0
+    for link in m.links.values_view() { if link.expected == 0 { pending += 1 } }
+    for _ in 0..16 {
+        let stream = std.sys.Net.accept_nonblocking(m.listener) ?? break
+        if pending >= m.config.max_pending {
+            std.sys.Net.close_quiet(move stream)
+            m.stats.rejected += 1
+            continue
+        }
+        if adopt(mut m, mut poll, move stream, 0, false, now) != 0 { pending += 1 }
+    }
+}
+
+priv fn release(
+    mut m: Mesh, mut poll: std.sys.Poller, token: u64, now: u64, mut notices: Vec<Notice>,
+) needs { std.sys.Net, std.sys.Poll, Protection } {
+    let .Some(link) = m.links.remove(token) else { return }
+    std.sys.Poll.deregister(mut poll, link.fd) ?? ()
+    if m.targets.index_of_opt(link.expected) is .Some(index) {
+        let targets = m.targets.values_view_mut()
+        if targets[index].token == token {
+            retry(mut targets[index], now, m.config, m.source, link.expected)
+        }
+    }
+    if link.order is .Some(order) {
+        notices.push(.Down(order.origin))
+        m.stats.disconnected += 1
+    }
+    if link.protected.started { Protection.release(link.protected.slot) }
+    close_link(move link)
+}
+
+priv fn identify(
+    mut link: Link, local_node: u64, mut targets: Map<u64, Target>, remote: Origin,
+) -> bool {
+    if link.protected.slot < 64 && remote.node != link.protected.peer { return false }
+    let .Some(i) = targets.index_of_opt(remote.node) else { return false }
+    let slots = targets.values_view_mut()
+    if link.expected == 0 {
+        if remote.node >= local_node || slots[i].token != 0 { return false }
+        slots[i].token = link.token
+        link.expected = remote.node
+    } else if remote.node != link.expected || slots[i].token != link.token {
+        return false
+    }
+    // Reset only once the peer hello and configured identity agree.
+    // A successful TCP open alone must not reset a failed TLS handshake.
+    slots[i].window_ms = 0
+    slots[i].retry_at = 0
+    link.order = .Some(Order.new(remote))
+    true
+}

@@ -1,0 +1,149 @@
+namespace tally
+
+priv fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+priv fn browser(cookies: str) -> Option<str> {
+    let key = http.Cookie.get(cookies, "tally")?
+    if key.len() != 64 || !std.enc.is_lower_hex(key) { return .None }
+    .Some(key)
+}
+
+priv fn secret() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    std.enc.hex_str(std.sys.Random.bytes(32)?)
+}
+
+priv fn display(body: html.Html, connected: bool) -> http.Response fails { html.Error } {
+    let header = if connected { html.strict"<script type=\"module\" src=\"/start.js\"></script>"? }
+        else { html.strict""? }
+    let content = html.strict"<main><h1>Bird tally</h1>$body</main>"?
+    http.Response.html(200, views.document(views.Page { title: "Bird tally", head: header }, content)?)
+        .with_header("Cache-Control", "no-store")
+}
+
+priv fn visit(pages: phxview.Pages<Tally>, req: http.Request, connected: bool) -> http.Response
+    needs { std.sys.Random, std.sys.Clock }
+    fails { controller.Error, phxview.Error, pulse.Error, html.Error, std.os.Errno } {
+    let key = browser(req.header("Cookie") ?? "")
+    if req.route_id == 2 {
+        let owner = key ?? return http.Response.empty(403)
+        let form = controller.form(req, limits())?
+        let expected = std.num.parse_u64(form.require("version")?) ?? fail controller.Error.BadInput
+        let _ = pages.post(owner, now(), expected, { tally, _ => change(tally, form)? })?
+        return http.Response.empty(303).with_header("Location", "/")
+    }
+    if key is .Some(owner) {
+        let previous: Option<html.Html> = try {
+            .Some(pages.document(owner, now())?)
+        } catch { pulse.Error.Gone => .None, _ => ? }
+        if previous is .Some(body) { return display(body, connected)? }
+    }
+    let owner = secret()?
+    let header = http.Cookie.format("tally", owner, http.CookieOptions {
+        same_site: .Strict, secure: false,
+    }) ?? return http.Response.empty(503)
+    let session = pulse.Session.mount<Tally>(Tally { csrf: secret()? }, render)?
+    let body = pages.open(owner, now(), "tally", secret()?, move session, "Bird tally")?
+    display(body, connected)?.with_header("Set-Cookie", header)
+}
+
+priv struct Assets {
+    phoenix: str = ""
+    liveview: str = ""
+}
+
+priv fn module_text(source: str) -> http.Response {
+    http.Response.ok(source.clone()).with_content_type("text/javascript; charset=utf-8")
+}
+
+priv layer Site(
+    owner: std.sync.Shared<std.sync.Mutex<phxview.Pages<Tally>>>, host: str, assets: Assets,
+): socket.Requests needs { std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn routes(mut routes: http.RouterBuilder) fails { http.RouteConflict } {
+        routes.add(.Get, "/", 1)?
+        routes.add(.Post, "/", 2)?
+        routes.add(.Get, "/favicon.ico", 6)?
+        if !assets.phoenix.is_empty() {
+            routes.add(.Get, "/phoenix.mjs", 3)?
+            routes.add(.Get, "/phoenix_live_view.esm.js", 4)?
+            routes.add(.Get, "/start.js", 5)?
+        }
+    }
+    fn reply(req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(response) { return move response }
+        if (req.header("Host") ?? "") != host { return http.Response.empty(400) }
+        if req.route_id == 6 { return http.Response.no_content() }
+        if req.route_id == 3 { return module_text(assets.phoenix) }
+        if req.route_id == 4 { return module_text(assets.liveview) }
+        if req.route_id == 5 {
+            return module_text(r#"import { Socket } from "/phoenix.mjs"
+import { LiveSocket } from "/phoenix_live_view.esm.js"
+const csrf = document.querySelector('input[name="_csrf_token"]').value
+const live = new LiveSocket("/live", Socket, { params: { _csrf_token: csrf } })
+live.connect()
+"#)
+        }
+        let pages = owner.with_mutex { handle => handle.share() }
+        defer pages.release()
+        visit(pages, req, !assets.phoenix.is_empty()) catch {
+            pulse.Error.InvalidToken => http.Response.empty(403),
+            controller.Error.BadInput | controller.Error.Missing | controller.Error.Duplicate => http.Response.empty(400),
+            controller.Error.TooLarge => http.Response.empty(413),
+            controller.Error.Unsupported => http.Response.empty(415),
+            pulse.Error.Gone => http.Response.empty(410),
+            pulse.Error.Stale { .. } | phxview.Error.Occupied | pulse.Error.Busy => http.Response.empty(409),
+            _ => {
+                std.sys.Stdio.eprintln("Could not render the tally")
+                http.Response.empty(503)
+            },
+        }
+    }
+}
+
+priv layer Connections(pages: phxview.Pages<Tally>, host: str, enabled: bool): channels.SocketHandler
+    needs { std.sys.Clock } {
+    fn connect(req: channels.Connect) -> Option<str> {
+        if !enabled || req.origin != "http://$host" || (req.headers.lookup_str("host") ?? "") != host { return .None }
+        browser(req.headers.get_str("cookie") ?? "")
+    }
+    fn join(id: u64, key: str, request: channels.Message) -> channels.Join {
+        pages.join(key, id, now(), request, { input, _, session =>
+            if input.path != "/" { return false }
+            let value = input.params.get_view("_csrf_token") ?? return false
+            permits(session.state(), value.as_str() ?? "")
+        }) ?? channels.Join { accept: false }
+    }
+    fn handle(id: u64, key: str, request: channels.Message) -> channels.Action {
+        pages.handle(key, id, now(), request, clicked) ?? channels.Action { reply: .Error(channels.Payload.empty()) }
+    }
+    fn leave(id: u64, key: str, _topic: str) { let _ = pages.leave(key, id) }
+}
+
+pub fn main() -> u8 fails {
+    std.sys.IoError, std.Malformed, phxview.Error, pulse.Error,
+    http.WorkerLimitExceeded, socket.Configuration, http.RouteConflict,
+} {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let port = std.num.parse_u64(std.sys.Env.var("BLOOD_PORT") ?? "4201") ?? return 2
+        if port < 1 || port > 65535 { return 2 }
+        let host = "127.0.0.1:$port"
+        let args = std.os.args()
+        let enhanced = args.len() == 1 && args[0] == "--javascript"
+        if !args.is_empty() && !enhanced { return 2 }
+        let assets = Assets {}
+        if enhanced {
+            let dir = "examples/pulse/phoenix/node_modules"
+            assets.phoenix = std.sys.Fs.read_text("$dir/phoenix/priv/static/phoenix.mjs")?
+            assets.liveview = std.sys.Fs.read_text("$dir/phoenix_live_view/priv/static/phoenix_live_view.esm.js")?
+        }
+        let pages = phxview.Pages.new<Tally>("http://$host", 128, 1200000)?
+        defer pages.release()
+        let owner = std.sync.Shared.new_mutex(pages.share())
+        defer std.sync.Shared.release_mutex_with(move owner, |move handle: phxview.Pages<Tally>| { handle.release() })
+        provide { Site(owner, host, assets), Connections(pages, host, enhanced) } {
+            let options = socket.Options { websocket: "/live/websocket", longpoll: "", http_body_bytes: 4096 }
+            let workers = http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 16 } }
+            socket.serve_bounded(port.to_u16(), options, workers)?
+        }
+        0
+    }
+}

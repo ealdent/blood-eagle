@@ -1,0 +1,81 @@
+namespace publisher_chat
+
+/// Retain only one application capability per reusable slot. A delayed
+/// HTTP response cannot overwrite a newer capability with an older ticket.
+priv fn save_lease(book: Address, lease: channels.Lease) {
+    let slot = lease.storage_slot()
+    std.sync.Mutex.with<Saved, ()>(book.slot, { mut saved =>
+        if saved.leases.get_view(slot) is .Some(current) {
+            if current.ticket() >= lease.ticket() { return }
+        }
+        saved.leases.insert(slot, lease)
+    })
+}
+
+priv fn load_lease(book: Address, slot: u64, ticket: u64) -> Option<channels.Lease> {
+    std.sync.Mutex.with<Saved, Option<channels.Lease>>(book.slot, { saved =>
+        if saved.leases.get_view(slot) is .Some(lease) {
+            if lease.ticket() == ticket { return .Some(lease.to_owned()) }
+        }
+        .None
+    })
+}
+
+@derive(std.Json)
+priv struct TaskAddress {
+    slot: u64
+    ticket: str
+}
+
+priv fn task_result(book: Address, outcome: publisher.LeaseResult) -> http.Response {
+    match outcome {
+        .Done(.Tracked(lease)) => {
+            save_lease(book, lease)
+            http.Response.json(201, TaskAddress { slot: lease.storage_slot(), ticket: "${book.lease_epoch}${lease.ticket()}" })
+        },
+        .Done(.Stats(stats)) => http.Response.json(200, stats),
+        .Done(_) => http.Response.empty(204),
+        .Rejected(reason) => result(reason),
+        .Timeout => http.Response.empty(504),
+        .Closed => http.Response.empty(503),
+        .Failed(.Stale) => http.Response.empty(410),
+        .Failed(.Conflict) => http.Response.empty(409),
+        .Failed(.Capacity) => http.Response.empty(429),
+        .Failed(.Invalid) => http.Response.empty(400),
+        .Failed(.Disabled) => http.Response.empty(409),
+        .Failed(.TooLarge) => http.Response.empty(413),
+    }
+}
+
+priv fn task_meta(req: http.Request) -> Option<Map<str, std.json.Value>> {
+    let raw = std.bytes.to_str(req.body_bytes()) ?? return .None
+    let body = std.json.decode<Map<str, std.json.Value>>(raw) ?? return .None
+    .Some(move body)
+}
+
+priv fn task_request(p: publisher.Publisher, book: Address, req: http.Request) -> http.Response {
+    if req.route_id == 21 { return task_result(book, p.lease(.Status, 3000)) }
+    if req.route_id == 22 {
+        let key = req.param(0) ?? ""
+        if key.is_empty() || key.len() > 32 { return http.Response.empty(400) }
+        let ms = std.num.parse_u64(req.param(1) ?? "") ?? return http.Response.empty(400)
+        let .Some(meta) = task_meta(req) else { return http.Response.empty(400) }
+        let entry = channels.Tracking { key: key.clone(), meta }
+        return task_result(book, p.track("room:books", move entry, ms, 3000))
+    }
+    let slot = std.num.parse_u64(req.param(0) ?? "") ?? return http.Response.empty(400)
+    let text = req.param(1) ?? ""
+    if !text.starts_with(book.lease_epoch) { return http.Response.empty(410) }
+    let ticket = std.num.parse_u64(text[book.lease_epoch.len()..text.len()]) ?? return http.Response.empty(400)
+    let .Some(lease) = load_lease(book, slot, ticket) else { return http.Response.empty(410) }
+    if req.route_id == 25 { return task_result(book, p.untrack(lease, 3000)) }
+    let ms = std.num.parse_u64(req.param(2) ?? "") ?? return http.Response.empty(400)
+    if req.route_id == 24 { return task_result(book, p.renew(lease, ms, 3000)) }
+    if req.route_id == 27 {
+        let raw = std.bytes.to_str(req.body_bytes()) ?? return http.Response.empty(400)
+        let patch = std.json.decode<channels.PresencePatch>(raw) ?? return http.Response.empty(400)
+        return task_result(book, p.patch_presence(lease, move patch, ms, 3000))
+    }
+    let .Some(meta) = task_meta(req) else { return http.Response.empty(400) }
+    task_result(book, p.update_presence(lease, move meta, ms, 3000))
+}

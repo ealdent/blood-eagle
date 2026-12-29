@@ -1,0 +1,145 @@
+namespace outbox
+
+@derive(sql.Row, Copy)
+priv struct Time { due: i64 }
+
+pub fn Queue.next_due(queue: Queue) -> Option<u64> needs { sql.Db } fails { durable.Error, sql.Error } {
+    let row = sql"""
+        SELECT due FROM eagle_outbox_jobs
+        WHERE namespace=${queue.name} AND active=1 ORDER BY due, id LIMIT 1
+        """.query_opt<Time>()? ?? return .None
+    if row.due < 0 { fail durable.Error.Storage }
+    .Some(row.due.to_u64())
+}
+
+priv fn clock(at: Option<u64>) -> u64 needs { std.sys.Clock } fails { durable.Error } {
+    if at is .Some(ms) { check_time(ms)?; return ms }
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { fail durable.Error.Invalid }
+    ns.to_u64() / 1000000
+}
+
+priv fn claim(queue: Queue, at: Option<u64>, duration: u64) -> durable.Poll
+    needs { sql.Db, std.sys.Clock } fails { durable.Error, sql.Error } {
+    for _ in 0..16 {
+        let now = clock(at)?
+        let next = sql"""
+            SELECT id, job_key, request, status, active, attempts, started, due FROM eagle_outbox_jobs
+            WHERE namespace=${queue.name} AND active=1 AND due <= ${now.to_i64()}
+            ORDER BY due, id LIMIT 1
+            """
+        let statement = if sql.Db.dialect() is .Postgres { sql"$next FOR UPDATE SKIP LOCKED" } else { move next }
+        let row = statement.query_opt<Row>()? ?? return .Idle
+        let job = decode(row)?
+        let result = job.poll(clock(at)?, duration)?
+        if result is .Idle { return .Idle }
+        change(queue, job)?
+        if result is .Ready(_) { return move result }
+    }
+    .Continue
+}
+
+priv fn poll_at(queue: Queue, at: Option<u64>, duration: u64) -> durable.Poll
+    needs { sql.Db, std.sys.Clock } fails { durable.Error, sql.Error } {
+    if duration == 0 || duration > durable.MAX_INTERVAL { fail durable.Error.Invalid }
+    if sql.Db.dialect() is .Sqlite {
+        // Avoid taking the database writer lock for a quiet queue. Another
+        // consumer can still win. Recheck due rows inside the transaction.
+        let now = clock(at)?
+        let due = queue.next_due()? ?? return .Idle
+        if due > now { return .Idle }
+    }
+    sql.tx_write<durable.Poll>({ mut tx =>
+        provide { sql.InTx(tx.id()) } { claim(queue, at, duration)? }
+    })?
+}
+
+/// Provide trusted Unix milliseconds, or use Consumer for automatic timing.
+/// Poll outside any enclosing transaction so the lease commits before delivery.
+pub fn Queue.poll(queue: Queue, now: u64, duration: u64) -> durable.Poll
+    needs { sql.Db, std.sys.Clock } fails { durable.Error, sql.Error } {
+    poll_at(queue, .Some(now), duration)?
+}
+
+priv fn lock_job(queue: Queue, id: u64, missing: durable.Error) -> durable.Job
+    needs { sql.Db } fails { durable.Error, sql.Error } {
+    if id == 0 || id > 9223372036854775807u64 { fail missing }
+    let lookup = sql"""
+        SELECT id, job_key, request, status, active, attempts, started, due FROM eagle_outbox_jobs
+        WHERE namespace=${queue.name} AND id=${id.to_i64()}
+        """
+    let statement = if sql.Db.dialect() is .Postgres { sql"$lookup FOR UPDATE" } else { move lookup }
+    let row = statement.query_opt<Row>()? ?? fail missing
+    decode(row)?
+}
+
+priv fn finish_at(queue: Queue, lease: durable.Lease, outcome: durable.Outcome, at: Option<u64>)
+    -> durable.State needs { sql.Db, std.sys.Clock } fails { durable.Error, sql.Error } {
+    sql.tx_write<durable.State>({ mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            let job = lock_job(queue, lease.id, .Stale)?
+            let state = job.finish(lease, outcome, clock(at)?)?
+            change(queue, job)?
+            state
+        }
+    })?
+}
+
+pub fn Queue.finish(queue: Queue, lease: durable.Lease, outcome: durable.Outcome, now: u64)
+    -> durable.State needs { sql.Db, std.sys.Clock } fails { durable.Error, sql.Error } {
+    finish_at(queue, lease, outcome, .Some(now))?
+}
+
+pub fn Queue.extend(queue: Queue, lease: durable.Lease, now: u64, duration: u64)
+    -> durable.Lease needs { sql.Db } fails { durable.Error, sql.Error } {
+    check_time(now)?
+    sql.tx_write<durable.Lease>({ mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            let job = lock_job(queue, lease.id, .Stale)?
+            let update = job.extend(lease, now, duration)?
+            change(queue, job)?
+            update
+        }
+    })?
+}
+
+pub fn Queue.cancel(queue: Queue, id: u64, now: u64) -> bool needs { sql.Db }
+    fails { durable.Error, sql.Error } {
+    check_time(now)?
+    sql.tx_write<bool>({ mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            let job = lock_job(queue, id, .Missing)?
+            let cancelled = job.cancel(now)
+            if cancelled { change(queue, job)? }
+            cancelled
+        }
+    })?
+}
+
+/// Provide one connection for each durable.run task. No transaction or row
+/// lock remains held while the handler runs.
+pub layer Consumer(queue: Queue): durable.Consumer needs { sql.Db, std.sys.Clock } {
+    fn poll(duration: u64) -> durable.Poll fails { durable.Error } {
+        try { poll_at(queue, .None, duration)? } catch {
+            durable.Error.Invalid => fail durable.Error.Invalid,
+            durable.Error.Stale => fail durable.Error.Stale,
+            _ => fail durable.Error.Storage,
+        }
+    }
+
+    fn begin_effect(lease: durable.Lease) fails { durable.Error } {
+        try { begin_effect_at(queue, lease, .None)? } catch {
+            durable.Error.Invalid => fail durable.Error.Invalid,
+            durable.Error.Stale => fail durable.Error.Stale,
+            _ => fail durable.Error.Storage,
+        }
+    }
+
+    fn finish(lease: durable.Lease, outcome: durable.Outcome) -> durable.State fails { durable.Error } {
+        try { finish_at(queue, lease, outcome, .None)? } catch {
+            durable.Error.Invalid => fail durable.Error.Invalid,
+            durable.Error.Stale => fail durable.Error.Stale,
+            _ => fail durable.Error.Storage,
+        }
+    }
+}

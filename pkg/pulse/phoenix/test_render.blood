@@ -1,0 +1,189 @@
+/// Replay the keyed comprehension encoded by Projection. Every index is
+/// relative to the old order until all body changes have been checked.
+namespace phxview
+
+pub fn TestClient.mount(mut client: TestClient, rendered: std.json.Value) fails { Error } {
+    if client.generation == std.u64.MAX { fail .CounterLimit }
+    let next = TestClient.new(client.root)?
+    next.generation = client.generation + 1
+    test_render(mut next, rendered)?
+    next.mounted = true
+    client = move next
+}
+
+pub fn TestClient.apply(mut client: TestClient, diff: std.json.Value) fails { Error } {
+    if !client.mounted { fail .NotJoined }
+    test_render(mut client, diff)?
+}
+
+priv fn test_key(root: str, component: std.json.Value, nested: bool = false) -> str fails { Error } {
+    let parts = component.get_view("s") ?? fail .InvalidMessage
+    if component.get_view("2").is_some() {
+        let key = component.get_view("0") ?? fail .InvalidMessage
+        let again = component.get_view("1") ?? fail .InvalidMessage
+        let name = key.as_str() ?? fail .InvalidMessage
+        if !stream_key(name) || key != again { fail .InvalidMessage }
+        if parts.as_i64().is_none() {
+            let expected: Vec<str> = ["<div id=\"$root-", "\" data-live-key=\"", "\">"]
+            if nested { expected.push("") }
+            expected.push("</div>")
+            if !parts.is_array() || parts.len() != expected.len() { fail .InvalidMessage }
+            for i in 0..expected.len() {
+                let item = parts.at_view(i) ?? fail .InvalidMessage
+                let text = item.as_str() ?? fail .InvalidMessage
+                if text != expected[i] { fail .InvalidMessage }
+            }
+        }
+        return name.clone()
+    }
+    if nested {
+        if parts.len() != 3 { fail .InvalidMessage }
+        let gap = parts.at_view(1) ?? fail .InvalidMessage
+        let close = parts.at_view(2) ?? fail .InvalidMessage
+        if gap.as_str() != .Some("") || close.as_str() != .Some("</div>") { fail .InvalidMessage }
+    }
+    let first = parts.at_view(0) ?? fail .InvalidMessage
+    let text = first.as_str() ?? fail .InvalidMessage
+    let prefix = "<div id=\"$root-"
+    if !text.starts_with(prefix) { fail .InvalidMessage }
+    let end = text.find("\" data-live-key=\"") ?? fail .InvalidMessage
+    if end <= prefix.len() { fail .InvalidMessage }
+    let key = text[prefix.len()..end].clone()
+    if !stream_key(key) || text != "$prefix$key\" data-live-key=\"$key\">" { fail .InvalidMessage }
+    key
+}
+
+priv fn test_position(
+    old: Map<str, TestPart>, layout: std.json.Value, i: u64,
+) -> (str, TestPart) fails { Error } {
+    let index = i
+    if layout.get_view("$i") is .Some(entry) {
+        if entry.is_object() {
+            let cid = entry.get_view("0") ?? fail .InvalidMessage
+            let id = cid.as_u64() ?? fail .InvalidMessage
+            if id == 0 || id > 9007199254740991 { fail .InvalidMessage }
+            return ("", TestPart { cid: id })
+        }
+        index = entry.as_u64() ?? fail .InvalidMessage
+    }
+    if index >= old.len() { fail .OutOfSync }
+    (old.keys_view()[index].clone(), old.values_view()[index].clone())
+}
+
+priv fn test_body(mut part: TestPart, component: std.json.Value) fails { Error } {
+    if component.get_view("2") is .Some(piece) {
+        test_fields(mut part, piece)?
+        return
+    }
+    let body = component.get_view("0") ?? fail .InvalidMessage
+    if body.as_str() is .Some(text) {
+        part.html_text = text.clone()
+        part.rows = .None
+        part.fragments = .None
+    } else if body.get_view("0") is .Some(first) && first.is_object() {
+        let previous = part.rows.take()
+        let rows = test_rows(body, move previous)?
+        part.html_text = test_viewport_source(body)
+        part.rows = .Some(move rows)
+        part.fragments = .None
+    } else {
+        fail .InvalidMessage
+    }
+}
+
+/// An ordinary diff carries no keyed reorder. Resolve its changed IDs
+/// against the last complete layout. Stage just those parts so a late
+/// error leaves earlier bodies, row sets and the title untouched.
+priv fn test_edits(mut client: TestClient, cells: std.json.Value) -> bool fails { Error } {
+    let .Object { keys, values } = cells else { fail .InvalidMessage }
+    if keys.len() != values.len() { fail .InvalidMessage }
+    if keys.len() > client.parts.len() { fail .UnknownTarget }
+    if keys.len() == 0 { return true }
+    let proposed = Map.with_capacity<u64, TestPart>(keys.len())
+    for i in 0..keys.len() {
+        let label = keys.get(i)
+        let id = std.num.parse_u64(label) ?? fail Error.UnknownTarget
+        if "$id" != label { fail .UnknownTarget }
+        let index = client.positions.get_cloned(id) ?? fail Error.UnknownTarget
+        if proposed.contains(index) { fail .UnknownTarget }
+        let cell = values.get(i)
+        // A replacement wrapper follows the structural path.
+        if cell.get_view("s").is_some() { return false }
+        let part = client.parts.values_view()[index].clone()
+        if part.fragments.is_some() != cell.get_view("2").is_some() { fail .InvalidMessage }
+        test_body(mut part, cell)?
+        proposed.insert(index, move part)
+    }
+    let current = client.parts.values_view_mut()
+    proposed.for_each_mut { index, mut part => std.mem.swap(mut current[index], mut part) }
+    true
+}
+
+priv fn test_render(mut client: TestClient, change: std.json.Value) fails { Error } {
+    if !change.is_object() { fail .InvalidMessage }
+    let title = client.title.clone()
+    if change.get_view("t") is .Some(t) { title = t.as_str() ?? fail .InvalidMessage }
+    if client.mounted && change.get_view("0").is_none() {
+        let applied = if change.get_view("c") is .Some(changed) {
+            if client.nested && nested_cells(changed) {
+                return test_tree(mut client, .None, changed, move title)?
+            }
+            test_edits(mut client, changed)?
+        } else { true }
+        if applied {
+            client.title = move title
+            return
+        }
+    }
+    let cells = if change.get_view("c") is .Some(body) { body.to_owned() }
+        else { std.json.object().finish() }
+    if !cells.is_object() { fail .InvalidMessage }
+    let layout = std.json.Value.Null
+    let length = client.parts.len()
+    if change.get_view("0") is .Some(rows) {
+        if nested_cells(cells) {
+            return test_tree(mut client, .Some(rows), cells, move title)?
+        }
+        let order = rows.get_view("k") ?? fail .InvalidMessage
+        let count = order.get_view("kc") ?? fail .InvalidMessage
+        length = count.as_u64() ?? fail .InvalidMessage
+        if length > client.parts.len() + cells.len() { fail .InvalidMessage }
+        layout = order.to_owned()
+    } else if !client.mounted { fail .InvalidMessage }
+
+    let next = Map.with_capacity<str, TestPart>(length)
+    let seen = Map.with_capacity<u64, u64>(length)
+    let writes = 0u64
+    for i in 0..length {
+        let (key, part) = test_position(client.parts, layout, i)?
+        let id = part.cid
+        if seen.index_of_opt(id).is_some() { fail .OutOfSync }
+        if cells.get_view("$id") is .Some(cell) {
+            let structured = cell.get_view("2").is_some()
+            if cell.get_view("s") is .Some(statics) {
+                let label = test_key(client.root, cell)?
+                if !key.is_empty() {
+                    if key != label || part.fragments.is_some() == structured || statics.as_i64().is_some() {
+                        fail .InvalidMessage
+                    }
+                    part = TestPart { cid: id }
+                }
+                key = move label
+                let base = component_source(statics)?
+                if base != 0 { part = source_copy(client, next, seen, base, id)? }
+            } else if key.is_empty() || part.fragments.is_some() != structured {
+                fail .InvalidMessage
+            }
+            test_body(mut part, cell)?
+            writes += 1
+        }
+        if key.is_empty() || next.contains_str(key) { fail .OutOfSync }
+        seen.insert(id, i)
+        next.insert(move key, move part)
+    }
+    if writes != cells.len() { fail .UnknownTarget }
+    client.positions = move seen
+    client.parts = move next
+    client.nested = false
+    client.title = move title
+}

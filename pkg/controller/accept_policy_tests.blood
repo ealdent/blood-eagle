@@ -1,0 +1,168 @@
+namespace controller
+
+priv fn policy_offers(policy: AcceptPolicy) -> Offers<Format> fails { Error } {
+    let options = Offers.new<Format>()
+    options.policy = policy
+    options.add("json", "application/json", .Json)?
+    options.add("page", "Text/HTML", .Html)?
+    options.add("txt", "text/plain", .Text)?
+    move options
+}
+
+test "accept policy changes only an explicit tie or a mixed wildcard and keeps quality exclusions" {
+    let formats: Vec<Format> = [.Json, .Html, .Text]
+    let choices: Vec<(str, Format, Format, Format)> = [
+        ("", .Json, .Json, .Json),
+        ("*/*", .Json, .Json, .Json),
+        ("*/*;q=0.4, */*", .Json, .Json, .Json),
+        ("text/plain, application/json", .Json, .Text, .Text),
+        ("text/*;q=0.6, application/json;q=0.6", .Json, .Html, .Html),
+        ("text/plain;q=0.6, application/json;q=0.601", .Json, .Json, .Json),
+        ("text/plain, application/json, */*", .Json, .Text, .Html),
+        ("application/json, */*;q=0.1", .Json, .Json, .Html),
+        ("*/*;q=0.1, application/json", .Json, .Json, .Html),
+        ("text/html;q=0, application/json, */*", .Json, .Json, .Json),
+        ("application/json, */*, text/*;q=0", .Json, .Json, .Json),
+        ("application/json, */*;q=0, text/html;q=0.4", .Json, .Json, .Json),
+        ("application/json;note=\"x,*/*;q=0.8\"", .Json, .Json, .Json),
+        ("garbage, */*", .Json, .Json, .Json),
+        ("*/*;q=0, */*, application/json, text/html;q=0.1", .Json, .Json, .Json),
+        ("text/html;q=0,text/html,application/json,*/*", .Json, .Json, .Json),
+        ("application/json;q=0,application/json, text/plain;q=0.2, */*;q=0.1", .Text, .Text, .Html),
+    ]
+    for (field, server, client, browser) in choices {
+        assert negotiate(field, formats)? == server
+        for (policy, expected) in [(AcceptPolicy.ServerOrder, server), (.ClientOrder, client), (.PreferHtml, browser)] {
+            let table = policy_offers(policy)?
+            assert policy.negotiate(field, formats)? == expected
+            assert table.entries()[table.negotiate(field)?].value == expected
+        }
+    }
+}
+
+test "accept policy preserves explicit selections, range limits, byte limits and valid HTML media" {
+    let html = AcceptPolicy.PreferHtml
+    let client = AcceptPolicy.ClientOrder
+    let formats: Vec<Format> = [.Json, .Html, .Text]
+    let field = "text/plain, application/json, */*"
+    let offers = policy_offers(html)?
+    assert html.negotiate(field, formats, .Some("json"))? == .Json
+    assert offers.negotiate(field, .Some("txt"))? == 2
+    assert (try html.negotiate(field, formats, .Some("missing"))) is .Err(.NotAcceptable)
+    assert (try offers.negotiate(field, .Some("missing"))) is .Err(.NotAcceptable)
+    assert html.negotiate(field, [.Json, .Text])? == .Text
+    let api = Offers.new<str>()
+    api.policy = .PreferHtml
+    api.add("html", "application/vnd.invoice+json", "invoice")?
+    api.add("txt", "text/plain", "summary")?
+    assert api.negotiate(field)? == 1
+    for invalid in ["text/*;q=0,application/*;q=0,*/*", "text/html, */*, application/json;note=\"unfinished"] {
+        assert (try html.negotiate(invalid, formats)).is_err()
+        assert (try offers.negotiate(invalid)).is_err()
+    }
+    let ranges = "text/plain;q=0.999"
+    for _ in 0..62 { ranges.push(",image/png") }
+    ranges.push(",application/json")
+    assert client.negotiate(ranges, formats)? == .Json
+    assert offers.negotiate(ranges)? == 0
+    ranges.push(",*/*")
+    assert (try html.negotiate(ranges, formats)) is .Err(.TooLarge)
+    assert (try offers.negotiate(ranges)) is .Err(.TooLarge)
+    let long = "application/json, */*;tag="
+    for _ in 0..8192 { long.push("x") }
+    assert (try html.negotiate(long, formats)) is .Err(.TooLarge)
+    assert (try offers.negotiate(long)) is .Err(.TooLarge)
+    assert html.negotiate(long, formats, .Some("json"))? == .Json
+}
+
+priv fn plan_matches(
+    views: Rendering<str, str>, media: MediaRendering<Format>, req: http.Request,
+    target: RenderTarget, expected: Format,
+) -> bool {
+    let builtin = views.resolve(req, target) ?? return false
+    let custom = media.resolve(req, target) ?? return false
+    builtin.format == expected && custom.plan == expected
+}
+
+test "accept policy follows each named action through inherited views and selected input sources" {
+    let base = Variants.new<str, str>()
+    base.put(.Json, Template { view: "data" })
+    base.put(.Html, Template { view: "card" })
+    let views = Rendering.new<str, str>()
+    views.add("api", base.with_rules([]))?
+    base.policy = .PreferHtml
+    views.add("browse", base.with_rules([ViewRule { format: .Html, layout: .Use("reader") }]))?
+    let media = MediaRendering.new<Format>()
+    media.add("api", policy_offers(.ServerOrder)?)?
+    media.add("browse", policy_offers(.PreferHtml)?)?
+    let request = action_request("application/json\r\nAccept: */*;q=0.2")?
+    let inputs = ActionParams.new(request, Params {})?
+    let page = views.resolve(request, .Action("browse")) ?? fail std.NotFound {}
+    assert page.name == "browse.html" && page.plan.layout == .Some("reader")
+    assert plan_matches(views, media, request, .Action("api"), .Json)
+    assert plan_matches(views, media, request, .Action("browse"), .Html)
+    assert plan_matches(views, media, request, .Query("browse", inputs.query), .Html)
+    assert plan_matches(views, media, request, .Merged("browse", inputs), .Html)
+    assert plan_matches(views, media, request, .Named("browse.json"), .Json)
+    let response = base.respond(request, { format, _ => http.Response.text(200, format.name()) })
+    assert response.header("Vary") == .Some("Accept") && std.bytes.eq(response.body.as_bytes(), b"html")
+    let other = action_request("application/json, */*;q=0.1", "/card?_format=json")?
+    let params = ActionParams.new(other, Params { pairs: [("_format", "html")] })?
+    assert plan_matches(views, media, other, .Query("browse", params.query), .Json)
+    let merged = views.resolve(other, .Merged("browse", params)) ?? fail std.NotFound {}
+    assert merged.format == .Html
+    let redirected = base.respond_params(other, params, { format, _ => http.Response.text(200, format.name()) })
+    assert std.bytes.eq(redirected.body.as_bytes(), b"html")
+    assert (try media.resolve(other, .Merged("browse", params))) is .Err(.Request(.NotAcceptable))
+    let duplicate = action_request("application/json, */*", "/card?_format=json&_format=html")?
+    assert (try views.resolve(duplicate, .Action("browse"))) is .Err(.Request(.Duplicate))
+    assert (try media.resolve(duplicate, .Action("browse"))) is .Err(.Request(.Duplicate))
+}
+
+// Keep registration, request parsing and the explicit query outside
+// the budget. Exercise one long field with quoted punctuation and UTF-8.
+@budget(max_heap_allocs: 0)
+priv fn mixed_choices(request: http.Request, formats: [Format], table: Offers<Format>, params: Params) -> bool {
+    let index = table.accepts_query(request, params) ?? return false
+    let format = table.policy.accepts_query(request, formats, params) ?? return false
+    table.entries()[index].value == .Html && format == .Html
+}
+
+test "accept policy borrows a mixed field and retains list semantics across wire lines" {
+    let formats: Vec<Format> = [.Json, .Html, .Text]
+    let table = policy_offers(.PreferHtml)?
+    let field = "Application/JSON;note=\"français et polonais, traduit; en attente\", text/plain;q=0.5, */*;q=0.1"
+    let request = action_request(field)?
+    let params = Params {}
+    assert mixed_choices(request, formats, table, params)
+    assert table.negotiate(field)? == 1
+    assert table.policy.negotiate(field, formats)? == .Html
+    // The inserted separator is part of a quoted parameter. The wildcard
+    // inside this value cannot activate the browser preference.
+    let split = action_request("application/json;note=\"langues\r\nAccept: */*\", text/html;q=0.1")?
+    assert table.accepts_query(split, params)? == 0
+    assert table.policy.accepts_query(split, formats, params)? == .Json
+    let raw = std.bytes.Bytes.new()
+    raw.push_byte(11)
+    raw.push_str("application/json")
+    let padded = std.bytes.to_str(raw.view_of())?
+    assert (try table.negotiate(padded)) is .Err(.NotAcceptable)
+    assert (try table.policy.negotiate(padded, formats)) is .Err(.NotAcceptable)
+}
+
+test "accept policy rejects invalid UTF-8 on the wire unless the action already selected a format" {
+    let table = policy_offers(.ClientOrder)?
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("GET /shelf HTTP/1.1\r\nHost: app.test\r\nAccept: application/json;note=\"")
+    raw.push_byte(255)
+    raw.push_str("\", text/html\r\n\r\n")
+    let cursor = 0u64
+    let .Whole { req } = http.next_request(raw.view_of(), mut cursor, 4096) else { fail std.NotFound {} }
+    let request = http.Request.from_wire(req, move raw)
+    let formats: Vec<Format> = [.Json, .Html]
+    assert (try table.accepts(request)) is .Err(.BadInput)
+    assert (try table.policy.accepts(request, formats)) is .Err(.BadInput)
+    let selected = Params { pairs: [("_format", "json")] }
+    assert table.accepts_query(request, selected)? == 0
+    assert table.policy.accepts_query(request, formats, selected)? == .Json
+}

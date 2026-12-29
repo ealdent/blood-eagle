@@ -1,0 +1,163 @@
+namespace generator
+
+/// Keep the assignment of routes to queues in user-owned app.blood.
+/// The managed listener owns the pool, queue limits and disconnect hooks.
+priv fn route_partition() -> str {
+    r#"
+/// This runs on the listener before middleware or account lookup. Group
+/// routes by returning the same key. Return None for the global cap alone.
+priv layer RouteKeys: keyed.Partition {
+    fn key(route_id: u32, _req: http.Request) -> Option<u64> { .Some(route_id.to_u64()) }
+}
+"#
+}
+
+priv fn route_settings(source: str, workers: u64) -> str {
+    let check = r#"    let route_workers = setting("BLOOD_ROUTE_WORKERS", std.num.min(workers, @workers@)) ?? return .None
+    let route_max_in_flight = setting("BLOOD_ROUTE_MAX_IN_FLIGHT", route_workers) ?? return .None
+    if route_workers == 0 || route_workers > workers || route_max_in_flight < route_workers ||
+        route_max_in_flight > capacity { return .None }
+@timeout_check@"#
+    source.replace("    max_in_flight: u64,", "    max_in_flight: u64,\n    route_workers: u64,\n    route_max_in_flight: u64,")
+        .replace("@timeout_check@", check.replace("@workers@", "$workers"))
+        .replace("max_in_flight: capacity", "max_in_flight: capacity, route_workers, route_max_in_flight")
+        .replace("BLOOD_PORT, BLOOD_WORKERS", "BLOOD_PORT, BLOOD_ROUTE_WORKERS, BLOOD_ROUTE_MAX_IN_FLIGHT, BLOOD_WORKERS")
+}
+
+priv fn route_policy() -> str {
+    "keyed.Policy { parallel: cfg.route_workers, max_in_flight: cfg.route_max_in_flight }"
+}
+
+/// Activity-aware registries were introduced with expiry reporting.
+/// Older managed registries must reproduce the original worker wiring.
+priv fn checks_expiry(p: Project) -> bool {
+    p.max_worker_delay_ms.is_some() && (p.runtime >= 3 || route_activity(p))
+}
+
+priv fn explicit_lane(p: Project) -> bool {
+    p.route_workers.is_some() || admission_report(p)
+}
+
+/// Keep both decorators outside the underlying pool. A parked request
+/// is still admitted. Only the final refusal reaches the meter.
+priv fn worker_lane(p: Project) -> str {
+    let split = reserves_vitals(p)
+    let lane = if p.route_workers.is_some() {
+        let watch = if linked_web(p) { "keyed.Watching(clients), " } else { "" }
+        let queue = if split { "VitalsWorkers, keyed.Reserved(vitals_pool, http_pool, ordinary, route_policy)" }
+            else { "keyed.Lane(http_pool, limits, route_policy)" }
+        let check = if checks_expiry(p) {
+            "keyed.CheckPromotion(limits), "
+        } else { "" }
+        "RouteKeys, $watch$check$queue"
+    } else if split {
+        "VitalsWorkers, endpoint.Split(vitals_pool, http_pool)"
+    } else { "http.WorkerLane.FromPool(http_pool)" }
+    if admission_report(p) { lane.push(", vitals.ObserveAdmission(meter)") }
+    lane
+}
+
+priv fn setup_lane(p: Project, indent: str) -> str {
+    if p.route_workers.is_none() { return "" }
+    let prepared = ""
+    if !contains_kind(p, "socket") || !channel_workers(p) {
+        prepared.push("let route_policy = ${route_policy()}\n$indent")
+    }
+    if !reserves_vitals(p) { prepared.push("route_policy.validate(limits)?\n$indent") }
+    prepared
+}
+
+/// The plain listener has no channel or TLS owner. Lend the pools
+/// to the outer observation layer for the lifetime of the listener.
+priv fn measured_listener(p: Project) -> str {
+    let setup = r#"        let limits = endpoint.Limits { @http_limits@ }
+        let config = http.ServerConfig { @addr@port: cfg.port, drain_ms: limits.drain_ms }
+        @setup@@pools@
+"#
+    if linked_web(p) {
+        setup.push(r#"        provide { http.SseHub.None, @lane@ } {
+            endpoint.run_linked(move config, move table, limits, clients, signals, @group@)?
+        }"#)
+    } else {
+        setup.push(r#"        provide { endpoint.SharedSite(move table), endpoint.Inline,@worker@
+            http.Ticker.None, http.SseHub.None, http.PipeLane.None,
+            @lane@ } {
+            @run@
+        }"#)
+    }
+    let reserved = reserves_vitals(p)
+    // Preserve the registry produced before activity was added. With
+    // a configured delay, let the application report a job that aged out.
+    let checked = checks_expiry(p)
+    let worker = if reserved { " endpoint.CheckedWorker(limits)," }
+        else if checked { "" }
+        else { " endpoint.Worker," }
+    let run = if reserved { "endpoint.run_pools(move config, vitals_pool, http_pool, signals)?" }
+        else if checked { "endpoint.run_application_pool(move config, http_pool, limits, signals)?" }
+        else { "endpoint.run_pool(move config, http_pool, limits, signals)?" }
+    setup.replace("@addr@", if container_release(p) { "addr: address, " } else { "" })
+        .replace("@setup@", setup_lane(p, "        ")).replace("@lane@", worker_lane(p))
+        .replace("@pools@", http_pool_setup(p, "limits", "        ", linked_web(p)))
+        .replace("@worker@", worker)
+        .replace("@run@", run).replace("@group@", shared_pools(p))
+}
+
+priv fn route_listener(p: Project) -> str {
+    if admission_report(p) || (container_release(p) && checks_expiry(p)) { return measured_listener(p) }
+    let linked = linked_web(p)
+    let code = r#"        let limits = endpoint.Limits { @http_limits@ }
+        let policy = @policy@
+"#
+    if !container_release(p) {
+        code.push(r#"        provide { RouteKeys } {
+            keyed.@serve@(cfg.port, move table, limits, policy, @clients@signals)?
+        }"#)
+    } else {
+        code.push(r#"        let config = http.ServerConfig { addr: address, port: cfg.port, drain_ms: limits.drain_ms }
+"#)
+        if linked {
+            code.push(r#"        policy.validate(limits)?
+        let pool = endpoint.worker_pool(limits)?
+        defer pool.release()
+        provide { http.SseHub.None, RouteKeys, keyed.Watching(clients), keyed.Lane(pool, limits, policy) } {
+            endpoint.run_linked(move config, move table, limits, clients, signals, endpoint.share_pool(pool))?
+        }"#)
+        } else {
+            code.push(r#"        provide { endpoint.SharedSite(move table), endpoint.Inline, endpoint.Worker,
+            http.Ticker.None, http.SseHub.None, http.PipeLane.None, RouteKeys } {
+            keyed.run(move config, limits, policy, signals)?
+        }"#)
+        }
+    }
+    code.replace("@policy@", route_policy())
+        .replace("@serve@", if linked { "serve_linked_on_signals" } else { "serve_on_signals" })
+        .replace("@clients@", if linked { "clients, " } else { "" })
+}
+
+/// One HTTP budget for the entire listener. The channel worker pool owns
+/// its event policy separately. The encrypted channel listener imposes
+/// the smaller of its two response caps before pool creation.
+priv fn route_transport(p: Project) -> str {
+    let linked = linked_web(p)
+    let sockets = contains_kind(p, "socket")
+    let tls = contains_kind(p, "https")
+    let shared = sockets && tls
+    let setup = ""
+    if shared { setup.push("let protocols = http2.Options { negotiate: true, response_ms: options.response_ms }\n            ") }
+    if !sockets && linked { setup.push("let site = endpoint.LinkedSite.new(move table)\n            ") }
+    setup.push(setup_lane(p, "            "))
+    let budget = if shared { "http2.channel_limits(protocols, limits)" } else { "limits" }
+    let source = r#"@setup@@pools@
+            provide { socket.Ingress.Buffered, @streams@http.SseHub.None,
+                @lane@ } {
+                @service@@linked@pools_on(listener, signals, @args@limits, @site@@group@)?
+            }"#
+    source.replace("@setup@", setup)
+        .replace("@pools@", http_pool_setup(p, budget, "            ", true)).replace("@group@", shared_pools(p))
+        .replace("@streams@", if tls { "http2.NoStreams, " } else { "" })
+        .replace("@lane@", worker_lane(p))
+        .replace("@service@", if shared { "http2.serve_channels_" } else if tls { "http2.serve_" } else { "channelhttp.serve_" })
+        .replace("@linked@", if linked { "linked_" } else { "" })
+        .replace("@args@", if shared { "protocols, options, " } else if tls { "true, options, " } else { "options, " })
+        .replace("@site@", if linked { "site, clients, " } else { "" })
+}

@@ -1,0 +1,106 @@
+namespace eagle
+
+priv struct LocalCertificate {
+    host: str = "localhost",
+    directory: str = "build/cert",
+}
+
+priv fn certificate_args(args: Vec<str>) -> LocalCertificate fails { generator.Error } {
+    let options = LocalCertificate {}
+    let has_host = false
+    let has_dir = false
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "--dir" && !has_dir {
+            let dir = args.get(i) ?? fail error("missing certificate directory")
+            if dir.is_empty() || dir.starts_with("--") { fail error("missing certificate directory") }
+            options.directory = dir.clone()
+            has_dir = true
+            i += 1
+        } else if arg.starts_with("--") || has_host {
+            fail error("expected gen.cert [HOST] [--dir DIRECTORY]")
+        } else {
+            let _ = tls.ServerName.parse(arg) ?? fail error("expected one DNS name or IP address")
+            options.host = arg.clone()
+            has_host = true
+        }
+    }
+    options
+}
+
+/// The staging inode and published file must both be owner-only,
+/// even on a host with a permissive default mode.
+priv fn private_pem(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.AtomicFile.create(path, 384)?
+    let result = try file.write_all(bytes)
+    if result is .Err(err) {
+        file.abort()
+        fail err
+    }
+    file.commit()?
+}
+
+/// Local test identity only. The one-use authority's private key never gets
+/// serialized. The Blood TLS library validates both freshly generated keys.
+priv fn local_identity(host: str, root: str) needs {
+    std.sys.Random, std.sys.Clock, std.sys.Fs
+} fails { generator.Error, std.sys.IoError } {
+    let now = std.sys.Clock.wall().ns
+    if now < 300000000000 || now > 9223372036854775807i64 - 604800000000000 {
+        fail error("system clock is outside the certificate validity range")
+    }
+    let validity = tls.CertValidity {
+        not_before: std.time.Timestamp { ns: now - 300000000000 },
+        not_after: std.time.Timestamp { ns: now + 604800000000000 },
+    }
+    let entropy = std.sys.Random.bytes(96) ?? fail error("system random source unavailable")
+    defer std.mem.volatile_zero(mut entropy)
+    if entropy.len() != 96 { fail error("system random source returned too few bytes") }
+    let authority = tls.CertAuthority {
+        common_name: "Blood Eagle local development", key: [0; 32], serial: [0; 16], validity,
+    }
+    defer authority.wipe()
+    let private_key: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut private_key)
+    let serial: [u8; 16] = [0; 16]
+    for i in 0..32 {
+        authority.key[i] = entropy[i]
+        private_key[i] = entropy[32 + i]
+    }
+    for i in 0..16 {
+        authority.serial[i] = entropy[64 + i]
+        serial[i] = entropy[80 + i]
+    }
+    if serial == authority.serial { fail error("system random source repeated a certificate serial") }
+    let issuer = tls.cert_ca_p256(authority.clone()) ?? fail error("cannot issue local authority")
+    let leaf = tls.cert_leaf_p256(host, validity, issuer, authority.key, private_key, serial)
+        ?? fail error("cannot issue local certificate")
+    let pem = tls.p256_pkcs8_pem(private_key) ?? fail error("cannot serialize private test key")
+    defer std.mem.volatile_zero(mut pem)
+    private_pem("$root/key.pem", pem)?
+    private_pem("$root/cert.pem", tls.cert_pem(leaf))?
+    private_pem("$root/ca.pem", tls.cert_pem(issuer))?
+}
+
+priv fn certificate(args: Vec<str>) needs {
+    std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Stdio
+} fails { generator.Error, std.sys.IoError } {
+    let options = certificate_args(args)?
+    let root = options.directory
+    if std.sys.Fs.exists(root)? { fail error("choose a new private directory with --dir") }
+    let public = std.sys.Fs.resolve("priv/static")?
+    let target = std.sys.Fs.resolve(root)?
+    if target == public || std.path.is_under_in(std.path.host_flavor(), target, public) { fail error("keep keys outside priv/static") }
+    let parent = std.path.parent(root) ?? "."
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.Fs.create_dir_mode(root, 448)?
+    try {
+        local_identity(options.host, root)?
+    } catch {
+        err => { std.sys.Fs.remove_tree(root) ?? (); fail err },
+    }
+    std.sys.Stdio.write_out("Test certificate for ${options.host} in $root, valid for seven days.\n")?
+    std.sys.Stdio.write_out("Use cert.pem with key.pem. Trust ca.pem only in the test client.\n")?
+}

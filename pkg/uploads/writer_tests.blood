@@ -1,0 +1,97 @@
+namespace uploads
+
+priv fn write_all(folder: Directory, bytes: [u8], width: u64, limits: controller.Limits = controller.Limits {}) -> Batch
+    needs { std.sys.Fs } fails { controller.Error, std.sys.IoError } {
+    let w = folder.begin(TYPE, limits)?
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.num.min(at + width, bytes.len())
+        w.write(bytes[at..end]) catch {
+            err => { assert w.abort() == 0; fail err },
+        }
+        at = end
+    }
+    w.finish()?
+}
+
+test "streamed batches retain fields and binary files with the usual ownership rules" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let folder = Directory.open(dir.path())?
+        for size in [1u64, 3u64, 16u64, 500u64] {
+            let batch = write_all(folder, BODY, size)?
+            assert (batch.fields.require("title") ?? "") == "Map"
+            assert batch.files().len() == 2 && batch.files()[0].filename == "../not-a-path"
+            assert batch.files()[0].size == 3 && batch.files()[1].size == 0
+            let path = batch.files()[0].path() ?? ""
+            let optional = batch.take(0)
+            assert batch.close() == 0
+            match move optional {
+                .Some(t) => {
+                    defer t.remove() ?? ()
+                    assert std.sys.Fs.read_text(path)? == "ABC"
+                    assert std.sys.Fs.list(dir.path())?.len() == 1
+                },
+                .None => { assert false },
+            }
+            assert std.sys.Fs.list(dir.path())?.is_empty()
+        }
+        let batch = write_all(folder, b"--e\r\nContent-Disposition: form-data; name=f; filename=x\r\n\r\n\x00\xff\r\n--e--\r\n", 1)?
+        defer { let _ = batch.close() }
+        assert std.bytes.eq(std.sys.Fs.read(batch.files()[0].path() ?? "")?, b"\x00\xff")
+    }
+}
+
+test "cancel removes both completed siblings and the current file before the closing boundary" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let folder = Directory.open(dir.path())?
+        let w = folder.begin(TYPE, controller.Limits {})?
+        defer { assert w.abort() == 0; assert (std.sys.Fs.list(dir.path()) ?? []).is_empty() }
+        let raw: [u8] = BODY
+        w.write(raw[0..raw.len() - 7])?
+        w.write(b"already on disk")?
+        assert std.sys.Fs.list(dir.path())?.len() == 2
+        assert std.sys.Fs.read_text(w.entries[1].path() ?? "")? == "already on disk"
+    }
+}
+
+test "truncation, parser limits and I/O failures invalidate the writer and reclaim files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let folder = Directory.open(dir.path())?
+        let raw: [u8] = BODY
+        for end in [raw.len() - 1, raw.len() - 7] {
+            let failed = try {
+                let batch = write_all(folder, raw[0..end], 13)?
+                let _ = batch.close()
+                false
+            } catch {
+                controller.Error.BadInput => true,
+                other => fail other,
+            }
+            assert failed && std.sys.Fs.list(dir.path())?.is_empty()
+        }
+        let too_big = try {
+            let batch = write_all(folder, raw, 7, controller.Limits { file_bytes: 2 })?
+            let _ = batch.close()
+            false
+        } catch {
+            controller.Error.TooLarge => true,
+            other => fail other,
+        }
+        assert too_big && std.sys.Fs.list(dir.path())?.is_empty()
+        let w = folder.begin(TYPE, controller.Limits {})?
+        w.write(raw[0..raw.len() - 7]) catch { err => { let _ = w.abort(); fail err } }
+        provide { RefuseSecond } {
+            let failed = try { w.write(b"refuse")?; false } catch { std.sys.IoError { .. } => true, err => { let _ = w.abort(); fail err } }
+            assert failed
+        }
+        let poisoned = try { w.write(b"\r\n--e--")?; false } catch { controller.Error.BadInput => true, err => { let _ = w.abort(); fail err } }
+        assert poisoned
+        assert w.abort() == 0 && std.sys.Fs.list(dir.path())?.is_empty()
+    }
+}

@@ -1,0 +1,179 @@
+namespace reading
+
+priv fn search_action(query: str, version: u64, target: str = "") -> SearchEvent {
+    let name = if target.is_empty() { "search" } else { "details" }
+    SearchEvent { csrf: "sample", stream: "one", version, name, query: query.clone(), target: target.clone() }
+}
+
+test "search components keep state through assign edits, lose it after removal and validate targets" {
+    let shelf = mount(initial("sample", .All)?)?
+    let session = search_mount(shelf, "")?
+    let client = pulse.TestClient.mount(session)?
+    let query = search_action("MONTGOMERY", 0)
+    let patch = search_update(mut session, shelf, query)?
+    assert patch.changes.write.is_empty()
+    assert patch.changes.remove == ["book-1", "book-2"]
+    assert patch.commands == [pulse.Command.announce("1 book")]
+    client.apply(patch)?
+    let hidden = search_action("", 1, "book-1")
+    let rejected = try {
+        let _ = search_update(mut session, shelf, hidden)?
+        false
+    } catch {
+        Problem.Invalid => true,
+        _ => ?,
+    }
+    assert rejected
+    assert session.version() == 1 && client.keys().len == 1
+    let toggle = search_action("Castle", 1, "book-3")
+    let open = search_update(mut session, shelf, toggle)?
+    assert open.changes.write.len() == 1 && open.changes.write[0].key == "book-3"
+    assert open.commands[0] == pulse.Command.focus("toggle-book-3")?
+    client.apply(open)?
+    let stale = search_update(mut session, shelf, toggle)?
+    assert stale.reset && stale.commands.is_empty() && stale.version == 2
+    let _ = dispatch(mut shelf, Event { version: 0, name: "toggle", value: "3" })?
+    let rerender = search_update(mut session, shelf, search_action("", 2))?
+    client.apply(rerender)?
+    let .Some(result) = client.markup("book-3") else { fail Problem.Missing }
+    assert result.contains("aria-expanded=\"true\"") && result.contains("Finished")
+    client.apply(search_update(mut session, shelf, search_action("<none>", 3))?)?
+    assert client.keys().len == 1 && client.keys()[0] == "empty"
+    client.apply(search_update(mut session, shelf, search_action("", 4))?)?
+    let .Some(remounted) = client.markup("book-3") else { fail Problem.Missing }
+    assert remounted.contains("aria-expanded=\"false\"")
+}
+
+priv fn search_request(token: str, body: str, json: bool = true) -> http.TestReq {
+    let media = if json { "application/json" } else { "text/html" }
+    http.TestReq.post("/search")
+        .header("Cookie", "reading=$token")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .header("Accept", media)
+        .body_text(body)
+}
+
+test "search streams bind to one reader, accept both forms and patches and expire independently" {
+    let token = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let stream = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    let store = pulse.Owners.new<Reader>(2, 20)?
+    defer store.release()
+    let user = reader(mount(initial("sample", .All)?)?)?
+    assert new_search(mut user, stream, "", 0).status == 200
+    store.open(token, 0, move user)?
+    let owner = std.sync.Shared.new_mutex(store.share())
+    defer std.sync.Shared.release_mutex_with(move owner, |move handle: pulse.Owners<Reader>| { handle.release() })
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, Pages(owner, "", Scripts {}), TestPages } {
+        let direct = http.call_req(http.TestReq.get("/search?q=%3Ctitle%3E"))
+        assert direct.status == 200 && direct.has_header("set-cookie")
+        assert direct.body_text()?.contains("value=\"&lt;title&gt;\"")
+        assert http.call_req(http.TestReq.get("/search?q=a&q=b")).status == 400
+        let body = "stream=$stream&query=garden&version=0&event=search"
+        assert http.call_req(search_request(token, "_csrf_token=wrong&$body")).status == 403
+        let valid = "_csrf_token=sample&$body"
+        assert http.call_req(search_request(token, "version=1&$valid")).status == 400
+        let patch = http.call_req(search_request(token, valid))
+        assert patch.status == 200
+        let changed = std.json.decode<pulse.Patch>(patch.body_text()?)?
+        assert changed.changes.remove == ["book-1", "book-3"]
+        assert http.call_req(search_request(token, valid)).status == 409
+        let fields = "_csrf_token=sample&stream=$stream&query=garden&version=1"
+        let forged = "$fields&event=details&target=book-2&value=book-1"
+        assert http.call_req(search_request(token, forged)).status == 400
+        let native = search_request(token, "$fields&event=search&intent=book-2", false)
+        let visible = http.call_req(native)
+        assert visible.status == 200 && visible.body_text()?.contains("Hide details")
+        assert http.call_req(native).status == 409
+        assert http.call_req(search_request(token, "$fields&event=close")).status == 204
+        assert http.call_req(search_request(token, valid)).status == 410
+    }
+    assert store.with(token, 0, { mut reader => reader.shelf.version() })? == 0
+}
+
+test "book search uses simple Unicode case mappings and escaped labels" {
+    let shelf = initial("sample", .All)?
+    add(mut shelf, "Émilie & <friends>")
+    let session = search_mount(mount(move shelf)?, "émIL")?
+    let frame = session.snapshot().changes.write
+    assert frame.len() == 1 && frame[0].key == "book-4"
+    assert frame[0].markup.contains("Émilie &amp; &lt;friends&gt;")
+}
+
+test "search synchronization sees external book changes without submitting a draft query" {
+    let shelf = mount(initial("sample", .All)?)?
+    let session = search_mount(shelf, "garden")?
+    let sync = search_action("unsubmitted", 0)
+    sync.name = "sync"
+    let unchanged = search_update(mut session, shelf, sync)?
+    assert unchanged.changes.is_empty() && unchanged.version == 0
+    let _ = dispatch(mut shelf, Event { version: 0, name: "add", value: "The Walled Garden" })?
+    let result = search_update(mut session, shelf, sync)?
+    assert !result.reset && result.version == 1 && result.changes.write.len() == 1
+    assert result.changes.write[0].markup.contains("The Walled Garden")
+    assert session.state().model.query == "garden"
+    assert session.state().components.len() == 2
+    let stale = search_update(mut session, shelf, sync)?
+    assert stale.reset && stale.version == 1 && stale.commands.is_empty()
+}
+
+test "targeted changes match complete transitions on a full shelf" {
+    let books = initial("sample", .All)?
+    for i in 4..41 { add(mut books, "Other book $i") }
+    let shelf = mount(move books)?
+    let precise = search_mount(shelf, "")?
+    let full = search_mount(shelf, "")?
+    for i in 0..4 {
+        let key = if i % 2 == 0 { "book-1" } else { "book-40" }
+        let event = search_action("", i, key)
+        let direct = search_update(mut precise, shelf, event)?
+        let rebuilt = rebuild_search(mut full, shelf, event)?
+        assert direct == rebuilt
+        assert direct.changes.write.len() == 1 && direct.changes.write[0].key == key
+        assert precise.snapshot() == full.snapshot()
+    }
+}
+
+test "a pending search or shelf change refreshes the match set before the group action" {
+    let shelf = mount(initial("sample", .All)?)?
+    let session = search_mount(shelf, "")?
+    let browser = pulse.TestClient.mount(session)?
+    let expand = search_action("garden", 0)
+    expand.name = "expand-all"
+    let patch = search_update(mut session, shelf, expand)?
+    assert patch.changes.remove == ["book-1", "book-3"]
+    assert patch.changes.write.len() == 1 && patch.changes.write[0].key == "book-2"
+    browser.apply(patch)?
+    let .Some(garden) = browser.markup("book-2") else { fail Problem.Missing }
+    assert garden.contains("aria-expanded=\"true\"")
+    let stale = search_update(mut session, shelf, expand)?
+    assert stale.version == 1 && stale.reset && stale.commands.is_empty()
+    expand.version = 1
+    let same = search_update(mut session, shelf, expand)?
+    assert same.version == 1 && same.changes.is_empty()
+    let _ = dispatch(mut shelf, Event { version: 0, name: "add", value: "Winter Garden" })?
+    let updated = search_update(mut session, shelf, expand)?
+    browser.apply(updated)?
+    assert updated.version == 2 && updated.changes.write.len() == 1
+    let .Some(winter) = browser.markup("book-4") else { fail Problem.Missing }
+    assert winter.contains("aria-expanded=\"true\"")
+}
+
+test "one batch matches a full search rebuild and leaves already open cards alone" {
+    let books = initial("sample", .All)?
+    for i in 4..41 { add(mut books, "Other book $i") }
+    let shelf = mount(move books)?
+    let precise = search_mount(shelf, "")?
+    let full = search_mount(shelf, "")?
+    let toggle = search_action("", 0, "book-1")
+    let _ = search_update(mut precise, shelf, toggle)?
+    let _ = search_update(mut full, shelf, toggle)?
+    for i in 1..5 {
+        let event = search_action("", i)
+        event.name = if i % 2 == 1 { "expand-all" } else { "collapse-all" }
+        let direct = search_update(mut precise, shelf, event)?
+        let rebuilt = rebuild_search(mut full, shelf, event)?
+        assert direct == rebuilt && direct.version == i + 1
+        assert direct.changes.write.len() == (if i == 1 { 39 } else { 40 })
+        assert precise.snapshot() == full.snapshot()
+    }
+}

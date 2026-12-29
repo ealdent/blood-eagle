@@ -1,0 +1,138 @@
+namespace controller
+
+priv fn read_proof(req: http.Request) -> u16 fails { Error } {
+    let inputs = ActionParams.new(req, Params { pairs: [("_csrf_token", "path")] })?
+    let body = inputs.csrf_field()?
+    if inputs.json.is_none() {
+        let indexed = form_data(req)?
+        if indexed.csrf_field()? != body { return 500 }
+    }
+    if body == .Some("sample") { return 204 }
+    if body.is_none() { 401 } else { 422 }
+}
+
+priv layer ProofInput: http.App {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        builder.add(.Post, "/", 1)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let code = read_proof(req) catch { err => err.status() }
+        http.Response.empty(code)
+    }
+}
+
+test "a forgery field is read only from a single body scalar" {
+    let path = "/?_csrf_token=query"
+    provide { ProofInput } {
+        let form = "Content-Type: application/x-www-form-urlencoded"
+        assert http.call(.Post, path, form, "name=item").status == 401
+        assert http.call(.Post, path, form, "%5fcsrf_token=sample").status == 204
+        assert http.call(.Post, path, form, "_csrf_token=").status == 422
+        assert http.call(.Post, path, form, "_csrf_token=sample&_csrf_token=sample").status == 400
+        assert http.call(.Post, path, form, "_csrf_token[]=sample").status == 400
+        assert http.call(.Post, path, form, "_csrf_token=sample&_csrf_token[id]=1").status == 400
+        let json = "Content-Type: application/json"
+        assert http.call(.Post, path, json, "{\"_csrf_token\":\"sample\"}").status == 204
+        assert http.call(.Post, path, json, "{\"nested\":{\"_csrf_token\":\"sample\"}}").status == 401
+        for value in ["false", "null", "42", "[\"sample\"]", "{}"] {
+            assert http.call(.Post, path, json, "{\"_csrf_token\":$value}").status == 400
+        }
+        assert http.call(.Post, path, json, "{\"_csrf_token[]\":\"sample\"}").status == 400
+        assert http.call(.Post, path, json, "{\"_csrf_token\":\"a\",\"_csrf_token\":\"b\"}").status == 400
+    }
+}
+
+test "an indexed multipart form distinguishes fields, files and compound names" {
+    let mime = "Content-Type: multipart/form-data; boundary=b"
+    let start = "--b\r\nContent-Disposition: form-data; name="
+    let field = "$start\"_csrf_token\"\r\n\r\nsample\r\n"
+    let photo = "$start\"photo\"; filename=\"x\"\r\n\r\ncontent\r\n"
+    let file = "$start\"_csrf_token\"; filename=\"x\"\r\n\r\nsample\r\n"
+    let nested = "$start\"_csrf_token[]\"; filename=\"x\"\r\n\r\nsample\r\n"
+    let end = "--b--\r\n"
+    provide { ProofInput } {
+        assert http.call(.Post, "/", mime, "$photo$end").status == 401
+        assert http.call(.Post, "/", mime, "$photo$field$end").status == 204
+        for message in ["$file$end", "$nested$end", "$field$file$end", "$field$field$end"] {
+            assert http.call(.Post, "/", mime, message).status == 400
+        }
+    }
+    let body = index_multipart("multipart/form-data; boundary=b", "$field$file$end")?
+    assert (try body.csrf_field()) is .Err(.BadInput)
+}
+
+test "browser origins are explicit and script media recognizes only known essences" {
+    for invalid in ["", "*", "null", "/", "ftp://site.test", "https://user@site.test",
+                    "https://site.test/", "https://site.test/one", "https://site.test?q=1"] {
+        assert (try PrivateScripts.new(invalid)) is .Err(.InvalidLocation)
+    }
+    let _ = PrivateScripts.new("http://localhost:4000")?
+    for valid in ["text/javascript", "Application/Javascript ; charset=utf-8", "text/x-javascript",
+                  "text/livescript", "application/ecmascript", "text/javascript1.0", "text/javascript1.5",
+                  "application/x-javascript", "text/jscript", "TEXT/X-ECMASCRIPT"] {
+        assert script_media(valid)
+    }
+    for other in ["", "text/javascript1.6", "application/jscript", "text/plain", "text/javascript+xml",
+                  "application/json; type=javascript", "application/ld+json", "image/svg+xml", "text/html"] {
+        assert !script_media(other)
+    }
+}
+
+priv layer ScriptPages(policy: PrivateScripts): http.App {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        builder.add(.Get, "/private", 1)?
+        builder.add(.Get, "/plain", 2)?
+        builder.add(.Post, "/private", 3)?
+        builder.add(.Get, "/public", 4)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_id == 4 { return public_jsonp(req, "ok") }
+        let reply = http.Response.text(200, "answer")
+            .with_header("X-View", "source").with_header("Vary", "Accept")
+            .with_header("Cache-Control", "public")
+        if req.route_id != 2 { reply = reply.with_content_type("Text/JavaScript; charset=UTF-8") }
+        policy.apply(req, move reply)
+    }
+}
+
+test "private script replies accept browser reads and replace the complete response on refusal" {
+    let xhr = "X-Requested-With: XMLHttpRequest"
+    let fetch = "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Dest: empty"
+    let origin = "Origin: https://site.test"
+    provide { ScriptPages(PrivateScripts.new("https://site.test")?) } {
+        for headers in [xhr.clone(), "X-Requested-With: xmlhttprequest", fetch.clone(), "$origin\r\n$xhr",
+                        "$origin\r\n$fetch", "$xhr\r\n$fetch"] {
+            let ok = http.call(.Get, "/private", headers)
+            assert ok.status == 200 && std.bytes.eq(ok.body.as_bytes(), "answer")
+            assert ok.header("Cache-Control") == .Some("private, no-store")
+            assert ok.header("Cross-Origin-Resource-Policy") == .Some("same-origin")
+            assert ok.header("X-Content-Type-Options") == .Some("nosniff")
+            assert ok.header("X-View") == .Some("source") && ok.header("Vary") == .Some("Accept")
+        }
+        for headers in ["", "Sec-Fetch-Site: same-origin", "Sec-Fetch-Dest: empty", "$xhr\r\n$xhr",
+                        "$origin\r\n$origin\r\n$xhr", "Origin: https://other.test\r\n$xhr",
+                        "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Dest: empty\r\n$xhr",
+                        "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Dest: script",
+                        "$fetch\r\nSec-Fetch-Dest: empty", "$fetch\r\nX-Requested-With: different"] {
+            let refused = http.call(.Get, "/private", headers)
+            assert refused.status == 403 && refused.body.len() == 0
+            assert refused.header("X-View").is_none() && refused.header("Vary").is_none()
+            assert refused.header("Cache-Control") == .Some("private, no-store")
+        }
+        assert http.call(.Head, "/private").status == 403
+        assert http.call(.Head, "/private", xhr).status == 200
+    }
+}
+
+test "non-script replies, writes and explicit public callbacks remain application choices" {
+    provide { ScriptPages(PrivateScripts.new("https://site.test")?) } {
+        let page = http.call(.Get, "/plain")
+        assert page.status == 200 && page.content_type.starts_with("text/plain")
+        assert page.header("Cache-Control") == .Some("public")
+        assert page.header("Cross-Origin-Resource-Policy").is_none()
+        assert http.call(.Post, "/private").header("Cache-Control") == .Some("public")
+        let callback = http.call(.Get, "/public?callback=receive")
+        assert callback.status == 200 && callback.content_type == "application/javascript"
+        assert callback.header("Cross-Origin-Resource-Policy").is_none()
+    }
+}

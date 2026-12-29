@@ -1,0 +1,215 @@
+namespace channels
+
+priv fn finish_reader(recipient: Recipient, event: Message) -> Outgoing {
+    if event.event != "finish" { return .Forward }
+    let .Some(choice) = recipient.assigns.get_view("view") else { return .Suppress }
+    if choice.as_str() == .Some("close") { return .Close }
+    if choice.as_str() == .Some("retry") { return .Rejoin }
+    .Forward
+}
+
+priv layer StopRooms: SocketHandler {
+    fn connect(req: Connect) -> Option<str> { .Some(req.target.clone()) }
+    fn join(_id: u64, identity: str, m: Message) -> Join {
+        if m.topic == "other" || m.topic == "news" { return Join { accept: true } }
+        let view = if m.topic == "again" { "retry" } else { identity.clone() }
+        let linked = Subscriptions { topics: ["news", "extra"], handle: finish_reader, assigns: assigns_for(view) }
+        let rule = Intercept { events: ["finish", "text"], handle: finish_reader, assigns: assigns_for(view) }
+        let tracking: Option<Tracking> = if m.topic == "room" { .Some(Tracking { key: identity.clone() }) } else { .None }
+        Join { accept: true, intercept: .Some(move rule), subscriptions: .Some(move linked), presence: move tracking }
+    }
+    fn handle(_id: u64, _who: str, m: Message) -> Action {
+        Action {
+            reply: .Ok(Payload.empty()), update_assigns: .Some(assigns_for(m.event)),
+            broadcasts: [Push { event: "finish" }, Push { event: "text" }],
+            channel_error: true,
+        }
+    }
+    fn terminate(_id: u64, _who: str, topic: str, last: Departure) {
+        if topic == "again" { assert last.reason == .Error }
+        if last.revision != 0 { assert last.reason == .Close }
+    }
+    fn leave(_id: u64, _identity: str, _topic: str) {}
+}
+
+test "outgoing stops preserve sender exclusion and earlier replies while ending only the selected generation" {
+    provide { StopRooms, Guard.Allow } {
+        let h = Hub.new(Limits {})
+        assert h.instrument() && h.watch_broadcasts(pubsub.Selection { topics: ["public"] })
+        let sender = subscribe(mut h, "normal")?
+        let old = legacy_reader(mut h, "retry")?
+        let third = subscribe(mut h, "keep")?
+        assert h.receive(sender, r#"["9","9","other","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut h, sender).contains("ok")
+        let .Some(prior) = h.member_reference(sender, "public") else { fail std.Malformed { at: 1 } }
+        let receipt = h.publish("public", .Some(sender), Push { event: "finish" })?
+        assert receipt == pubsub.Receipt { filtered: 1, delivered: 1 }
+        assert h.pop(sender).is_none() && next_text(mut h, third).contains("finish")
+        let retry = decode(next_text(mut h, old), false, 255, .V1)?
+        assert retry.event == "phx_error" && retry.reply_ref == .Some("1")
+        assert !h.joined(old, "public") && h.connected(old) && !h.full(old)
+        // Replacement assignments take effect before delivery. The first
+        // outgoing close wins over the action's later channel_error.
+        assert h.receive(sender, r#"["1","3","public","close",{}]"#, false) == .Accepted
+        assert next_text(mut h, sender).contains("phx_reply")
+        assert next_text(mut h, sender) == r#"["1","1","public","phx_close",{}]"#
+        assert h.pop(sender).is_none() && !h.joined(sender, "public") && h.joined(sender, "other")
+        assert h.connected(sender) && !h.full(sender) && h.departures() == 2
+        assert next_text(mut h, third).contains("finish") && next_text(mut h, third).contains("text")
+        for event in ["finish", "finish", "text"] {
+            let .Message(data) = h.next_broadcast() else { fail std.Malformed { at: 2 } }
+            assert data.publication.event == event && data.remote.is_none()
+        }
+        let counts = h.observations().counts
+        assert counts.leaves == 2 && counts.failures == 1 && counts.overloads == 0
+        assert h.receive(sender, r#"["4","4","public","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut h, sender).contains("ok") && !h.current(sender, prior)
+        assert h.complete(sender, prior, Action { close: true }) == .Ignored
+        assert h.joined(sender, "public") && h.pop(sender).is_none()
+        assert h.retire(sender) && h.retire(old) && h.retire(third)
+        assert h.departures() == 5 && h.sources.destinations.is_empty()
+    }
+}
+
+test "outgoing stops on an external source affect destination memberships and preserve the publishing channel" {
+    provide { StopRooms } {
+        let h = Hub.new(Limits {})
+        let first = subscribe(mut h, "close")?
+        let second = subscribe(mut h, "close")?
+        let watcher = subscribe(mut h, "keep")?
+        for peer in [first, second] {
+            assert h.receive(peer, r#"["2","2","again","phx_join",{}]"#, false) == .Accepted
+            assert h.receive(peer, r#"["3","3","news","phx_join",{}]"#, false) == .Accepted
+            assert next_text(mut h, peer).contains("ok") && next_text(mut h, peer).contains("ok")
+        }
+        let binary = Push { event: "finish", payload: Payload.binary([0u8, 255u8]) }
+        assert h.publish("news", .Some(first), binary, .Local)? == pubsub.Receipt { filtered: 2, delivered: 2 }
+        assert h.pop(first).is_none() && h.joined(first, "again") && h.joined(first, "public")
+        assert h.pop(watcher) is .Some(packet) && packet.binary
+        assert h.pop(second) is .Some(packet) && packet.binary
+        assert next_text(mut h, second) == r#"["1","1","public","phx_close",{}]"#
+        assert next_text(mut h, second) == r#"["2","2","again","phx_error",{"reason":"channel_crash"}]"#
+        assert h.joined(second, "news") && !h.joined(second, "again") && !h.joined(second, "public")
+        assert h.departures() == 2 && h.sources.destinations.len() == 3
+        assert h.publish("extra", .None, Push { event: "text" })?.delivered == 3
+        assert h.pop(second).is_none() && next_text(mut h, watcher).contains("text")
+        assert next_text(mut h, first).contains("text") && next_text(mut h, first).contains("text")
+        assert h.publish("extra", .None, binary)?.filtered == 2
+        assert h.departures() == 4 && h.sources.destinations.len() == 1 && h.members("news").len() == 2
+        assert h.disconnect(first) && h.disconnect(second) && h.disconnect(watcher)
+        assert h.sources.destinations.is_empty() && h.sources.routes.subscriber_count() == 0
+    }
+}
+
+test "outgoing stops from a peer detach every source before the next publication and preserve snapshot ordering" {
+    provide { StopRooms } {
+        let h = Hub.new(Limits {})
+        let local = link(1)
+        let origin = link(2).profile.source
+        let incoming = link(3)
+        assert Hub.use_backend<MemoryLink>(mut h, local)
+        let first = h.connect(Connect { target: "close" })?
+        let second = h.connect(Connect { target: "retry" })?
+        let observer = h.connect(Connect { target: "keep" })?
+        for peer in [first, second, observer] { join_lifetime(mut h, peer, "1", "room") }
+        assert next_text(mut h, first).contains("presence_diff") && next_text(mut h, first).contains("presence_diff")
+        assert next_text(mut h, second).contains("presence_diff")
+        assert channel_turn(mut h, mut local, [.Up(origin)])
+        let _ = local.output.drain()
+        assert channel_turn(mut h, mut local, [
+            from_peer(origin, "news", "finish"), from_peer(origin, "extra", "text"),
+            .Up(incoming.profile.source), from_peer(origin, "room", "finish"),
+        ])
+        assert h.departures() == 2 && h.members("room").len() == 1 && h.sources.destinations.len() == 1
+        assert next_text(mut h, first).contains("phx_close") && h.pop(first).is_none()
+        assert next_text(mut h, second).contains("phx_error") && h.pop(second).is_none()
+        for event in ["finish", "text", "finish", "leaves", "leaves"] {
+            assert next_text(mut h, observer).contains(event)
+        }
+        assert h.pop(observer).is_none()
+        let newcomer = Hub.new(Limits {})
+        assert Hub.use_backend<MemoryLink>(mut newcomer, incoming)
+        assert apply(mut newcomer, mut incoming, [.Up(local.profile.source)])
+        assert apply(mut newcomer, mut incoming, notices(mut local))
+        assert newcomer.presence_state("room").len() == 3
+        assert Hub.flush_backend<MemoryLink>(mut h, mut local)
+        assert apply(mut newcomer, mut incoming, notices(mut local))
+        assert newcomer.presence_state("room").len() == 1 && newcomer.presence_by_key("room", "keep").metas.len() == 1
+        assert local.resets == 0 && incoming.rejected == 0 && !h.has_publications()
+    }
+}
+
+test "outgoing stops share a topic with failed encodings and respect terminal delivery limits" {
+    provide { StopRooms } {
+        let codec = recovering_codec()
+        codec.encode = fatal_write
+        let h = Hub.new(Limits { queue_packets: 1, codec: .Some(move codec), legacy_binary_broadcasts: .Rejoin })
+        let old = legacy_reader(mut h, "normal")?
+        let closing = legacy_reader(mut h, "close")?
+        let retry = application_peer(mut h, "retry")?
+        let busy = subscribe(mut h, "close")?
+        let modern = subscribe(mut h, "normal")?
+        assert h.push(busy, "public", Push { event: "prior" })?
+        let receipt = h.publish("public", .None, Push { event: "finish", payload: Payload.binary([255u8]) })?
+        assert receipt == pubsub.Receipt { delivered: 1, filtered: 3, refused: 1 }
+        assert h.departures() == 4 && h.members("public").len() == 1
+        assert next_text(mut h, old).contains("phx_error") && !h.full(old)
+        assert next_text(mut h, closing).contains("phx_close") && !h.full(closing)
+        assert h.full(retry) && h.pop(retry).is_none()
+        assert h.full(busy) && next_text(mut h, busy).contains("prior") && h.pop(busy).is_none()
+        assert h.pop(modern) is .Some(packet) && packet.binary && !h.full(modern)
+        assert h.disconnect(retry) && h.disconnect(busy) && h.departures() == 4
+    }
+}
+
+test "outgoing stops fail closed when the pure owner has no channel handler" {
+    provide { StopRooms } {
+        for topic in ["public", "news"] {
+            let h = Hub.new(Limits {})
+            let local = link(1)
+            let origin = link(2).profile.source
+            assert Hub.use_backend<MemoryLink>(mut h, local)
+            let first = subscribe(mut h, "close")?
+            let second = subscribe(mut h, "retry")?
+            let keep = subscribe(mut h, "normal")?
+            let finish = Push { event: "finish" }
+            assert h.broadcast_local(topic, .Some(second), finish)? == pubsub.Receipt { delivered: 1, refused: 1 }
+            assert h.full(first) && !h.full(second) && h.pop(first).is_none()
+            assert !h.push(first, "public", Push { event: "no" })?
+            assert apply(mut h, mut local, [.Up(origin), from_peer(origin, topic, "finish")])
+            assert h.full(second) && h.pop(second).is_none() && !h.full(keep)
+            assert next_text(mut h, keep).contains("finish") && next_text(mut h, keep).contains("finish")
+            assert h.departures() == 0 && h.disconnect(first) && h.disconnect(second)
+            assert h.departures() == 2 && h.members("public").len() == 1 && h.sources.destinations.len() == 1
+        }
+    }
+}
+
+test "outgoing stops add no heap allocations to successful interception" {
+    provide { StopRooms } {
+        let h = Hub.new(Limits {})
+        let ids: Vec<u64> = []
+        for _ in 0..32 { ids.push(subscribe(mut h, "normal")?) }
+        let text = Push { event: "text", payload: Payload.json(assigns_for("normal")) }
+        for topic in ["public", "extra"] {
+            assert h.publish(topic, .None, text)?.delivered == 32
+            for id in ids { assert h.pop(id).is_some() }
+            let before = std.perf.heap_bytes()
+            let allocs = std.perf.heap_allocs()
+            assert h.broadcast(topic, .None, text)?.delivered == 32
+            let direct_bytes = std.perf.heap_bytes() - before
+            let direct_allocs = std.perf.heap_allocs() - allocs
+            for id in ids { assert h.pop(id).is_some() }
+            let start = std.perf.heap_bytes()
+            let count = std.perf.heap_allocs()
+            assert h.publish(topic, .None, text)?.delivered == 32
+            let with_handler = std.perf.heap_bytes() - start
+            let allocations = std.perf.heap_allocs() - count
+            if std.perf.steps() == 0 { assert direct_bytes == with_handler && direct_allocs == allocations }
+            assert h.mailbox_usage().packets == 32
+            if topic == "public" { assert h.mailbox_usage().shared_packets == 1 }
+            for id in ids { assert h.pop(id).is_some() }
+            assert h.mailbox_usage() == MailboxUsage {}
+        }
+    }
+}

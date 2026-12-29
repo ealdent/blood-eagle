@@ -1,0 +1,95 @@
+namespace endpointtest
+
+priv fn paths() -> Vec<routes.Route> {
+    [
+        routes.Route { id: 1, method: .Get, pattern: "/shelf/{id}", handler: "show", middleware: ["check", "parse"] },
+        routes.Route { id: 2, method: .Get, pattern: "/twice", handler: "show", middleware: ["check", "check"] },
+    ]
+}
+
+priv layer Sample: endpoint.Site {
+    fn applies(step: str, route: routes.Route, req: http.Request, tx: endpoint.Exchange) -> bool {
+        if step == "parse" {
+            assert route.handler == "show" && tx.stage == "check"
+            return req.param(0) != .Some("skip")
+        }
+        true
+    }
+    fn enter(step: str, req: http.Request, mut tx: endpoint.Exchange) -> bool {
+        tx.stage = step.clone()
+        if step == "check" && req.param(0) == .Some("no") {
+            tx.response = http.Response.status(403)
+            return false
+        }
+        true
+    }
+    fn handle(_route: routes.Route, _req: http.Request, mut _tx: endpoint.Exchange) {
+        assert false
+    }
+    fn leave(step: str, mut tx: endpoint.Exchange) {
+        tx.response = tx.response.with_added_header("X-Left", step)
+    }
+    fn before_send(_req: http.Request, mut tx: endpoint.Exchange) {
+        tx.response = tx.response.with_header("X-Stage", tx.stage)
+    }
+}
+
+priv layer Name: Probe {
+    fn reached(route: routes.Route, req: http.Request, mut tx: endpoint.Exchange) {
+        assert route.handler == "show"
+        tx.response = http.Response.ok(req.param(0) ?? "none")
+    }
+}
+
+priv layer Manual: endpoint.Site needs { endpoint.Site } {
+    fn middleware() -> endpoint.Middleware { .Explicit }
+    ..
+}
+
+test "a bypass runs a named prefix, normal early replies, unwind and finalization" {
+    provide { Sample, Name, Bypass(.Through("check")), endpoint.Silent, endpoint.Adapter(paths()), http.Exchange.FromApp } {
+        let client = testkit.Client.new()?
+        let r = client.get("/shelf/7")?
+        assert std.bytes.eq(testkit.response(r, 200)?, b"7")
+        assert r.header("X-Stage") == .Some("check")
+        assert r.headers_all("X-Left").len() == 1 && r.header("X-Left") == .Some("check")
+        let blocked = client.get("/shelf/no")?
+        assert blocked.status == 403 && blocked.header("X-Left") == .Some("check")
+        assert client.get("/missing")?.status == 404
+        let bad = client.get("/twice")?
+        assert bad.status == 500 && bad.header("X-Stage") == .Some("test.invalid_boundary")
+    }
+}
+
+test "stop before action enters every declared step and runs the inverse chain" {
+    provide { Sample, Probe.Empty, Bypass(.BeforeAction), endpoint.Silent, endpoint.Adapter(paths()) } {
+        let r = http.call(.Get, "/shelf/8")
+        assert r.status == 204 && r.header("X-Stage") == .Some("parse")
+        assert r.headers.contains("X-Left: parse\r\nX-Left: check\r\n")
+        assert r.header("X-Request-Id") == .Some("1")
+    }
+}
+
+test "missing steps and opaque pipelines refuse prefix execution but allow route-only tests" {
+    provide { Sample, Probe.Empty, Bypass(.Through("missing")), endpoint.Silent, endpoint.Adapter(paths()) } {
+        assert http.call(.Get, "/shelf/2").status == 500
+    }
+    provide { Sample, Manual, Probe.Empty, Bypass(.BeforeAction), endpoint.Silent, endpoint.Adapter(paths()) } {
+        assert http.call(.Get, "/shelf/3").status == 500
+    }
+    provide { Sample, Manual, Name, Bypass(.Route), endpoint.Silent, endpoint.Adapter(paths()) } {
+        let r = http.call(.Get, "/shelf/no")
+        assert r.status == 200 && r.header("X-Left").is_none()
+    }
+}
+
+test "a skipped boundary counts as visited and runs neither enter nor leave" {
+    for stop in [Stop.Through("parse"), Stop.BeforeAction] {
+        provide { Sample, Probe.Empty, Bypass(stop), endpoint.Silent, endpoint.Adapter(paths()) } {
+            let r = http.call(.Get, "/shelf/skip")
+            assert r.status == 204 && r.header("X-Stage") == .Some("check")
+            assert r.header("X-Left") == .Some("check")
+            assert !r.headers.contains("parse")
+        }
+    }
+}

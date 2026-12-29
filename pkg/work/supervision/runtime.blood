@@ -1,0 +1,153 @@
+namespace supervision
+
+/// Return only after cleaning up resources specific to this generation.
+/// Poll stop in bounded operations or park on it while idle.
+pub shareable service Child {
+    fn run(spec: Spec, generation: u64, stop: std.tasks.CancelToken) -> Exit
+}
+
+priv linear struct Start {
+    generation: u64
+    stop: std.tasks.CancelSource
+}
+
+pub struct Supervisor {
+    priv specs: Vec<Spec>
+    priv options: Options
+    priv running: std.sync.Atomic<bool>
+    priv completions: std.sync.Channel<Completion>
+    priv inboxes: Vec<std.sync.Channel<Start>>
+}
+
+pub fn Supervisor.new(specs: [Spec], options: Options) -> Supervisor
+    needs { std.tasks.Tasks } fails { Invalid } {
+    validate(specs, options, std.tasks.Tasks.carrier_limit())?
+    let children: Vec<Spec> = []
+    let inboxes = Vec.new_linear<std.sync.Channel<Start>>()
+    for spec in specs {
+        children.push(spec)
+        inboxes.push_linear(std.sync.Channel.new<Start>(1))
+    }
+    Supervisor {
+        specs: move children, options, running: std.sync.Atomic.new<bool>(false),
+        completions: std.sync.Channel.new<Completion>(specs.len()), inboxes,
+    }
+}
+
+/// Idempotent. Stop accepting exits and wake the coordinator, including
+/// during backoff. Join run() before releasing the handles.
+pub fn Supervisor.stop(s: Supervisor) {
+    s.completions.close()
+}
+
+priv fn discard(move start: Start) {
+    let Start { generation: _, stop } = move start
+    stop.close()
+}
+
+pub fn Supervisor.release(move s: Supervisor) {
+    let Supervisor { specs: _, options: _, running: _, completions, inboxes } = move s
+    completions.release()
+    for inbox in move inboxes {
+        inbox.close_drain(|move start: Start| { discard(move start) })
+    }
+}
+
+priv fn worker(s: Supervisor, index: u64) needs { Child } {
+    let spec = s.specs[index]
+    loop {
+        let start = s.inboxes.view_linear()[index].recv() ?? break
+        let Start { generation, stop } = move start
+        if s.completions.is_closed() {
+            stop.close()
+            break
+        }
+        let exit = if stop.is_cancelled() { Exit.Normal } else { Child.run(spec, generation, stop.token()) }
+        stop.close()
+        if s.completions.try_send(Completion { index, generation, exit }).is_err() { break }
+    }
+}
+
+priv fn launch(
+    s: Supervisor, mut sources: Vec<std.tasks.CancelSource>, index: u64, generation: u64,
+) -> bool {
+    let last = sources.len_linear() - 1
+    sources.swap(last, index)
+    let old = sources.pop_linear() ?? return false
+    old.close()
+    let fresh = std.tasks.CancelSource.new()
+    let message = Start { generation, stop: fresh.share() }
+    sources.push_linear(move fresh)
+    sources.swap(last, index)
+    match s.inboxes.view_linear()[index].try_send(move message) {
+        .Ok(()) => true,
+        .Err(.Closed { item }) => { discard(move item); false },
+        .Err(.Full { item }) => { discard(move item); false },
+    }
+}
+
+priv fn coordinate(s: Supervisor, mut sources: Vec<std.tasks.CancelSource>) -> Report needs { std.sys.Clock } {
+    let p = plan(s.specs.view_of(), s.options)
+    loop {
+        if std.tasks.scope_cancelled() { p.report.reason = .Cancelled; break }
+        if s.completions.is_closed() { p.report.reason = .Shutdown; break }
+        let now = std.sys.Clock.now()
+        let waiting = false
+        let deadline = std.u64.MAX
+        let ready = ready(p)
+        for i in 0..p.slots.len() {
+            if p.slots[i].phase == .Retired { continue }
+            waiting = true
+            if !ready || p.slots[i].phase != .Waiting { continue }
+            if start(mut p, i, now) is .Some(generation) {
+                if !launch(s, mut sources, i, generation) {
+                    p.report.reason = .Unavailable
+                    break
+                }
+            } else { deadline = std.num.min(deadline, p.slots[i].due) }
+        }
+        if !waiting || p.report.reason != .Finished { break }
+        let event: Completion =
+        if deadline == std.u64.MAX {
+            s.completions.recv() ?? { p.report.reason = .Shutdown; break }
+        } else {
+            match s.completions.recv_timeout(deadline.saturating_sub(std.sys.Clock.now())) {
+                .Ok(value) => value,
+                .Err(.Timeout) => continue,
+                .Err(.Closed) => { p.report.reason = .Shutdown; break },
+            }
+        }
+        let siblings = complete(mut p, event, std.sys.Clock.now())
+        if p.report.reason == .RestartLimit { break }
+        for i in siblings { sources.view_linear()[i].cancel() }
+    }
+    if std.tasks.scope_cancelled() { p.report.reason = .Cancelled }
+    p.report
+}
+
+/// Own one task per child. Only the coordinator initiates restarts.
+/// The report is returned after every child has left its task.
+pub fn Supervisor.run(s: Supervisor) -> Report needs { Child, std.tasks.Tasks, std.sys.Clock } {
+    let (_, first) = s.running.compare_exchange(false, true, .AcqRel, .Acquire)
+    if !first { return Report { reason: .AlreadyRun } }
+    if s.completions.is_closed() { return Report { reason: .Shutdown } }
+    let sources = Vec.new_linear<std.tasks.CancelSource>()
+    let report = Report { reason: .Unavailable }
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for index in 0..s.specs.len() {
+            sources.push_linear(std.tasks.CancelSource.new())
+            let t = fork { worker(s, index) }
+            tasks.push_linear(move t)
+        }
+        report = coordinate(s, mut sources)
+        s.stop()
+        for source in move sources {
+            source.cancel()
+            source.close()
+        }
+        for i in 0..s.specs.len() { s.inboxes.view_linear()[i].close() }
+        for t in move tasks { std.tasks.Task.join_ok<()>(move t) }
+    }
+    report
+}

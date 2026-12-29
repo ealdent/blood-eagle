@@ -1,0 +1,131 @@
+namespace phxboard
+
+test "a summary snapshots the whole list and owns a separate channel render" {
+    let board = mount("private", "csrf", "ticket")?
+    install_station(mut board, "weather-ticket", .Socket)?
+    let _ = apply(mut board, .Filter(true))?
+    let before = board.log.version()
+    let survey = summary_page(board, .Native)?
+    assert survey.as_str().contains("id=\"summary-all\">3")
+    assert survey.as_str().contains("id=\"summary-stars\" aria-live=\"polite\" aria-atomic=\"true\">1")
+    assert survey.as_str().contains("action=\"/log/private/finish\"")
+    assert !survey.as_str().contains("data-phx-main")
+    assert !survey.as_str().contains("weather-ticket")
+    assert board.summary.is_none() && board.log.version() == before
+    let request = phxview.JoinRequest {
+        root: "private", token: "ticket", path: "/log/other/summary", navigating: true,
+        params: std.json.Value.parse(r#"{"_csrf_token":"csrf"}"#)?,
+    }
+    assert (try authorize_root(board, request)) is .Err(.InvalidToken)
+    request.path = "/log/private/summary"
+    authorize_root(board, request)?
+    let rejoin = pulse.Connection { id: 3, peers: 0, phase: .Reconnect }
+    assert connected(mut board, request, rejoin)?.accept
+    let .Some(report) = board.summary else { fail pulse.Error.MissingKey }
+    assert report.wire.id("report").is_some() && report.wire.id("entry").is_none()
+    let message = channels.Message {
+        topic: "lv:private", event: "event",
+        payload: std.json.Value.parse(r#"{"type":"click","event":"star","value":{},"cid":1}"#)?,
+    }
+    assert (try summary_event(mut board, message, "")) is .Err(.InvalidPatch)
+    message.payload = std.json.Value.parse(r#"{"type":"form","event":"summary-return","value":"_csrf_token=csrf&destination=log"}"#)?
+    let receipt = "1fca30e6d949ba5b509f8f9756b5b1a2"
+    let packet = channels.encode_reply(message, true, summary_event(mut board, message, "", 12, receipt)?)?
+    let reply = channels.decode(packet.bytes.view_of(), false, packet.bytes.len())?.payload.get("response")?
+    assert reply.get("live_redirect")?.get("to")?.as_str() == .Some("/log/private/starred")
+    assert board.log.version() == before
+    request.path = "/log/private"
+    assert connected(mut board, request, rejoin)?.accept
+    assert board.summary.is_none() && !board.log.state().model.stars && verified(board)?
+    let .Json(redirect) = receive(mut board, .Patch("/log/private/summary"))? else { fail pulse.Error.InvalidPatch }
+    assert redirect.encode() == r#"{"link_redirect":true}"#
+}
+
+test "draft recovery can validate a current value but never records or resurrects an old one" {
+    let board = mount("private", "csrf", "ticket")?
+    let event = phxview.Event {
+        name: "recover-draft", kind: "form", target: .None, meta: .Null,
+        value: .Str { value: "_csrf_token=csrf&next=4&action=record&species=House+sparrow" },
+    }
+    let _ = recover_draft(mut board, event)?
+    assert board.log.state().model.draft == "House sparrow"
+    assert board.log.state().items.len() == 3 && board.log.state().model.next == 4
+    let _ = apply(mut board, .Record("House sparrow"))?
+    let committed = board.log.version()
+    assert recover_draft(mut board, event)?.encode() == r#"{"diff":{}}"#
+    assert board.log.version() == committed && board.log.state().model.draft.is_empty()
+    assert board.log.state().items.len() == 4
+    event.value = .Str { value: "_csrf_token=wrong&next=5&action=record&species=Finch" }
+    assert (try recover_draft(mut board, event)) is .Err(.InvalidToken)
+    event.value = .Str { value: "_csrf_token=csrf&next=6&action=record&species=Finch" }
+    assert (try recover_draft(mut board, event)) is .Err(.InvalidPatch)
+    assert board.log.version() == committed
+}
+
+test "review actions are scoped to the stream, render canonical species and never mutate the log" {
+    let board = mount("private", "csrf", "ticket")?
+    let _ = apply(mut board, .Record("Heron & <tern>"))?
+    let before = board.log.version()
+    let report = summary_view(board)?
+    assert report.wire.id("review") == .Some(3)
+    let shell = report.session.frame().body("review") ?? fail pulse.Error.MissingKey
+    assert shell.as_str() == r#"<ul id="queue" phx-update="stream"></ul>"#
+    board.summary = .Some(report.clone())
+    let message = channels.Message {
+        topic: "lv:private", event: "event",
+        payload: std.json.Value.parse(r#"{"type":"click","event":"review-mark","value":{"key":"bird-4","species":"forged"},"cid":3}"#)?,
+    }
+    let packet = channels.encode_reply(message, true, summary_event(mut board, message, "")?)?
+    let reply = channels.decode(packet.bytes.view_of(), false, packet.bytes.len())?.payload.get("response")?
+    let stream = reply.get("diff")?.get("c")?.get("3")?.get("0")?.get("0")?
+    assert stream.get("stream")?.encode() == r#"["queue",[["queue-bird-4",-1,null,true]],[]]"#
+    let markup = stream.get("k")?.get("0")?.get("1")?.as_str() ?? fail pulse.Error.MissingKey
+    assert markup.contains("Heron &amp; &lt;tern&gt;") && !markup.contains("forged")
+    assert !markup.contains("Brown pelican")
+    message.payload = std.json.Value.parse(r#"{"type":"click","event":"review-hide","value":{"key":"bird-1"},"cid":1}"#)?
+    assert (try summary_event(mut board, message, "")) is .Err(.InvalidPatch)
+    message.payload = std.json.Value.parse(r#"{"type":"click","event":"review-hide","value":{"key":"bird-999"},"cid":3}"#)?
+    assert (try summary_event(mut board, message, "")) is .Err(.InvalidPatch)
+    for hide in [
+        r#"{"type":"click","event":"review-hide","value":{"row":"queue-bird-1"},"cid":3}"#,
+        r#"{"type":"click","event":"review-hide","value":{"key":"bird-1"},"cid":3}"#,
+    ] {
+        message.payload = std.json.Value.parse(hide)?
+        let erased = channels.encode_reply(message, true, summary_event(mut board, message, "")?)?
+        let response = channels.decode(erased.bytes.view_of(), false, erased.bytes.len())?.payload.get("response")?
+        let list = response.get("diff")?.get("c")?.get("3")?.get("0")?.get("0")?
+        assert list.get("stream")?.encode() == r#"["queue",[],["queue-bird-1"]]"#
+    }
+    for invalid in [
+        r#"{"type":"click","event":"review-hide","value":{"row":"another-bird-1"},"cid":3}"#,
+        r#"{"type":"click","event":"review-hide","value":{"row":"queue-bird-999"},"cid":3}"#,
+        r#"{"type":"click","event":"review-hide","value":{"row":"queue-bird-1","key":"bird-2"},"cid":3}"#,
+        r#"{"type":"click","event":"review-hide","value":{"row":"queue-bird-1"},"cid":1}"#,
+        r#"{"type":"click","event":"review-mark","value":{"row":"queue-bird-1"},"cid":3}"#,
+    ] {
+        message.payload = std.json.Value.parse(invalid)?
+        assert (try summary_event(mut board, message, "")) is .Err(.InvalidPatch)
+    }
+    message.payload = std.json.Value.parse(r#"{"type":"click","event":"review-pair","value":{"key":"bird-1","reviewed":"bad"},"cid":3}"#)?
+    assert (try summary_event(mut board, message, "")) is .Err(.InvalidPatch)
+    let .Some(active) = board.summary else { fail pulse.Error.MissingKey }
+    assert board.log.version() == before && active.wire.version() == 0
+    assert board.log.state().items.len() == 4
+}
+
+test "the review seed fits a full log of maximum-length escaped values" {
+    let board = mount("private", "csrf", "ticket")?
+    let text = ""
+    for _ in 0..24 { text = "$text&&&&&&&&&&" }
+    assert text.len() == 240
+    for _ in 0..37 { let _ = apply(mut board, .Record(text.clone()))? }
+    let report = summary_view(board)?
+    let seed = review_seed(board, report)?
+    assert seed.len() == 40
+    assert report.session.frame().bytes() < seed.bytes()
+    let native = report.wire.document_with_streams(report.session, [seed.clone()])?
+    assert native.as_str().contains("&amp;&amp;&amp;")
+    let join = report.wire.join_with_streams(report.session, [seed])?
+    let rows = join.get("rendered")?.get("c")?.get("3")?.get("0")?.get("0")?.get("k")?
+    assert rows.get("kc")?.as_u64() == .Some(40)
+}

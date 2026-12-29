@@ -1,0 +1,314 @@
+/// One ordered batch for a single component kind. The callback borrows
+/// incoming assigns and prior instances. Returning a replacement for every
+/// requested key, in order, makes the whole update eligible for commit.
+namespace pulse
+
+@derive(Copy)
+priv struct PendingChild {
+    input: u64
+    previous: u64 = std.u64.MAX
+    position: u64 = std.u64.MAX
+}
+
+@derive(Copy)
+pub struct Batch<P, S> {
+    priv requests: [PendingChild]
+    priv inputs: [Assign<P>]
+    priv keys: [str]
+    priv old: [Instance<P, S>]
+}
+
+pub struct Replacement<S> {
+    pub key: str
+    pub component: Component<S>
+}
+
+pub fn Batch.len<P, S>(batch: Batch<P, S>) -> u64 from {} { batch.requests.len() }
+
+pub fn Batch.key<P, S>(batch: Batch<P, S>, index: u64) -> view str {
+    let item = batch.requests[index]
+    if batch.inputs.is_empty() { return batch.keys[item.previous] }
+    batch.inputs[item.input].key
+}
+
+pub fn Batch.assign<P, S>(batch: Batch<P, S>, index: u64) -> view P {
+    let item = batch.requests[index]
+    if batch.inputs.is_empty() { return batch.old[item.previous].assign }
+    batch.inputs[item.input].value
+}
+
+pub fn Batch.prior<P, S>(
+    batch: Batch<P, S>, index: u64,
+) -> Option<view Instance<P, S>> {
+    let previous = batch.requests[index].previous
+    if previous == std.u64.MAX { return .None }
+    .Some(batch.old[previous])
+}
+
+pub fn Batch.replace<P, S: std.Storable>(
+    batch: Batch<P, S>, index: u64, move component: Component<S>,
+) -> Replacement<S> from { component } {
+    Replacement<S> { key: batch.key(index).to_owned(), component }
+}
+
+priv fn prepare_batch<P, S: std.Storable>(
+    group: Components<P, S>, entries: [PendingChild], assigns: [Assign<P>],
+    update: Batch<P, S> -> Vec<Replacement<S>> from {} fails E,
+) -> Vec<Replacement<S>> fails { Error, E } {
+    if entries.is_empty() { return [] }
+    let batch = Batch<P, S> {
+        requests: entries, inputs: assigns, keys: group.children.keys_view(), old: group.children.values_view(),
+    }
+    let proposed = update(batch)?
+    validate_replacements(batch, proposed)?
+    proposed
+}
+
+priv fn validate_replacements<P, S>(batch: Batch<P, S>, proposed: [Replacement<S>]) fails { Error } {
+    if proposed.len() != batch.len() { fail .InvalidPatch }
+    for i in 0..batch.len() {
+        if proposed[i].key != batch.key(i) { fail .InvalidPatch }
+    }
+}
+
+/// Reconcile the complete visible list with one loader call for all
+/// newly mounted and changed assigns. Equal assigns retain their state
+/// even when moved. Empty batches skip the loader entirely.
+pub fn Components.reconcile_many<P: std.Eq + std.Clone + std.Storable, S: std.Clone + std.Storable>(
+    mut group: Components<P, S>, assigns: Vec<Assign<P>>,
+    update: Batch<P, S> -> Vec<Replacement<S>> from {} fails E,
+) -> Lifecycle fails { Error, E } {
+    if assigns.len() > group.capacity { fail .Full }
+    let stable = same_positions(group, assigns)
+    let seen: Map<str, bool> = Map.with_capacity(if stable { 0 } else { assigns.len() })
+    let requests: Vec<PendingChild> = []
+    let report = Lifecycle {}
+    let old = group.children.values_view()
+    for i in 0..assigns.len() {
+        let current = assigns[i]
+        if !stable {
+            if !valid_key(current.key) { fail .InvalidKey }
+            if seen.contains_str(current.key) { fail .DuplicateKey { key: current.key.clone() } }
+            seen.insert_str_view(current.key, true)
+        }
+        let prior: Option<u64> = if stable { .Some(i) } else { group.children.index_of_str_opt(current.key) }
+        if prior is .Some(child) {
+            if current.value == old[child].assign {
+                report.retained.push(current.key.clone())
+                continue
+            }
+            report.updated.push(current.key.clone())
+            requests.push(PendingChild { input: i, previous: child })
+        } else {
+            report.mounted.push(current.key.clone())
+            requests.push(PendingChild { input: i })
+        }
+    }
+    let proposed = prepare_batch(group, requests, assigns, update)?
+    if stable {
+        let current = group.children.values_view_mut()
+        let i = 0u64
+        for replacement in move proposed {
+            let index = requests[i].input
+            current[index] = Instance<P, S> {
+                assign: assigns[index].value.clone(), component: move replacement.component,
+            }
+            i += 1
+        }
+        return report
+    }
+    for key in group.children.keys_view() {
+        if !seen.contains_str(key) { report.removed.push(key.clone()) }
+    }
+    let result: Map<str, Instance<P, S>> = Map.with_capacity(assigns.len())
+    let index = 0u64
+    let change = 0u64
+    for replacement in move proposed {
+        while index < requests[change].input {
+            let key = assigns[index].key
+            let prior = group.children.get_cloned_str(key) ?? fail Error.MissingKey
+            result.insert_str_view(key, move prior)
+            index += 1
+        }
+        let next = Instance<P, S> {
+            assign: assigns[index].value.clone(), component: move replacement.component,
+        }
+        result.insert_str_view(assigns[index].key, move next)
+        index += 1
+        change += 1
+    }
+    for i in index..assigns.len() {
+        let key = assigns[i].key
+        let prior = group.children.get_cloned_str(key) ?? fail Error.MissingKey
+        result.insert_str_view(key, move prior)
+    }
+    group.children = move result
+    report
+}
+
+/// Validate target identities, load one ordered batch and account for
+/// all replacement bodies together before installing any of them.
+priv fn prepare_children<P, S: std.Storable>(
+    group: Components<P, S>, frame: Frame, links: [Branch], expected: u64,
+    keys: [str], assigns: [Assign<P>],
+    update: Batch<P, S> -> Vec<Replacement<S>> from {} fails E,
+    move commands: Vec<Command>,
+) -> (Vec<PendingChild>, Vec<Replacement<S>>, u64, Patch) fails { Error, E } {
+    // An ordinary refresh supplies keys and keeps the old assigns.
+    // A reassignment supplies one complete assign per targeted child.
+    let count = if assigns.is_empty() { keys.len() } else { assigns.len() }
+    if count == 0 { fail .MissingKey }
+    if count > group.capacity { fail .Full }
+    // The default 512 regions fit in 64 bytes of flags. Keep
+    // arbitrary larger limits without allocating per possible region.
+    let marked: [u64; 8] = [0; 8]
+    let overflow = Map.with_capacity<u64, ()>(if group.len() > 512 { count } else { 0 })
+    let requests: Vec<PendingChild> = Vec.with_capacity(count)
+    let children = group.children.values_view()
+    let bodies = frame.regions.values_view()
+    let used = frame.bytes
+    for i in 0..count {
+        let key = if assigns.is_empty() { keys[i] } else { assigns[i].key }
+        let child = group.children.index_of_str_opt(key) ?? fail Error.MissingKey
+        if !links.is_empty() && links[child].first != links[child].end { fail .InvalidPatch }
+        if child < 512 {
+            let word = child / 64
+            let bit = 1u64 << (child % 64)
+            if marked[word] & bit != 0 { fail .DuplicateKey { key: key.clone() } }
+            marked[word] = marked[word] | bit
+        } else {
+            if overflow.contains(child) { fail .DuplicateKey { key: key.clone() } }
+            overflow.insert(child, ())
+        }
+        let position = frame.regions.index_of_str_opt(key) ?? fail Error.MissingKey
+        if children[child].component.markup != bodies[position] { fail .InvalidPatch }
+        used -= bodies[position].as_str().len()
+        requests.push(PendingChild { input: i, previous: child, position })
+    }
+    let proposed = prepare_batch(group, requests, assigns, update)?
+    let writes = 0u64
+    for i in 0..proposed.len() {
+        let body = proposed[i].component.markup
+        let size = body.as_str().len()
+        if size > frame.limits.max_bytes - used { fail .FrameTooLarge }
+        used += size
+        // A state-only edit needs no body exchange, including on rollback.
+        if body == bodies[requests[i].position] { requests[i].position = std.u64.MAX }
+        else { writes += 1 }
+    }
+    let changes = Changes { write: Vec.with_capacity<Write>(writes) }
+    for i in 0..proposed.len() {
+        if requests[i].position != std.u64.MAX { changes.write.push(write(proposed[i].key, proposed[i].component.markup)) }
+    }
+    let patch = Patch { base: expected, version: expected + 1, changes, commands }
+    (move requests, move proposed, used, move patch)
+}
+
+/// A second exchange restores the old components. Admission checked that
+/// the previous component markup matched the corresponding frame body.
+priv fn exchange_children<P, S: std.Storable>(
+    mut group: Components<P, S>, mut frame: Frame, edits: [PendingChild],
+    mut values: Vec<Replacement<S>>, bytes: u64,
+) {
+    let bodies = frame.regions.values_view_mut()
+    let instances = group.children.values_view_mut()
+    for i in 0..edits.len() {
+        let item = edits[i]
+        if item.position != std.u64.MAX {
+            bodies[item.position] = values[i].component.markup.clone()
+        }
+        std.mem.swap(mut instances[item.previous].component, mut values[i].component)
+    }
+    frame.bytes = bytes
+}
+
+priv struct SavedChildren<S> {
+    edits: Vec<PendingChild>
+    values: Vec<Replacement<S>>
+    offsets: Vec<Split>
+    bytes: u64
+}
+
+/// Store the frame's actual ranges. A caller can keep a component's
+/// markup with different field boundaries or with no ranges at all.
+priv fn stage_children<P, S: std.Storable>(
+    mut group: Components<P, S>, mut frame: Frame, links: [Branch], expected: u64,
+    keys: [str], assigns: [Assign<P>],
+    update: Batch<P, S> -> Vec<Replacement<S>> from {} fails E,
+    move commands: Vec<Command>,
+) -> (SavedChildren<S>, Patch) fails { Error, E } {
+    let (edits, values, bytes, patch) = prepare_children(group, frame, links, expected, keys, assigns, update, move commands)?
+    let prior = frame.bytes
+    let remember = frame.has_slots()
+    let offsets: Vec<Split> = if remember { Vec.with_capacity(values.len()) } else { [] }
+    for i in 0..values.len() {
+        let fields = exchange_slots(mut frame, values[i].key, values[i].component.slots.clone())
+        if remember { offsets.push(move fields) }
+    }
+    exchange_children(mut group, mut frame, edits, mut values, bytes)
+    (SavedChildren<S> { edits, values, offsets, bytes: prior }, move patch)
+}
+
+priv fn restore_children<P, S: std.Storable>(
+    mut group: Components<P, S>, mut frame: Frame, move saved: SavedChildren<S>,
+) {
+    let SavedChildren { edits, values, offsets, bytes } = move saved
+    exchange_children(mut group, mut frame, edits, mut values, bytes)
+    let remember = !offsets.is_empty()
+    if remember || frame.has_slots() {
+        for i in 0..values.len() {
+            let fields = if remember { std.mem.replace(mut offsets[i], Split {}) } else { Split {} }
+            replace_slots(mut frame, values[i].key, move fields)
+        }
+    }
+}
+
+priv fn change_children<P, S: std.Storable>(
+    mut group: Components<P, S>, mut frame: Frame, links: [Branch], expected: u64,
+    keys: [str], assigns: [Assign<P>],
+    update: Batch<P, S> -> Vec<Replacement<S>> from {} fails E,
+    move commands: Vec<Command>,
+) -> (Vec<PendingChild>, Patch) fails { Error, E } {
+    let (edits, values, bytes, patch) = prepare_children(group, frame, links, expected, keys, assigns, update, move commands)?
+    for i in 0..values.len() {
+        replace_slots(mut frame, values[i].key, values[i].component.slots.clone())
+    }
+    exchange_children(mut group, mut frame, edits, mut values, bytes)
+    (move edits, move patch)
+}
+
+/// Refresh existing children in one revision. Every key must already
+/// control its own visible region. Validate all targets before any loader
+/// runs, then check the combined frame budget before touching typed state.
+pub fn Session.dispatch_children<M, P, S: std.Storable>(
+    mut session: Session<ComponentPage<M, P, S>>, expected: u64, keys: [str],
+    update: Batch<P, S> -> Vec<Replacement<S>> from {} fails E,
+    move commands: Vec<Command> = [],
+) -> Patch fails { Error, E } {
+    check_version(session.version, expected)?
+    let (_, patch) = change_children(
+        mut session.state.components, mut session.frame, [], expected, keys, [], update, move commands,
+    )?
+    session.version = patch.version
+    move patch
+}
+
+/// Commit a batch and its reply together. The encoder sees the complete
+/// candidate, once. No parent or unaddressed component needs to be cloned.
+pub fn Session.dispatch_children_with<M, P, S: std.Storable, R>(
+    mut session: Session<ComponentPage<M, P, S>>, expected: u64, keys: [str],
+    update: Batch<P, S> -> Vec<Replacement<S>> from {} fails E,
+    encode: (Session<ComponentPage<M, P, S>>, Patch) -> R from {} fails E,
+    move commands: Vec<Command> = [],
+) -> R fails { Error, E } {
+    check_version(session.version, expected)?
+    let (saved, patch) = stage_children(
+        mut session.state.components, mut session.frame, [], expected, keys, [], update, move commands,
+    )?
+    session.version = patch.version
+    errdefer {
+        restore_children(mut session.state.components, mut session.frame, move saved)
+        session.version = expected
+    }
+    encode(session, patch)?
+}

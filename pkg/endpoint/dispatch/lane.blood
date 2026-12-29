@@ -1,0 +1,63 @@
+namespace dispatch
+
+priv fn reject(pool: Pool, move req: http.Request) -> Result<(), (http.Overloaded, http.Request)> {
+    let issue = http.Overloaded {
+        in_flight: pool.used.load(.Relaxed), max_in_flight: pool.limits.max_in_flight,
+        retry_after_secs: .Some(pool.limits.retry_after_secs),
+    }
+    .Err((issue, move req))
+}
+
+priv fn owner(pool: Pool, id: u64) -> bool {
+    pool.claimed.load(.Acquire) && pool.owner.load(.Relaxed) == id
+}
+
+priv layer Lane(pool: Pool): http.WorkerLane {
+    fn is_active() -> bool { true }
+    fn is_closed() -> bool { pool.stopping.load(.Acquire) }
+    fn max_response_bytes() -> u64 {
+        if pool.limits.max_response_bytes != 0 { pool.limits.max_response_bytes }
+        else { http.DEFAULT_WORKER_MAX_RESPONSE_BYTES }
+    }
+    fn claim_reactor(id: u64, move wake: http.OffloadWake) -> bool {
+        if pool.stopping.load(.Acquire) || pool.claimed.swap(true, .AcqRel) {
+            wake.release()
+            return false
+        }
+        let previous = std.sync.Mutex.with<http.OffloadWake, http.OffloadWake>(pool.wake, { mut slot =>
+            std.mem.replace<http.OffloadWake>(mut slot, move wake)
+        })
+        previous.release()
+        pool.owner.store(id, .Release)
+        true
+    }
+    fn release_reactor(id: u64) {
+        if owner(pool, id) { close(pool) }
+    }
+    fn try_submit(id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request,
+        move body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        if !owner(pool, id) || pool.stopping.load(.Acquire) || body is .Spooled { .. } ||
+           pool.used.load(.Relaxed) >= pool.limits.max_in_flight { return reject(pool, move req) }
+        let _ = pool.used.fetch_add(1, .Relaxed)
+        let pending = match pool.jobs.try_send(Job { conn, req, received_ns: meta.start_ns }) {
+            .Ok(_) => return .Ok(()),
+            .Err(.Closed(job)) => move job,
+            .Err(.Full(job)) => move job,
+        }
+        let _ = pool.used.fetch_sub(1, .Relaxed)
+        reject(pool, move pending.req)
+    }
+    fn drain_into(id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        if !owner(pool, id) { return 0 }
+        // A worker can signal after its result was already collected. Clear
+        // the kernel wake even if this turn has no outstanding results.
+        std.sync.Mutex.with<http.OffloadWake, ()>(pool.wake, { wake => wake.drain() })
+        // Re-arm before collecting so a concurrent send is either visible
+        // to this pass or leaves a signal for the next one.
+        if !pool.signalled.swap(false, .AcqRel) { return 0 }
+        let n = pool.completed.drain(mut out)
+        let _ = pool.used.fetch_sub(n, .Relaxed)
+        n
+    }
+    fn in_flight() -> u64 { pool.used.load(.Relaxed) }
+}

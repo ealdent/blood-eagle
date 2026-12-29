@@ -1,0 +1,97 @@
+namespace session
+
+@derive(Copy)
+pub struct Limits {
+    pub sessions: u64 = 4096,
+    pub record_bytes: u64 = 16384,
+    pub total_bytes: u64 = 16777216,
+}
+
+priv struct Slot { index: u64, row: Record }
+
+/// Stable timer slots avoid a full scan on every save. Space stays bounded
+/// by the configured number of concurrent sessions even under heavy churn.
+pub struct Table {
+    priv limits: Limits,
+    priv bytes: u64 = 0,
+    priv entries: Map<str, Slot> = Map.new(),
+    priv timers: std.sys.TimerHeap = std.sys.TimerHeap.new(),
+    priv ids: Vec<str> = [],
+    priv free: Vec<u64> = [],
+}
+
+pub fn Limits.validate(limits: Limits) fails { Error } {
+    if limits.sessions == 0 || limits.sessions > 1048576 || limits.record_bytes == 0 ||
+        limits.record_bytes > token.MAX_TOKEN_BYTES || limits.total_bytes < limits.record_bytes {
+        fail Error.Configuration
+    }
+}
+
+pub fn Table.new(limits: Limits = Limits {}) -> Table fails { Error } {
+    limits.validate()?
+    Table { limits }
+}
+
+priv fn forget(mut table: Table, id: str) {
+    let .Some(item) = table.entries.remove(id) else { return }
+    table.bytes -= item.row.value.len()
+    table.timers.set(item.index, .None)
+    table.ids[item.index] = ""
+    table.free.push(item.index)
+}
+
+priv fn expire_rows(mut table: Table, now: u64) {
+    for _ in 0..16 {
+        let .Some(slot) = table.timers.pop_due(now) else { break }
+        let id = table.ids[slot].clone()
+        forget(mut table, id)
+    }
+}
+
+
+priv fn fetch_row(table: Table, id: str, now: u64) -> Option<Record> {
+    let i = table.entries.index_of_opt(id) ?? return .None
+    let rows = table.entries.values_view()
+    if rows[i].row.expires_at <= now { return .None }
+    .Some(rows[i].row.clone())
+}
+
+priv fn save_row(mut table: Table, previous: Option<Version>, move next: Record, now: u64)
+    fails { StoreError } {
+    expire_rows(mut table, now)
+    let id = next.version.id.clone()
+    let revision = next.version.revision
+    if next.expires_at <= now || id.is_empty() || id.len() > 128 || revision == 0 { fail StoreError.Conflict }
+    let replaced = 0u64
+    if previous is .Some(old) {
+        let i = table.entries.index_of_opt(old.id) ?? fail StoreError.Conflict
+        let rows = table.entries.values_view()
+        if rows[i].row.version.revision != old.revision || old.revision == std.u64.MAX ||
+            revision != old.revision + 1 || rows[i].row.expires_at <= now { fail StoreError.Conflict }
+        if id != old.id && table.entries.contains(id) { fail StoreError.Conflict }
+        replaced = rows[i].row.value.len()
+    } else {
+        if revision != 1 || table.entries.contains(id) { fail StoreError.Conflict }
+        if table.entries.len() >= table.limits.sessions { fail StoreError.Capacity }
+    }
+    let bytes = next.value.len()
+    if bytes > table.limits.record_bytes || bytes > table.limits.total_bytes - (table.bytes - replaced) {
+        fail StoreError.Capacity
+    }
+    if previous is .Some(old) { forget(mut table, old.id) }
+    let index = table.free.pop() ?? table.ids.len()
+    if index == table.ids.len() { table.ids.push(id.clone()) } else { table.ids[index] = id.clone() }
+    table.bytes += bytes
+    table.timers.set(index, .Some(next.expires_at))
+    table.entries.insert(move id, Slot { index, row: move next })
+}
+
+pub layer Memory(table: std.sync.Shared<std.sync.Mutex<Table>>): Store {
+    fn fetch(id: str, now: u64) -> Option<Record> fails { StoreError } {
+        table.with_mutex { db => fetch_row(db, id, now) }
+    }
+    fn save(previous: Option<Version>, move next: Record, now: u64) fails { StoreError } {
+        table.with_mutex { mut db => save_row(mut db, previous, move next, now)? }
+    }
+    fn remove(id: str) fails { StoreError } { table.with_mutex { mut db => forget(mut db, id) } }
+}

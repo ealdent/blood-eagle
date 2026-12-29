@@ -1,0 +1,128 @@
+namespace pulse
+
+test "stream updates preserve order, optional positions move and overflow is explicit" {
+    let stream = Stream.new<u64>(2)?
+    assert stream.put("a", 1)?.is_none()
+    assert stream.put("b", 2)?.is_none()
+    let _ = stream.put("a", 3)?
+    assert stream.keys()[0] == "a"
+    if stream.get("a") is .Some(value) { assert value.to_owned() == 3 } else { assert false }
+    let _ = stream.put("b", 4, .Some(0))?
+    assert stream.keys()[0] == "b"
+    assert (try stream.put("c", 5)) == .Err(.Full)
+    assert stream.len() == 2 && stream.get("c").is_none()
+    stream.move_to("b", 10)?
+    assert stream.keys()[1] == "b"
+    assert (try stream.move_to("missing", 0)) == .Err(.MissingKey)
+    assert stream.remove("a") == .Some(3)
+    assert stream.remove("a").is_none()
+    stream.clear()
+    assert stream.len() == 0 && stream.get("b").is_none()
+}
+
+test "bounded windows evict the opposite edge and return its key" {
+    for window in [Window.KeepFirst, Window.KeepLast] {
+        let stream = Stream.new<u64>(2, window)?
+        let _ = stream.put("a", 1)?
+        let _ = stream.put("b", 2)?
+        let gone = stream.put("c", 3, .Some(1))?
+        assert stream.len() == 2
+        if window == .KeepFirst {
+            assert gone == .Some("b")
+            assert stream.keys()[1] == "c"
+        } else {
+            assert gone == .Some("a")
+            assert stream.keys()[0] == "c"
+        }
+    }
+}
+
+priv fn draw(stream: Stream<str>) -> Frame fails { Error, html.Error } {
+    let frame = Frame.new()
+    stream.render(mut frame, { key, text => html.strict"<p id=\"$key\">$text</p>"? })?
+    frame
+}
+
+test "a Pulse test client follows stream inserts, moves, removals, commands and revision checks" {
+    let stream = Stream.new<str>(4)?
+    let _ = stream.put("one", "1")?
+    let _ = stream.put("two", "2")?
+    let session = Session.mount<Stream<str>>(move stream, { rows => draw(rows)? })?
+    let client = TestClient.mount(session)?
+    assert client.version() == 0 && client.keys().len() == 2
+    let patch = session.dispatch(client.version(), { before =>
+        let after = before.clone()
+        let _ = after.remove("one")
+        let _ = after.put("three", "<3>", .Some(0))?
+        Transition.render<Stream<str>>(move after, { rows => draw(rows)? })?.send(Command.title("Help"))
+    })?
+    client.apply(patch)?
+    assert client.keys()[0] == "three"
+    assert client.commands()[0] == Command.title("Help")
+    assert client.markup("one").is_none()
+    assert client.markup("three") == .Some("<p id=\"three\">&lt;3&gt;</p>")
+    assert (try client.apply(patch)) == .Err(.Stale(1))
+    let invalid = Patch {
+        base: 1, version: 2, changes: Changes {
+            remove: ["three"], place: [Place { key: "two", before: "unknown" }],
+        },
+    }
+    assert (try client.apply(invalid)) == .Err(.MissingKey)
+    assert client.version() == 1 && client.keys()[0] == "three"
+    client.apply(session.sync(0))?
+    assert client.commands().is_empty()
+}
+
+test "region reuse copies only known keys, enforces new limits and leaves the old frame untouched" {
+    let session = counter(24)?
+    let old = session.snapshot()
+    let patch = session.dispatch_with_frame(0, { n, previous =>
+        Transition.render<u64>(n + 1, { value =>
+            let next = Frame.new()
+            assert !next.reuse(previous, "missing")?
+            assert next.reuse(previous, "label")?
+            let tiny = Frame.new(Limits { max_bytes: 1 })
+            assert (try tiny.reuse(previous, "value")) == .Err(.FrameTooLarge)
+            next.add("value", html.strict"<output>$value</output>"?)?
+            next
+        })?
+    })?
+    assert old.changes.write[1].markup == "<output>24</output>"
+    assert patch.changes.write.len() == 1
+    assert patch.changes.write[0].markup == "<output>25</output>"
+}
+
+test "reset validates a complete snapshot and only discards keys outside the selected window" {
+    let stream = Stream.new<u64>(2)?
+    let _ = stream.put("old", 0)?
+    let too_many = try stream.reset([("a", 1), ("b", 2), ("c", 3)])
+    assert too_many == .Err(.Full) && stream.get("old").is_some()
+    let repeated = try stream.reset([("a", 1), ("a", 2)])
+    assert repeated == .Err(.DuplicateKey("a")) && stream.get("old").is_some()
+    assert stream.reset([("a", 1), ("b", 2)])?.is_empty()
+    assert stream.get("old").is_none() && stream.index("b") == .Some(1)
+    let newest = Stream.new<u64>(2, .KeepLast)?
+    assert newest.reset([("a", 1), ("b", 2), ("c", 3)])? == ["a"]
+    assert newest.index("b") == .Some(0) && newest.index("c") == .Some(1)
+    let invalid = try newest.reset([("bad key", 1), ("b", 2), ("c", 3)])
+    assert invalid == .Err(.InvalidKey)
+    let oldest = Stream.new<u64>(2, .KeepFirst)?
+    assert oldest.reset([("a", 1), ("b", 2), ("c", 3)])? == ["c"]
+    assert oldest.get("c").is_none() && oldest.index("b") == .Some(1)
+    assert oldest.reset([])?.is_empty() && oldest.len() == 0
+}
+
+test "targeted stream updates preserve order and a failed callback cannot replace a row" {
+    let stream = Stream.new<str>(2)?
+    let _ = stream.reset([("a", "first"), ("b", "second")])?
+    stream.update("b", { old => "new $old" })?
+    let missing = try stream.update("c", { _ => "ignored" })
+    assert missing == .Err(.MissingKey)
+    let rejected = try stream.update("b", { old =>
+        if old.starts_with("new") { fail Error.InvalidKey }
+        "unexpected"
+    })
+    assert rejected == .Err(.InvalidKey)
+    let .Some(value) = stream.get("b") else { fail Error.MissingKey }
+    assert value == "new second" && stream.index("b") == .Some(1)
+}

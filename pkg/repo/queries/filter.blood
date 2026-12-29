@@ -1,0 +1,84 @@
+namespace queries
+
+/// Scalar comparisons consume exactly one value. Missing and Present use
+/// none. An empty AnyOf list matches no row.
+pub struct Filter {
+    pub field: str,
+    pub op: Op,
+    pub values: Vec<sql.Val> = [],
+}
+
+pub fn compare(field: str, op: Op, move value: sql.Val) -> Filter {
+    Filter { field: field.clone(), op, values: [value] }
+}
+
+priv fn accepts(column: Column, value: sql.Val, limit: u64) -> bool {
+    match value {
+        .Int(_) => column.rule.kind == .Integer,
+        .Real(n) => column.rule.kind == .Real && n.is_finite(),
+        .Bool(_) => column.rule.kind == .Boolean,
+        .Text(s) => column.rule.kind == .Text && s.len() <= limit && !s.contains("\0"),
+        _ => false,
+    }
+}
+
+priv fn allowed(column: Column, op: Op) -> bool {
+    for item in column.rule.allow {
+        if op == item { return true }
+    }
+    false
+}
+
+priv fn predicate(col: Column, filter: Filter, limit: u64) -> sql.Query fails { Error } {
+    if !allowed(col, filter.op) { fail Error.Denied }
+    let count = filter.values.len()
+    match filter.op {
+        .Missing | .Present => {
+            if count != 0 { fail Error.InvalidValue }
+        },
+        .AnyOf => if count == 0 { return sql"1 = 0" },
+        _ => if count != 1 { fail Error.InvalidValue },
+    }
+    for value in filter.values {
+        if !accepts(col, value, limit) { fail Error.InvalidValue }
+    }
+    let builder = sql.begin(count + 1, 24)
+    builder.push_ident(col.column)
+    builder.lit(match filter.op {
+        .Equal => " = ", .Different => " <> ", .Above => " > ", .AtLeast => " >= ",
+        .Below => " < ", .AtMost => " <= ", .AnyOf => " IN (",
+        .Missing => " IS NULL", .Present => " IS NOT NULL",
+    })
+    for i in 0..count {
+        if i != 0 { builder.lit(", ") }
+        builder.push_val(filter.values[i].clone())
+    }
+    if filter.op == .AnyOf { builder.lit(")") }
+    builder.finish()
+}
+
+/// Application scope is mandatory and never participates in user OR logic.
+priv fn predicates(source: Source, scope_filter: sql.Query, filters: [Filter]) -> Vec<sql.Query> fails { Error } {
+    if !scope_filter.is_ok() { fail Error.InvalidScope }
+    if scope_filter.is_empty() { fail Error.EmptyScope }
+    if filters.len() > source.limits.filters { fail Error.TooManyFilters }
+    let remaining = source.limits.values
+    let parts: Vec<sql.Query> = [scope_filter.clone()]
+    for filter in filters {
+        if filter.values.len() > remaining { fail Error.TooManyValues }
+        remaining -= filter.values.len()
+        let i = position(source, filter.field)?
+        parts.push(predicate(source.columns[i], filter, source.limits.bytes)?)
+    }
+    parts
+}
+
+pub fn Source.count(source: Source, scope_filter: sql.Query, filters: [Filter]) -> sql.Query fails { Error } {
+    let clause = sql.where_all(predicates(source, scope_filter, filters)?)
+    sql"SELECT count(*) FROM ${source.table} $clause"
+}
+
+pub fn Source.exists(source: Source, scope_filter: sql.Query, filters: [Filter]) -> sql.Query fails { Error } {
+    let clause = sql.where_all(predicates(source, scope_filter, filters)?)
+    sql"SELECT EXISTS(SELECT 1 FROM ${source.table} $clause)"
+}

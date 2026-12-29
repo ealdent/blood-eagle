@@ -1,0 +1,94 @@
+namespace library
+
+/// The common shelf is public. A private shelf would include its authorized
+/// owner or tenant in the receipt namespace.
+priv fn creation_key(req: http.Request) -> Option<transactions.ReceiptKey> fails { controller.Error } {
+    let field = controller.single_header(req, "Idempotency-Key", 130)?
+    let .Some(value) = move field else { return .None }
+    let trim: u64 = if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
+        1
+    } else { 0 }
+    let segment: view str = value[trim..value.len() - trim]
+    let token = segment.to_owned()
+    .Some(transactions.receipt_key("shelf.create.v1", token) ?? fail controller.Error.BadInput)
+}
+
+priv enum Creation {
+    Inserted(Book), Replayed(Book), Conflict, Withdrawn, Unconfirmed,
+}
+
+priv fn insert_book(draft: Draft) -> Book needs { sql.Db } fails { Failure } {
+    sql"INSERT INTO books(title, author, year) VALUES(${draft.title}, ${draft.author}, ${draft.year}) RETURNING id, title, author, year, version".returning_one<Book>() ?? fail Failure.Unavailable
+}
+
+priv fn save_reference(tx: transactions.Context, draft: Draft) -> Result<(Book, str), Failure> needs { sql.Db } {
+    provide { sql.InTx(tx.id()) } {
+        let book = insert_book(draft) ?? return .Err(.Unavailable)
+        let id = "${book.id}"
+        .Ok((move book, id))
+    }
+}
+
+priv fn current_reference(tx: transactions.Context, saved: str, draft: Draft)
+    -> Result<Book, Failure> needs { sql.Db } {
+    let id = std.num.parse_i64(saved) ?? return .Err(.Unavailable)
+    provide { sql.InTx(tx.id()) } {
+        let existing = find_book(id) ?? return .Err(.Unavailable)
+        let .Some(book) = move existing else { return .Err(.Stale) }
+        if book.version != 1 || book.title != draft.title || book.author != draft.author || book.year != draft.year {
+            return .Err(.Stale)
+        }
+        .Ok(move book)
+    }
+}
+
+priv fn create_with_receipt(draft: Draft, key: transactions.ReceiptKey)
+    -> Creation needs { sql.Db, std.sys.Clock } fails { Failure } {
+    let now = std.sys.Clock.wall().ns
+    if now < 0 { fail Failure.Unavailable }
+    let retain = transactions.Retention { now: now / 1000000000, seconds: 86400, sweep: 8 }
+    let outcome = transactions.once<Book, Failure>(key, retain,
+        { tx => save_reference(tx, draft) },
+        { tx, saved => current_reference(tx, saved, draft) },
+    )
+    match move outcome {
+        .Ok(receipt) => if receipt.replayed { .Replayed(receipt.value.clone()) } else { .Inserted(receipt.value.clone()) },
+        .Err(.Step { cause: .Operation(.Stale), rollback_error: .None, .. }) => .Conflict,
+        .Err(.Commit { .. }) => .Unconfirmed,
+        .Err(_) => fail Failure.Unavailable,
+    }
+}
+
+priv fn request_creation(sender: repo.Sender<Command, Result<Reply, Failure>>, draft: Draft, key: transactions.ReceiptKey)
+    -> Creation fails { Failure } {
+    let cmd = Command.CreateOnce { draft: draft.clone(), key: key.clone() }
+    let answer = repo.call_for<Command, Result<Reply, Failure>>(sender, move cmd, 2500000000) catch {
+        repo.WaitError.Unconfirmed => return .Unconfirmed,
+        repo.WaitError.Expired => return .Withdrawn,
+        _ => fail Failure.Unavailable,
+    }
+    match move answer {
+        .Ok(.Created(result)) => move result,
+        .Ok(_) => fail Failure.Unavailable,
+        .Err(reason) => fail reason,
+    }
+}
+
+priv fn add_book(req: http.Request, draft: Draft, links: routes.Links)
+    -> http.Response needs { Books } fails { controller.Error, Failure, routes.LinkError } {
+    let state = if creation_key(req)? is .Some(key) {
+        Books.create_once(draft, key)?
+    } else { Creation.Inserted(Books.create(draft)?) }
+    let replayed = state is .Replayed(_)
+    let book = match move state {
+        .Inserted(entry) => move entry,
+        .Replayed(entry) => move entry,
+        .Conflict => return http.Response.error_json(409, "receipt_conflict", "The request or its saved book has changed."),
+        .Unconfirmed => return http.Response.error_json(504, "unconfirmed", "Retry with the same key and input.")
+            .with_header("X-Command-Outcome", "unconfirmed"),
+        .Withdrawn => return controller.problem(.Json, 503).with_header("X-Command-Outcome", "not-started"),
+    }
+    let target = links.path(24, [("id", "${book.id}")])?
+    let result = http.Response.json(201, book).with_header("Location", target).with_header("ETag", etag(book))
+    if replayed { result.with_header("Idempotency-Replayed", "true") } else { move result }
+}

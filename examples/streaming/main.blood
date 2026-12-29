@@ -1,0 +1,94 @@
+namespace streaming
+
+priv fn serve(port: u16, root: str, site: staticfiles.Site, config: Locations) needs {
+    std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks,
+} fails {
+    std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, endpoint.InvalidLimits,
+    routes.InvalidPath, routes.LinkError, html.Error, filestream.Invalid,
+} {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let readers = filestream.Pool.new(filestream.Options { readers: 2, max_bytes: 67108864, idle_ms: 3000 })?
+    defer readers.release()
+    run(port, root, site, config, readers, signals)?
+}
+
+priv fn run(port: u16, root: str, site: staticfiles.Site, config: Locations, readers: filestream.Pool, signals: std.sys.SignalWatcher) needs {
+    std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks,
+} fails {
+    std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, endpoint.InvalidLimits,
+    routes.InvalidPath, routes.LinkError, html.Error,
+} {
+    let report = report_page(config)?
+    let limits = endpoint.defaults()
+    limits.max_response_bytes = 17_000_000
+    let listener = http.ServerConfig {
+        port, drain_ms: 1000, max_conns: 256,
+        config: http.Config { idle_ms: 5000, read_progress_ms: 1500, max_body: 4096, write_ms: 5000 },
+    }
+    let workers = endpoint.worker_pool(limits)?
+    defer workers.release()
+    provide {
+        http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 16 }), Reports,
+        streams.Inline(streams.Limits { concurrent: 2 }), filestream.Drive(readers, [7]),
+        Files(site, root, readers, report), endpoint.CheckAge(limits), http.WorkerLane.FromPool(workers),
+        http.Ticker.None, http.PipeLane.None,
+    } {
+        let (server, handle) = http.BoundServer.bind(move listener)?
+        defer handle.release()
+        scope {
+            let work = fork { workers.run() }
+            let files = fork { readers.run(handle) }
+            defer {
+                workers.close()
+                readers.close()
+                std.tasks.Task.join_ok<()>(move work)
+                std.tasks.Task.join_ok<()>(move files)
+            }
+            server.run_on_signals(signals)?
+        }
+    }
+}
+
+pub fn main() -> u8 fails {
+    std.sys.IoError, assets.Error, http.RouteConflict, http.WorkerLimitExceeded, endpoint.InvalidLimits,
+    routes.InvalidPath, routes.LinkError, html.Error, filestream.Invalid,
+    routes.DeclarationError, routes.InvalidOrigin, routes.OriginError, http.HostConflict,
+} {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let root = std.sys.Env.var("BLOOD_ROOT") ?? "examples/streaming/site"
+        let mode = std.sys.Env.var("BLOOD_MODE") ?? "dev"
+        let port = std.num.parse_u64(std.sys.Env.var("BLOOD_PORT") ?? "4140") ?? 0
+        if port == 0 || port > 65535 { return 2 }
+        match mode {
+            "dev" => devserver.serve(port.to_u16(), devserver.Options {
+                root: root.clone(), poll_ms: 100, heartbeat_ms: 1000, idle_ms: 1500,
+            })?,
+            "digest" => {
+                let manifest = assets.digest(root)?
+                let encoded = std.json.encode(manifest)
+                std.sys.Stdio.write_out("$encoded\n")?
+            },
+            "clean" => {
+                let count = assets.clean(root, assets.Cleanup { all: true })?
+                std.sys.Stdio.write_out("$count\n")?
+            },
+            "guides" => {
+                let site = staticfiles.Site.load(root)?
+                let config = locations(site) ?? { return 2 }
+                let archive = configured("BLOOD_ARCHIVE_BASE") ?? { return 2 }
+                guides(port.to_u16(), move site, move config, archive)?
+            },
+            "serve" => {
+                let site = staticfiles.Site.load(root)?
+                let config = locations(site) ?? { return 2 }
+                serve(port.to_u16(), root, site, config)?
+            },
+            _ => {
+                std.sys.Stdio.eprintln("BLOOD_MODE must be dev, digest, clean, guides or serve")
+                return 2
+            },
+        }
+        0
+    }
+}

@@ -1,0 +1,99 @@
+namespace http2
+
+test "stream routes retain matching policy and do not become implicit HEAD handlers" {
+    let b = http.RouterBuilder.new()
+    b.add_stream(.Get, "/events/{topic}", 9)?
+    let r = b.compile()?
+    let .Stream(req) = route_message(r, example("GET", "/events/news"), true) else { assert false; return }
+    assert req.route_id == 9 && req.param(0) == .Some("news")
+    let .Inline(head) = route_message(r, example("HEAD", "/events/news"), true) else { assert false; return }
+    assert head.match_status == 405
+}
+
+test "stream heads retain repeated fields and strip HTTP1 framing and the cached date terminator" {
+    let head = http.ResponseHead.ok().with_header("Transfer-Encoding", "chunked")?
+        .with_header("Content-Length", "200")?
+        .with_header("Connection", "close")?
+        .with_added_header("Set-Cookie", "a=1")?
+        .with_added_header("Set-Cookie", "a=2")?
+    let date = b"Date: Mon, 01 Jun 2026 12:34:56 GMT\r\n"
+    let .Some(headers) = fields(head, date, 4096) else { assert false; return }
+    let m = http.H2Message { headers }
+    assert field(m, ":status") == .Some("200")
+    assert field(m, "date") == .Some("Mon, 01 Jun 2026 12:34:56 GMT")
+    assert field(m, "transfer-encoding").is_none() && field(m, "connection").is_none()
+    assert field(m, "content-length").is_none()
+    let cookies = 0u64
+    for h in m.headers { if h.named("set-cookie") { cookies += 1 } }
+    assert cookies == 2
+    assert fields(head, date, 16).is_none()
+    assert fields(http.ResponseHead.new(103), date, 4096).is_none()
+}
+
+priv fn feed(key: u32, size: u64) -> Source {
+    Source {
+        meta: http.RequestMeta { conn_id: http.ConnId { slot: key, gen: 1 } },
+        producer: .Events(http.SseConfig { max_queue_bytes: size, write_timeout_ms: 1000 }),
+    }
+}
+
+test "bound encoded event bytes across streams, retain write age and release once" {
+    let sources = Sources {}
+    let tickets = Tickets {}
+    let cfg = Options { buffered_bytes: 32 }
+    sources.open.insert(1, feed(1, 20))
+    sources.open.insert(3, feed(3, 32))
+    assert !append_event(mut sources, 1, http.SseFrame { event: "bad\nid", data: "a" }, 1, cfg)
+    assert !append_event(mut sources, 1, http.SseFrame.data("\n\n\n"), 1, cfg)
+    assert sources.held == 0
+    assert append_event(mut sources, 1, http.SseFrame.data("A"), 2, cfg)
+    assert append_event(mut sources, 1, http.SseFrame.data("B"), 3, cfg)
+    assert sources.held == 18
+    assert !append_event(mut sources, 1, http.SseFrame.data("C"), 4, cfg)
+    assert !append_event(mut sources, 3, http.SseFrame.data("1234567"), 5, cfg)
+    assert append_event(mut sources, 3, http.SseFrame.data("123456"), 6, cfg)
+    assert sources.held == 32
+    let .Some(i) = sources.open.index_of_opt(1) else { assert false; return }
+    let items = sources.open.values_view_mut()
+    assert items[i].until == 1002
+    items[i].offset = 9
+    assert append_event(mut sources, 1, http.SseFrame.data("C"), 7, cfg)
+    assert sources.held == 32
+    provide { NoStreams, http.SseHub.None } {
+        close_stream(mut sources, mut tickets, 1, .PeerClosed)
+        close_stream(mut sources, mut tickets, 1, .PeerClosed)
+        assert sources.held == 14 && sources.open.len() == 1
+        close_streams(mut sources, mut tickets, .Shutdown)
+        assert sources.held == 0 && sources.open.is_empty()
+    }
+}
+
+priv layer Blocks: http.Exchange {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(http.Response.status(500))
+    }
+    fn pull(_meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        if flight.raw() == 0 { return .Wait }
+        if flight.raw() == 1 { return .More }
+        out.push_str("test")
+        if flight.raw() == 2 { .Wait } else { .Done }
+    }
+}
+
+test "waiting has a retry deadline and the adapter rejects invalid or oversized chunks" {
+    provide { Blocks } {
+        let cfg = Options { chunk_bytes: 3, pull_retry_ms: 12 }
+        for key in 0..4 {
+            let source = Source { meta: http.RequestMeta {}, producer: .Pull(http.FlightId.new(key)) }
+            let held = 0u64
+            let status = fill(mut source, mut held, 500, cfg)
+            if key == 0 {
+                assert status is .Waiting && source.next == 512 && held == 0
+                assert fill(mut source, mut held, 506, cfg) is .Waiting && source.next == 512
+            } else if key == 3 {
+                assert status is .Abort(.Overflow)
+            } else { assert status is .Abort(.IoError) }
+        }
+    }
+}

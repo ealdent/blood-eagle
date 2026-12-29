@@ -1,0 +1,118 @@
+/// A single-region update and its prepared reply. The caller keeps the
+/// same owner lease from preparation to commit. Dropping an uncommitted
+/// candidate discards both values.
+namespace pulse
+
+pub struct PreparedRegion<S, R> {
+    priv base: u64
+    priv key: str
+    priv position: u64
+    priv component: Component<S>
+    priv output: R
+}
+
+priv fn region_position<S>(session: Session<S>, expected: u64, key: str) -> u64 fails { Error } {
+    check_version(session.version, expected)?
+    session.frame.regions.index_of_str_opt(key) ?? fail Error.MissingKey
+}
+
+priv fn check_region<S>(
+    session: Session<S>, expected: u64, key: str, next: Component<S>,
+) -> u64 fails { Error } {
+    let position = region_position(session, expected, key)?
+    check_region_bytes(session.frame, position, next.markup)?
+    position
+}
+
+priv fn check_region_bytes(frame: Frame, position: u64, next: html.Html) fails { Error } {
+    let old = frame.regions.values_view()[position].as_str().len()
+    let room = frame.limits.max_bytes - (frame.bytes - old)
+    if next.as_str().len() > room { fail .FrameTooLarge }
+}
+
+priv fn region_changes(frame: Frame, position: u64, key: str, next: html.Html) -> Changes {
+    if frame.regions.values_view()[position] == next { return Changes {} }
+    Changes { write: [write(key, next)] }
+}
+
+priv fn exchange_slots(mut frame: Frame, key: str, move next: Split) -> Split {
+    let keep = fit_slots(mut next, frame.limits.max_slots_per_region)
+    if !frame.slots.is_empty() {
+        if !keep { return frame.slots.remove(key) ?? Split {} }
+        if frame.slots.index_of_str_opt(key) is .Some(index) {
+            let values = frame.slots.values_view_mut()
+            return std.mem.replace(mut values[index], move next)
+        }
+    }
+    if keep { frame.slots.insert_str_view(key, move next) }
+    Split {}
+}
+
+priv fn exchange_body(
+    mut frame: Frame, position: u64, key: str, move markup: html.Html, move slots: Split,
+) -> (html.Html, Split) {
+    let size = markup.as_str().len()
+    let bodies = frame.regions.values_view_mut()
+    let previous = std.mem.replace(mut bodies[position], move markup)
+    frame.bytes = frame.bytes - previous.as_str().len() + size
+    let offsets = exchange_slots(mut frame, key, move slots)
+    (move previous, move offsets)
+}
+
+/// Installing and restoring the preview cannot fail after admission.
+/// Exchange one body in place to preserve sibling order.
+priv fn exchange_region<S: std.Storable>(
+    mut session: Session<S>, position: u64, key: str, move next: Component<S>, version: u64,
+) -> Component<S> {
+    let Component { state, markup, slots } = move next
+    let (previous, offsets) = exchange_body(mut session.frame, position, key, move markup, move slots)
+    let value = std.mem.replace(mut session.state, move state)
+    session.version = version
+    Component<S> { state: move value, markup: move previous, slots: move offsets }
+}
+
+/// A single-region change and its encoded reply commit together. Only
+/// the changed state and body are held for rollback. No sibling is copied.
+pub fn Session.dispatch_region_with<S: std.Storable, R>(
+    mut session: Session<S>, expected: u64, key: str,
+    update: S -> Component<S> from {} fails E,
+    encode: (Session<S>, Patch) -> R from {} fails E,
+    move commands: Vec<Command> = [],
+) -> R fails { Error, E } {
+    let position = region_position(session, expected, key)?
+    let next = update(session.state)?
+    check_region_bytes(session.frame, position, next.markup)?
+    let changes = region_changes(session.frame, position, key, next.markup)
+    let patch = Patch { base: expected, version: expected + 1, changes, commands }
+    let prior = exchange_region(mut session, position, key, move next, patch.version)
+    errdefer { let _ = exchange_region(mut session, position, key, move prior, expected) }
+    encode(session, patch)?
+}
+
+/// Encode against a temporary candidate view, then restore the current
+/// session on both success and failure. The callback must stage any
+/// external changes. It runs exactly once after admission.
+pub fn Session.prepare_region<S: std.Storable, R: std.Storable>(
+    mut session: Session<S>, expected: u64, key: str, move next: Component<S>,
+    prepare: (Session<S>, Patch) -> R from {} fails E, move commands: Vec<Command> = [],
+) -> PreparedRegion<S, R> fails { Error, E } {
+    let position = check_region(session, expected, key, next)?
+    let changes = region_changes(session.frame, position, key, next.markup)
+    let patch = Patch { base: expected, version: expected + 1, changes, commands }
+    let prior = exchange_region(mut session, position, key, move next, patch.version)
+    errdefer { let _ = exchange_region(mut session, position, key, move prior, expected) }
+    let output = prepare(session, patch)?
+    let component = exchange_region(mut session, position, key, move prior, expected)
+    PreparedRegion<S, R> { base: expected, key: key.clone(), position, component, output }
+}
+
+/// Commit once to the session that prepared the region. Reject a stale
+/// version, missing key or changed position before replacing any state.
+pub fn Session.commit_region<S: std.Storable, R>(
+    mut session: Session<S>, move ready: PreparedRegion<S, R>,
+) -> R fails { Error } {
+    let PreparedRegion { base, key, position, component, output } = move ready
+    if check_region(session, base, key, component)? != position { fail .InvalidPatch }
+    let _ = exchange_region(mut session, position, key, move component, base + 1)
+    move output
+}

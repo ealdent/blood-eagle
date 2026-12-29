@@ -1,0 +1,98 @@
+namespace logger
+
+priv fn feed() needs { endpoint.Observer } {
+    endpoint.Observer.start(1, "GET", "/health")
+    endpoint.Observer.finish(endpoint.Event {
+        request_id: 1, method: "GET", route: "/health", stage: "health", status: 200,
+    })
+    endpoint.Observer.start(2, "POST", "/items/{id}")
+    endpoint.Observer.finish(endpoint.Event {
+        request_id: 2, method: "POST", route: "/items/{id}", stage: "update", status: 409,
+        failure: .Some(.Fallback(422)),
+        elapsed_ns: 510, worker_delay_ms: .Some(17), request_bytes: 16, response_bytes: 20,
+    })
+    endpoint.Observer.closed(.Overflow)
+    endpoint.Observer.closed(.Closed)
+}
+
+priv fn restores_silent_observer(queue: telemetry.Buffer) -> bool needs { Policy, endpoint.Observer, std.sys.Clock } {
+    if endpoint.Observer.enabled() { return false }
+    provide { Observe(queue) } {
+        if !endpoint.Observer.enabled() { return false }
+        feed()
+    }
+    !endpoint.Observer.enabled()
+}
+
+priv layer HideHealth: Policy {
+    fn start(_id: u64, _method: str, route: str) -> Option<std.log.Level> {
+        if route == "/health" { .None } else { .Some(.Debug) }
+    }
+    fn finish(event: endpoint.Event) -> Option<std.log.Level> {
+        if event.route == "/health" { .None } else { .Some(status_level(event.status)) }
+    }
+}
+
+test "log completions by status, report saturation and skip ordinary close events" {
+    let queue = telemetry.Buffer.new(4)?
+    defer queue.release()
+    provide { std.sys.Clock.Fixed, Policy.Normal, endpoint.Silent } { assert restores_silent_observer(queue) }
+    assert queue.take() is .Some(telemetry.Record { level: .Info, status: 200, .. })
+    assert queue.take() is .Some(telemetry.Record {
+        event: "endpoint.stop", level: .Warn, status: 409, id: 2, stage: "update",
+        failure: .Some(telemetry.Failure { source: .Fallback, status: 422 }),
+        elapsed_ns: 510, worker_delay_ms: .Some(17), input_bytes: 16, output_bytes: 20, parameters: .None, ..
+    })
+    assert queue.take() is .Some(telemetry.Record { event: "endpoint.close", level: .Warn, stage: "overflow", .. })
+    assert queue.take().is_none()
+    assert status_level(500) == .Error
+    queue.close()
+}
+
+test "a policy can suppress a route and select a separate level for dispatch" {
+    let queue = telemetry.Buffer.new(4)?
+    defer queue.release()
+    provide { std.sys.Clock.Fixed, HideHealth, endpoint.Silent } { assert restores_silent_observer(queue) }
+    assert queue.take() is .Some(telemetry.Record { event: "endpoint.start", id: 2, level: .Debug, .. })
+    assert queue.take() is .Some(telemetry.Record { event: "endpoint.stop", id: 2, level: .Warn, .. })
+    assert queue.take() is .Some(telemetry.Record { event: "endpoint.close", .. })
+    assert queue.take().is_none()
+    queue.close()
+}
+
+priv layer QuietExpiry: Policy needs { Policy } {
+    fn expired(method: str, route: str, age: endpoint.Expiry) -> Option<std.log.Level> {
+        assert method == "GET" && route == "/books/{id}" && age.limit_ms == 11
+        .None
+    }
+    ..
+}
+
+test "logging expiry reports only the public timing and permits suppression" {
+    let queue = telemetry.Buffer.new(1)?
+    defer queue.release()
+    provide { std.sys.Clock.Fixed, Policy.Normal } { record_expired(queue) }
+    assert queue.stats().accepted == 1 && queue.stats().full == 1
+    check_record(queue)
+    queue.close()
+}
+
+priv fn record_expired(queue: telemetry.Buffer) needs { Policy, std.sys.Clock } {
+    let age = endpoint.Expiry { delay_ms: 20, limit_ms: 11, retry_after_secs: 3 }
+    provide { QuietExpiry, Observe(queue) } {
+        endpoint.Observer.expired("GET", "/books/{id}", age)
+    }
+    assert queue.take().is_none()
+    provide { Observe(queue) } {
+        endpoint.Observer.expired("GET", "/books/{id}", age)
+        endpoint.Observer.expired("GET", "/second", age)
+    }
+}
+
+priv fn check_record(queue: telemetry.Buffer) {
+    let .Some(record) = queue.take() else { assert false; return }
+    assert record.level == .Warn && record.event == "endpoint.expired" && record.status == 503
+    assert record.id == 0 && record.pattern == "/books/{id}" && record.method == "GET"
+    assert record.worker_delay_ms == .Some(20) && record.elapsed_ns == 0 && record.parameters.is_none()
+    assert record.context is .Expired { limit_ms: 11, retry_after_secs: 3 }
+}

@@ -1,0 +1,93 @@
+namespace channelhttp
+
+/// The caller owns the wire, listener, attachment and signal watcher. Supply
+/// the same Links handle to any application service that waits for a reader.
+pub fn serve_linked_using_on(listener: std.os.Fd, signals: std.sys.SignalWatcher, options: socket.Options,
+    limits: endpoint.Limits, move table: Vec<routes.Route>, links: endpoint.Links) needs {
+    socket.Wire, socket.Attachment, channels.Guard, channels.SocketHandler, endpoint.Site, endpoint.Observer,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { socket.Configuration, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, endpoint.InvalidLimits } {
+    let site = endpoint.LinkedSite.new(move table)
+    serve_linked_site_on(listener, signals, options, limits, site, links)?
+}
+
+/// Borrow an already prepared site when launching the listener inside a
+/// channel pool's lexical worker scope.
+pub fn serve_linked_site_on(listener: std.os.Fd, signals: std.sys.SignalWatcher, options: socket.Options,
+    limits: endpoint.Limits, site: endpoint.LinkedSite, links: endpoint.Links) needs {
+    socket.Wire, socket.Attachment, channels.Guard, channels.SocketHandler, endpoint.Site, endpoint.Observer,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { socket.Configuration, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, endpoint.InvalidLimits } {
+    let pool = endpoint.worker_pool(limits)?
+    defer pool.release()
+    provide { socket.Ingress.Buffered, http.SseHub.None, http.WorkerLane.FromPool(pool) } {
+        serve_linked_pools_on(listener, signals, options, limits, site, links, endpoint.share_pool(pool))?
+    }
+}
+
+/// Supply custom admission or a streaming body receiver. The lane and
+/// array must cover the same workers. This consumes one shared handle per
+/// distinct pool, including on early configuration failure.
+pub fn serve_linked_pools_on(listener: std.os.Fd, signals: std.sys.SignalWatcher, options: socket.Options,
+    limits: endpoint.Limits, site: endpoint.LinkedSite, links: endpoint.Links,
+    move pools: Vec<http.WorkerPool>) needs {
+    socket.Ingress, socket.Wire, socket.Attachment, channels.Guard, channels.SocketHandler,
+    endpoint.Site, endpoint.Observer, http.WorkerLane,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { socket.Configuration, std.sys.IoError, http.RouteConflict, endpoint.InvalidLimits } {
+    defer { for pool in move pools { pool.release() } }
+    provide { endpoint.LinkedApplication(site, links), endpoint.LinkedWorker(site, links, limits),
+        endpoint.Track(links, limits) } {
+        serve(listener, signals, options, limits, pools.view_linear(), Option<view endpoint.Links>.Some(links))?
+    }
+}
+
+/// Serve ordinary HTTP routes and Phoenix socket mounts without monitoring
+/// reader departures. Inline routes bypass admission. Other requests use
+/// the configured pool even if the client has already left.
+pub fn serve_using_on(listener: std.os.Fd, signals: std.sys.SignalWatcher, options: socket.Options,
+    limits: endpoint.Limits) needs {
+    socket.Wire, socket.Attachment, channels.Guard, channels.SocketHandler, endpoint.Application,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { socket.Configuration, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, endpoint.InvalidLimits } {
+    let pool = endpoint.worker_pool(limits)?
+    defer pool.release()
+    provide { socket.Ingress.Buffered, http.SseHub.None, http.WorkerLane.FromPool(pool) } {
+        serve_pools_on(listener, signals, options, limits, endpoint.share_pool(pool))?
+    }
+}
+
+/// Support custom admission and incremental request bodies on the same
+/// untracked worker path. The caller lends one handle per distinct pool.
+pub fn serve_pools_on(listener: std.os.Fd, signals: std.sys.SignalWatcher, options: socket.Options,
+    limits: endpoint.Limits, move pools: Vec<http.WorkerPool>) needs {
+    socket.Ingress, socket.Wire, socket.Attachment, channels.Guard, channels.SocketHandler,
+    endpoint.Application, http.WorkerLane,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { socket.Configuration, std.sys.IoError, http.RouteConflict, endpoint.InvalidLimits } {
+    defer { for pool in move pools { pool.release() } }
+    provide { endpoint.CheckedWorker(limits) } {
+        serve(listener, signals, options, limits, pools.view_linear(), .None)?
+    }
+}
+
+priv fn serve(listener: std.os.Fd, signals: std.sys.SignalWatcher, options: socket.Options,
+    limits: endpoint.Limits, pools: [http.WorkerPool], links: Option<view endpoint.Links>) needs {
+    socket.Ingress, socket.Wire, socket.Attachment, channels.Guard, channels.SocketHandler,
+    endpoint.Application, http.WorkerLane, http.WorkerHandler,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { socket.Configuration, std.sys.IoError, http.RouteConflict, endpoint.InvalidLimits } {
+    endpoint.validate_pools(pools, limits)?
+    let maximum = if limits.max_response_bytes == 0 { http.DEFAULT_WORKER_MAX_RESPONSE_BYTES }
+        else { limits.max_response_bytes }
+    if http.WorkerLane.max_response_bytes() > maximum { fail endpoint.InvalidLimits {} }
+    let shared = options.clone()
+    shared.drain_ms = limits.drain_ms
+    shared.validate()?
+    provide { http.SseHub.None, socket.Multiplex.None, Buffered, Pages } {
+        let router = http.compile_app()?
+        endpoint.with_group(pools, limits, links, || -> () {
+            socket.serve_duplex_on(listener, signals, shared, router, true)?
+        })?
+    }
+}

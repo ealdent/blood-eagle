@@ -1,0 +1,156 @@
+namespace phxboard
+
+test "a stale projection cannot consume a ready count before its reply or push is prepared" {
+    let board = mount("private", "csrf", "ticket")?
+    let _ = summary_join(mut board)?
+    let jobs = pulse.Jobs.new<SurveyWork, SurveyAnswer>(1, 100)?
+    defer jobs.release()
+    let _ = count_submit(mut board, jobs, count_request("start"), .None, 1)?
+    let ticket = pending_count(board) ?? fail pulse.Error.MissingKey
+    assert jobs.step({ _, input => survey_run(input) })
+    let original = board.summary.clone()
+    let stale = original.clone() ?? fail pulse.Error.MissingKey
+    let saved = stale.session.version()
+    let _ = stale.session.dispatch_region(saved, "tally", { prior =>
+        pulse.Component.render<Summary>(prior.clone(), { value => tally_panel(value)? })?
+    })?
+    board.summary = .Some(move stale)
+    assert (try count_ready(mut board, jobs, count_notice(1), 2)) is .Err(.InvalidPatch)
+    assert jobs.state(ticket) == .Ready && counts_pending(tally_state(board)?)
+    for action in ["check", "start", "cancel"] {
+        assert (try count_submit(mut board, jobs, count_request(action, 1), .None, 3)) is .Err(.InvalidPatch)
+        assert jobs.state(ticket) == .Ready && pending_count(board) == .Some(ticket)
+        assert counts_pending(tally_state(board)?) && jobs.len() == 1
+    }
+    board.summary = move original
+    let _ = count_submit(mut board, jobs, count_request("check", 1), .None, 4)?
+    assert jobs.state(ticket) == .Gone && !counts_pending(tally_state(board)?)
+    assert counts_status(tally_state(board)?) == "3 distinct species across 3 sightings."
+}
+
+test "an interrupted refresh keeps its range, preserves a concurrent page and resumes the last success" {
+    let board = long_log()?
+    let client = phxview.TestClient.new("private")?
+    let _ = client.accept(summary_join(mut board)?)?
+    let jobs = pulse.Jobs.new<SurveyWork, SurveyAnswer>(1, 8)?
+    defer jobs.release()
+    let _ = client.reply(count_submit(mut board, jobs, count_request("start"), .None, 1)?)?
+    assert jobs.step({ _, input => survey_run(input) })
+    let first = count_ready(mut board, jobs, count_notice(1), 2)?
+    let _ = client.push(first.pushes[0])?
+    let _ = client.reply(count_submit(mut board, jobs, count_request("start", 1), .None, 3)?)?
+    let status = client.markup("tally") ?? fail pulse.Error.MissingKey
+    assert status.contains("Counting species") && status.contains("aria-busy=\"true\"")
+    let page = client.form("count-species", [
+        ("_csrf_token", "csrf"), ("tally", "page"), ("attempt", "2"), ("source", "21"), ("offset", "6"),
+    ], "tally")?
+    let _ = client.reply(count_submit(mut board, jobs, page, .None, 4)?)?
+    assert pending_count(board).is_some()
+    let _ = client.reply(count_submit(mut board, jobs, count_request("cancel", 2), .None, 5)?)?
+    assert jobs.step({ _, input => survey_run(input) })
+    assert counts_status(tally_state(board)?).contains("cancelled") && jobs.len() == 0
+    let retained = client.stream("groups") ?? fail pulse.Error.MissingKey
+    assert retained.len() == 6 && retained.keys()[0] == "a1-r6"
+    let _ = client.reply(count_submit(mut board, jobs, count_request("start", 2), .None, 6)?)?
+    assert jobs.step({ _, input => survey_run(input) })
+    let _ = client.reply(count_submit(mut board, jobs, count_request("check", 3), .None, 14)?)?
+    assert counts_status(tally_state(board)?).contains("expired")
+    let _ = client.accept(summary_join(mut board, true)?)?
+    let restored = client.stream("groups") ?? fail pulse.Error.MissingKey
+    assert restored.len() == 6 && restored.keys()[0] == "a1-r6"
+    let _ = apply(mut board, .Delete("bird-1"))?
+    let _ = client.accept(summary_join(mut board, true)?)?
+    assert client.stream("groups").is_none()
+}
+
+priv fn tally_snapshot(board: Board) -> (pulse.Patch, str) fails { pulse.Error, phxview.Error } {
+    let .Some(report) = board.summary else { fail pulse.Error.MissingKey }
+    (report.session.snapshot(), report.wire.encode_join(report.session)?)
+}
+
+test "a refused tally stream leaves the old report intact across structural and ordinary edits" {
+    let board = long_log()?
+    let client = phxview.TestClient.new("private")?
+    let _ = client.accept(summary_join(mut board)?)?
+    let before = tally_snapshot(board)?
+    let counts = saved_count(count_species(count_snapshot(board, 1)).tally)
+    assert counts_window(counts).is_some()
+    let wrong = group_stream("other")?
+    let invalid = try count_response(mut board, counts, .Some(wrong.batch()))
+    assert invalid is .Err(.InvalidPatch)
+    assert tally_snapshot(board)? == before && tally_state(board)?.attempt == 0
+    let _ = client.reply(count_response(mut board, counts)?)?
+    assert client.stream("groups").is_some() && tally_state(board)?.attempt == 1
+    let delivered = tally_snapshot(board)?
+    let next = counts.clone()
+    next.attempt = 2
+    let _ = next.result.start(.Deferred, .Keep)
+    let failed = try count_response(mut board, next, .Some(wrong.batch()))
+    assert failed is .Err(.InvalidPatch)
+    assert tally_snapshot(board)? == delivered && !counts_pending(tally_state(board)?)
+    let _ = client.reply(count_response(mut board, next)?)?
+    assert counts_pending(tally_state(board)?) && tally_state(board)?.attempt == 2
+}
+
+test "a live restart at capacity replaces the snapshot and ignores a wake-up from the first count" {
+    let board = mount("private", "csrf", "ticket")?
+    let client = phxview.TestClient.new("private")?
+    let _ = client.accept(summary_join(mut board)?)?
+    let jobs = pulse.Jobs.new<SurveyWork, SurveyAnswer>(1, 100)?
+    defer jobs.release()
+    let _ = client.reply(count_submit(mut board, jobs, count_request("start"), .None, 1)?)?
+    let status = client.markup("tally") ?? fail pulse.Error.MissingKey
+    assert status.contains("Restart count") && status.contains("Cancel count")
+    let old = pending_count(board) ?? fail pulse.Error.MissingKey
+    assert jobs.step({ _, input => survey_run(input) }) && jobs.state(old) == .Ready
+    let _ = apply(mut board, .Record("Heron"))?
+    let restart = client.form("count-species", [
+        ("_csrf_token", "csrf"), ("attempt", "1"), ("tally", "start"),
+    ], "tally")?
+    let _ = client.reply(count_submit(mut board, jobs, restart, .None, 2)?)?
+    let fresh = pending_count(board) ?? fail pulse.Error.MissingKey
+    assert fresh != old && jobs.state(old) == .Gone && jobs.len() == 1
+    assert (try count_submit(mut board, jobs, restart, .None, 3)) is .Err(.InvalidPatch)
+    assert (try count_submit(mut board, jobs, count_request("cancel", 1), .None, 3)) is .Err(.InvalidPatch)
+    assert jobs.step({ _, input => survey_run(input) })
+    assert (try count_ready(mut board, jobs, count_notice(1), 4)) is .Err(.InvalidPatch)
+    assert jobs.state(fresh) == .Ready
+    let result = count_ready(mut board, jobs, count_notice(2), 5)?
+    let _ = client.action(result)?
+    let done = client.markup("tally") ?? fail pulse.Error.MissingKey
+    assert done.contains("4 distinct species across 4 sightings.") && !done.contains("Restart count")
+    assert pending_count(board).is_none() && jobs.len() == 0
+}
+
+test "a failed initial count render retires the unpublished ticket" {
+    let board = mount("private", "csrf", "ticket")?
+    let _ = summary_join(mut board)?
+    let jobs = pulse.Jobs.new<SurveyWork, SurveyAnswer>(1, 100)?
+    defer jobs.release()
+    let report = board.summary.take() ?? fail pulse.Error.MissingKey
+    let _ = report.session.dispatch_region(0, "tally", { prior =>
+        pulse.Component.render<Summary>(prior.clone(), { value => tally_panel(value)? })?
+    })?
+    board.summary = .Some(move report)
+    assert (try count_submit(mut board, jobs, count_request("start"), .None, 1)) is .Err(.InvalidPatch)
+    assert jobs.len() == 0 && pending_count(board).is_none()
+    assert tally_state(board)?.attempt == 0
+}
+
+test "a refused count restart preserves the previous ready ticket and its form sequence" {
+    let board = mount("private", "csrf", "ticket")?
+    let _ = summary_join(mut board)?
+    let jobs = pulse.Jobs.new<SurveyWork, SurveyAnswer>(1, 100)?
+    defer jobs.release()
+    let _ = count_submit(mut board, jobs, count_request("start"), .None, 1)?
+    let first = pending_count(board) ?? fail pulse.Error.MissingKey
+    assert jobs.step({ _, input => survey_run(input) })
+    jobs.close()
+    let _ = count_submit(mut board, jobs, count_request("start", 1), .None, 2)?
+    let waiting = tally_state(board)?
+    assert waiting.attempt == 1 && waiting.result.ticket() == .Some(first)
+    assert counts_status(waiting).contains("Could not restart") && jobs.state(first) == .Ready
+    let _ = count_submit(mut board, jobs, count_request("check", 1), .None, 3)?
+    assert counts_status(tally_state(board)?) == "3 distinct species across 3 sightings."
+    assert jobs.len() == 0 && pending_count(board).is_none()
+}

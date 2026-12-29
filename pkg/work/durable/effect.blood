@@ -1,0 +1,80 @@
+namespace durable
+
+/// Commit this transition before a handoff to a destination that cannot
+/// deduplicate. A lost lease from this point requires reconciliation.
+pub fn Job.begin_effect(mut job: Job, lease: Lease, now: u64) fails { Error } {
+    owns(job, lease, now)?
+    if job.state != .Running { fail .Stale }
+    job.state = .Delivering
+}
+
+pub fn Job.review(job: Job) -> Option<Review> {
+    if job.state == .Review { return .Some(Review { id: job.id, attempt: job.attempts }) }
+    .None
+}
+
+pub fn Job.resolve(mut job: Job, item: Review, resolution: Resolution, now: u64)
+    -> State fails { Error } {
+    if !job.is_valid() { fail .Storage }
+    if job.review() != .Some(item) || now < job.at { fail .Stale }
+    if now == std.u64.MAX { fail .Invalid }
+    job.at = now
+    match resolution {
+        .Delivered => job.state = .Completed,
+        .Discard => job.state = .Exhausted,
+        .Retry => retry(mut job, now),
+    }
+    job.state
+}
+
+pub fn Queue.begin_effect(mut q: Queue, lease: Lease, now: u64) needs { Journal } fails { Error } {
+    let job = find_claim(q, lease)?
+    job.begin_effect(lease, now)?
+    save(mut q, move job)?
+}
+
+pub fn Queue.resolve(mut q: Queue, item: Review, resolution: Resolution, now: u64)
+    -> State needs { Journal } fails { Error } {
+    if q.failed { fail .Storage }
+    let job = q.jobs.lookup(item.id) ?? fail Error.Stale
+    let next = job.resolve(item, resolution, now)?
+    save(mut q, move job)?
+    next
+}
+
+/// Return a bounded page of review IDs in ascending order. A local
+/// inventory scans retained jobs under the owner's lock. No payloads
+/// are copied or exposed to this administration path.
+pub fn Queue.reviews(q: Queue, after_id: u64 = 0, limit: u64 = 64) -> Vec<Review> fails { Error } {
+    if q.failed { fail .Storage }
+    if limit == 0 || limit > 4096 { fail .Invalid }
+    let first: std.BinaryHeap<Review> = std.BinaryHeap.new()
+    for job in q.jobs.values_view() {
+        if job.id <= after_id { continue }
+        if job.review() is .Some(item) {
+            if first.len() == limit {
+                let last = first.peek_cloned() ?? fail Error.Storage
+                if item.id >= last.id { continue }
+                let _ = first.pop()
+            }
+            first.push(item)
+        }
+    }
+    let items: Vec<Review> = Vec.with_capacity(first.len())
+    while first.pop() is .Some(item) { items.push(item) }
+    items.reverse()
+    move items
+}
+
+pub fn Owner.begin_effect(owner: Owner, lease: Lease) needs { Journal, std.sys.Clock } fails { Error } {
+    owner.state.with_mutex { mut q => q.begin_effect(lease, clock()?)? }
+}
+
+pub fn Owner.resolve(owner: Owner, item: Review, resolution: Resolution) -> State
+    needs { Journal, std.sys.Clock } fails { Error } {
+    owner.state.with_mutex { mut q => q.resolve(item, resolution, clock()?)? }
+}
+
+pub fn Owner.reviews(owner: Owner, after_id: u64 = 0, limit: u64 = 64) -> Vec<Review> fails { Error } {
+    owner.state.with_mutex { q => q.reviews(after_id, limit)? }
+}

@@ -1,0 +1,100 @@
+namespace queries
+
+@derive(Copy, Eq, Show)
+pub struct Preload {
+    pub keys: u64 = 1000,
+    pub batch: u64 = 128,
+    pub rows: u64 = 5000,
+}
+
+@derive(Copy, Eq, Show)
+pub enum RelationError {
+    InvalidLimits, UnknownColumn, InvalidScope, TooManyKeys, TooManyRows, WrongParent, MultipleRows,
+}
+
+/// Keys may repeat in the parent list. Store each key and each decoded
+/// child just once, and look up its group by key when assembling a response.
+pub struct Groups<K, T> {
+    priv slots: Map<K, u64>,
+    priv children: Vec<Vec<T>>,
+    priv count: u64 = 0,
+}
+
+pub fn Groups.len<K, T>(g: Groups<K, T>) -> u64 { g.count }
+
+/// None means the key was never requested. An empty slice means the key
+/// was requested but had no visible children.
+pub fn Groups.many<K: std.Eq + std.Hash, T>(g: Groups<K, T>, key: K) -> Option<[T]> from { g } {
+    let slot = g.slots.lookup(key) ?? return .None
+    .Some(g.children[slot][..])
+}
+
+/// Preserve missing associations and refuse to silently pick a winner
+/// if a one-to-one relationship is inconsistent.
+pub fn Groups.one<K: std.Eq + std.Hash, T: std.Clone>(g: Groups<K, T>, key: K)
+    -> Option<T> fails { RelationError } {
+    let slot = g.slots.lookup(key) ?? fail RelationError.WrongParent
+    if g.children[slot].len() > 1 { fail RelationError.MultipleRows }
+    .Some(g.children[slot].get(0) ?? return .None)
+}
+
+priv fn validate_relation<T: sql.Table>(column: str, scope_filter: sql.Query, total: u64, limits: Preload)
+    fails { RelationError } {
+    if limits.batch == 0 || limits.batch > 500 || limits.keys > 10000 || limits.rows > 100000 {
+        fail RelationError.InvalidLimits
+    }
+    if total > limits.keys { fail RelationError.TooManyKeys }
+    if scope_filter.is_empty() || !scope_filter.is_ok() { fail RelationError.InvalidScope }
+    for definition in T.column_defs() {
+        if definition.name == column { return }
+    }
+    fail RelationError.UnknownColumn
+}
+
+priv fn select_rows<T: sql.Table>(clause: sql.Query, limit: i64) -> sql.Query {
+    sql"SELECT ${T.cols()} FROM ${T.table()} $clause ORDER BY ${sql.ident(T.pk_column())} ASC LIMIT $limit"
+}
+
+/// Fetch in bounded batches, retaining the application predicate on every
+/// SELECT. No query runs for an empty input. Child rows are ordered by
+/// primary key within each group. A limit error never returns a partial set.
+pub fn preload<K: std.Eq + std.Hash + std.Clone + sql.ToVal, T: sql.Table + sql.Row>(
+    owners: [K], column: str, scope_filter: sql.Query, foreign_key: (T) -> K, limits: Preload = Preload {},
+) -> Groups<K, T> needs { sql.Db } fails { RelationError, sql.Error } {
+    load_groups<K, T>(owners, column, scope_filter, foreign_key, limits, .None)?
+}
+
+priv fn load_groups<K: std.Eq + std.Hash + std.Clone + sql.ToVal, T: sql.Table + sql.Row>(
+    owners: [K], column: str, scope_filter: sql.Query, foreign_key: (T) -> K, limits: Preload, rank: Option<Ranking>,
+) -> Groups<K, T> needs { sql.Db } fails { RelationError, sql.Error } {
+    validate_relation<T>(column, scope_filter, owners.len(), limits)?
+    let keys: Vec<K> = []
+    let groups = Groups<K, T> { slots: Map.new(), children: [] }
+    for owner in owners {
+        if groups.slots.lookup(owner).is_some() { continue }
+        groups.slots.insert(owner.clone(), keys.len())
+        keys.push(owner.clone())
+        groups.children.push([])
+    }
+    let start: u64 = 0
+    while start < keys.len() {
+        let stop = std.num.min(start + limits.batch, keys.len())
+        let membership = sql"${sql.ident(column)} IN ${sql.list<K>(keys[start..stop])}"
+        let clause = sql.where_all([scope_filter.clone(), membership])
+        let limit = (limits.rows - groups.count + 1).to_i64()
+        let statement = if rank is .Some(spec) {
+            select_ranked<T>(column, clause, spec, limit)
+        } else { select_rows<T>(clause, limit) }
+        let batch = statement.query_as<T>()?
+        if batch.len() > limits.rows - groups.count { fail RelationError.TooManyRows }
+        groups.count += batch.len()
+        for row in move batch {
+            let key = foreign_key(row)
+            let slot = groups.slots.lookup(key) ?? fail RelationError.WrongParent
+            if slot < start || slot >= stop { fail RelationError.WrongParent }
+            groups.children[slot].push(move row)
+        }
+        start = stop
+    }
+    groups
+}

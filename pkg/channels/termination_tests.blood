@@ -1,0 +1,118 @@
+namespace channels
+
+priv struct Ending {
+    topic: str
+    reason: Termination
+    generation: u64
+    reference: str
+    revision: u64
+    state: str
+}
+
+priv layer Endings(saved: std.sync.Mutex<Vec<Ending>>): SocketHandler {
+    fn connect(req: Connect) -> Option<str> { .Some(req.target.clone()) }
+    fn join(_id: u64, who: str, m: Message) -> Join {
+        if m.topic == "denied" { return Join { accept: false } }
+        Join { accept: true, state: color("red"), presence: .Some(Tracking { key: who.clone() }) }
+    }
+    fn handle(_id: u64, _who: str, m: Message) -> Action {
+        match m.event {
+            "close" => Action { close: true },
+            "error" => Action { channel_error: true, reply: .Ok(Payload.empty()), update_state: .Some(color("blue")) },
+            "invalid" => Action { channel_error: true, close: true, update_state: .Some(color("green")) },
+            _ => Action { reply: .Ok(Payload.json(m.state)) },
+        }
+    }
+    fn terminate(id: u64, who: str, topic: str, last: Departure) {
+        assert id == 1 && who == "reader"
+        std.sync.Mutex.with<Vec<Ending>, ()>(saved, { mut ended =>
+            ended.push(Ending {
+                topic: topic.clone(), reason: last.reason, generation: last.generation,
+                reference: last.join_ref.clone() ?? "", revision: last.revision, state: std.json.encode(last.state),
+            })
+        })
+    }
+    fn leave(_id: u64, _who: str, _topic: str) {}
+}
+
+priv fn join_lifetime(mut h: Hub, id: u64, tag: str, topic: str) needs { SocketHandler } {
+    let frame = "[\"$tag\",\"$tag\",\"$topic\",\"phx_join\",{}]"
+    assert h.receive(id, frame, false) == .Accepted
+    assert next_text(mut h, id).contains("phx_reply")
+    assert next_text(mut h, id).contains("presence_state")
+}
+
+priv fn end_lifetimes(saved: std.sync.Mutex<Vec<Ending>>) {
+    provide { Endings(saved), Guard.Allow } {
+        let h = Hub.new(Limits {})
+        assert h.instrument(64)
+        let id = h.connect(Connect { target: "reader" }) ?? 0
+        assert h.receive(id, r#"["0","0","denied","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("error")
+        join_lifetime(mut h, id, "1", "room")
+        join_lifetime(mut h, id, "2", "other")
+        let delayed = Message { generation: 1, revision: 1, topic: "room", event: "delay",
+            join_ref: .Some("1"), reply_ref: .Some("8") }
+        assert h.receive(id, r#"["1","3","room","invalid",{}]"#, false) == .Malformed
+        assert h.current(id, delayed) && h.pop(id).is_none()
+        assert h.receive(id, r#"["1","4","room","error",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("phx_reply")
+        assert next_text(mut h, id) == r#"["1","1","room","phx_error",{"reason":"channel_crash"}]"#
+        assert !h.joined(id, "room") && h.joined(id, "other") && h.connected(id)
+        assert h.presence_state("room").is_empty() && !h.presence_state("other").is_empty()
+        assert h.receive(id, r#"["2","5","other","read",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("red")
+        join_lifetime(mut h, id, "6", "room")
+        assert h.complete(id, delayed, Action { channel_error: true }) == .Ignored
+        assert h.receive(id, r#"["1","6","room","close",{}]"#, false) == .Ignored && h.pop(id).is_none()
+        assert h.receive(id, r#"["6","7","room","close",{}]"#, false) == .Accepted
+        assert next_text(mut h, id) == r#"["6","6","room","phx_close",{}]"#
+        assert h.receive(id, r#"["9","9","other","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut h, id) == r#"["2","2","other","phx_close",{}]"#
+        let _ = h.pop(id)
+        let _ = h.pop(id)
+        assert h.receive(id, r#"["9","10","other","phx_leave",{}]"#, false) == .Accepted
+        let _ = h.pop(id)
+        let _ = h.pop(id)
+        join_lifetime(mut h, id, "11", "other")
+        assert h.disconnect_identity("reader") == [id]
+        assert !h.disconnect(id) && h.departures() == 5
+        let batch = h.observations()
+        let errors = 0u64
+        for event in batch.events {
+            if event.operation == .Failure && event.cause == .Application { errors += 1 }
+        }
+        assert errors == 1 && batch.counts.leaves == 5
+    }
+}
+
+test "termination distinguishes errors close replacement leave and requested disconnect exactly once" {
+    let saved = std.sync.Mutex.new<Vec<Ending>>([])
+    end_lifetimes(saved)
+    let log = std.sync.Mutex.into_inner<Vec<Ending>>(move saved)
+    assert log.len() == 5
+    assert log[0].reason == .Error && log[0].topic == "room" && log[0].generation == 1
+    assert log[0].reference == "1" && log[0].revision == 2 && log[0].state.contains("blue")
+    assert log[1].reason == .Close && log[1].generation == 3 && log[1].reference == "6"
+    assert log[1].state.contains("red") && log[1].revision == 1
+    assert log[2].reason == .Rejoin && log[2].generation == 2 && log[2].topic == "other"
+    assert log[3].reason == .Leave && log[3].generation == 4
+    assert log[4].reason == .Disconnect(.Requested) && log[4].generation == 5
+}
+
+test "a legacy error carries the old reference and leaves the connection ready to join again" {
+    provide { Subscribers, Guard.Allow } {
+        let h = Hub.new(Limits {})
+        let id = legacy_reader(mut h, "common")?
+        let target = Message { generation: 1, topic: "public", event: "delay",
+            join_ref: .Some("1"), reply_ref: .Some("3") }
+        assert h.complete(id, target, Action { channel_error: true }) == .Accepted
+        let error = decode(next_text(mut h, id), false, 512, .V1)?
+        assert error.event == "phx_error" && error.reply_ref == .Some("1") && error.join_ref.is_none()
+        assert error.payload.get("reason")?.as_str() == .Some("channel_crash")
+        assert h.connected(id) && !h.joined(id, "public")
+        let again = r#"{"topic":"public","event":"phx_join","ref":"4","payload":{}}"#
+        assert h.receive(id, again, false) == .Accepted && h.joined(id, "public")
+        assert h.complete(id, target, Action { close: true }) == .Ignored
+    }
+}

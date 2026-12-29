@@ -1,0 +1,156 @@
+/// Write the complete render directly to a channel JSON buffer. For a
+/// read-only join the frame and component IDs remain valid for both passes
+/// of std.json.encode. Neither the markup nor an object tree needs copying.
+namespace phxview
+
+priv struct Snapshot {
+    root: view str
+    title: view str
+    replace: view str
+    keys: [str]
+    bodies: [html.Html]
+    ids: [u64]
+    streams: [StreamBatch]
+    regions: view Map<str, u64>
+    events: view std.json.Value
+    layouts: view Map<str, Layout>
+}
+
+priv fn outbound(at: u64) -> std.json.Bad {
+    std.json.Bad { at, expected: "a server-owned LiveView snapshot", found: .Missing }
+}
+
+/// The only dynamic fragments in an element's start tag are validated
+/// ASCII identifiers. Serialize every other application string through
+/// std.json.put_str, including the entire sealed HTML body.
+priv fn open_component(
+    root: str, key: str, mut out: [u8], mut at: u64, nested: bool = false,
+) {
+    std.json.put(mut out, mut at, r#"{"s":["<div id=\""#)
+    std.json.put(mut out, mut at, root)
+    std.json.put(mut out, mut at, "-")
+    std.json.put(mut out, mut at, key)
+    std.json.put(mut out, mut at, r#"\" data-live-key=\""#)
+    std.json.put(mut out, mut at, key)
+    if nested { std.json.put(mut out, mut at, r#"\">","","</div>"],"r":1,"0":"#) }
+    else { std.json.put(mut out, mut at, r#"\">","</div>"],"r":1,"0":"#) }
+}
+
+priv fn snapshot_suffix(x: Snapshot, mut out: [u8], mut at: u64) {
+    std.json.put(mut out, mut at, "}")
+    if !x.title.is_empty() {
+        std.json.put(mut out, mut at, r#","t":"#)
+        std.json.put_str(mut out, mut at, x.title)
+    }
+    if !x.events.is_null() {
+        std.json.put(mut out, mut at, r#","e":"#)
+        std.Json.to_json(x.events, mut out, mut at)
+    }
+    std.json.put(mut out, mut at, r#"},"liveview_version":"1.2.0""#)
+    if !x.replace.is_empty() {
+        std.json.put(mut out, mut at, r#","live_patch":{"to":"#)
+        std.json.put_str(mut out, mut at, x.replace)
+        std.json.put(mut out, mut at, r#","kind":"replace"}"#)
+    }
+    std.json.put(mut out, mut at, "}")
+}
+
+impl std.Json for Snapshot {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, r#"{"rendered":{"s":["",""],"0":{"s":["",""],"k":{"kc":"#)
+        std.Json.to_json(x.keys.len(), mut out, mut at)
+        for i in 0..x.keys.len() {
+            std.json.put(mut out, mut at, ",\"")
+            std.Json.to_json(i, mut out, mut at)
+            std.json.put(mut out, mut at, r#"":{"0":"#)
+            std.Json.to_json(x.ids[i], mut out, mut at)
+            std.json.put(mut out, mut at, "}")
+        }
+        std.json.put(mut out, mut at, r#"}},"c":{"#)
+        let anchor = std.u64.MAX
+        for i in 0..x.keys.len() {
+            std.json.put(mut out, mut at, if i == 0 { "\"" } else { ",\"" })
+            std.Json.to_json(x.ids[i], mut out, mut at)
+            std.json.put(mut out, mut at, "\":")
+            if !x.layouts.is_empty() && x.layouts.get_view_str(x.keys[i]) is .Some(layout) {
+                let current = fields(layout)
+                let previous = shared_fields(current, x.layouts, x.keys, anchor)
+                let base = if !previous.full { x.ids[anchor] } else { 0u64 }
+                if previous.full { anchor = i }
+                write_shared(x.root, x.keys[i], current, previous, base, mut out, mut at)
+                continue
+            }
+            open_component(x.root, x.keys[i], mut out, mut at)
+            let slot: Option<u64> = if x.streams.is_empty() { .None } else { x.regions.get_cloned_str(x.keys[i]) }
+            if slot is .Some(index) {
+                write_stream_body(x.streams[index], mut out, mut at)
+            } else {
+                std.json.put_str(mut out, mut at, x.bodies[i].as_str())
+            }
+            std.json.put(mut out, mut at, "}")
+        }
+        snapshot_suffix(x, mut out, mut at)
+    }
+    // A browser value can never construct this borrow of live server state.
+    fn from_json(_bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { fail outbound(at) }
+    fn from_json_at(_bytes: [u8], mut at: u64, _depth: u64) -> Self fails { std.json.Bad } { fail outbound(at) }
+    fn absent() -> Self fails { std.json.Bad } { fail outbound(0) }
+}
+
+priv fn write_join<S, R>(
+    p: Projection, session: pulse.Session<S>, title: str, replace_path: str,
+    streams: [StreamBatch], regions: Map<str, u64>, commands: [pulse.Command],
+    encode: Snapshot -> R from {},
+) -> R fails { Error } {
+    if p.version != session.version() { fail .OutOfSync }
+    let frame = session.frame()
+    let keys = frame.keys()
+    let authoritative = p.ids.keys_view()
+    if keys.len() != authoritative.len() { fail .OutOfSync }
+    for i in 0..keys.len() {
+        if keys[i] != authoritative[i] { fail .OutOfSync }
+        if !p.layouts.is_empty() && p.layouts.get_view_str(keys[i]) is .Some(layout) {
+            if layout.body != frame.bodies()[i].as_str() { fail .OutOfSync }
+        }
+    }
+    if !replace_path.is_empty() {
+        let _ = html.Url.parse_local(replace_path) ?? fail Error.InvalidRoute
+    }
+    let events = join_events(commands)?
+    let snapshot = Snapshot {
+        root: p.root, title, replace: replace_path, keys, bodies: frame.bodies(), ids: p.ids.values_view(),
+        streams, regions, events, layouts: p.layouts,
+    }
+    encode(snapshot)
+}
+
+pub fn Projection.join_payload<S>(
+    p: Projection, session: pulse.Session<S>, title: str = "", replace_path: str = "",
+    events: [pulse.Command] = [],
+) -> channels.Payload fails { Error } {
+    write_join(p, session, title, replace_path, [], Map.new(), events, { snapshot => channels.Payload.json(snapshot) })?
+}
+
+pub fn Projection.encode_join<S>(
+    p: Projection, session: pulse.Session<S>, title: str = "", replace_path: str = "",
+    events: [pulse.Command] = [],
+) -> str fails { Error } {
+    write_join(p, session, title, replace_path, [], Map.new(), events, { snapshot => std.json.encode(snapshot) })?
+}
+
+/// Same response as join_with_streams, directly encoded into a channel payload.
+pub fn Projection.join_stream_payload<S>(
+    p: Projection, session: pulse.Session<S>, streams: [StreamBatch], title: str = "", replace_path: str = "",
+    events: [pulse.Command] = [],
+) -> channels.Payload fails { Error } {
+    let regions = stream_regions(p, session, streams, true)?
+    write_join(p, session, title, replace_path, streams, regions, events, { snapshot => channels.Payload.json(snapshot) })?
+}
+
+pub fn Projection.encode_stream_join<S>(
+    p: Projection, session: pulse.Session<S>, streams: [StreamBatch], title: str = "", replace_path: str = "",
+    events: [pulse.Command] = [],
+) -> str fails { Error } {
+    let regions = stream_regions(p, session, streams, true)?
+    write_join(p, session, title, replace_path, streams, regions, events, { snapshot => std.json.encode(snapshot) })?
+}

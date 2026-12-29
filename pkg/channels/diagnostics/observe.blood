@@ -1,0 +1,68 @@
+namespace diagnostics
+
+/// The owner delivers one bounded batch at a time after releasing the
+/// registry lock. Keep this hook short and hand off any blocking work.
+pub service Hooks default Hooks.Silent {
+    fn events(at_ms: u64, batch: channels.Batch)
+    fn draining(_status: socket.DrainProgress) {}
+}
+
+pub layer diagnostics.Hooks.Silent: Hooks {
+    @inline fn events(_at_ms: u64, _batch: channels.Batch) {}
+}
+
+priv fn collect(meter: Meter, mut hub: channels.Hub, now_ms: u64, sample: bool) needs { Hooks } {
+    if !sample && !hub.has_observations() { return }
+    let batch = hub.observations()
+    let inventory = if sample { hub.inventory(meter.config.inventory) } else { channels.Inventory {} }
+    meter.data.with_mutex { mut registry =>
+        record(mut registry, now_ms, meter.config.recent, batch)
+        if sample {
+            registry.inventory = move inventory
+            registry.sampled_ms = now_ms
+        }
+    }
+    if sample && meter.config.peer_queries != 0 { sample_peers(meter, hub, now_ms) }
+    if !batch.events.is_empty() { Hooks.events(now_ms, batch) }
+    hub.recycle(move batch)
+}
+
+/// Wrap an empty attachment or an existing source of hub events, such as
+/// the cluster adapter. The timer is local to this listener.
+pub layer Observe(meter: Meter): socket.Attachment needs { socket.Attachment, Hooks } {
+    let next: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn register(mut hub: channels.Hub, mut poll: std.sys.Poller) fails { std.sys.IoError } {
+        if !hub.instrument(meter.config.batch, meter.config.peer_queries != 0) {
+            fail std.sys.io(.Invalid, "channel instrumentation must start before accepting clients")
+        }
+        socket.Attachment.register(mut hub, mut poll)?
+    }
+
+    fn turn(mut hub: channels.Hub, mut poll: std.sys.Poller, events: [std.sys.PollEvent], now_ms: u64) -> u64 {
+        let wait = socket.Attachment.turn(mut hub, mut poll, events, now_ms)
+        let due = next.load(.Relaxed)
+        let sample = now_ms >= due
+        collect(meter, mut hub, now_ms, sample)
+        if sample {
+            due = now_ms.saturating_add(meter.config.sample_ms)
+            next.store(due, .Relaxed)
+        }
+        std.num.min(wait, (due - now_ms) * 1_000_000)
+    }
+
+    fn exchange(mut polls: socket.PollExchange) -> bool { socket.Attachment.exchange(mut polls) }
+    fn pending(hub: channels.Hub) -> bool {
+        hub.has_observations() || socket.Attachment.pending(hub)
+    }
+
+    fn draining(status: socket.DrainProgress) {
+        socket.Attachment.draining(status)
+        meter.data.with_mutex { mut registry => registry.drain = .Some(status) }
+        Hooks.draining(status)
+    }
+
+    fn deregister(mut poll: std.sys.Poller) {
+        socket.Attachment.deregister(mut poll)
+    }
+}

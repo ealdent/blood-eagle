@@ -1,0 +1,130 @@
+namespace mailer
+
+priv fn letter() -> Message {
+    Message {
+        sender: Mailbox { address: "Books@EXAMPLE.test", name: "La bibliothèque" },
+        to: [Mailbox { address: "sam+1@EXAMPLE.test" }],
+        cc: [Mailbox { address: "office@example.test" }],
+        bcc: [Mailbox { address: "audit@example.test", name: "Private" }],
+        reply_to: .Some(Mailbox { address: "help@example.test" }),
+        subject: "Order 42",
+        body: .Text("Receipt"),
+    }
+}
+
+test "rendered bytes omit Bcc while the envelope preserves every recipient" {
+    let when = std.time.parse_rfc3339("1994-11-06T09:49:37+01:00")?
+    let prepared = letter().prepare("order-42", when)?
+    assert prepared.sender() == "Books@example.test"
+    assert prepared.recipients().len() == 3
+    assert prepared.recipients()[0] == "sam+1@example.test"
+    assert prepared.recipients()[1] == "office@example.test"
+    assert prepared.recipients()[2] == "audit@example.test"
+    assert prepared.id() == "order-42@example.test"
+    let wire = prepared.wire()
+    assert wire.starts_with("Date: Sun, 06 Nov 1994 08:49:37 +0000\r\nMessage-ID: <order-42@example.test>\r\n")
+    assert wire.contains("To: <sam+1@example.test>\r\nCc: <office@example.test>\r\n")
+    assert wire.contains("Reply-To: <help@example.test>\r\n")
+    assert wire.contains("Subject: =?UTF-8?B?T3JkZXIgNDI=?=\r\n")
+    assert !wire.contains("audit@") && !wire.contains("Bcc:") && !wire.contains("Private")
+    assert wire.ends_with("Content-Transfer-Encoding: base64\r\n\r\nUmVjZWlwdA==\r\n")
+    assert prepared == letter().prepare("order-42", when)?
+    let m = letter()
+    m.to = []
+    m.cc = []
+    let hidden = m.prepare("other", when)?
+    assert hidden.wire().contains("\r\nTo: undisclosed-recipients:;\r\n")
+    assert !hidden.wire().contains("audit@")
+    m.bcc = []
+    assert (try m.prepare("other", when)) == .Err(.NoRecipients)
+}
+
+test "address syntax, identifiers, timestamp and header values are checked before handoff" {
+    assert (Mailbox { address: "User-name_3@foo.Example" }).canonical()? == "User-name_3@foo.example"
+    for bad in ["", "@", "@host", "abc", "a@@b", "a@a@b", "x.y@x..y", "a@-host", "a@host-",
+        "a@_host", ".a@b", "a.@b", "a..b@c", "a b@c", "a@b\r\nCc: c", "a@b,c@d", "ü@x",
+        "a@例", "a@b.", "<a@b>", "a@b\0", "a\tb@x"] {
+        let box = Mailbox { address: bad.clone() }
+        assert (try box.canonical()) == .Err(.InvalidAddress)
+    }
+    let when = std.time.parse_rfc3339("2026-01-01T00:00:00Z")?
+    let past = std.time.parse_rfc3339("1800-01-01T00:00:00Z")?
+    assert (try letter().prepare("ok", past)) == .Err(.InvalidTime)
+    for invalid in ["", "a@host", "a/../b", "a.b", "a b", "a\nb"] {
+        assert (try letter().prepare(invalid, when)) == .Err(.InvalidKey)
+    }
+    let m = letter()
+    for subject in [" ", "\t", "a\nBcc: elsewhere", "a\0", "a\r"] {
+        m.subject = subject.clone()
+        assert (try m.prepare("ok", when)) == .Err(.InvalidHeader)
+    }
+    m.subject = "Valid"
+    m.reply_to = .Some(Mailbox { address: "x@y", name: "x\nz" })
+    assert (try m.prepare("ok", when)) == .Err(.InvalidHeader)
+    m.reply_to = .None
+    m.bcc.push(Mailbox { address: "office@EXAMPLE.test" })
+    assert (try m.prepare("ok", when)) == .Err(.Duplicate)
+}
+
+test "MIME alternatives are nested inside attachments with canonical text and intact octets" {
+    let when = std.time.parse_rfc3339("2026-01-01T00:00:00Z")?
+    let m = letter()
+    m.body = .Both { text: "a\nb", html: "<b>a</b>" }
+    m.subject = "L'été à Paris et les dernières nouvelles de la bibliothèque 📚"
+    m.attachments = [Attachment { filename: "résumé 1.bin", data: [0, 255, 13, 10] }]
+    let p = m.prepare("a", when)?
+    let text = p.wire()
+    assert text.contains("multipart/mixed") && text.contains("multipart/alternative")
+    assert text.contains("--=_eagle_alt--\r\n--=_eagle_files\r\n")
+    assert text.contains("YQ0KYg==\r\n") && text.contains("AP8NCg==\r\n")
+    assert text.contains("filename*=UTF-8''r%C3%A9sum%C3%A9%201.bin")
+    assert text.ends_with("--=_eagle_files--\r\n")
+    assert canonical_text("\r\nx\ry\nz") == "\r\nx\r\ny\r\nz"
+    for name in [".", "..", "a/b", "a\\b", "a\rb"] {
+        m.attachments[0].filename = name.clone()
+        assert (try m.prepare("a", when)) == .Err(.InvalidAttachment)
+    }
+    m.attachments[0].filename = "a"
+    for media in ["", "x", "/y", "x/", "x/y/z", "x/y; a=b", "multipart/mixed", "MESSAGE/rfc822"] {
+        m.attachments[0].media_type = media.clone()
+        assert (try m.prepare("a", when)) == .Err(.InvalidAttachment)
+    }
+}
+
+test "input and wire caps are inclusive and checked before and after encoding" {
+    let when = std.time.parse_rfc3339("2026-01-01T00:00:00Z")?
+    let m = letter()
+    let n = m.prepare("a", when)?.wire_bytes()
+    assert (try m.prepare("a", when, Limits { wire_bytes: n - 1 })) == .Err(.Limit)
+    assert (try m.prepare("a", when, Limits { recipients: 2 })) == .Err(.Limit)
+    assert (try m.prepare("a", when, Limits { payload_bytes: 6 })) == .Err(.Limit)
+    assert m.prepare("a", when, Limits { wire_bytes: n, recipients: 3, payload_bytes: 7 })?.wire_bytes() == n
+    m.attachments.push(Attachment { filename: "a", data: [1] })
+    assert (try m.prepare("a", when, Limits { attachments: 0 })) == .Err(.Limit)
+    assert (try m.prepare("a", when, Limits { payload_bytes: 7 })) == .Err(.Limit)
+    assert (try m.prepare("a", when, Limits { payload_bytes: 8 })).is_ok()
+}
+
+test "memory delivery replays exact submissions and bounds retained private data" {
+    let when = std.time.parse_rfc3339("2026-01-01T00:00:00Z")?
+    let p = letter().prepare("a", when)?
+    let different = letter()
+    different.bcc[0].address = "elsewhere@example.test"
+    let second = different.prepare("a", when)?
+    assert second.wire() == p.wire()
+    let table = std.sync.Shared.new_mutex(Inbox.new(1, p.storage_bytes()))
+    defer std.sync.Shared.release_mutex(move table)
+    provide { Memory(table) } {
+        assert Adapter.deliver(p.clone())? == .Accepted
+        assert Adapter.deliver(p.clone())? == .Replayed
+        assert (try Adapter.deliver(move second)) == .Err(.Conflict)
+        assert (try Adapter.deliver(letter().prepare("b", when)?)) == .Err(.Full)
+        let received = table.with_mutex { mut inbox => inbox.take("a@example.test") }
+        assert received == .Some(p.clone())
+        assert table.with_mutex { inbox => inbox.storage_bytes() } == 0
+        assert Adapter.deliver(move p)? == .Accepted
+    }
+    let small = Inbox.new(2, 64)
+    assert (try small.accept(letter().prepare("a", when)?)) == .Err(.Full)
+    assert small.len() == 0 && small.storage_bytes() == 0
+}

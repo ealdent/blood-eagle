@@ -1,0 +1,147 @@
+namespace channels
+
+/// All records an application broadcast for connected replicas when
+/// replication is active. Local omits that export. Real membership
+/// changes, including Presence leaves, always use their normal scope.
+@derive(Copy, Eq, Show)
+pub enum BroadcastScope { Local, All }
+
+/// Filtering keeps a V1 subscriber joined. Rejoin asks a handler to
+/// end this channel when it cannot encode a binary application event.
+@derive(Copy, Eq, Show)
+pub enum LegacyBinary { Filter, Rejoin }
+
+// A direct target belongs to this publication's topic. External
+// subscriptions name the membership generation until we have finished
+// iterating their route table. Both lists allocate only on a terminal
+// decision. An ordinary intercepted push needs neither list.
+@derive(Copy)
+priv struct ChannelEnd { peer: u64, close: bool = false }
+
+@derive(Copy)
+priv struct SourceEnd { generation: u64, close: bool }
+
+priv struct BroadcastEffects {
+    handler: bool = false
+    sender: BroadcastSender = .Socket
+    custom: bool = false
+    legacy: bool = false
+    // Only a publish_from on a different source topic can name a
+    // subscribed origin. Zero is never a live membership generation.
+    except_source: u64 = 0
+    peers: Vec<ChannelEnd> = []
+    sources: Vec<SourceEnd> = []
+}
+
+priv fn stop_reader(mut mail: Mailboxes, id: u64, topic: str, generation: Option<u64>, close: bool,
+    mut effects: BroadcastEffects, mut receipt: pubsub.Receipt) {
+    // Pure delivery has no SocketHandler to finish a membership. Fail
+    // closed instead of leaving a reader eligible for later traffic.
+    if !effects.handler {
+        observe(mut mail, .Failure, id, topic, .Application)
+        refuse_mailbox(mut mail, id)
+        receipt.refused += 1
+        return
+    }
+    if mail.peers.get_view(id) is .Some(peer) && peer.full {
+        receipt.refused += 1
+        return
+    }
+    if generation is .Some(key) {
+        effects.sources.push(SourceEnd { generation: key, close })
+    } else {
+        effects.peers.push(ChannelEnd { peer: id, close })
+    }
+    receipt.filtered += 1
+}
+
+priv fn publish_event(mut h: Hub, topic: str, except: Option<u64>, event: Push, scope: BroadcastScope,
+    mut effects: BroadcastEffects) -> pubsub.Receipt fails { Invalid } {
+    let receipt = deliver_all(mut h, topic, except, event, mut effects)?
+    capture(mut h.feed, topic, event)
+    if scope == .All && h.bridge.node != 0 { record(mut h.bridge, topic, event.event, event.payload) }
+    receipt
+}
+
+// Grouped ends detach before the first Presence leave is announced.
+// This keeps a failed serializer out of the leave fan-out and prevents
+// another intercepted event from reaching a closing channel.
+priv fn detach_endings(mut h: Hub, topic: str, mut peers: Vec<ChannelEnd>) -> u64 {
+    let count = 0u64
+    for i in 0..peers.len() {
+        let item = peers[i]
+        if h.full(item.peer) {
+            if !item.close { encoder_failed(mut h.mail, item.peer, topic) }
+            continue
+        }
+        if !h.bus.unsubscribe(topic, item.peer) { continue }
+        peers[count] = item
+        count += 1
+    }
+    count
+}
+
+priv fn finish_endings(mut h: Hub, topic: str, peers: [ChannelEnd]) needs { SocketHandler } {
+    for i in 0..peers.len() {
+        let reason = if peers[i].close { Termination.Close } else { Termination.Error }
+        end_membership(mut h, peers[i].peer, topic, reason, false, i + 1 < peers.len())
+    }
+}
+
+priv fn recovery_options(h: Hub, event: Push, mut effects: BroadcastEffects) {
+    if h.mail.custom_count != 0 && h.limits.codec is .Some(codec)
+        && codec.on_broadcast_failure == .Rejoin && event.application() {
+        effects.custom = true
+    }
+    if h.limits.legacy_binary_broadcasts == .Rejoin && event.payload.is_binary() && event.application() {
+        effects.legacy = true
+    }
+}
+
+// Finish any partial delivery before the caller returns its receipt or
+// reports an error. A selected destination may already be waiting to end.
+priv fn finish_publication(mut h: Hub, topic: str, move effects: BroadcastEffects) needs { SocketHandler } {
+    if !effects.sources.is_empty() {
+        let pending = ChannelEndings { handler: true }
+        collect_endings(mut h, topic, move effects, mut pending)
+        finish_turn(mut h, pending)
+    } else if !effects.peers.is_empty() {
+        let count = detach_endings(mut h, topic, mut effects.peers)
+        finish_endings(mut h, topic, effects.peers[0..count])
+    }
+}
+
+/// Publish an application event under a handler. Opt in separately
+/// for failed custom encodings and unsupported V1 binary broadcasts.
+/// A failed encoding counts as refused. Other encodings, the public
+/// feed and the replication log still receive the original event.
+pub fn Hub.publish(mut h: Hub, topic: str, except: Option<u64>, event: Push, scope: BroadcastScope = .All)
+    -> pubsub.Receipt needs { SocketHandler } fails { Invalid } {
+    publish_as(mut h, topic, except, event, scope, .Socket)?
+}
+
+/// Publish on behalf of one current local membership. Other joins on
+/// this same socket still receive normal direct and subscribed delivery.
+/// Only a trusted producer can choose the destination topic.
+pub fn Hub.publish_from(mut h: Hub, peer: u64, reference: Message, topic: str, event: Push,
+    scope: BroadcastScope = .All) -> pubsub.Receipt needs { SocketHandler, Guard } fails { Invalid, Access } {
+    try { info_target(mut h, peer, reference)? } catch {
+        Received.Full => fail Access.Capacity,
+        _ => fail Access.Denied,
+    }
+    if !valid_name(topic) { fail Invalid.Metadata }
+    if !event.application() { fail Invalid.Payload }
+    if reference.topic == topic {
+        return publish_as(mut h, topic, .Some(peer), event, scope, .Channel)?
+    }
+    publish_as(mut h, topic, .None, event, scope, .Channel, reference.generation)?
+}
+
+priv fn publish_as(mut h: Hub, topic: str, except: Option<u64>, event: Push, scope: BroadcastScope,
+    sender: BroadcastSender, except_source: u64 = 0) -> pubsub.Receipt needs { SocketHandler } fails { Invalid } {
+    let effects = BroadcastEffects { handler: true, sender, except_source }
+    recovery_options(h, event, mut effects)
+    let result = try publish_event(mut h, topic, except, event, scope, mut effects)
+    finish_publication(mut h, topic, move effects)
+    match result { .Ok(receipt) => receipt, .Err(reason) => fail reason }
+}

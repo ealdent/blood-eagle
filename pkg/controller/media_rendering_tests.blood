@@ -1,0 +1,192 @@
+namespace controller
+
+priv fn story_views() -> MediaRendering<Template<Card, Frame>> fails { Error, RenderingError } {
+    let pages = MediaRendering.new<Template<Card, Frame>>()
+    let story = Offers.new<Template<Card, Frame>>()
+    story.add("html", "text/html", Template { view: .Highlight, layout: .Some(.Group), root: .Some(.Document) })?
+    story.add("json-api", "application/vnd.api+json", Template { view: .Default })?
+    pages.add("Stories.show", move story)?
+    let picture = Offers.new<Template<Card, Frame>>()
+    picture.add("html", "text/html", Template { view: .Default })?
+    pages.add("cover", move picture)?
+    move pages
+}
+
+test "named media templates validate the whole registration before changing a table" {
+    let stories = MediaRendering.new<str>()
+    assert (try stories.add("none", Offers.new<str>())) is .Err(.EmptyAction)
+    for action in [".show", "s..show", "S.", "a/b", "s t"] {
+        let item = Offers.new<str>()
+        item.add("json", "application/json", "plain")?
+        assert (try stories.add(action, move item)) is .Err(.InvalidName)
+    }
+    let invalid = Offers.new<str>()
+    invalid.add("json", "application/json", "plain")?
+    invalid.add("v1.json", "application/vnd.story+json", "story")?
+    assert (try stories.add("Stories.show", move invalid)) is .Err(.InvalidName)
+    assert stories.named("Stories.show.json").is_none()
+    let plain = Offers.new<str>()
+    plain.add("json-api", "application/vnd.api+json", "article")?
+    stories.add("Stories.show", move plain)?
+    let conflict = Offers.new<str>()
+    conflict.add("json-api", "application/json", "different")?
+    assert (try stories.add("Stories.show", move conflict)) is .Err(.DuplicateAction)
+    let entry = stories.named("Stories.show.json-api") ?? fail std.NotFound {}
+    assert entry.action == "Stories.show" && entry.name == "Stories.show.json-api"
+    assert entry.media == "application/vnd.api+json" && entry.plan == "article"
+    let selected = stories.lookup(entry.action, entry.format) ?? fail std.NotFound {}
+    assert selected.name == entry.name
+    for miss in ["Stories.show", "Stories.show.", "stories.show.json-api", "Stories.show.JSON-API",
+                 "Stories.show.json-api.extra", "Stories.show.json", "other.json-api"] {
+        assert stories.named(miss).is_none()
+    }
+}
+
+priv fn tell(view: SelectedMedia<Template<Card, Frame>>) -> http.Response {
+    if view.format == "json-api" {
+        assert view.action == "Stories.show" && view.name == "Stories.show.json-api"
+        assert view.plan.layout.is_none() && view.plan.root.is_none()
+        return http.Response.json(201, "chosen").with_content_type(view.media.to_owned())
+            .with_header("Vary", "Origin")
+    }
+    let page = render<Card, Frame, str>(view.plan, "A < B", card, frame) ?? return problem(.Text, 500)
+    http.Response.html(200, move page).with_header("X-Template", view.name.to_owned())
+}
+
+priv fn no_story(_view: SelectedMedia<Template<Card, Frame>>) -> http.Response {
+    assert false
+    http.Response.empty(500)
+}
+
+priv layer Stories(pages: MediaRendering<Template<Card, Frame>>): http.App {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        builder.add(.Get, "/story", 1)?
+        builder.add(.Get, "/feed", 2)?
+        builder.add(.Get, "/cover", 3)?
+        builder.add(.Get, "/reuse", 4)?
+        builder.add(.Post, "/story", 5)?
+        builder.add(.Get, "/wrong", 6)?
+        builder.add(.Get, "/missing", 7)?
+        builder.add(.Get, "/html", 8)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let show = "Stories.show"
+        match req.route_id {
+            1 => pages.respond(req, .Action(show), tell),
+            2 => pages.respond(req, .Named("Stories.show.json-api"), tell),
+            3 => pages.respond(req, .Action("cover"), no_story),
+            4 => {
+                let fields = Params { pairs: [("_format", "json-api")] }
+                pages.respond(req, .Query(show, fields), tell)
+            },
+            5 => {
+                let inputs = ActionParams.new(req, Params {}) ?? return http.Response.empty(400)
+                pages.respond(req, .Merged(show, inputs), tell)
+            },
+            6 => pages.respond(req, .Action("unknown"), no_story),
+            7 => pages.respond(req, .Named("private.template"), no_story),
+            _ => pages.respond(req, .Named("cover.html"), tell),
+        }
+    }
+}
+
+test "custom media selects one named template and keeps the renderer's content type and Vary" {
+    let pages = story_views()?
+    provide { Stories(pages) } {
+        let html = http.call(.Get, "/story")
+        assert html.status == 200 && html.header("X-Template") == .Some("Stories.show.html")
+        assert html.content_type.starts_with("text/html")
+        let body = std.bytes.to_str(html.body.as_bytes())?
+        assert body.contains("<article><strong>A &lt; B</strong></article>") && body.contains("<html")
+        let head = "Accept: text/html;q=0\r\nAccept: application/*"
+        let data = http.call(.Get, "/story", head)
+        assert data.status == 201 && data.content_type == "application/vnd.api+json"
+        assert data.headers.contains("Vary: Origin\r\n") && data.headers.contains("Vary: Accept\r\n")
+        let explicit = http.call(.Get, "/story?%5Fformat=json-api", "Accept: text/html")
+        assert explicit.content_type == data.content_type && explicit.status == data.status
+        let fixed = http.call(.Get, "/feed?_format=html&_format=bad", "Accept: text/html")
+        assert fixed.content_type == data.content_type && fixed.header("Vary") == .Some("Origin")
+        assert !fixed.headers.contains("Vary: Accept\r\n")
+        let fragment = http.call(.Get, "/html", head)
+        assert std.bytes.to_str(fragment.body.as_bytes())? == "<span>A &lt; B</span>"
+        assert fragment.header("Vary").is_none()
+    }
+}
+
+test "custom templates reuse only the chosen input source and reject hidden or unknown actions" {
+    let pages = story_views()?
+    provide { Stories(pages) } {
+        let decoded = http.call(.Get, "/reuse?_format=html", "Accept: text/html;broken=\"")
+        assert decoded.status == 201
+        let form = "Content-Type: application/x-www-form-urlencoded\r\nAccept: text/html"
+        let data = http.call(.Post, "/story?_format=html", form, "_format=json-api")
+        assert data.status == 201 && data.content_type == "application/vnd.api+json"
+        assert http.call(.Post, "/story?_format=json-api", form, "_format=json").status == 406
+        assert http.call(.Post, "/story", form, "_format[]=html").status == 406
+        assert http.call(.Post, "/story", form, "_format=html&_format=json-api").status == 400
+        let refused = http.call(.Get, "/cover?_format=json-api")
+        assert refused.status == 406 && refused.header("Vary") == .Some("Accept")
+        assert http.call(.Get, "/story", "Accept: application/json").status == 406
+        assert http.call(.Get, "/story?_format=cover.html").status == 406
+        assert http.call(.Get, "/story?name=%ff").status == 400
+        let missing = http.call(.Get, "/missing")
+        assert missing.status == 500 && missing.header("Vary").is_none()
+        let wrong = http.call(.Get, "/wrong?_format=json-api")
+        assert wrong.status == 500 && wrong.header("Vary") == .Some("Accept")
+    }
+}
+
+// This registered media value is longer than inline string storage.
+// Query decoding and the registration cost are outside this measurement.
+@budget(max_heap_allocs: 0)
+priv fn edition_choice(pages: MediaRendering<str>, req: http.Request, params: Params) -> bool {
+    let selected = pages.resolve(req, .Query("Shelf.show", params)) ?? return false
+    selected.plan == "versioned" && selected.name == "Shelf.show.shelf-json"
+}
+
+test "an exact vendor Accept field needs no owned copy on the request path" {
+    let pages = MediaRendering.new<str>()
+    let offers = Offers.new<str>()
+    offers.add("html", "text/html", "page")?
+    offers.add("shelf-json", "application/vnd.eagle.shelf+json", "versioned")?
+    pages.add("Shelf.show", move offers)?
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("GET /shelf?count=2 HTTP/1.1\r\nHost: library.test\r\n")
+    raw.push_str("Accept: Application/Vnd.Eagle.Shelf+Json \t\r\nX-Trace: after\r\n\r\n")
+    let cursor = 0u64
+    let .Whole { req } = http.next_request(raw.view_of(), mut cursor, 1024) else { fail std.NotFound {} }
+    let received = http.Request.from_wire(req, move raw)
+    let params = query(received)?
+    assert edition_choice(pages, received, params)
+}
+
+test "a direct media match still accounts for every Accept line and delimiter" {
+    let pages = story_views()?
+    provide { Stories(pages) } {
+        let exact = "aCcEpT: APPLICATION/VND.API+JSON\t"
+        assert http.call(.Get, "/story", exact).status == 201
+        // A tied HTML line takes precedence by declaration order.
+        let more = http.call(.Get, "/story", "$exact\r\nX-Separator: yes\r\nAccept: text/html")
+        assert more.status == 200 && more.content_type.starts_with("text/html")
+        assert http.call(.Get, "/story", "$exact\r\nAccept: text/html;q=0.1").status == 201
+        assert http.call(.Get, "/story", "$exact\r\nAccept: text/html;note=\"").status == 400
+        let weighted = "Accept: application/vnd.api+json;q=0, */*"
+        assert http.call(.Get, "/story", weighted).status == 200
+        assert http.call(.Get, "/story", "Accept: application/vnd.api+jsonx").status == 406
+    }
+    // Allow the whole head through the parser to exercise the controller's
+    // independent 8192-byte field budget.
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("GET /story HTTP/1.1\r\nHost: library.test\r\n")
+    raw.push_str("Accept: application/vnd.api+json\r\nAccept: ")
+    raw.push_str(std.text.repeat("x", 8180))
+    raw.push_str("\r\n\r\n")
+    let cursor = 0u64
+    let limits = http.ConnLimits { max_head: 16384 }
+    let .Whole { req } = http.next_request_with_limits(raw.view_of(), mut cursor, limits)
+        else { fail std.NotFound {} }
+    let received = http.Request.from_wire(req, move raw)
+    assert pages.respond(received, .Action("Stories.show"), no_story).status == 413
+    let params = Params { pairs: [("_format", "json-api")] }
+    assert pages.respond(received, .Query("Stories.show", params), tell).status == 201
+}

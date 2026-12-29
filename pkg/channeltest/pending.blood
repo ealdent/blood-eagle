@@ -1,0 +1,128 @@
+namespace channeltest
+
+priv enum Expected {
+    Event(str),
+    Reply { tag: str, status: Option<str> },
+}
+
+@derive(Copy, Eq)
+priv enum Shape { Any, Json, Binary }
+
+priv struct Filter {
+    shape: Shape = .Any
+    delivery: Delivery = .Either
+    generation: Option<str> = .None
+}
+
+priv enum Content { Seen, Value(std.json.Value), Bytes(Vec<u8>) }
+priv struct Found { position: u64, content: Content }
+
+priv fn route(filter: Filter, joined: Option<str>, replied: bool) -> bool {
+    // Non-consuming queries report any matching envelope in the mailbox.
+    if filter.shape == .Any { return true }
+    if joined.is_some() && joined != filter.generation { return false }
+    if filter.delivery == .Either { return true }
+    !replied && (filter.delivery == .Private) == joined.is_some()
+}
+
+priv fn matches_text(message: channels.Message, topic: str, expected: Expected, filter: Filter) -> bool fails { Error } {
+    if message.topic != topic { return false }
+    match expected {
+        .Event(event) => message.event != "phx_reply" && message.event == event
+            && route(filter, message.join_ref, message.reply_ref.is_some()),
+        .Reply { tag, status } => {
+            if message.event != "phx_reply" || message.reply_ref != .Some(tag.clone()) { return false }
+            let value = message.payload.get("status") ?? fail .Malformed
+            let actual = value.as_str() ?? fail .Malformed
+            status.is_none() || status == .Some(actual)
+        },
+    }
+}
+
+// Return the body offset only for an exact match. No opaque body is
+// copied when skipping an unrelated packet or doing a non-consuming query.
+priv fn matches_binary(bytes: [u8], topic: str, expected: Expected, filter: Filter = Filter {})
+    -> Option<u64> fails { Error } {
+    if bytes.is_empty() { fail .Malformed }
+    let count = match bytes[0] {
+        0 => 3u64,
+        1 => 4u64,
+        2 => 2u64,
+        _ => fail .Malformed,
+    }
+    let at = count + 1
+    if bytes.len() < at { fail .Malformed }
+    let joined: Option<str> = if count > 2 { .Some(binary_field(bytes, 0, mut at)?) } else { .None }
+    let reference = if count == 4 { binary_field(bytes, 1, mut at)? } else { "" }
+    let channel = binary_field(bytes, count - 2, mut at)?
+    let name = binary_field(bytes, count - 1, mut at)?
+    if channel != topic { return .None }
+    let found = match expected {
+        .Event(event) => count != 4 && name == event && route(filter, joined, false),
+        .Reply { tag, status } => count == 4 && tag == reference && (status.is_none() || status == .Some(name))
+            && (filter.shape == .Any || joined == filter.generation),
+    }
+    if found { .Some(at) } else { .None }
+}
+
+priv fn matches_packet(packet: channels.Packet, wire: channels.Serializer, topic: str, expected: Expected, filter: Filter)
+    -> Option<Content> fails { Error } {
+    if packet.binary {
+        if wire != .V2 { fail .Version }
+        let .Some(at) = matches_binary(packet.bytes, topic, expected, filter)? else { return .None }
+        if filter.shape == .Any { return .Some(.Seen) }
+        if filter.shape == .Json { return .None }
+        return .Some(.Bytes(packet.bytes[at..packet.bytes.len()].to_vec()))
+    }
+    let message = channels.decode(packet.bytes, false, packet.bytes.len(), wire) ?? fail .Malformed
+    if !matches_text(message, topic, expected, filter)? { return .None }
+    if filter.shape == .Any { return .Some(.Seen) }
+    if filter.shape == .Binary { return .None }
+    if expected is .Reply { .. } {
+        let response = message.payload.get("response") ?? fail .Malformed
+        return .Some(.Value(move response))
+    }
+    .Some(.Value(move message.payload))
+}
+
+priv fn matches_wire(client: Probe, packet: channels.Packet, wire: channels.Serializer, topic: str,
+    expected: Expected, filter: Filter) -> Option<Content> fails { Error } {
+    if wire == .Custom {
+        let normalized = transcode(client, packet.bytes, packet.binary, false)?
+        return matches_packet(normalized, .V2, topic, expected, filter)?
+    }
+    matches_packet(packet, wire, topic, expected, filter)?
+}
+
+priv fn pending(client: Probe, hub: channels.Hub, topic: str, expected: Expected,
+    shape: Shape = .Any, delivery: Delivery = .Either, start: u64 = 0) -> Option<Found> fails { Error } {
+    if !hub.connected(client.id) || hub.full(client.id) { fail .Rejected }
+    let wire = selected(client, hub)?
+    if wire == .V1 && (shape == .Binary || delivery != .Either) { fail .Version }
+    let filter = Filter { shape, delivery }
+    if shape != .Any && wire != .V1 { filter.generation = client.generation.lookup(topic) }
+    let position = start
+    loop {
+        let next = hub.inspect_queued<Result<Option<Content>, Error>>(client.id, position, { packet =>
+            try matches_wire(client, packet, wire, topic, expected, filter)
+        })
+        let .Some(found) = next else { return .None }
+        match move found {
+            .Ok(.Some(content)) => return .Some(Found { position, content }),
+            .Ok(.None) => { position += 1 },
+            .Err(reason) => fail reason,
+        }
+    }
+}
+
+/// Check the entire current mailbox without consuming an unrelated
+/// reply, push or broadcast. The owner does not wait for future work.
+pub fn Probe.has_event(client: Probe, hub: channels.Hub, topic: str, event: str) -> bool fails { Error } {
+    pending(client, hub, topic, .Event(event.clone()))?.is_some()
+}
+
+/// Match any status for an exact request reference unless one is specified.
+pub fn Probe.has_reply(client: Probe, hub: channels.Hub, topic: str, tag: str, status: Option<str> = .None)
+    -> bool fails { Error } {
+    pending(client, hub, topic, .Reply { tag: tag.clone(), status: status.clone() })?.is_some()
+}

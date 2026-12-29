@@ -1,0 +1,85 @@
+namespace uploads
+
+priv const TYPE: str = "multipart/form-data; boundary=e"
+priv const BODY: str = "--e\r\nContent-Disposition: form-data; name=title\r\n\r\nMap\r\n--e\r\nContent-Disposition: form-data; name=f; filename=\"../not-a-path\"\r\n\r\nABC\r\n--e\r\nContent-Disposition: form-data; name=f; filename=other\r\n\r\n\r\n--e--"
+
+test "staging uses generated paths, supports transfer once and removes all remaining files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let batch = stage(TYPE, BODY)?
+        let first = batch.files()[0].path() ?? ""
+        let second = batch.files()[1].path() ?? ""
+        assert batch.files()[0].filename == "../not-a-path" && !first.contains("not-a-path")
+        assert batch.files()[0].size == 3 && batch.files()[1].size == 0
+        assert first != second && !first.is_empty() && !second.is_empty()
+        let claimed = batch.take(0)
+        match move claimed {
+            .Some(file) => {
+                assert file.path() == first && batch.files()[0].path().is_none()
+                match batch.take(0) {
+                    .Some(extra) => { let _ = extra.keep(); assert false },
+                    .None => (),
+                }
+                assert batch.close() == 0
+                defer file.remove() ?? ()
+                assert std.sys.Fs.read_text(first)? == "ABC"
+                assert !std.sys.Fs.exists(second)?
+            },
+            .None => { let _ = batch.close(); assert false },
+        }
+    }
+}
+
+test "deferred cleanup releases even empty files and keeps form fields separate" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let path: str = ""
+        {
+            let batch = stage(TYPE, BODY)?
+            defer { assert batch.close() == 0 }
+            assert batch.fields.require("title")? == "Map"
+            path = batch.files()[0].path() ?? ""
+            assert std.sys.Fs.read_text(path)? == "ABC"
+            assert std.sys.Fs.read_text(batch.files()[1].path() ?? "")? == ""
+        }
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+test "one failed removal does not prevent the next file from being cleaned up" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let batch = stage(TYPE, BODY)?
+        let first = batch.files()[0].path() ?? ""
+        let second = batch.files()[1].path() ?? ""
+        std.sys.Fs.remove(first) ?? ()
+        assert batch.close() == 1
+        assert !std.sys.Fs.exists(second)?
+    }
+}
+
+priv layer RefuseSecond: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        if std.bytes.eq(bytes, "refuse") { fail std.sys.io(.Invalid, "second file") }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+    ..
+}
+
+test "a second write failure removes the partial file and its previously closed sibling" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let env = std.sys.EnvMap.from([("TMPDIR", dir.path()), ("TEMP", dir.path())])?
+        let raw = BODY.replace("filename=other\r\n\r\n\r\n", "filename=other\r\n\r\nrefuse\r\n")
+        provide { std.sys.Env.Fixed(move env), RefuseSecond } {
+            let failed = try {
+                let batch = stage(TYPE, raw)?
+                let _ = batch.close()
+                false
+            } catch {
+                std.sys.IoError { kind: .Invalid, .. } => true,
+                other => fail other,
+            }
+            assert failed
+        }
+        assert std.sys.Fs.list(dir.path())?.is_empty()
+    }
+}

@@ -1,0 +1,161 @@
+namespace phxview
+
+priv fn picker_frame(state: FileSetState) -> pulse.Frame fails { pulse.Error, html.Error } {
+    let field = state.attrs()
+    let frame = pulse.Frame.new()
+    frame.add("pick", html.strict"""
+        <form id="upload" phx-change="offer" phx-submit="store" phx-target="#notice" phx-value-card="cover">
+          <input type="hidden" name="token" value="secure &amp; current">
+          <input type="hidden" name="book[cover]" value="shadow">
+          <input name="title" value="Harbor">
+          <input name="author" value="Jay">
+          <input type="file" name="ignored" disabled>
+          <input type="hidden" name="ignored" value="keep">
+        </form>
+        <p id="notice">Choose the cover</p>
+        """?)?
+    frame.add("editor", html.strict"""
+        <input form="upload" type="file" name="book[cover]" $field>
+        """?)?
+    frame
+}
+
+priv fn picker_update(
+    mut session: pulse.Session<FileSetState>, input: FileSet,
+) -> pulse.Patch fails { pulse.Error, html.Error } {
+    let version = session.version()
+    session.dispatch(version, { _ =>
+        pulse.Transition.render<FileSetState>(input.state(), { state => picker_frame(state)? })?
+    })?
+}
+
+test "rendered file selection uses the active component, field path, revision and successful controls" {
+    let initial = FileSetState { reference: "list" }
+    let session = pulse.Session.mount<FileSetState>(initial, { state => picker_frame(state)? })?
+    let wire = Projection.mount("shelf", session)?
+    let input = multi(wire, "pick")?
+    let client = TestClient.new("shelf")?
+    client.mount(wire.join(session)?.get("rendered")?)?
+    let edits = FormFill { values: [("title", "Book one")] }
+    let files = [(7u64, test_file("front.txt", 3)), (4u64, test_file("back.txt", 2))]
+    let (upload, selection) = client.select_files("upload", "list", files, edits)?
+    assert (try upload.preflight(client)) is .Err(.OutOfSync)
+    let .Event(event) = wire.read(selection, "", true)? else { fail Error.InvalidMessage }
+    assert event.target == .Some("pick") && event.name == "offer"
+    assert event.meta.get("card")?.as_str() == .Some("cover")
+    assert event.meta.get("_target")?.as_str() == .Some("book[cover]")
+    assert event.value.as_str() == .Some("token=secure+%26+current&title=Book+one&_unused_author=&author=Jay&ignored=keep")
+    let items = event.uploads.get("list")?
+    assert items.len() == 2
+    let front = items.at_view(0) ?? fail Error.InvalidMessage
+    assert front.get("path")?.as_str() == .Some("book[cover]") && front.get("ref")?.as_str() == .Some("7")
+    input.select(wire, 9, event, 1)?
+    let pending = picker_update(mut session, input)?
+    let _ = client.reply(wire.reply_payload(session, pending)?)?
+    let request = upload.preflight(client)?
+    assert request.payload.get("cid")?.as_u64() == client.id("pick")
+    let entries = request.payload.get("entries")?
+    let first = entries.at_view(0) ?? fail Error.InvalidMessage
+    assert first.get("name")?.as_str() == .Some("front.txt") && first.get_view("path").is_none()
+    let grant = input.allow(wire, 9, request, ["first", "second"], 2)?
+    let allowed = picker_update(mut session, input)?
+    let ready = grant.reply(wire.reply(session, allowed)?)?
+    let response = client.reply(channels.Payload.json(ready))?
+    upload.accept(client, response)?
+    assert (try upload.preflight(client)) is .Err(.OutOfSync)
+    input.join(wire, 9, upload.join(client, 7)?, 3)?
+    assert upload.send_chunks(client, 7, b"abc", { part =>
+        let _ = input.chunk(wire, 9, part, 4)?
+    })? == 2
+    input.progress(wire, 9, upload.progress(client, 7)?, 5)?
+    assert input.state().entries[0].done && !input.state().entries[1].done
+    let sent = client.submit_form("upload", edits)?
+    assert sent.payload.get("value")?.as_str() == .Some("token=secure+%26+current&title=Book+one&author=Jay&ignored=keep")
+    let changed = client.change_form("upload", "title", edits)?
+    assert changed.payload.get("value")? == event.value
+    let document = client.native_form("upload", edits)?
+    assert document.encoded()?.contains("book%5Bcover%5D=shadow")
+    let draft = client.capture_form("upload", edits)?
+    client.mount(wire.join(session)?.get("rendered")?)?
+    assert (try upload.preflight(client)) is .Err(.OutOfSync)
+    let replay = client.recover_form(draft)?
+    assert replay.payload.get("uploads")?.len() == 0 && replay.payload.get("value")? == event.value
+}
+
+test "rendered file selection distinguishes the DOM ID, input name and server reference" {
+    let client = controls_client(html.strict"""
+        <form id="cover" phx-change="validate" phx-submit="save">
+          <input name="text" value="Preserve">
+          <input id="subject" type="file" name="photo[]" phx-change="choose"
+              data-phx-upload-ref="image" data-phx-active-refs="" data-phx-preflighted-refs="">
+        </form>
+        """?)?
+    let files = [(1u64, test_file("one.txt", 1))]
+    let (upload, change) = client.select_files("cover", "subject", files)?
+    assert change.payload.get("event")?.as_str() == .Some("choose") && change.payload.get_view("cid").is_none()
+    assert change.payload.get("meta")?.get("_target")?.as_str() == .Some("photo[]")
+    assert change.payload.get("value")?.as_str() == .Some("")
+    assert change.payload.get("uploads")?.get("image")?.len() == 1
+    for (attrs, offered) in [
+        ("data-phx-upload-ref='image' data-phx-active-refs='11'", false),
+        ("data-phx-upload-ref='replacement' data-phx-active-refs='1'", false),
+        ("data-phx-upload-ref='image' data-phx-active-refs='1'", true),
+    ] {
+        let body = "<form id='cover' phx-change='choose'><input id='subject' name='photo[]' type='file' $attrs data-phx-preflighted-refs=''></form>"
+        client.apply(member("c", member("1", member("0", string(body)))))?
+        if offered {
+            assert upload.preflight(client)?.payload.get("ref")?.as_str() == .Some("image")
+        } else { assert (try upload.preflight(client)) is .Err(.OutOfSync) }
+    }
+    client.apply(member("c", member("1", member("0", string("<p>Removed</p>")))))?
+    assert (try upload.preflight(client)) is .Err(.OutOfSync)
+}
+
+test "rendered file selection rejects disabled names, unrelated fields, duplicate IDs and invalid edits" {
+    let state = FileState { reference: "single" }
+    let single = state.attrs()
+    let client = controls_client(html.strict"""
+        <form id="upload" phx-change="choose">
+          <input id="title" name="title">
+          <input type="file" name="image" $single>
+          <input type="file" name="plain" id="plain">
+          <input type="file" name="other" id="repeat">
+          <p id="repeat"></p>
+          <fieldset disabled><input id="denied" type="file" name="disabled"></fieldset>
+        </form>
+        <form id="other"><input type="file" id="wrong" name="outside"></form>
+        """?)?
+    let files = [(1u64, test_file("one.txt", 1))]
+    for id in ["", "absent", "title", "denied", "wrong", "repeat", "plain"] {
+        let refused = try {
+            let _ = client.select_files("upload", id, files)?
+            false
+        } catch {
+            TestFormError.Unavailable { .. } => id != "repeat" && id != "plain",
+            TestFormError.UnsupportedControl => id == "plain",
+            TestFormError.DuplicateId => id == "repeat",
+            _ => ?,
+        }
+        assert refused
+    }
+    let invalid: Vec<Vec<(u64, pulse.File)>> = [
+        [], [(1, test_file("blank", 0))], [(1, test_file("one", 1)), (2, test_file("two", 2))],
+    ]
+    for entries in invalid {
+        let refused = try {
+            let _ = client.select_files("upload", "single", entries.view_of())?
+            false
+        } catch { TestFormError.InvalidChoice { .. } => true, _ => ? }
+        assert refused
+    }
+    let clicked = try {
+        let _ = client.select_files("upload", "single", files, FormFill { submitter_id: "submit" })?
+        false
+    } catch { TestFormError.InvalidSubmitter => true, _ => ? }
+    assert clicked
+    let forged = try {
+        let _ = client.select_files("upload", "single", files, FormFill { values: [("image", "pretend")] })?
+        false
+    } catch { TestFormError.Unavailable { .. } => true, _ => ? }
+    assert forged
+}

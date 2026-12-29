@@ -1,0 +1,74 @@
+namespace channeltest
+
+priv layer Desk: channels.SocketHandler {
+    fn start_connect(req: channels.Connect, _ticket: u64) -> channels.ConnectStart {
+        if req.target == "walk-in" { return .Local }
+        if req.target == "busy" { return .Busy }
+        .Deferred
+    }
+    fn connect(req: channels.Connect) -> Option<str> {
+        if req.target == "walk-in" { return .Some("visitor") }
+        if req.target != "member" || req.auth_token != .Some("fixture") { return .None }
+        let .Some(approved) = req.lookup.get_view("approved") else { return .None }
+        if approved.as_bool() == .Some(true) { .Some("member") } else { .None }
+    }
+    fn assign_socket(req: channels.Connect, _identity: str, mut setup: channels.SocketSetup) {
+        if req.lookup.get_view("desk") is .Some(value) {
+            setup.assign<Body>(Body { value: value.as_str() ?? "" })
+        }
+    }
+    fn join(_peer: u64, _identity: str, m: channels.Message) -> channels.Join {
+        let .Some(desk) = m.socket_assigns.read<Body>() else { return channels.Join { accept: false } }
+        channels.Join { accept: true, response: channels.Payload.json(desk) }
+    }
+    fn handle(_peer: u64, _identity: str, m: channels.Message) -> channels.Action {
+        channels.Action { reply: .Ok(channels.Payload.json(m.payload)) }
+    }
+    fn leave(_peer: u64, _identity: str, _topic: str) {}
+}
+
+priv fn clearance(yes: bool) -> channels.ConnectDecision {
+    let values: Map<str, std.json.Value> = Map.new()
+    values.insert("approved", .Bool { value: yes })
+    values.insert("desk", .Str { value: "west" })
+    .Continue(move values)
+}
+
+test "deferred probes respect capacity, cancellation and final policy on both serializers" {
+    provide { Desk } {
+        for wire in [channels.Serializer.V1, channels.Serializer.V2] {
+            let hub = channels.Hub.new(channels.Limits { peers: 1 })
+            let reader = channels.Connect { target: "member", auth_token: .Some("fixture"), serializer: wire }
+            assert (try Probe.connect(mut hub, reader)).err() == .Some(.Denied)
+            let .Pending(old) = Probe.begin_connect(mut hub, reader.clone())? else { assert false; return }
+            assert hub.count() == 0 && Probe.take_connect(mut hub, old)?.is_none()
+            assert (try Probe.begin_connect(mut hub, reader.clone())).err() == .Some(.Capacity)
+            assert hub.abort_connect(old) && !hub.complete_connect(old, clearance(true))
+            let .Pending(denied) = Probe.begin_connect(mut hub, reader.clone())? else { assert false; return }
+            assert denied != old && hub.complete_connect(denied, clearance(false))
+            assert (try Probe.take_connect(mut hub, denied)).err() == .Some(.Denied)
+            let .Pending(ticket) = Probe.begin_connect(mut hub, move reader)? else { assert false; return }
+            assert hub.complete_connect(ticket, clearance(true))
+            assert !hub.complete_connect(ticket, .Reject)
+            assert (try Probe.take_connect(mut hub, old)).err() == .Some(.Denied)
+            let .Some(p) = Probe.take_connect(mut hub, ticket)? else { assert false; return }
+            assert (try Probe.take_connect(mut hub, ticket)).err() == .Some(.Denied)
+            assert hub.serializer(p.id) == wire && p.empty(hub)
+            let response = p.join_as<Body, Body>(mut hub, "books", Body { value: "east" })?
+            assert response.value == "west" && p.close(mut hub)
+        }
+    }
+}
+
+test "local probe admission is immediate and a busy policy never issues a probe" {
+    provide { Desk } {
+        let hub = channels.Hub.new(channels.Limits {})
+        let busy = channels.Connect { target: "busy" }
+        assert (try Probe.begin_connect(mut hub, move busy)).err() == .Some(.Capacity)
+        let .Ready(p) = Probe.begin_connect(mut hub, channels.Connect { target: "walk-in" })?
+            else { assert false; return }
+        let tag = p.heartbeat(mut hub)?
+        let _ = p.reply(mut hub, "phoenix", tag)?
+        assert p.empty(hub) && p.close(mut hub)
+    }
+}

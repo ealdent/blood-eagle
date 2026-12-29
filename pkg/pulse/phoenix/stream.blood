@@ -1,0 +1,169 @@
+/// A bounded set of one-time edits for a stable phx-update="stream"
+/// collection. Only a sealed empty placeholder lives in the regular
+/// server frame. The application replays a fresh seed on reconnect.
+namespace phxview
+
+@derive(Copy, Eq, Show)
+pub enum StreamKind { List, Ordered, Group }
+
+@derive(Copy, Eq, Show)
+pub enum Keep { All, First(u64), Last(u64) }
+
+@derive(Copy, Eq, Show)
+pub struct StreamOptions {
+    pub kind: StreamKind = .List
+    pub rows: u64 = 128
+    pub bytes: u64 = 131072
+}
+
+pub struct Stream {
+    priv root: str
+    priv region_key: str
+    priv id: str
+    priv options: StreamOptions
+    priv shell: html.Html
+    priv viewport: Option<Viewport> = .None
+}
+
+@derive(Copy, Eq)
+priv enum Operation { Insert, Update, Move, Delete }
+
+priv struct Item {
+    operation: Operation
+    body: html.Html
+    slots: Vec<pulse.Slot>
+    at: i64
+    limit: i64
+}
+
+pub struct StreamBatch {
+    priv stream: Stream
+    priv clearing: bool
+    priv edits: Map<str, Item> = Map.new()
+    priv bytes: u64 = 0
+}
+
+priv fn stream_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 128 { return false }
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+            c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+priv fn stream_tag(kind: StreamKind) -> str {
+    match kind { .List => "ul", .Ordered => "ol", .Group => "div" }
+}
+
+priv fn item_tag(kind: StreamKind) -> str { if kind == .Group { "div" } else { "li" } }
+
+pub fn Stream.new(
+    root: str, region_key: str, id: str, options: StreamOptions = StreamOptions {},
+    move viewport: Option<Viewport> = .None,
+) -> Stream fails { Error } {
+    if !valid_root(root) || !valid_root(id) || !stream_key(region_key) ||
+        id_spaces_overlap(root, id) { fail Error.InvalidStream }
+    if options.rows == 0 || options.bytes == 0 { fail Error.InvalidStream }
+    if viewport is .Some(events) {
+        if !stream_key(events.top) || !stream_key(events.bottom) || events.top == events.bottom ||
+            (!events.overrun_target.is_empty() && !valid_root(events.overrun_target)) {
+            fail .InvalidStream
+        }
+    }
+    let buffer = html.Buffer.with_capacity(96)
+    buffer.element_with(stream_tag(options.kind), { attrs =>
+        stream_attributes(mut attrs, root, region_key, id, viewport)
+    }) { _ => () }
+    Stream {
+        root: root.clone(), region_key: region_key.clone(), id: id.clone(),
+        options, viewport, shell: buffer.finish_strict() ?? fail .InvalidStream,
+    }
+}
+
+pub fn Stream.placeholder(stream: Stream) -> html.Html { stream.shell.clone() }
+
+pub fn Stream.batch(stream: Stream, reset: bool = false) -> StreamBatch {
+    StreamBatch { stream: stream.clone(), clearing: reset }
+}
+
+pub fn StreamBatch.len(batch: StreamBatch) -> u64 { batch.edits.len() }
+pub fn StreamBatch.bytes(batch: StreamBatch) -> u64 { batch.bytes }
+
+pub fn StreamBatch.reset(mut batch: StreamBatch) {
+    batch.edits.clear()
+    batch.bytes = 0
+    batch.clearing = true
+}
+
+priv fn keep_count(keep: Keep) -> i64 fails { Error } {
+    let count = match keep { .All => return 0, .First(n) | .Last(n) => n }
+    if count == 0 || count > 9007199254740991 { fail .InvalidStream }
+    if keep is .Last(_) { -count.to_i64() } else { count.to_i64() }
+}
+
+priv fn edit_row(
+    mut batch: StreamBatch, key: str, move body: pulse.Rendered,
+    operation: Operation, at: Option<u64>, keep: Keep,
+) fails { Error } {
+    if !stream_key(key) { fail .InvalidStream }
+    if batch.edits.contains_str(key) { fail .DuplicateItem }
+    let options = batch.stream.options
+    let bytes = key.len() + body.html().as_str().len()
+    if batch.edits.len() >= options.rows || bytes > options.bytes - batch.bytes { fail .StreamCapacity }
+    let index = -1i64
+    if at is .Some(i) {
+        if i > 9007199254740991 { fail .InvalidStream }
+        index = i.to_i64()
+    }
+    // A stream sends whole rows. Share their outer template within the
+    // batch without retaining metadata for later edits inside each row.
+    let (markup, slots) = body.into_fields()
+    let row = Item { operation, body: markup, slots, at: index, limit: keep_count(keep)? }
+    batch.edits.insert_str_view(key, move row)
+    batch.bytes += bytes
+}
+
+/// Append by default. Replacing an existing key preserves its position.
+pub fn StreamBatch.insert(
+    mut batch: StreamBatch, key: str, move body: html.Html, at: Option<u64> = .None, keep: Keep = .All,
+) fails { Error } {
+    edit_row(mut batch, key, pulse.Rendered.split(move body, "", []), .Insert, at, keep)?
+}
+
+/// Skip the change if the client no longer has this key.
+pub fn StreamBatch.update(mut batch: StreamBatch, key: str, move body: html.Html) fails { Error } {
+    edit_row(mut batch, key, pulse.Rendered.split(move body, "", []), .Update, .None, .All)?
+}
+
+/// A move removes and reinserts a row in the same batch. Supply fresh
+/// markup since the server retains no previous body for that key.
+pub fn StreamBatch.move_to(
+    mut batch: StreamBatch, key: str, move body: html.Html, at: Option<u64> = .None, keep: Keep = .All,
+) fails { Error } {
+    edit_row(mut batch, key, pulse.Rendered.split(move body, "", []), .Move, at, keep)?
+}
+
+pub fn StreamBatch.delete(mut batch: StreamBatch, key: str) fails { Error } {
+    edit_row(mut batch, key, pulse.Rendered.split(html.Html.empty(), "", []), .Delete, .None, .All)?
+}
+
+/// Mark interpolation points for reuse within this batch. If the rows
+/// use different layouts or sharing would cost more, send ordinary bodies.
+/// No previous row or layout remains in the projection after delivery.
+pub fn StreamBatch.insert_rendered(
+    mut batch: StreamBatch, key: str, move body: pulse.Rendered, at: Option<u64> = .None, keep: Keep = .All,
+) fails { Error } {
+    edit_row(mut batch, key, move body, .Insert, at, keep)?
+}
+
+pub fn StreamBatch.update_rendered(mut batch: StreamBatch, key: str, move body: pulse.Rendered) fails { Error } {
+    edit_row(mut batch, key, move body, .Update, .None, .All)?
+}
+
+pub fn StreamBatch.move_rendered(
+    mut batch: StreamBatch, key: str, move body: pulse.Rendered, at: Option<u64> = .None, keep: Keep = .All,
+) fails { Error } {
+    edit_row(mut batch, key, move body, .Move, at, keep)?
+}

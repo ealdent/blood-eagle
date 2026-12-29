@@ -1,0 +1,101 @@
+namespace eagle
+
+priv struct ReloadOptions {
+    port: u16 = 0
+    origins: Vec<str> = []
+    report: bool = false
+}
+
+priv layer BroadcastReady(listener: http.ServerHandle, enabled: bool, status: std.sync.Shared<std.sync.Mutex<BuildPage>>)
+    : reloader.Changes needs { devserver.Reload, http.SseHub } {
+    fn diagnostics() -> bool { enabled }
+    fn progress(event: reloader.Progress) {
+        if !enabled { return }
+        let page = snapshot(event)
+        let data = page.data.clone()
+        status.with_mutex { mut current => current = move page }
+        let _ = devserver.notify_build(data)
+    }
+    fn serving(restored: bool) {
+        let _ = devserver.Reload.announce("reload", "{\"source\":\"application\",\"restored\":$restored}")
+    }
+    fn check() fails { std.sys.IoError } {
+        if listener.is_done() { fail std.sys.io(.Invalid, "reload listener stopped") }
+    }
+}
+
+// Transfer the bound listener exactly once. Signal ownership and process
+// supervision stay on the main task for the whole session.
+priv fn listen_changes(slot: std.sync.Channel<http.BoundServer>, origins: Vec<str>) -> bool needs {
+    devserver.Reload, devserver.BuildReport, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock
+} {
+    let server = slot.recv() ?? return false
+    let result: Option<()> = try devserver.serve_reporting(move server, origins)
+    result.is_some()
+}
+
+priv fn watch_with_reload(name: str, cfg: reloader.Config, commands: Vec<reloader.Watcher>,
+    check: Option<reloader.Readiness>, feed: ReloadOptions) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+} fails { reloader.Error, std.sys.IoError } {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { fail reloader.Error.Unsupported }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig {
+        port: feed.port, max_conns: 256, drain_ms: 500,
+        config: http.Config { max_body: 0, idle_ms: 10000, read_progress_ms: 10000, write_ms: 15000 },
+    })?
+    defer handle.release()
+    let slot = std.sync.Channel.new<http.BoundServer>(1)
+    defer slot.close_drain(|move listener: http.BoundServer| { listener.close() })
+    match slot.try_send(move server) {
+        .Ok(_) => (),
+        .Err(.Full(s)) => { s.close(); fail std.sys.io(.Invalid, "full reload slot") },
+        .Err(.Closed(s)) => { s.close(); fail std.sys.io(.Invalid, "closed reload slot") },
+    }
+    slot.close()
+    let origins = if feed.origins.is_empty() { devserver.default_origins() } else { feed.origins.clone() }
+    let hub = http.SseHubConfig { max_pending_per_conn: 8, max_topics: 1, max_topics_per_conn: 1 }
+    let initial = if feed.report { snapshot(reloader.Progress {}) } else { BuildPage {} }
+    let status = std.sync.Shared.new_mutex(move initial)
+    defer std.sync.Shared.release_mutex(move status)
+    provide {
+        http.SseHub.Memory(hub), devserver.Feed(std.sys.Clock.now()), BuildUI(feed.report, status),
+        BroadcastReady(handle, feed.report, status),
+    } {
+        scope {
+            let child = fork { listen_changes(slot, origins) }
+            std.sys.Stdio.eprintln("eagle: application reloads on http://127.0.0.1:${feed.port}${devserver.RELOAD_PATH}")
+            if feed.report {
+                std.sys.Stdio.eprintln("eagle: build report on http://127.0.0.1:${feed.port}/__eagle/build")
+            }
+            reloader.run_on_signals(name, signals, cfg, commands, check) catch {
+                err => {
+                    handle.shutdown()
+                    let _ = std.tasks.Task.join_ok<bool>(move child)
+                    fail err
+                },
+            }
+            handle.shutdown()
+            if !std.tasks.Task.join_ok<bool>(move child) { fail std.sys.io(.Invalid, "reload listener failed") }
+        }
+    }
+}
+
+test "watch reload is explicit, has a separate port and accepts only complete HTTP origins" {
+    let (_, _, _, feed) = watch_config(["server", "--watch", "--origin", "https://example.test",
+        "--reload-port", "4101", "--origin", "http://localhost:4000"])?
+    assert feed.port == 4101 && feed.origins == ["https://example.test", "http://localhost:4000"]
+    assert !feed.report
+    let (_, _, _, report) = watch_config(["server", "--watch", "--build-report", "--reload-port", "4123"])?
+    assert report.report && report.port == 4123
+    assert (try watch_config(["server", "--watch", "--build-report"])).is_err()
+    assert (try watch_config(["server", "--watch", "--reload-port", "4050", "--build-report", "--build-report"])).is_err()
+    for bad in ["", "0", "-1", "invalid", "65536"] {
+        assert (try watch_config(["server", "--watch", "--reload-port", bad.clone()])).is_err()
+    }
+    assert (try watch_config(["server", "--watch", "--reload-port", "3000", "--reload-port", "3001"])).is_err()
+    assert (try watch_config(["server", "--watch", "--origin", "http://localhost:4000"])).is_err()
+    assert (try watch_config(["server", "--watch", "--reload-port", "1", "--origin"])).is_err()
+    assert (try watch_config(["server", "--watch", "--reload-port", "1", "--origin", "https://example.test/a"])).is_err()
+}

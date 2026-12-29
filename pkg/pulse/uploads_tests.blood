@@ -1,0 +1,81 @@
+namespace pulse
+
+priv fn imports() -> Uploads fails { UploadError } {
+    Uploads.new(UploadLimits {
+        files: 2, total_bytes: 8, file_bytes: 6, chunk_bytes: 3, idle_ms: 10, accepted: ["text/plain"],
+    })?
+}
+
+priv fn text_file(size: u64) -> File { File { name: "titles.txt", media: "text/plain", size } }
+
+test "a completed upload can be inspected without consuming it or extending expiry" {
+    let queue = imports()?
+    let _ = queue.begin("one", text_file(3), 0)?
+    assert (try queue.read_complete("missing", 0, { _, bytes => bytes.len() })) == .Err(.Missing)
+    assert (try queue.read_complete("one", 1, { _, bytes => bytes.len() })) == .Err(.Incomplete)
+    assert queue.chunk("one", 0, "abc", 2)?.complete
+    let text = queue.read_complete("one", 10, { file, bytes =>
+        assert file.name == "titles.txt"
+        std.bytes.to_str(bytes)?
+    })?
+    assert text == "abc" && queue.reserved() == 3
+    assert (try queue.read_complete("one", 12, { _, bytes => bytes.len() })) == .Err(.Expired)
+    assert queue.prune(12) == 1 && queue.reserved() == 0
+    let disk = Uploads.new(UploadLimits { storage: .Writer })?
+    assert (try disk.read_complete("one", 12, { _, bytes => bytes.len() })) == .Err(.WrongStorage)
+}
+
+test "upload admission bounds metadata, types, declared sizes and simultaneous transfers" {
+    let queue = imports()?
+    let path = File { name: "folder/titles", media: "text/plain", size: 1 }
+    let media = File { name: "titles.txt", media: "text/html", size: 1 }
+    assert (try queue.begin("file", move path, 0)) == .Err(.InvalidName)
+    assert (try queue.begin("file", move media, 0)) == .Err(.InvalidType)
+    assert (try queue.begin("file", text_file(7), 0)) == .Err(.TooLarge)
+    assert queue.begin("one", text_file(5), 0)?.received == 0
+    assert (try queue.begin("one", text_file(1), 1)) == .Err(.Exists)
+    assert (try queue.begin("two", text_file(4), 1)) == .Err(.Full)
+    let _ = queue.begin("two", text_file(3), 2)?
+    assert (try queue.begin("three", text_file(0), 3)) == .Err(.Full)
+    assert queue.reserved() == 8 && queue.len() == 2
+    assert queue.cancel("one") && !queue.cancel("one")
+    assert queue.reserved() == 3 && queue.prune(11) == 0
+    assert queue.prune(12) == 1 && queue.reserved() == 0
+}
+
+test "chunk offsets detect replay and gaps without changing progress" {
+    let queue = imports()?
+    let _ = queue.begin("file", text_file(5), 0)?
+    assert (try queue.chunk("file", 0, "", 0)) == .Err(.InvalidChunk)
+    assert (try queue.chunk("file", 0, "abcd", 0)) == .Err(.InvalidChunk)
+    assert queue.chunk("file", 0, "abc", 2)?.received == 3
+    assert (try queue.chunk("file", 0, "abc", 3)) == .Err(.Offset(3))
+    assert (try queue.chunk("file", 4, "e", 4)) == .Err(.Offset(3))
+    assert (try queue.chunk("file", 3, "def", 5)) == .Err(.TooLarge)
+    assert (try queue.consume("file", 6, { _, data => data.len() })) == .Err(.Incomplete)
+    assert queue.progress("file", 11)? == Progress { received: 3, total: 5, complete: false }
+    assert (try queue.progress("file", 12)) == .Err(.Expired)
+    assert queue.reserved() == 0
+}
+
+test "complete files retain their data on validation failure and release it after consumption" {
+    let queue = imports()?
+    let _ = queue.begin("file", text_file(5), 0)?
+    let _ = queue.chunk("file", 0, "abc", 1)?
+    assert queue.chunk("file", 3, "de", 2)?.complete
+    assert (try queue.chunk("file", 5, "f", 3)) == .Err(.Complete)
+    let denied = try queue.consume("file", 4, { file, data =>
+        if file.size != 6 { fail UploadError.InvalidType }
+        data.len()
+    })
+    assert denied == .Err(.InvalidType) && queue.reserved() == 5
+    let text = queue.consume("file", 5, { file, data =>
+        assert file.name == "titles.txt"
+        std.bytes.to_str(data)?
+    })?
+    assert text == "abcde"
+    assert (try queue.consume("file", 6, { _, data => data.len() })) == .Err(.Missing)
+    assert queue.begin("empty", text_file(0), 7)?.complete
+    assert queue.consume("empty", 7, { _, data => data.len() })? == 0
+    assert queue.reserved() == 0 && queue.len() == 0
+}

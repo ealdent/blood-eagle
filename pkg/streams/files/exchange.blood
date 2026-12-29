@@ -1,0 +1,55 @@
+namespace filestream
+
+priv fn take(pool: Pool, i: u64, meta: http.RequestMeta, mut out: std.bytes.Bytes) -> http.PullStep {
+    let (step, resume) = std.sync.Mutex.with<Vec<Transfer>, (http.PullStep, bool)>(pool.states, { mut slots =>
+        if !same(slots[i], meta) || slots[i].phase == .Stopped { return (.Abort, false) }
+        if meta.cancelled || !out.is_empty() {
+            slots[i].phase = .Stopped
+            slots[i].waiting = false
+            return (.Abort, true)
+        }
+        if slots[i].phase == .Reading {
+            slots[i].waiting = true
+            return (.Wait, false)
+        }
+        let last = slots[i].phase == .Last
+        std.mem.swap<std.bytes.Bytes>(mut out, mut slots[i].data)
+        slots[i].phase = if last { .Stopped } else { .Reading }
+        (if last { .Done } else { .More }, true)
+    })
+    if resume { let _ = pool.signals.view_linear()[i].try_send(1) }
+    step
+}
+
+pub fn Pool.pull(pool: Pool, meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+    let id = flight.raw()
+    if id == 0 || id > pool.options.readers { return .Abort }
+    take(pool, id - 1, meta, mut out)
+}
+
+pub fn Pool.closed(pool: Pool, meta: http.RequestMeta) {
+    let found = std.sync.Mutex.with<Vec<Transfer>, Option<u64>>(pool.states, { mut slots =>
+        for i in 0..slots.len() {
+            if !same(slots[i], meta) { continue }
+            slots[i].phase = .Stopped
+            slots[i].waiting = false
+            return .Some(i)
+        }
+        .None
+    })
+    if found is .Some(i) { let _ = pool.signals.view_linear()[i].try_send(1) }
+}
+
+/// Only the listed routes reserve their pull callbacks for file streams.
+/// Other routes retain the application's ordinary pull behavior.
+pub layer Drive(pool: Pool, move routes: Vec<u32>): http.Exchange needs { http.Exchange } {
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        if routes.contains(meta.route_id) { return pool.pull(meta, flight, mut out) }
+        http.Exchange.pull(meta, flight, mut out)
+    }
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        if routes.contains(meta.route_id) { pool.closed(meta) }
+        http.Exchange.on_close(meta, reason)
+    }
+    ..
+}

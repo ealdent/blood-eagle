@@ -1,0 +1,128 @@
+/// A complete server render. Keys come from the application, never the client.
+namespace pulse
+
+@derive(Eq, Show)
+pub enum Error {
+    InvalidKey, MissingKey, InvalidPatch, DuplicateKey { key: str }, TooManyRegions, FrameTooLarge,
+    Stale { current: u64 }, VersionLimit, InvalidLimits, InvalidToken, DuplicateToken, Full, Gone, Busy, AlreadyJoined, NotJoined,
+}
+
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub max_regions: u64 = 512
+    pub max_bytes: u64 = 524288
+    pub max_slots_per_region: u64 = MAX_SLOTS
+}
+
+/// Insertion order is presentation order. There is deliberately no in-place
+/// removal. A fresh frame is authoritative, including any missing regions.
+pub struct Frame {
+    priv regions: Map<str, html.Html>
+    priv slots: Map<str, Split> = Map.new()
+    priv limits: Limits
+    priv bytes: u64
+}
+
+pub fn Frame.new(limits: Limits = Limits {}) -> Frame {
+    Frame { regions: Map.new(), limits, bytes: 0 }
+}
+
+pub fn Frame.len(frame: Frame) -> u64 { frame.regions.len() }
+pub fn Frame.bytes(frame: Frame) -> u64 { frame.bytes }
+pub fn Frame.keys(frame: Frame) -> [str] { frame.regions.keys_view() }
+
+/// Borrow sealed region bodies in exactly the same order as Frame.keys.
+pub fn Frame.bodies(frame: Frame) -> [html.Html] { frame.regions.values_view() }
+
+priv fn valid_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 128 { return false }
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+                c >= '0' && c <= '9' || c == '-' || c == '_') {
+            return false
+        }
+    }
+    true
+}
+
+/// Failed writes leave the frame unchanged. The budget counts key and markup
+/// bytes before wrapping regions or encoding a transport message.
+pub fn Frame.add(mut frame: Frame, key: str, move markup: html.Html) fails { Error } {
+    if !valid_key(key) { fail .InvalidKey }
+    if frame.regions.contains_str(key) { fail .DuplicateKey { key: key.clone() } }
+    if frame.len() >= frame.limits.max_regions { fail .TooManyRegions }
+    let size = key.len() + markup.as_str().len()
+    if size > frame.limits.max_bytes - frame.bytes { fail .FrameTooLarge }
+    frame.regions.insert_str_view(key, move markup)
+    frame.bytes += size
+}
+
+/// Reuse markup only when the application knows every input to this region
+/// is unchanged. The next frame owns a copy and enforces its own byte budget.
+pub fn Frame.reuse(mut frame: Frame, previous: Frame, key: str) -> bool fails { Error } {
+    let .Some(markup) = previous.regions.get_view_str(key) else { return false }
+    frame.add(key, markup.to_owned())?
+    if !previous.slots.is_empty() && previous.slots.get_view_str(key) is .Some(slots) {
+        let limit = frame.limits.max_slots_per_region
+        if slots.ranges.len() <= limit {
+            // Copy only metadata the new frame will keep.
+            let next = if rows_fit(slots, limit) { slots.to_owned() }
+                else { Split { ranges: slots.ranges.clone() } }
+            frame.slots.insert_str_view(key, move next)
+        }
+    }
+    true
+}
+
+/// Visit each sealed region in render order, with its matching key.
+pub fn Frame.for_each(frame: Frame, visit: (str, html.Html) -> () from {} fails E) fails E {
+    let keys = frame.keys()
+    let bodies = frame.bodies()
+    for i in 0..keys.len() { visit(keys[i], bodies[i])? }
+}
+
+/// A borrowed root for an application-owned layout. Keep the frame and
+/// id alive until the surrounding template or buffer has rendered it.
+@derive(Copy)
+pub struct Fragment {
+    priv frame: view Frame
+    priv id: view str
+    priv version: u64
+}
+
+pub fn Frame.fragment(frame: Frame, id: str, version: u64) -> Fragment {
+    Fragment { frame, id, version }
+}
+
+/// Initial capacity for the ordinary case. Escaped attributes can grow.
+pub fn Fragment.size_hint(part: Fragment) -> u64 {
+    part.frame.bytes + part.id.len() + 64 + 28 * part.frame.len()
+}
+
+priv fn write_root(part: Fragment, mut out: html.Buffer) {
+    out.element_with("div", { tag =>
+        tag.attr("id", part.id.to_owned())
+        tag.attr("data-live-version", "${part.version}")
+    }) { root =>
+        part.frame.for_each { key, markup =>
+            root.element_with("div", { tag => tag.attr("data-live-key", key) }) { child =>
+                child.html(markup)
+            }
+        }
+    }
+}
+
+impl html.Render for Fragment {
+    fn render_into(part: Self, mut template: html.Interpolator) {
+        template.with_buffer { out => write_root(part, mut out) }
+    }
+}
+
+/// The initial HTML uses the same keys and region bodies as subsequent writes.
+pub fn Frame.root(frame: Frame, id: str, version: u64) -> html.Html fails { html.Error } {
+    let part = frame.fragment(id, version)
+    let out = html.Buffer.with_capacity(part.size_hint())
+    write_root(part, mut out)
+    out.finish_strict()?
+}

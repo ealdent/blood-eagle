@@ -1,0 +1,112 @@
+namespace cluster_chat
+
+priv layer Health: socket.Requests {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 1)?
+    }
+    fn reply(req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(response) { return move response }
+        http.Response.text(200, "ok")
+    }
+}
+
+pub fn port(value: str) -> u16 fails { mesh.Error } {
+    let n = std.num.parse_u64(value) ?? fail mesh.Error.Port
+    if n < 1 || n > 65_535 { fail mesh.Error.Port }
+    n.to_u16()
+}
+
+pub fn backoff() -> Option<mesh.Backoff> needs { std.sys.Env } fails { mesh.Error } {
+    let .Some(value) = std.sys.Env.var("BLOOD_MESH_BACKOFF_MS") else { return .None }
+    let maximum_ms = std.num.parse_u64(value) ?? fail mesh.Error.Timeout
+    .Some(mesh.Backoff { maximum_ms })
+}
+
+pub fn peer_ip() -> std.sys.Ipv4Addr needs { std.sys.Env } fails { mesh.Error } {
+    let .Some(text) = std.sys.Env.var("BLOOD_PEER_IP") else { return std.sys.Ipv4Addr.LOCALHOST }
+    std.sys.Ipv4Addr.parse(text) ?? fail mesh.Error.Address
+}
+
+pub fn members(value: str) -> Vec<mesh.Peer> fails { mesh.Error } {
+    let peers: Vec<mesh.Peer> = []
+    if value.is_empty() { return peers }
+    for part in value.split(",") {
+        if peers.len() == 32 { fail mesh.Error.Capacity }
+        let split = part.find("=") ?? fail mesh.Error.Node
+        let node = std.num.parse_u64(part[0..split]) ?? fail mesh.Error.Node
+        let remote = part[split + 1..part.len()]
+        if remote.contains(":") {
+            let endpoint = std.sys.SocketAddr.parse(remote) ?? fail mesh.Error.Address
+            let .V4 { ip, port } = endpoint else { fail mesh.Error.Address }
+            if port == 0 { fail mesh.Error.Port }
+            peers.push(mesh.Peer { node, port, ip })
+        } else {
+            peers.push(mesh.Peer { node, port: port(remote)? })
+        }
+    }
+    peers
+}
+
+/// Grant private poll forwarding separately from ordinary topic routes.
+/// Every listed ID must already be a configured authenticated peer.
+pub fn share_polls(mut topology: mesh.Config, mut options: socket.Options) needs { std.sys.Env } fails { mesh.Error } {
+    let .Some(value) = std.sys.Env.var("BLOOD_POLL_PEERS") else { return }
+    if topology.security != .Authenticated { fail mesh.Error.Security }
+    if value.is_empty() { fail mesh.Error.Node }
+    for field in value.split(",") {
+        let node = std.num.parse_u64(field) ?? fail mesh.Error.Node
+        let known = for i in 0..topology.peers.len() {
+            if topology.peers[i].node != node { continue }
+            if topology.peers[i].poll_frames { fail mesh.Error.Duplicate }
+            topology.peers[i].poll_frames = true
+            break true
+        } else { false }
+        if !known { fail mesh.Error.Node }
+    }
+    options.poll_relay = .Some(socket.PollRelay {})
+}
+
+pub fn main() -> u8 fails {
+    std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, socket.Configuration, mesh.Error, meshtls.Error, topics.Invalid,
+} {
+    let routes = room_routes()?
+    provide { std.sys.Host, std.tasks.PoolTasks, Health, Rooms(routes) } {
+        let profile = std.sys.Env.var("BLOOD_ROOM_PROFILE")
+        if profile == .Some("1") { return profile_rooms()? }
+        if profile == .Some("window") { return profile_window()? }
+        let node = std.num.parse_u64(std.sys.Env.var("BLOOD_NODE") ?? "1") ?? fail mesh.Error.Node
+        let endpoint = port(std.sys.Env.var("BLOOD_PORT") ?? "4141")?
+        let topology = mesh.Config {
+            node, ip: peer_ip()?, port: port(std.sys.Env.var("BLOOD_PEER_PORT") ?? "4241")?,
+            peers: members(std.sys.Env.var("BLOOD_PEERS") ?? "")?,
+            routes: peer_routes(std.sys.Env.var("BLOOD_MESH_ROUTES"))?,
+            heartbeat_ms: 200, timeout_ms: 2000, handshake_ms: 1000, retry_ms: 100, backoff: backoff()?,
+        }
+        let options = socket.Options { poll_ms: 1000 }
+        match std.sys.Env.var("BLOOD_LEGACY_JSON") ?? "0" {
+            "0" => (),
+            "1" => options.legacy_json = true,
+            "2" => {
+                options.legacy_json = true
+                options.channels.legacy_binary_broadcasts = .Rejoin
+            },
+            _ => return 2,
+        }
+        if std.sys.Env.var("BLOOD_PUBLIC_PROFILES") == .Some("1") {
+            options.channels.fetch = .Some(directory(node))
+        }
+        let stats = if std.sys.Env.var("BLOOD_MESH_TLS") is .Some(directory) {
+            topology.security = .Authenticated
+            topology.handshake_ms = 5000
+            share_polls(mut topology, mut options)?
+            let owner = credentials(directory, topology)?
+            defer owner.close()
+            serve_protected(owner, endpoint, options, move topology)?
+        } else {
+            share_polls(mut topology, mut options)?
+            cluster.serve(endpoint, options, move topology)?
+        }
+        std.sys.Stdio.write_out(std.bytes.of_str(std.json.encode(stats)))?
+        0
+    }
+}

@@ -1,0 +1,148 @@
+namespace channels
+
+priv fn read_application(raw: [u8], binary: bool, _budget: CodecBudget, mut frame: Incoming) -> Result<(), Invalid> {
+    if raw.is_empty() { return .Err(.Shape) }
+    let header = Header { topic: "public", event: "phx_join", join_ref: .Some("1"), reply_ref: .Some("r") }
+    if raw[0] == 'X' { header.topic = "" }
+    if raw[0] == 'Y' { header.reply_ref = .Some(std.text.repeat("a", 256)) }
+    if raw[0] == 'L' { header.event = "phx_leave" }
+    if raw[0] == 'S' { header.event = "echo"; header.join_ref = .Some("stale") }
+    frame = Incoming { header, payload: Packet { binary, bytes: raw[1..raw.len()].to_vec() } }
+    .Ok(())
+}
+
+priv fn write_application(kind: FrameKind, header: Header, body: Payload, limit: u64,
+    mut packet: Packet) -> Result<(), Invalid> {
+    if header.event == "bad" { return .Err(.Shape) }
+    if header.event == "unicode" { packet.bytes = [255]; return .Ok(()) }
+    if header.event == "empty" { packet.binary = true; return .Ok(()) }
+    if header.event == "huge" { packet.bytes = Vec.filled<u8>(limit + 1, 11); return .Ok(()) }
+    if body.is_binary() { packet.binary = true; packet.bytes = body.binary_body().to_vec(); return .Ok(()) }
+    let tag = match kind {
+        .Broadcast => "broadcast",
+        .Push => "push",
+        .Reply(true) => "ok",
+        .Reply(false) => "error",
+    }
+    let join = header.join_ref ?? "-"
+    let reply = header.reply_ref ?? "-"
+    let content = body.json_body()
+    let text = "$tag $join $reply ${header.topic} ${header.event} $content"
+    packet.bytes = std.bytes.of_str(text)
+    .Ok(())
+}
+
+priv fn application_codec(version: str = "app-3") -> Codec {
+    Codec { version: version.clone(), decode: read_application, encode: write_application }
+}
+
+priv fn application_peer(mut h: Hub, mode: str = "common") -> u64 needs { SocketHandler } fails { Access } {
+    let peer = h.connect(Connect { target: mode.clone(), serializer: .Custom })?
+    assert h.serializer(peer) == .Custom
+    assert h.receive(peer, "J{}", false) == .Accepted
+    assert next_text(mut h, peer) == "ok 1 r public phx_reply {}"
+    peer
+}
+
+test "application serializers are opt-in and cannot reinterpret a reserved version" {
+    for version in ["", "1.0.0", "2.0.0", "x?version", "version&", "v 3", "🌱", std.text.repeat("a", 33)] {
+        assert !application_codec(version).valid()
+    }
+    assert application_codec("V3_test.0").valid()
+    provide { Subscribers } {
+        let h = Hub.new(Limits {})
+        let raw = Connect { target: "common", serializer: .Custom }
+        assert (try h.connect(raw)).err() == .Some(.Denied)
+        assert (try h.begin_connect(move raw)).err() == .Some(.Denied)
+        let custom = Hub.new(Limits { codec: .Some(application_codec()) })
+        let poll = Connect { target: "common", serializer: .Custom, transport: .LongPoll }
+        assert (try custom.begin_connect(move poll)).err() == .Some(.Denied)
+    }
+    let msg = Message { topic: "t", event: "e" }
+    assert (try encode_reply(msg, true, Payload.empty(), .Custom)).is_err()
+    assert (try encode_push("t", .None, Push { event: "e" }, .Custom)).is_err()
+    assert (try encode_broadcast("t", Push { event: "e" }, .Custom)).is_err()
+    assert (try decode(r#"[null,null,"t","e",{}]"#, false, 512, .Custom)).is_err()
+    assert (try prepare_binary([0, 0, 0, 1, 1, 't', 'e'], 512, .Custom)).is_err()
+}
+
+test "normalized data, wire size, JSON values and serializer version are independently bounded" {
+    let codec = application_codec()
+    let budget = CodecBudget { bytes: 512, json_values: 8 }
+    for bad in ["", "J[]", "J{}{}", "Jnull", "J{", "X{}", "Y{}"] {
+        assert (try codec.prepare(bad, false, budget)).is_err()
+    }
+    let invalid: Vec<u8> = [255, '{', '}']
+    assert (try codec.prepare(invalid, false, budget)).err() == .Some(.Shape)
+    assert (try codec.prepare(r#"J{"a":[1]}"#, false, budget)).err() == .Some(.TooLarge)
+    assert (try codec.prepare("J{}", false, CodecBudget { bytes: 2 })).err() == .Some(.TooLarge)
+    assert (try codec.prepare("J{}", false, CodecBudget { bytes: 16 })).err() == .Some(.TooLarge)
+    let valid = codec.prepare(r#"J{"a":1}"#, false, budget)?
+    assert valid.json_value_bound() == 8
+    let binary = codec.prepare(invalid, true, budget)?
+    let .Binary(body) = binary.body else { assert false; return }
+    assert binary.json_value_bound() == 0 && body == [123, 125]
+    provide { Subscribers } {
+        let h = Hub.new(Limits { codec: .Some(application_codec()), json_values: 7 })
+        let id = application_peer(mut h)?
+        assert h.receive_prepared(id, move valid) == .TooLarge
+        let other = application_codec("v4").prepare("J{}", false, budget)?
+        assert h.receive_prepared(id, move other) == .Malformed
+        let smaller = Hub.new(Limits { codec: .Some(application_codec()), message_bytes: 16 })
+        let reader = smaller.connect(Connect { target: "", serializer: .Custom })?
+        assert smaller.receive_prepared(reader, move binary) == .TooLarge
+        assert smaller.receive(reader, "J{}", false) == .TooLarge
+    }
+}
+
+test "three wire versions share room state and preserve private replacements, references and binary data" {
+    provide { Subscribers } {
+        let h = Hub.new(Limits { codec: .Some(application_codec()) })
+        let first = subscribe(mut h, "common")?
+        let old = legacy_reader(mut h, "common")?
+        let other = application_peer(mut h)?
+        let hidden = application_peer(mut h, "private")?
+        let public = application_peer(mut h)?
+        let others: Vec<u64> = []
+        for _ in 0..3 { others.push(application_peer(mut h)?) }
+        assert h.receive(other, "S{}", false) == .Ignored
+        let notice = Push { event: "notice" }
+        assert h.broadcast("public", .None, notice)?.delivered == 8
+        assert h.shared_packet_key(public).is_some() && h.shared_packet_key(public) == h.shared_packet_key(other)
+        assert next_text(mut h, first).starts_with("[")
+        assert next_text(mut h, old).starts_with("{")
+        assert next_text(mut h, hidden) == "push 1 - public private {}"
+        assert next_text(mut h, other) == "broadcast - - public notice {}"
+        assert next_text(mut h, public) == "broadcast - - public notice {}"
+        for id in others { assert h.disconnect(id) }
+        let bytes = Push { event: "notice", payload: Payload.binary([0, 254]) }
+        assert h.broadcast("public", .None, bytes)? == pubsub.Receipt { filtered: 1, delivered: 4 }
+        for id in [other, public, hidden] {
+            let .Some(packet) = h.pop(id) else { assert false; return }
+            assert packet.binary && packet.bytes == [0, 254]
+        }
+        assert h.receive(other, "L{}", false) == .Accepted
+        assert next_text(mut h, other) == "ok 1 r public phx_reply {}"
+        assert next_text(mut h, other) == "push 1 1 public phx_close {}"
+        for id in [other, public, hidden, first] { assert h.disconnect(id) }
+        assert h.mail.custom_count == 0 && h.serializer(old) == .V1
+        assert h.broadcast("public", .None, notice)?.delivered == 1
+        assert next_text(mut h, old).starts_with("{")
+    }
+}
+
+test "failed application encoding closes only affected queues" {
+    provide { Subscribers } {
+        for event in ["empty", "huge", "bad", "unicode"] {
+            let h = Hub.new(Limits { codec: .Some(application_codec()), queue_bytes: 512 })
+            let first = application_peer(mut h)?
+            let second = subscribe(mut h, "common")?
+            let third = application_peer(mut h)?
+            let result = h.broadcast("public", .None, Push { event: event.clone() })?
+            assert result == pubsub.Receipt { delivered: 1, refused: 2 }
+            assert h.full(first) && h.full(third) && !h.full(second)
+            assert next_text(mut h, second).contains(event)
+            assert h.receive(first, "J{}", false) == .Full
+        }
+    }
+}

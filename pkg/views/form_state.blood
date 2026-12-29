@@ -1,0 +1,193 @@
+/// Optional form presentation state. Only the caller decides which submitted
+/// values are safe to keep. Field-level validation stays in domain code.
+namespace views
+
+priv struct Control {
+    first: Option<str> = .None
+    more: Vec<str> = []
+    touched: bool = false
+}
+
+/// Most controls submit one scalar value. Allocate a vector only for
+/// repeated values, such as checkboxes with hidden fallbacks.
+priv fn Control.add(mut control: Control, value: str) {
+    if control.first.is_none() { control.first = .Some(value.clone()) }
+    else { control.more.push(value.clone()) }
+}
+
+pub struct FormState {
+    priv controls: Map<str, Control>
+    priv submitted: bool
+}
+
+pub fn FormState.new() -> FormState { FormState { controls: Map.new(), submitted: false } }
+
+/// Replace values from a form snapshot. Read only explicitly allowed paths
+/// and keep all occurrences in submission order. An absent control clears
+/// its last submitted values. Touch state survives the next snapshot.
+pub fn FormState.read(mut state: FormState, paths: [Path], pairs: [(str, str)]) {
+    let next: Map<str, Control> = Map.with_capacity(paths.len())
+    for path in paths {
+        let touched = state.touched(path)
+        next.insert_str_view(path.name, Control { touched })
+    }
+    for (name, value) in pairs {
+        let key: view str = if name.ends_with("[]") { name[0..name.len() - 2] } else { name[..] }
+        let .Some(i) = next.index_of_str_opt(key) else { continue }
+        let controls = next.values_view_mut()
+        controls[i].add(value)
+    }
+    state.controls = move next
+}
+
+pub fn FormState.touch(mut state: FormState, path: Path) {
+    if state.controls.index_of_str_opt(path.name) is .Some(i) {
+        let controls = state.controls.values_view_mut()
+        controls[i].touched = true
+    } else {
+        state.controls.insert_str_view(path.name, Control { touched: true })
+    }
+}
+
+pub fn FormState.touched(state: FormState, path: Path) -> bool {
+    let .Some(control) = state.controls.get_view_str(path.name) else { return false }
+    control.touched
+}
+
+pub fn FormState.submit(mut state: FormState) { state.submitted = true }
+pub fn FormState.reset(mut state: FormState) { state.controls.clear(); state.submitted = false }
+
+pub fn FormState.values(state: FormState, path: Path) -> Vec<str> {
+    let .Some(control) = state.controls.get_view_str(path.name) else { return [] }
+    let .Some(first) = control.first else { return [] }
+    let values: Vec<str> = Vec.with_capacity(control.more.len() + 1)
+    values.push(first.clone())
+    for value in control.more { values.push(value.clone()) }
+    values
+}
+
+/// The last submitted value, including an explicitly submitted empty string.
+pub fn FormState.value(state: FormState, path: Path) -> Option<str> {
+    let control = state.controls.get_view_str(path.name)?
+    if control.more.is_empty() { return control.first.clone() }
+    .Some(control.more[control.more.len() - 1].clone())
+}
+
+/// Apply submitted text and show validation messages only when the field
+/// was touched or the form was submitted. An explicit empty string replaces
+/// the default. A missing value leaves the caller's default unchanged.
+pub fn FormState.bind(state: FormState, move field: Field) -> Field {
+    if !state.submitted && !state.touched(field.path) { field.errors.clear() }
+    if state.value(field.path) is .Some(text) { field.value = move text }
+    field
+}
+
+/// Restore a marked checkbox group or multi-select. Borrow all draft
+/// values after the leading blank. An absent control retains its saved
+/// choices. An explicit clear replaces them with an empty selection.
+/// This prepares presentation only. Check the original field names,
+/// marker, permissions and values independently before persisting edits.
+@budget(max_heap_allocs: 0)
+pub fn FormState.bind_selection(
+    state: FormState, move field: Field, saved: [str],
+) -> (Field, [str]) from { state, saved } fails { Error } {
+    if !state.submitted && !state.touched(field.path) { field.errors.clear() }
+    let .Some(control) = state.controls.get_view_str(field.path.name) else { return (move field, saved) }
+    let .Some(marker) = control.first else { return (move field, saved) }
+    if !marker.is_empty() { fail Error.InvalidField }
+    for value in control.more { if value.is_empty() { fail Error.InvalidField } }
+    (move field, control.more.view_of())
+}
+
+/// Generate nested names and stable IDs from caller-supplied row keys.
+/// Display order can change without assigning another child's field IDs.
+pub fn Path.fields_for<T>(
+    path: Path, rows: [(u64, T)], draw: (Path, T, u64) -> html.Html fails E,
+) -> html.Html fails { Error, html.Error, E } {
+    let seen: Map<u64, bool> = Map.new()
+    for (key, _) in rows {
+        if seen.contains(key) { fail Error.InvalidField }
+        seen.insert(key, true)
+    }
+    let out = html.Buffer.with_capacity(0)
+    let i = 0u64
+    for (key, row) in rows {
+        out.html(draw(path.at(key), row, i)?)
+        i += 1
+    }
+    out.finish_strict()?
+}
+
+/// A LiveView change includes ordinary field values plus _unused_ markers
+/// for controls the user has not edited. The marker prefixes the final key
+/// before a possible [] suffix, including the key inside nested brackets.
+pub fn Path.unused_name(path: Path) -> str {
+    let name = path.name
+    let start = name.len()
+    while start > 0 && name.byte(start - 1) != '[' { start -= 1 }
+    "${name[0..start]}_unused_${name[start..name.len()]}"
+}
+
+priv fn marker_name(key: str) -> bool {
+    key.starts_with("_unused_") || key.contains("[_unused_")
+}
+
+/// Reuse one scratch string for all marked nested names. Only a marker
+/// on the final key describes a successful control. A marker on an
+/// ancestor cannot hide errors for the group's descendants.
+priv fn marker_index(
+    controls: Map<str, Control>, key: str, mut scratch: str,
+) -> Option<u64> {
+    if key.starts_with("_unused_") && !key.contains("[") {
+        return controls.index_of_str_opt(key[8..key.len()])
+    }
+    let start = key.find("[_unused_") ?? return .None
+    let after = start + 9
+    if key[after..key.len()].contains("[") { return .None }
+    std.text.clear(mut scratch)
+    scratch.push(key[0..start + 1])
+    scratch.push(key[after..key.len()])
+    controls.index_of_str_opt(scratch)
+}
+
+/// Replace the full snapshot and derive touch state from the current
+/// markers. Hidden inputs and unmarked paths count as used if present.
+/// Call submit() after reading the final form to show all errors. The
+/// application must validate writes independently of these browser hints.
+pub fn FormState.read_change(mut state: FormState, paths: [Path], pairs: [(str, str)]) {
+    let next: Map<str, Control> = Map.with_capacity(paths.len())
+    let scratch = ""
+    for path in paths {
+        if marker_name(path.name) { continue }
+        next.insert_str_view(path.name, Control { touched: true })
+    }
+    for (name, value) in pairs {
+        let key: view str = if name.ends_with("[]") { name[0..name.len() - 2] } else { name[..] }
+        if next.index_of_str_opt(key) is .Some(i) {
+            let controls = next.values_view_mut()
+            controls[i].add(value)
+        } else if marker_index(next, key, mut scratch) is .Some(i) {
+            let controls = next.values_view_mut()
+            controls[i].touched = false
+        }
+    }
+    let controls = next.values_view_mut()
+    for i in 0..controls.len() {
+        if controls[i].first.is_none() { controls[i].touched = false }
+    }
+    state.controls = move next
+    state.submitted = false
+}
+
+/// A group is used if its own control or any permitted descendant was
+/// edited. Adjacent keys with similar prefixes remain distinct.
+pub fn FormState.used(state: FormState, path: Path) -> bool {
+    if state.touched(path) { return true }
+    let keys = state.controls.keys_view()
+    let values = state.controls.values_view()
+    for i in 0..keys.len() {
+        if values[i].touched && keys[i].len() > path.name.len() &&
+            keys[i].starts_with(path.name) && keys[i].byte(path.name.len()) == '[' { return true }
+    }
+    false
+}

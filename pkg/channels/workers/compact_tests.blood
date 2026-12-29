@@ -1,0 +1,141 @@
+namespace channelwork
+
+@derive(std.Json)
+priv struct ManyNumbers { items: Vec<u64> }
+
+priv fn compact_fanout(pool: Pool, peers: u64) -> u64 needs {
+    std.sys.Clock, channels.SocketHandler, channels.Guard, channels.Inbox,
+} fails { channels.Access, channels.Invalid } {
+    let h = channels.Hub.new(channels.Limits {})
+    provide { Dispatch(pool), DispatchInbox(pool, InboxRules { choose: chosen }) } {
+        for _ in 0..peers {
+            let peer = h.connect(channels.Connect { target: "reader" })?
+            assert h.receive(peer, ENTER_PANEL, false) == .Accepted && h.pop(peer).is_some()
+        }
+        let payload = channels.Payload.json(ManyNumbers { items: Vec.filled<u64>(16384, 0) })
+        let job = channels.Push { event: "deferred", payload }
+        assert h.notify("books", job)?.refused == peers
+        let before = std.perf.heap_bytes()
+        let receipt = h.notify("books", job)?
+        let bytes = std.perf.heap_bytes() - before
+        assert receipt.refused == peers && receipt.delivered == 0
+        assert pool.stats().pending == 0 && pool.stats().input_bytes == 0
+        assert pool.stats().input_rejected == 2 * peers
+        bytes
+    }
+}
+
+test "compact group offers avoid materializing a complete payload for each refused recipient" {
+    provide { std.sys.Host, BackgroundPanels, channels.Guard.Allow, LocalNotices } {
+        let one = Pool.new(Config { max_input_bytes: 32 })?
+        defer one.release()
+        let many = Pool.new(Config { max_input_bytes: 32 })?
+        defer many.release()
+        let small = compact_fanout(one, 1)?
+        let large = compact_fanout(many, 64)?
+        // Allow per-target metadata. One extra encoding costs over 32 KiB.
+        assert large <= small + 16384
+    }
+}
+
+priv fn selected_inputs(pool: Pool) needs {
+    std.sys.Clock, channels.SocketHandler, channels.Guard, channels.Inbox,
+} fails { channels.Access, channels.Invalid } {
+    let h = channels.Hub.new(channels.Limits {})
+    provide { Dispatch(pool), DispatchInbox(pool, InboxRules { choose: chosen }) } {
+        for _ in 0..2 {
+            let peer = h.connect(channels.Connect { target: "reader" })?
+            assert h.receive(peer, ENTER_PANEL, false) == .Accepted && h.pop(peer).is_some()
+        }
+        let first = channels.Push { event: "deferred", payload: channels.Payload.json(ErrorReply { reason: "first" }) }
+        let later = channels.Push { event: "deferred", payload: channels.Payload.json(ErrorReply { reason: "later" }) }
+        assert h.notify("books", first)?.delivered == 2
+        let page = h.begin_notification("books", move later)?
+        assert h.advance_notification(mut page, 1).delivered == 1
+        assert h.advance_notification(mut page, 1).delivered == 1 && page.remaining() == 0
+        let charged = pool.stats().input_bytes
+        assert charged > 0 && pool.stats().pending == 4
+        assert h.notify("books", first)?.refused == 2 && pool.stats().input_bytes == charged
+        for expected in [r#"{"reason":"first"}"#, r#"{"reason":"later"}"#] {
+            for peer in 1..3 {
+                let .Ok(.Channel(job)) = pool.ready.try_recv() else { assert false; return }
+                assert job.peer == peer && job.input.inbox == .Some(.Notify)
+                assert job.input.json is .Some(value) && value == expected
+                let done = Finished { generation: job.message.generation, result: .Ready(channels.Action {}) }
+                assert pool.done.try_send(move done).is_ok()
+            }
+            let _ = harvest(pool, mut h, 0)
+        }
+        assert pool.stats().completed == 4 && pool.stats().pending == 0 && pool.stats().input_bytes == 0
+    }
+}
+
+test "compact notifications charge independent inputs and never share text across events" {
+    provide { std.sys.Host, BackgroundPanels, channels.Guard.Allow, LocalNotices } {
+        let pool = Pool.new(Config { max_input_bytes: 1024, max_in_flight: 4, per_channel: 2 })?
+        defer pool.release()
+        selected_inputs(pool)?
+    }
+}
+
+priv fn submitted_compact(pool: Pool) needs { std.sys.Clock, channels.Inbox } {
+    provide { DispatchInbox(pool, InboxRules { choose: chosen }) } {
+        let m = channels.Message { generation: 1, topic: "room:local", event: "deferred" }
+        let .Some(at) = channels.Inbox.prepare_notification(1, "reader", m) else { assert false; return }
+        assert channels.Inbox.start_compact(1, "reader", m, at, "{}")
+        let .Ok(.Channel(job)) = pool.ready.try_recv() else { assert false; return }
+        assert job.deadline_ms == at.saturating_add(pool.config.timeout_ms)
+        let second = channels.Message { generation: 2, topic: "room:local", event: "deferred" }
+        assert channels.Inbox.start_compact(2, "reader", second, std.u64.MAX - 1, "{}")
+        let .Ok(.Channel(last)) = pool.ready.try_recv() else { assert false; return }
+        assert last.deadline_ms == std.u64.MAX && last.input.json == .Some("{}")
+    }
+}
+
+test "compact admission preserves the original clock reading and saturating deadline" {
+    provide { std.sys.Host, LocalNotices } {
+        let pool = Pool.new(Config { max_input_bytes: 1024, timeout_ms: 175 })?
+        defer pool.release()
+        submitted_compact(pool)
+    }
+}
+
+priv fn separate_selection(_kind: channels.InboxKind, _topic: str, event: str) -> bool {
+    event == "decoded"
+}
+
+priv fn nested_offers(compact_pool: Pool, decoded_pool: Pool, mut h: channels.Hub) needs {
+    std.sys.Clock, channels.SocketHandler, channels.Guard, channels.Inbox,
+} fails { channels.Invalid } {
+    provide { DispatchInbox(compact_pool, InboxRules { choose: chosen }) } {
+        provide { DispatchInbox(decoded_pool, InboxRules { choose: separate_selection }) } {
+            assert h.notify("books", channels.Push { event: "deferred" })?.delivered == 1
+            let body = channels.Payload.json(ErrorReply { reason: "raw" })
+            assert h.notify("books", channels.Push { event: "decoded", payload: move body })?.delivered == 1
+            let bytes = channels.Payload.binary([1, 2])
+            assert h.notify("books", channels.Push { event: "deferred", payload: move bytes })?.delivered == 1
+        }
+    }
+    assert compact_pool.stats().pending == 2 && decoded_pool.stats().pending == 1
+    let .Ok(.Channel(first)) = compact_pool.ready.try_recv() else { assert false; return }
+    assert first.input.json == .Some("{}") && first.message.event == "deferred"
+    let .Ok(.Channel(second)) = decoded_pool.ready.try_recv() else { assert false; return }
+    assert second.input.json.is_none() && second.message.event == "decoded"
+    assert (try second.message.payload.get("reason")) is .Ok(data) && data.as_str() == .Some("raw")
+    finish_notice(compact_pool, mut h, .Ready(channels.Action {}))
+    let .Ok(.Channel(binary)) = compact_pool.ready.try_recv() else { assert false; return }
+    assert binary.input.json.is_none() && binary.message.binary == .Some([1u8, 2u8])
+}
+
+test "compact notification preparation respects nested selectors and binary fallback" {
+    provide { std.sys.Host, BackgroundPanels, channels.Guard.Allow, LocalNotices } {
+        let h = channels.Hub.new(channels.Limits {})
+        let peer = h.connect(channels.Connect { target: "reader" })?
+        assert h.receive(peer, ENTER_PANEL, false) == .Accepted && h.pop(peer).is_some()
+        let compact_pool = Pool.new(Config { max_input_bytes: 4096 })?
+        defer compact_pool.release()
+        let decoded_pool = Pool.new(Config {})?
+        defer decoded_pool.release()
+        nested_offers(compact_pool, decoded_pool, mut h)?
+    }
+}

@@ -1,0 +1,128 @@
+namespace multiplex
+
+@derive(Copy, Eq)
+priv enum Admission { Off, Shared, Keyed, Reserved, Both, Payload }
+
+priv fn selection(value: str) -> Option<Admission> {
+    match value {
+        "off" => .Some(.Off),
+        "on" => .Some(.Shared),
+        "keyed" => .Some(.Keyed),
+        "reserved" => .Some(.Reserved),
+        "both" => .Some(.Both),
+        "payload" => .Some(.Payload),
+        _ => .None,
+    }
+}
+
+// The demo's delay value stands in for a tenant or a resource identifier.
+// Ordinary worker requests don't participate in any per-resource queue.
+priv layer ByDelay: keyed.Partition {
+    fn key(route_id: u32, req: http.Request) -> Option<u64> {
+        if route_id != 3 && route_id != 8 { return .None }
+        .Some(std.num.parse_u64(req.param(0) ?? "") ?? return .None)
+    }
+}
+
+priv layer PayloadProbe(b: endpoint.BodyBudget): endpoint.Site needs { endpoint.Site } {
+    fn handle(route: routes.Route, req: http.Request, mut tx: endpoint.Exchange) {
+        endpoint.Site.handle(route, req, mut tx)
+        if route.handler == "health" {
+            let sample = b.snapshot()
+            tx.response = tx.response.with_header("X-Held-Bytes", "${sample.held_bytes}")
+                .with_header("X-Body-Refusals", "${sample.refused}")
+        }
+    }
+    ..
+}
+
+priv fn selected(listener: std.os.Fd, signals: std.sys.SignalWatcher, secure: bool, rooms: bool,
+    options: http2.Options, limits: endpoint.Limits, site: endpoint.LinkedSite, links: endpoint.Links,
+    admission: Admission) needs {
+    endpoint.Site, endpoint.Observer, socket.Ingress, socket.Wire, http.Exchange, http.SseHub,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, endpoint.InvalidLimits, socket.Configuration } {
+    let total = http2.channel_limits(options, limits)
+    if admission == .Shared {
+        if rooms && !options.negotiate {
+            let pool = endpoint.worker_pool(total)?
+            defer pool.release()
+            provide { http.WorkerLane.FromPool(pool) } {
+                configured(listener, signals, secure, rooms, options, total, site, links, endpoint.share_pool(pool))?
+            }
+        } else if rooms {
+            provide { chat.Rooms(""), channels.Guard.Allow, socket.Attachment.None } {
+                http2.serve_channels_linked_incoming_on(listener, signals, options, socket.Options { poll_ms: 1000 },
+                    limits, site, links)?
+            }
+        } else { http2.serve_linked_incoming_on(listener, signals, secure, options, limits, site, links)? }
+        return
+    }
+    let policy = keyed.Policy {}
+    if admission == .Keyed || admission == .Payload {
+        total.max_in_flight = 4
+        policy.validate(total)?
+        let pool = endpoint.worker_pool(total)?
+        defer pool.release()
+        provide { ByDelay, keyed.Watching(links), keyed.Lane(pool, total, policy) } {
+            if admission == .Payload {
+                let b = endpoint.BodyBudget.new(8192)?
+                defer b.release()
+                provide { PayloadProbe(b), endpoint.LimitBodies(b, total) } {
+                    configured(listener, signals, secure, rooms, options, total, site, links, endpoint.share_pool(pool))?
+                }
+            } else {
+                configured(listener, signals, secure, rooms, options, total, site, links, endpoint.share_pool(pool))?
+            }
+        }
+        return
+    }
+    // Keep one worker and one slot available to the rest of the application.
+    total.workers = 3
+    total.max_in_flight = 5
+    let reservation = endpoint.Reservation { workers: 2, max_in_flight: 4 }
+    let (_, isolated) = reservation.split(total)?
+    policy.validate(isolated)?
+    let (common, separate) = endpoint.reserved_pools(total, reservation)?
+    defer common.release()
+    defer separate.release()
+    provide { endpoint.ByRoute([3]) } {
+        if admission == .Both {
+            provide { ByDelay, keyed.Watching(links), keyed.Reserved(common, separate, isolated, policy) } {
+                configured(listener, signals, secure, rooms, options, total, site, links, pair(common, separate))?
+            }
+        } else {
+            provide { endpoint.Split(common, separate) } {
+                configured(listener, signals, secure, rooms, options, total, site, links, pair(common, separate))?
+            }
+        }
+    }
+}
+
+priv fn pair(common: http.WorkerPool, separate: http.WorkerPool) -> Vec<http.WorkerPool> {
+    let group = Vec.new_linear<http.WorkerPool>()
+    group.push_linear(common.share())
+    group.push_linear(separate.share())
+    move group
+}
+
+priv fn configured(listener: std.os.Fd, signals: std.sys.SignalWatcher, secure: bool, rooms: bool,
+    options: http2.Options, limits: endpoint.Limits, site: endpoint.LinkedSite, links: endpoint.Links,
+    move group: Vec<http.WorkerPool>) needs {
+    endpoint.Site, endpoint.Observer, socket.Ingress, socket.Wire, http.Exchange, http.SseHub, http.WorkerLane,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict, endpoint.InvalidLimits, socket.Configuration } {
+    if rooms {
+        provide { chat.Rooms(""), channels.Guard.Allow, socket.Attachment.None } {
+            if options.negotiate {
+                http2.serve_channels_linked_pools_on(listener, signals, options, socket.Options { poll_ms: 1000 },
+                    limits, site, links, move group)?
+            } else {
+                let cfg = socket.Options {
+                    poll_ms: 1000, response_ms: options.response_ms, http_requests: options.http1_requests.to_u64(),
+                }
+                channelhttp.serve_linked_pools_on(listener, signals, cfg, limits, site, links, move group)?
+            }
+        }
+    } else { http2.serve_linked_pools_on(listener, signals, secure, options, limits, site, links, move group)? }
+}

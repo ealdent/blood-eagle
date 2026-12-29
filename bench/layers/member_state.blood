@@ -1,0 +1,113 @@
+namespace layers
+
+priv layer MemberState: channels.SocketHandler {
+    fn connect(req: channels.Connect) -> Option<str> { .Some(req.target.clone()) }
+    fn assign_socket(_req: channels.Connect, identity: str, mut setup: channels.SocketSetup) {
+        if identity == "server" { setup.assign<str>(std.text.join(Vec.filled<str>(1024, "x"), "")) }
+    }
+    fn join(_peer: u64, identity: str, _m: channels.Message) -> channels.Join {
+        let fields: Map<str, std.json.Value> = Map.new()
+        if identity != "empty" {
+            fields.insert("edition", .Str { value: "paperback" })
+            fields.insert("locale", .Str { value: "en-US" })
+        }
+        channels.Join { accept: true, state: move fields }
+    }
+    fn handle(_peer: u64, identity: str, m: channels.Message) -> channels.Action {
+        let result = channels.Action { reply: .Ok(channels.Payload.empty()) }
+        if identity == "read" {
+            let .Some(edition) = m.state.get_view("edition") else { return channels.Action {} }
+            if edition.as_str() != .Some("paperback") { return channels.Action {} }
+        }
+        if identity == "write" { result.update_state = .Some(m.state.clone()) }
+        move result
+    }
+    fn leave(_peer: u64, _identity: str, _topic: str) {}
+}
+
+/// Hold the incoming Phoenix frame, reply, subscription and transport
+/// constant. Compare an empty membership with reading and replacing a small
+/// private map. Exclude network I/O and the one-time join.
+priv fn member_state(mut b: std.perf.Bencher, identity: str) -> u64 {
+    provide { MemberState } {
+        let h = channels.Hub.new(channels.Limits {})
+        let id = h.connect(channels.Connect { target: identity.clone() }) ?? return 0
+        if h.receive(id, r#"["1","1","books","phx_join",{}]"#, false) != .Accepted { return 0 }
+        let _ = h.pop(id)
+        h.acknowledge()
+        let total = 0u64
+        while b.step() {
+            if h.receive(id, r#"["1","2","books","read",{}]"#, false) != .Accepted { return 0 }
+            let .Some(reply) = h.pop(id) else { return 0 }
+            total = total.wrapping_add(reply.bytes.len().black_box())
+            h.acknowledge()
+        }
+        total
+    }
+}
+
+pub fn bench_membership_empty(mut b: std.perf.Bencher) -> u64 { member_state(mut b, "empty") }
+pub fn bench_membership_read(mut b: std.perf.Bencher) -> u64 { member_state(mut b, "read") }
+pub fn bench_membership_write(mut b: std.perf.Bencher) -> u64 { member_state(mut b, "write") }
+
+@derive(Copy, Eq)
+priv enum LocalRequest { Info, Cast, Call }
+
+priv fn private_values(identity: str, message: channels.Message) -> bool {
+    if identity == "empty" { return message.socket_assigns.is_empty() && message.state.is_empty() }
+    message.socket_assigns.bytes() == 1026 && message.revision == 1 && message.state.len() == 2
+}
+
+priv layer MemberInbox: channels.Inbox {
+    fn socket_id(_identity: str) -> Option<str> { .None }
+    fn handle_info(_peer: u64, identity: str, m: channels.Message) -> Option<channels.Action> {
+        if !private_values(identity, m) { return .None }
+        .Some(channels.Action {})
+    }
+    fn handle_cast(_peer: u64, identity: str, m: channels.Message) -> Option<channels.Action> {
+        if !private_values(identity, m) { return .None }
+        .Some(channels.Action {})
+    }
+}
+
+priv layer MemberCalls: channels.Calls {
+    fn handle_call(_peer: u64, identity: str, m: channels.Message) -> Option<channels.Answer> {
+        if !private_values(identity, m) { return .None }
+        .Some(channels.Answer { value: .Bool { value: true } })
+    }
+}
+
+/// Exclude the cross-thread producer queue. Compare dispatch of one private
+/// owner message with and without a large assignment and a small state map.
+priv fn server_event(mut b: std.perf.Bencher, identity: str, kind: LocalRequest) -> u64 {
+    provide { MemberState, MemberInbox, MemberCalls, channels.Guard.Allow } {
+        let hub = channels.Hub.new(channels.Limits {})
+        let id = hub.connect(channels.Connect { target: identity.clone() }) ?? return 0
+        if hub.receive(id, r#"["1","1","books","phx_join",{}]"#, false) != .Accepted { return 0 }
+        let _ = hub.pop(id)
+        hub.acknowledge()
+        let target = channels.Message { topic: "books", event: "watch", generation: 1 }
+        let read = channels.Push { event: "read" }
+        let count = 0u64
+        while b.step() {
+            let ok = match kind {
+                .Info => hub.info(id, target, read) == .Accepted,
+                .Cast => hub.cast(id, target, read) == .Accepted,
+                .Call => {
+                    let result = hub.call(id, target, read, 16) ?? return 0
+                    result.as_bool() == .Some(true)
+                },
+            }
+            if !ok.black_box() { return 0 }
+            count = count.wrapping_add(1)
+        }
+        count
+    }
+}
+
+pub fn bench_membership_info_empty(mut b: std.perf.Bencher) -> u64 { server_event(mut b, "empty", .Info) }
+pub fn bench_membership_info_read(mut b: std.perf.Bencher) -> u64 { server_event(mut b, "server", .Info) }
+pub fn bench_membership_cast_empty(mut b: std.perf.Bencher) -> u64 { server_event(mut b, "empty", .Cast) }
+pub fn bench_membership_cast_read(mut b: std.perf.Bencher) -> u64 { server_event(mut b, "server", .Cast) }
+pub fn bench_membership_call_empty(mut b: std.perf.Bencher) -> u64 { server_event(mut b, "empty", .Call) }
+pub fn bench_membership_call_read(mut b: std.perf.Bencher) -> u64 { server_event(mut b, "server", .Call) }

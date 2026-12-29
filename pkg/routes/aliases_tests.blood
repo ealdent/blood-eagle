@@ -1,0 +1,91 @@
+namespace routes
+
+priv fn aliased_sites() -> Vec<Host> {
+    [
+        Host {
+            pattern: "library.example.org", aliases: ["www.example.org", "*.branch.example.org", "[::1]"],
+            table: fixtures(),
+        },
+        Host { pattern: "admin.branch.example.org", aliases: ["staff.example.org"], table: child_table() },
+        Host { pattern: "", table: [Route { id: 300, method: .Get, pattern: "/", handler: "fallback" }] },
+    ]
+}
+
+test "host aliases select one declared table and retain exact matches and TLS name checks" {
+    let sites = hosts(aliased_sites())?
+    for name in ["library.example.org", "WWW.Example.Org.:444", "east.branch.example.org", "[::1]:4140"] {
+        assert sites.select(name)? == 0
+        assert sites.resolve(name, .Get, "/books/42")? == .Matched { id: 90, params: ["42"] }
+    }
+    assert sites.select("staff.example.org")? == 1
+    assert sites.select("admin.branch.example.org")? == 1
+    assert sites.select("east.west.branch.example.org")? == 2
+    assert sites.select("elsewhere.test")? == 2
+    assert sites.select("www.example.org", .Some(b"WWW.example.org"))? == 0
+    assert (try sites.select("www.example.org", .Some(b"library.example.org"))) == .Err(HostError { status: 421 })
+    assert (try sites.select("bad host")) == .Err(HostError { status: 400 })
+    provide { Gateway(move sites) } {
+        let book = http.call(.Get, "/books/42", "Host: east.branch.example.org")
+        assert std.bytes.to_str(book.body.as_bytes())? == "90|/books/42|||42|"
+        assert http.call(.Post, "/logs/a", "Host: staff.example.org", "x").status == 200
+        assert http.call(.Post, "/logs/a", "Host: staff.example.org", "oversize").status == 413
+    }
+}
+
+test "host alias diagnostics and route information expose only configured names" {
+    let sites = hosts(aliased_sites())?
+    let selected = sites.matched_host("private.branch.example.org")?
+    assert selected.site == 0 && selected.pattern == "*.branch.example.org"
+    let target = "/books/12?token=secret"
+    let .Matched(hit) = sites.route_info("private.branch.example.org", .Get, target)? else { assert false; return () }
+    assert hit.host_pattern == "*.branch.example.org" && hit.capture<u64>("id")? == 12
+    let data = sites.inspect("private.branch.example.org", .Get, target)
+    assert !data.contains("private") && !data.contains("secret")
+    let info = std.json.decode<Inspection>(data)?
+    assert info.id == .Some(90) && info.host_pattern == "*.branch.example.org"
+    let inventory = std.json.decode<Vec<Inspection>>(sites.inventory())?
+    assert inventory.len() == 6 && inventory[0].host_pattern == "library.example.org"
+    assert inventory[0].host_aliases == ["www.example.org", "*.branch.example.org", "[::1]"]
+    assert inventory[3].host_aliases == ["staff.example.org"] && inventory[5].host_aliases.is_empty()
+}
+
+test "outbound aliases require exact configured patterns and share a reverse table" {
+    let sites = hosts(aliased_sites())?
+    let book = SiteOrigin {
+        name: "library", origin: Origin.parse("https://library.example.org")?, host_pattern: "library.example.org",
+    }
+    let branch = SiteOrigin {
+        name: "branch", origin: Origin.parse("https://west.branch.example.org")?, host_pattern: "*.branch.example.org",
+    }
+    let www = SiteOrigin {
+        name: "www", origin: Origin.parse("https://www.example.org:8443")?, host_pattern: "www.example.org",
+    }
+    let urls = sites.links([book, branch.clone(), www])?
+    assert urls.tables.len() == 1 && urls.origins.len() == 3
+    assert urls.url("www", 7)? == "https://www.example.org:8443/books/featured"
+    assert urls.url("branch", 7)? == "https://west.branch.example.org/books/featured"
+    let unnamed: Option<str> = try urls.url("east.branch.example.org", 7)
+    assert unnamed.is_none()
+    branch.host_pattern = "library.example.org"
+    let wrong: Option<HostedLinks> = try sites.links([branch])
+    assert wrong.is_none()
+}
+
+test "host aliases cannot duplicate another primary, alias or default" {
+    for repeated in ["LIBRARY.example.org.", "www.EXAMPLE.org", "*.BRANCH.example.org", "[0:0:0:0:0:0:0:1]"] {
+        let declarations = aliased_sites()
+        declarations[1].aliases.push(repeated.clone())
+        let duplicate = try {
+            let _ = hosts(move declarations)?
+            false
+        } catch { http.HostConflict.DuplicateHost { .. } => true, err => fail err }
+        assert duplicate
+    }
+    let declarations = aliased_sites()
+    declarations[1].aliases.push("")
+    let invalid = try {
+        let _ = hosts(move declarations)?
+        false
+    } catch { http.HostConflict.InvalidHost { .. } => true, err => fail err }
+    assert invalid
+}

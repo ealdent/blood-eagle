@@ -1,0 +1,166 @@
+namespace generator
+
+/// Keep the match in the managed registry so later JSON presentations
+/// participate without replacing a user's response descriptions.
+priv fn reply_policies(p: Project) -> str {
+    let first = first_id(0)
+    let width = first_id(1) - first
+    let body = "priv fn project_reply(id: u32, handler: str) -> Option<EagleReplyPolicy> {\n"
+    body.push("    if id < $first { return .None }\n    match (id - $first) / $width {\n")
+    let scoped = scoped_models(p)
+    let constraints: Set<str> = Set.new()
+    for i in 0..p.features.len() {
+        let f = p.features[i]
+        if f.kind == "context" && f.options.contains("constraints") {
+            let _ = constraints.insert(f.model.clone())
+        }
+        if f.kind != "json" { continue }
+        body.push("        $i => match handler {\n")
+        let common = if scoped.contains(f.model) { ", scoped: true" } else { "" }
+        for action in ["index", "show", "create", "update", "delete"] {
+            if !exposes(f, action) { continue }
+            let flags = common.clone()
+            if action == "create" && exposes(f, "show") { flags.push(", location: true") }
+            if action == "show" && f.options.contains("conditional") { flags.push(", conditional: true") }
+            if action == "delete" && constraints.contains(f.model) { flags.push(", constrained: true") }
+            body.push("            \"${f.plural}.$action\" => .Some(EagleReplyPolicy { action: \"$action\"$flags }),\n")
+        }
+        body.push("            _ => .None,\n        },\n")
+    }
+    body.push("        _ => .None,\n    }\n}\n\n")
+    body
+}
+
+priv fn reply_source(p: Project) -> str {
+    let source = r#"namespace @app@
+
+/// The generated registry maps handler names to these policies. Export
+/// only the declared JSON actions in each resource's own route block.
+priv struct EagleReplyPolicy {
+    action: str,
+    scoped: bool = false,
+    location: bool = false,
+    conditional: bool = false,
+    constrained: bool = false,
+}
+
+priv fn documented_api(move declarations: Vec<routes.Route>) -> str fails { http.RouteConflict, routes.DeclarationError } {
+    let schemas = project_schemas()
+    schemas.push(routes.ObjectSchema {
+        name: "Eagle.Error",
+        properties: [routes.Property { name: "code" }, routes.Property { name: "message" }],
+    })
+    schemas.push(routes.ObjectSchema {
+        name: "Eagle.FieldIssue",
+        properties: [
+            routes.Property { name: "field" }, routes.Property { name: "code" }, routes.Property { name: "message" },
+        ],
+    })
+    schemas.push(routes.ObjectSchema {
+        name: "Eagle.Validation",
+        properties: [routes.Property { name: "errors", value: .Object("Eagle.FieldIssue"), array: true }],
+    })
+    let table: Vec<routes.Route> = []
+    let replies: Vec<routes.Reply> = []
+    for route in move declarations {
+        let item = move route
+        if item.presentation == "json" {
+            if project_reply(item.id, item.handler) is .Some(policy) {
+                action_replies(mut item, policy, mut replies)
+            }
+        }
+        table.push(move item)
+    }
+    routes.openapi_with(table, "@app@", "0.1.0", schemas, replies)?
+}
+
+priv fn action_replies(mut item: routes.Route, policy: EagleReplyPolicy, mut replies: Vec<routes.Reply>) {
+    let id = item.id
+    let read = policy.action == "show"
+    let create = policy.action == "create"
+    let update = policy.action == "update"
+    let remove = policy.action == "delete"
+    let writes = create || update
+    let modifying = update || remove
+    let success: u16 = if create { 201 } else if remove { 204 } else { 200 }
+    let headers: Vec<routes.ReplyHeader> = [
+        routes.ReplyHeader { name: "Vary", required: true, description: "Includes Accept." },
+    ]
+    if policy.scoped {
+        headers.push(routes.ReplyHeader { name: "Cache-Control", required: true, description: "private, no-store" })
+    }
+    if read || writes {
+        headers.push(routes.ReplyHeader {
+            name: "ETag", required: true, description: "Current representation tag. Supply it in If-Match to update or delete.",
+        })
+    }
+    if policy.location {
+        headers.push(routes.ReplyHeader { name: "Location", required: true, description: "Path to the created record." })
+    }
+    if read {
+        if !policy.conditional {
+            let found = for param in item.operation.params {
+                if param.location == .Header && std.text.lower(param.wire_name) == "if-none-match" { break true }
+            } else { false }
+            if !found {
+                item.operation.params.push(http.ParamContract {
+                    name: "excluded_etag", wire_name: "If-None-Match", location: .Header, type_name: "str", required: false,
+                })
+            }
+        }
+        replies.push(routes.Reply { route_id: id, status: 304, headers: headers.clone() })
+    }
+    replies.push(routes.Reply { route_id: id, status: success, headers: move headers })
+    // Content negotiation bounds the query and Accept list on every
+    // action, including GET and DELETE requests without bodies.
+    let errors: Vec<u16> = [400, 406, 413, 500]
+    if policy.scoped { errors.push(401); errors.push(403) }
+    if read || modifying { errors.push(404) }
+    if policy.constrained { errors.push(409) }
+    if policy.conditional || modifying { errors.push(412) }
+    if writes {
+        errors.push(415)
+        replies.push(routes.Reply {
+            route_id: id, status: 422, response_type: "Eagle.Validation",
+            description: "The supplied fields failed validation or a database constraint.",
+        })
+    }
+    if modifying {
+        replies.push(routes.Reply {
+            route_id: id, status: 428, response_type: "Eagle.Error",
+            description: "Supply the current ETag in If-Match.",
+        })
+    }
+@unavailable@    for status in errors {
+        replies.push(routes.Reply { route_id: id, status, response_type: "Eagle.Error" })
+    }
+}
+"#
+    let unavailable = if p.database_wait_ms.is_some() {
+        r#"    replies.push(routes.Reply {
+        route_id: id, status: 503, response_type: "Eagle.Error",
+        headers: [routes.ReplyHeader { name: "X-Command-Outcome", description: "not-started if withdrawn before execution." }],
+    })
+    replies.push(routes.Reply {
+        route_id: id, status: 504, response_type: "Eagle.Error",
+        description: "A database operation started and may still finish. Check current state before retrying a write.",
+        headers: [routes.ReplyHeader { name: "X-Command-Outcome", required: true, description: "unconfirmed" }],
+    })
+"#
+    } else { "    errors.push(503)\n" }
+    source.replace("@app@", p.name).replace("@unavailable@", unavailable)
+}
+
+priv fn add_replies(mut plan: Plan, p: Project) {
+    let source = r#"namespace @app@
+
+test "OpenAPI includes the generated JSON outcome contracts" {
+    let document = documented_api(declarations()?)?
+    assert document.contains("Eagle.Error")
+    assert document.contains("Eagle.FieldIssue")
+    assert document.contains("Eagle.Validation")
+}
+"#
+    plan.create(p.file("api_replies.blood"), reply_source(p))
+    plan.create(p.file("api_replies_tests.blood"), source.replace("@app@", p.name))
+}

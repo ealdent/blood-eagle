@@ -1,0 +1,81 @@
+namespace phxview
+
+priv fn readings(keys: [str], changed: str = "") -> pulse.Stream<str> fails { pulse.Error } {
+    let data = pulse.Stream.new<str>(8)?
+    for key in keys {
+        let _ = data.put(key, if key == changed { "<updated>" } else { key.clone() })?
+    }
+    data
+}
+
+test "a typed stream draws only updates, inserts and moves and preserves identities on the client" {
+    let list = Stream.new("weather", "observations", "records")?
+    let page = stream_fixture(list)?
+    let projection = Projection.mount("weather", page)?
+    let old = readings(["a", "b", "c", "d"])?
+    let current = readings(["d", "x", "a", "c"], "a")?
+    let seed = list.seed(old, { _, text => html.strict"<p>$text</p>"? })?
+    let client = TestClient.new("weather")?
+    let join = projection.join_stream_payload(page, [seed])?
+    let _ = client.accept(channels.Join { accept: true, response: move join })?
+    let draws = 0u64
+    let edits = list.reconcile(old, current, { key, text =>
+        assert key != "c" && key != "b"
+        draws += 1
+        html.strict"<p>$text</p>"?
+    })?
+    assert edits.len() == 4 && draws == 3 && !edits.clearing
+    let _ = client.push(projection.stream_push(page, [edits])?)?
+    let rows = client.stream("observations") ?? fail Error.InvalidStream
+    assert rows.len() == 4
+    for i in 0..4 { assert rows.keys()[i] == current.keys()[i] }
+    assert rows.get("a") is .Some(body) && body.contains("&lt;updated&gt;")
+    let empty = list.reconcile(current, current, { _, _ =>
+        draws += 1
+        html.Html.empty()
+    })?
+    assert empty.len() == 0 && draws == 3
+}
+
+test "a capped edit batch falls back to a complete seed and still checks the byte budget" {
+    let list = Stream.new("weather", "observations", "records", StreamOptions { rows: 2, bytes: 32 })?
+    let old = readings(["a", "b"])?
+    let fresh = readings(["x", "y"])?
+    let reset = list.reconcile(old, fresh, { _, text => html.strict"<b>$text</b>"? })?
+    assert reset.len() == 2 && reset.clearing
+    let too_many = readings(["a", "b", "c"])?
+    let rejected = try list.reconcile(old, too_many, { _, _ => html.Html.empty() })
+    assert rejected is .Err(.StreamCapacity)
+    let long = html.strict"<p>This string exceeds the byte budget.</p>"?
+    let oversized = try list.seed(fresh, { _, _ => long.clone() })
+    assert oversized is .Err(.StreamCapacity)
+}
+
+test "a rejected asynchronous draw leaves the original owner and ready job available for retry" {
+    let jobs = pulse.Jobs.new<u64, Result<pulse.Rows<str>, str>>(1, 100)?
+    defer jobs.release()
+    let pending = pulse.AsyncStream.new<str, pulse.Ticket, str>(4)?
+    let task = jobs.start(3, 1)?
+    let _ = pending.start(task)
+    assert jobs.step({ _, _ => .Ok(pulse.Rows<str> { items: [("b", "Snow")] }) })
+    let stream = Stream.new("weather", "observations", "records")?
+    let page = stream_fixture(stream)?
+    let wire = Projection.mount("weather", page)?
+    let invalid = try jobs.consume(task, 2, { reply =>
+        let next = pending.stage(task, reply) ?? fail Error.InvalidStream
+        let .Some(staged) = next else { fail Error.InvalidStream }
+        stream.reconcile(pending.stream(), staged.stream(), { key, _ =>
+            if key == "b" { fail Error.InvalidMessage }
+            html.Html.empty()
+        })?
+    })
+    assert invalid is .Err(.InvalidMessage)
+    assert pending.stream().len() == 0 && jobs.state(task) == .Ready
+    let committed = jobs.consume(task, 3, { reply =>
+        let next = pending.stage(task, reply)? ?? fail Error.InvalidStream
+        let batch = stream.reconcile(pending.stream(), next.stream(), { _, text => html.strict"<p>$text</p>"? })?
+        (next, wire.stream_push(page, [batch])?)
+    })?
+    let .Ready((data, packet)) = move committed else { fail Error.InvalidMessage }
+    assert packet.event == "diff" && data.stream().len() == 1 && jobs.state(task) == .Gone
+}

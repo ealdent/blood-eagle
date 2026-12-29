@@ -1,0 +1,199 @@
+namespace mesh
+
+/// Reserve [TOKEN_BASE, 2*TOKEN_BASE) when sharing a poller with this mesh.
+pub const TOKEN_BASE: u64 = 4_611_686_018_427_387_904
+priv const TOKEN_END: u64 = 9_223_372_036_854_775_808
+
+@derive(std.Json)
+pub struct Stats {
+    pub connected: u64 = 0
+    pub disconnected: u64 = 0
+    pub rejected: u64 = 0
+    pub overflow: u64 = 0
+    pub duplicates: u64 = 0
+    pub gaps: u64 = 0
+    pub received: u64 = 0
+    pub queued: u64 = 0
+    pub excluded_out: u64 = 0
+    pub excluded_in: u64 = 0
+}
+
+pub enum Notice {
+    Up(Origin),
+    Message { origin: Origin, publication: pubsub.Publication },
+    Down(Origin),
+}
+
+@derive(Copy)
+priv struct Target {
+    token: u64 = 0
+    retry_at: u64 = 0
+    window_ms: u64 = 0
+}
+
+priv struct Link {
+    fd: i32
+    token: u64
+    expected: u64
+    connecting: bool
+    order: Option<Order> = .None
+    sent_sequence: u64 = 0
+    last_rx: u64
+    last_tx: u64
+    protected: Protected = Protected {}
+    poll_frames: Vec<PollFrames> = []
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Nonzero only while a full batch has more frames to inspect.
+    // The next read waits until the owner has consumed this prefix.
+    rx_start: u64 = 0
+    queued: u64 = 0
+    // End of the oldest unsent live frame. Snapshot and control bytes
+    // precede its payload and never consume a publication slot.
+    first_end: u64 = 0
+    started: bool = false
+    snapshot_end: u64 = 0
+    sent: u64 = 0
+    blocked: bool = false
+    reading: bool = false
+    writing: bool = false
+    small_tx: u8 = 0
+    small_rx: u8 = 0
+    failed: bool = false
+}
+
+/// Single-owner transport. The listener gives this type a linear lifetime.
+/// The owner closes all accepted and outgoing descriptors at teardown.
+pub struct Mesh {
+    priv listener: std.os.Fd
+    priv config: Config
+    priv source: Origin
+    priv targets: Map<u64, Target>
+    priv links: Map<u64, Link> = Map.new()
+    priv serial: u64 = TOKEN_BASE
+    priv stats: Stats = Stats {}
+}
+
+pub fn Mesh.open(move config: Config) -> Mesh needs { std.sys.Net, std.sys.Random }
+    fails { Error, std.sys.IoError } {
+    config.validate()?
+    let random = std.sys.Random.bytes(8) ?? fail Error.Random
+    let source = Origin {
+        node: config.node, incarnation: std.num.max(1u64, std.bytes.load_u64_be(random, 0)),
+    }
+    let targets: Map<u64, Target> = Map.new()
+    for p in config.peers { targets.insert(p.node, Target {}) }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(config.ip, config.port), std.sys.ListenOptions {})?
+    try { std.sys.Net.set_nonblocking(listener, true)? } catch {
+        err => { std.sys.Net.close_quiet(move listener); fail err },
+    }
+    Mesh { listener, config, source, targets }
+}
+
+pub fn Mesh.origin(m: Mesh) -> Origin { m.source }
+pub fn Mesh.stats(m: Mesh) -> Stats { m.stats.clone() }
+
+pub fn Mesh.register(m: Mesh, mut poll: std.sys.Poller) needs { std.sys.Poll } fails { std.sys.IoError } {
+    provide { Protection.Plain } { m.register_using(mut poll)? }
+}
+
+pub fn Mesh.register_using(m: Mesh, mut poll: std.sys.Poller) needs { std.sys.Poll, Protection } fails { std.sys.IoError } {
+    if !Protection.accepts(m.config) {
+        fail std.sys.io(.Invalid, "mesh protection does not match the configured peers")
+    }
+    std.sys.Poll.register_fd(mut poll, m.listener.borrow(), std.sys.Token { raw: TOKEN_BASE }, std.sys.Interest.of(.Readable))?
+}
+
+priv fn close_link(move link: Link) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(link.fd))
+}
+
+pub fn Mesh.close(move m: Mesh) needs { std.sys.Net } {
+    let Mesh { listener, links, .. } = move m
+    for link in links.values_view() { std.sys.Net.close_quiet(std.os.from_raw(link.fd)) }
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// For a shared poller that will outlive the transport.
+pub fn Mesh.deregister(m: Mesh, mut poll: std.sys.Poller) needs { std.sys.Poll } {
+    std.sys.Poll.deregister_fd(mut poll, m.listener.borrow()) ?? ()
+    for link in m.links.values_view() { std.sys.Poll.deregister(mut poll, link.fd) ?? () }
+}
+
+priv fn trim_prefix(mut link: Link, live_bytes: u64) {
+    // Reuse the sent prefix only when it can pay for copying the tail.
+    // The live buffer then holds at most twice its byte budget, even when
+    // a stream of writes keeps it nonempty. No copy on a normal drain.
+    if link.snapshot_end == 0 && link.sent > 0 && link.sent >= live_bytes {
+        if link.tx.len() > SMALL_DRAIN_BYTES { link.small_tx = 0 }
+        link.tx.consume(link.sent)
+        link.first_end = link.first_end.saturating_sub(link.sent)
+        link.sent = 0
+    }
+}
+
+priv fn enqueue(mut link: Link, origin: Origin, config: Config, p: pubsub.Publication, mut stats: Stats) -> bool {
+    if link.failed { return false }
+    let .Some(order) = link.order else { return false }
+    if !config.routes.permits(order.origin.node, p) {
+        stats.excluded_out = stats.excluded_out.saturating_add(1)
+        return false
+    }
+    let bytes = p.size().saturating_add(HEADER_BYTES)
+    let live_bytes = link.tx.len() - std.num.max(link.sent, link.snapshot_end)
+    let private_bytes = 0u64
+    let private_count = 0u64
+    if !link.poll_frames.is_empty() {
+        private_bytes = in_flight(link.poll_frames[0])
+        private_count = link.poll_frames[0].outgoing.len()
+    }
+    if link.sent_sequence == std.u64.MAX || link.queued - private_count >= config.queue.messages ||
+        bytes > config.queue.bytes.saturating_sub(live_bytes - private_bytes) {
+        stats.overflow += 1
+        link.failed = true
+        return false
+    }
+    trim_prefix(mut link, live_bytes)
+    if (try encode(mut link.tx, origin, link.sent_sequence + 1, p, config.max_publication_bytes)).is_err() {
+        stats.rejected += 1
+        link.failed = true
+        return false
+    }
+    link.sent_sequence += 1
+    link.started = true
+    if link.queued == 0 { link.first_end = link.tx.len() }
+    link.queued += 1
+    stats.queued += 1
+    true
+}
+
+/// One full queue resets only its link. Other peers continue accepting work.
+pub fn Mesh.broadcast(mut m: Mesh, p: pubsub.Publication) -> u64 {
+    let count: u64 = 0
+    let links = m.links.values_view_mut()
+    for link in mut links {
+        if enqueue(mut link, m.source, m.config, p, mut m.stats) { count += 1 }
+    }
+    count
+}
+
+pub fn Mesh.send_to(mut m: Mesh, origin: Origin, p: pubsub.Publication) -> bool {
+    let .Some(target) = m.targets.lookup(origin.node) else { return false }
+    let .Some(i) = m.links.index_of_opt(target.token) else { return false }
+    let links = m.links.values_view_mut()
+    let .Some(order) = links[i].order else { return false }
+    if order.origin != origin { return false }
+    enqueue(mut links[i], m.source, m.config, p, mut m.stats)
+}
+
+pub fn Mesh.reject(mut m: Mesh, origin: Origin) {
+    let .Some(target) = m.targets.lookup(origin.node) else { return }
+    let .Some(i) = m.links.index_of_opt(target.token) else { return }
+    let links = m.links.values_view_mut()
+    if links[i].order is .Some(order) && order.origin == origin { links[i].failed = true }
+}
+
+pub fn Mesh.reset(mut m: Mesh) {
+    let links = m.links.values_view_mut()
+    for link in mut links { link.failed = true }
+}

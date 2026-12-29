@@ -1,0 +1,99 @@
+namespace http2
+
+priv layer TurnApp: endpoint.Application {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Post, "/parts", 1, .Buffer { max_bytes: .Some(100) })?
+        b.add_with_plan(.Get, "/fast", 2, .Discard)?
+    }
+    fn reply(req: http.Request) -> http.Response {
+        if req.route_id == 1 {
+            assert req.body_bytes().len() == 100
+            for i in 0u64..100 { assert req.body_bytes()[i] == i.to_u8() }
+        } else { assert req.route_id == 2 }
+        http.Response.empty(204)
+    }
+}
+
+priv fn turn_peer(options: Options) -> (http.H2Conn, Peer) fails { http.H2Error } {
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut rx)
+    let conn = http.H2Conn.open(.Server, config(options), mut tx)
+    let at = 0u64
+    assert conn.receive_stream(rx.view_of(), mut at, mut tx)? is .None
+    assert at == rx.len()
+    rx.clear()
+    at = 0
+    assert client.receive_stream(tx.view_of(), mut at, mut rx)? is .None
+    assert at == tx.len()
+    tx.clear()
+    at = 0
+    assert conn.receive_stream(rx.view_of(), mut at, mut tx)? is .None
+    assert at == rx.len()
+    rx.clear()
+    (client, Peer { token: 1, slot: 1, fd: -1, stage: .Open, selected: true, conn, tx, rx, idle: 1000 })
+}
+
+priv fn turn_headers(method: str, path: str) -> Vec<http.H2Field> {
+    let http.H2Message { headers, .. } = example(method, path)
+    headers
+}
+
+priv fn turn_reply(mut client: http.H2Conn, mut p: Peer, expected: u32) fails { http.H2Error } {
+    let at = 0u64
+    let answer = std.bytes.Bytes.new()
+    let event = client.receive_stream(p.tx.view_of(), mut at, mut answer)?
+    let .Some(.Headers { stream, headers, end_stream }) = move event else { assert false; return }
+    assert stream == expected && end_stream
+    let message = http.H2Message { headers }
+    assert field(message, ":status") == .Some("204")
+    assert at == p.tx.len()
+    p.tx.clear()
+}
+
+test "a deferred turn keeps DATA offsets stable across a sibling request and a split final frame" {
+    provide { TurnApp, socket.Ingress.Buffered, http.WorkerLane.None, NoStreams, http.SseHub.None } {
+        let builder = http.RouterBuilder.new()
+        endpoint.Application.routes(mut builder)?
+        let router = builder.compile()?
+        let options = Options {}
+        let date = [0u8; 37]
+        let line = b"Date: Mon, 01 Jun 2026 12:34:56 GMT\r\n"
+        for i in 0..37 { date[i] = line[i] }
+        let now = http.Now { ms: 1, date }
+        for split in [0u64, 1, 5, 9] {
+            let (client, peer) = turn_peer(options)?
+            let tickets = Tickets {}
+            let upload = client.open_stream(turn_headers("POST", "/parts"), false, mut peer.rx)?
+            let fast = 0u32
+            for n in 0u64..100 {
+                if n == 41 { fast = client.open_stream(turn_headers("GET", "/fast"), true, mut peer.rx)? }
+                let one = [n.to_u8()]
+                client.send_data(upload, one, n == 99, mut peer.rx)?
+            }
+            let stop = peer.rx.len() - split
+            let suffix = peer.rx.view_range(stop, peer.rx.len()).to_vec()
+            peer.rx.truncate(stop)
+            for turn in 0u64..3 {
+                let from = peer.rx_at
+                decode_frames(mut peer, mut tickets, router, true, now, options, socket.Paths.empty())
+                assert !peer.dead && !peer.closing && peer.again
+                assert peer.rx_at > from && peer.rx_at < stop && peer.rx.len() == stop
+                if turn == 1 { turn_reply(mut client, mut peer, fast)? }
+                else { assert peer.tx.is_empty() }
+                assert peer.inputs.open.len() == 1
+            }
+            decode_frames(mut peer, mut tickets, router, true, now, options, socket.Paths.empty())
+            assert peer.rx_at == 0 && !peer.again
+            if split > 0 {
+                assert peer.inputs.held == 99 && peer.tx.is_empty()
+                peer.rx.push_bytes(suffix.view_of())
+                decode_frames(mut peer, mut tickets, router, true, now, options, socket.Paths.empty())
+            }
+            turn_reply(mut client, mut peer, upload)?
+            assert peer.inputs.open.is_empty() && peer.inputs.held == 0
+            assert !peer.dead && !peer.closing && !peer.again
+            assert peer.rx.is_empty() && peer.rx_at == 0 && client.active() == 0
+        }
+    }
+}

@@ -1,0 +1,152 @@
+/// Typed stateful children. One collection describes one component kind.
+/// Each stable key owns independent local state, an assign and a cached render.
+namespace pulse
+
+pub struct Assign<P> {
+    pub key: str
+    pub value: P
+}
+
+pub struct Component<S> {
+    priv state: S
+    priv markup: html.Html
+    priv slots: Split = Split {}
+}
+
+pub fn Component.render<S>(move state: S, draw: S -> html.Html fails E) -> Component<S> fails E {
+    let markup = draw(state)?
+    Component<S> { state, markup }
+}
+
+pub struct Instance<P, S> {
+    priv assign: P
+    priv component: Component<S>
+}
+
+pub fn Instance.assign<P, S>(instance: Instance<P, S>) -> view P { instance.assign }
+pub fn Instance.state<P, S>(instance: Instance<P, S>) -> view S { instance.component.state }
+
+pub struct Components<P, S> {
+    priv capacity: u64
+    priv children: Map<str, Instance<P, S>>
+}
+
+@derive(Eq, Show)
+pub struct Lifecycle {
+    pub mounted: Vec<str> = []
+    pub updated: Vec<str> = []
+    pub retained: Vec<str> = []
+    pub removed: Vec<str> = []
+}
+
+pub fn Components.new<P, S>(capacity: u64) -> Components<P, S> fails { Error } {
+    if capacity == 0 { fail .InvalidLimits }
+    Components<P, S> { capacity, children: Map.new() }
+}
+
+pub fn Components.len<P, S>(group: Components<P, S>) -> u64 { group.children.len() }
+pub fn Components.keys<P, S>(group: Components<P, S>) -> [str] { group.children.keys_view() }
+
+pub fn Components.get<P, S>(group: Components<P, S>, key: str) -> Option<view Instance<P, S>> {
+    group.children.get_view_str(key)
+}
+
+priv fn same_positions<P, S>(group: Components<P, S>, assigns: Vec<Assign<P>>) -> bool {
+    if group.children.len() != assigns.len() { return false }
+    let keys = group.children.keys_view()
+    for i in 0..keys.len() {
+        if assigns[i].key != keys[i] { return false }
+    }
+    true
+}
+
+/// Existing keys are unique and validated. Stage only the changed children
+/// so a failed handler cannot partially modify the mounted collection.
+priv fn refresh<P: std.Eq + std.Clone + std.Storable, S: std.Clone + std.Storable>(
+    mut group: Components<P, S>, assigns: Vec<Assign<P>>,
+    prepare: (str, P, Option<Instance<P, S>>) -> Component<S> from {} fails E,
+) -> Lifecycle fails E {
+    let next: Vec<(u64, Instance<P, S>)> = []
+    let report = Lifecycle { retained: Vec.with_capacity<str>(assigns.len()) }
+    let current = group.children.values_view()
+    for i in 0..assigns.len() {
+        if assigns[i].value == current[i].assign {
+            report.retained.push(assigns[i].key.clone())
+        } else {
+            let prior = group.children.get_cloned_str(assigns[i].key)
+            let component = prepare(assigns[i].key, assigns[i].value, prior)?
+            report.updated.push(assigns[i].key.clone())
+            next.push((i, Instance<P, S> { assign: assigns[i].value.clone(), component }))
+        }
+    }
+    let children = group.children.values_view_mut()
+    for (index, child) in move next { children[index] = move child }
+    report
+}
+
+/// Supply every visible child in display order. Unchanged assigns retain
+/// their local state and markup even when their positions change. A missing
+/// key unmounts its child. A failed callback leaves the collection intact.
+pub fn Components.reconcile<P: std.Eq + std.Clone + std.Storable, S: std.Clone + std.Storable>(
+    mut group: Components<P, S>, assigns: Vec<Assign<P>>,
+    prepare: (str, P, Option<Instance<P, S>>) -> Component<S> from {} fails E,
+) -> Lifecycle fails { Error, E } {
+    if assigns.len() > group.capacity { fail .Full }
+    if same_positions(group, assigns) { return refresh(mut group, assigns, prepare)? }
+    let keys: Map<str, bool> = Map.with_capacity(assigns.len())
+    for item in assigns {
+        if !valid_key(item.key) { fail .InvalidKey }
+        if keys.contains_str(item.key) { fail .DuplicateKey { key: item.key.clone() } }
+        keys.insert_str_view(item.key, true)
+    }
+    let report = Lifecycle {}
+    let next: Map<str, Instance<P, S>> = Map.with_capacity(assigns.len())
+    for item in assigns {
+        let prior = group.children.get_cloned_str(item.key)
+        let previous: Option<Instance<P, S>> = match move prior {
+            .Some(old) => {
+                if item.value == old.assign {
+                    report.retained.push(item.key.clone())
+                    next.insert_str_view(item.key, move old)
+                    continue
+                }
+                report.updated.push(item.key.clone())
+                .Some(move old)
+            },
+            .None => {
+                report.mounted.push(item.key.clone())
+                .None
+            },
+        }
+        let component = prepare(item.key, item.value, previous)?
+        next.insert_str_view(item.key, Instance<P, S> { assign: item.value.clone(), component })
+    }
+    for key in group.children.keys_view() {
+        if !keys.contains_str(key) { report.removed.push(key.clone()) }
+    }
+    group.children = move next
+    report
+}
+
+/// A targeted event or server message only invokes this child's handler.
+/// Return true when its serialized region changed. Local state changes can
+/// also be meaningful when the visible markup stayed the same.
+pub fn Components.event<P, S>(
+    mut group: Components<P, S>, target: str, update: (P, S) -> Component<S> from {} fails E,
+) -> bool fails { Error, E } {
+    let i = group.children.index_of_str_opt(target) ?? fail .MissingKey
+    let children = group.children.values_view_mut()
+    let next = update(children[i].assign, children[i].component.state)?
+    let changed = next.markup.as_str() != children[i].component.markup.as_str()
+    children[i].component = move next
+    changed
+}
+
+pub fn Components.render<P, S>(group: Components<P, S>, mut frame: Frame) fails { Error } {
+    let keys = group.children.keys_view()
+    let values = group.children.values_view()
+    for i in 0..keys.len() {
+        let component = values[i].component
+        frame.add_rendered(keys[i], Rendered { markup: component.markup.clone(), slots: component.slots.clone() })?
+    }
+}

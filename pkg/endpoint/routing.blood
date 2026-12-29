@@ -1,0 +1,112 @@
+namespace endpoint
+
+/// A complete request for a transport that owns its own dispatch loop.
+/// Early responses precede application dispatch. Stream requires an
+/// adapter that supports incremental responses.
+pub enum Routed { Early(http.Response), Inline(http.Request), Worker(http.Request), Stream(http.Request) }
+
+/// Resolve the original path exactly once. The request and its parameter
+/// offsets travel together until the adapter chooses the body handling.
+pub struct Prepared {
+    priv req: http.Request
+    priv selection: TargetMatch
+    priv spans: [http.ParamSpan; 16]
+}
+
+pub fn prepare_request(router: http.Router, move req: http.Request) -> Prepared {
+    let spans = [http.ParamSpan { off: 0, len: 0 }; 16]
+    let selection = select_route(router, req, mut spans)
+    Prepared { req, selection, spans }
+}
+
+pub fn Prepared.policy(prepared: Prepared) -> Option<http.PolicySummary> {
+    if prepared.selection is .Found { rule, .. } { return .Some(rule) }
+    .None
+}
+
+/// Recover the original receive buffer after inspecting the head. This
+/// discards the tentative match. A transport that appends a body or
+/// changes any of the bytes must parse and route the complete request.
+pub fn Prepared.into_rx(move prepared: Prepared) -> std.bytes.Bytes {
+    let Prepared { req, .. } = move prepared
+    req.into_rx()
+}
+
+/// Take the routed request head only for an explicitly declared streaming
+/// input. The adapter owns body limits and must supply the matching router.
+pub fn Prepared.input(move prepared: Prepared, router: http.Router) -> Option<http.Request> {
+    let Prepared { req, selection, spans } = move prepared
+    let .Found { id, count, rule } = move selection else { return .None }
+    if !(rule.body_plan is .Spool { .. }) && !(rule.body_plan is .Pipe) { return .None }
+    mark_route(router, mut req, id, count, spans)
+    .Some(move req)
+}
+
+pub fn buffered_request(router: http.Router, move req: http.Request) -> Routed {
+    prepare_request(router, move req).buffered(router)
+}
+
+/// Finish a complete buffered request using the same router as preparation.
+pub fn Prepared.buffered(move prepared: Prepared, router: http.Router) -> Routed {
+    let Prepared { req, selection, spans } = move prepared
+    let worker = false
+    let stream = false
+    match move selection {
+        .Bad => return .Early(http.Response.status(400)),
+        .Options(allow) => return .Early(http.Response.no_content().with_header("Allow", allow)),
+        .Missing => req.match_status = 404,
+        .Wrong(allow) => { req.match_status = 405; req.allow = allow },
+        .Found { id, count: param_count, rule: policy } => {
+            if policy.effective_max_body() is .Some(limit) {
+                if req.body_bytes().len() > limit { return .Early(http.Response.status(413)) }
+            }
+            mark_route(router, mut req, id, param_count, spans)
+            stream = policy.route_kind is .Sse
+            if policy.body_plan is .Worker { .. } { worker = true }
+            else if !(policy.body_plan is .Buffer { .. }) && !(policy.body_plan is .Discard) {
+                return .Early(http.Response.status(501))
+            }
+        },
+    }
+    if stream {
+        if worker { return .Early(http.Response.status(501)) }
+        return .Stream(move req)
+    }
+    if worker { .Worker(move req) } else { .Inline(move req) }
+}
+
+priv enum TargetMatch {
+    Bad, Options(str), Missing, Wrong(str),
+    Found { id: u32, count: u8, rule: http.PolicySummary },
+}
+
+priv fn select_route(router: http.Router, req: http.Request, mut spans: [http.ParamSpan; 16]) -> TargetMatch {
+    let method = req.method()
+    // Blood retains the full target for absolute-form requests. Match
+    // its parsed path, including "/" for a URL with no path component.
+    if method == .Connect { return .Bad }
+    let target = if req.head.authority.len == 0 { req.rx.view_span(req.head.target) } else { req.path() }
+    let matched = router.match_target_bytes(method, target, mut spans)
+    match matched {
+        .BadTarget => .Bad,
+        .OptionsStar { allow } => .Options(allow.to_owned()),
+        .NotFound => .Missing,
+        .WrongMethod { allow } => .Wrong(allow.to_owned()),
+        .Found { index, param_count, policy, .. } => .Found { id: index.to_u32(), count: param_count, rule: policy },
+    }
+}
+
+priv fn mark_route(router: http.Router, mut req: http.Request, id: u32, param_count: u8,
+    spans: [http.ParamSpan; 16]) {
+    req.route_id = id
+    req.match_status = 200
+    req.param_count = param_count
+    if router.route_pattern(req.route_id) is .Some(pattern) { req.pattern = pattern.to_owned() }
+    let start = if req.head.authority.len == 0 { req.head.target.off }
+        else { req.head.authority.off + req.head.authority.len }
+    for i in 0..param_count.to_u64() {
+        req.params[i] = std.bytes.Span {
+            off: start + spans[i].off, len: spans[i].len,
+        }
+    }
+}

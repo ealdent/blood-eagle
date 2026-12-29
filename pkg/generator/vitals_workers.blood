@@ -1,0 +1,66 @@
+namespace generator
+
+priv fn reserves_vitals(p: Project) -> bool {
+    for f in p.features {
+        if f.kind == "vitals" { return f.options.contains("reserve_worker") }
+    }
+    false
+}
+
+/// The reservation is part of the application budget. Keep one worker
+/// and one admission slot available for all non-dashboard routes.
+priv fn reserved_settings(template: str) -> str {
+    template.replace("    max_in_flight: u64,", "    max_in_flight: u64,\n    vitals_workers: u64 = 1,\n    vitals_max_in_flight: u64 = 1,")
+        .replace("workers == 0 || workers > http.WorkerPool", "workers < 2 || workers > http.WorkerPool")
+        .replace("std.num.min(workers, ", "std.num.min(workers - 1, ")
+        .replace("route_workers > workers", "route_workers >= workers")
+        .replace("route_max_in_flight > capacity", "route_max_in_flight >= capacity")
+        .replace("invalid BLOOD_PORT,", "Vitals reserves one worker and one slot. Check BLOOD_PORT,")
+}
+
+/// The keyed scheduler applies its partition to the second pool.
+/// Only the generated diagnostic route IDs bypass that partition.
+/// A custom route sharing a prefix still uses the application pool.
+priv fn vitals_classifier(p: Project) -> str {
+    let ids: Vec<str> = []
+    for i in 0..p.features.len() {
+        let kind = p.features[i].kind
+        if kind != "vitals" && kind != "socket_vitals" { continue }
+        let n = if kind == "vitals" { vitals_routes().len() } else { socket_vitals_routes().len() }
+        for j in 0..n { ids.push("${first_id(i) + j}") }
+    }
+    let source = r#"/// The first pool has one worker for diagnostics. The other pool
+/// handles the rest of the application under its ordinary queue policy.
+/// Every dashboard request still passes through account authorization.
+priv layer VitalsWorkers: endpoint.Classifier {
+    fn reserved(id: u32, _req: http.Request) -> bool {
+        match id { @ids@ => false, _ => true }
+    }
+}
+
+"#
+    source.replace("@ids@", std.text.join(ids, " | "))
+}
+
+priv fn http_pool_setup(p: Project, budget: str, indent: str, share: bool) -> str {
+    if !reserves_vitals(p) {
+        return "let http_pool = endpoint.worker_pool($budget)?\n${indent}defer http_pool.release()"
+    }
+    let setup = r#"let regular = endpoint.Reservation {
+    workers: limits.workers.saturating_sub(1), max_in_flight: limits.max_in_flight.saturating_sub(1),
+}
+@validate@let (vitals_pool, http_pool) = endpoint.reserved_pools(@budget@, regular)?
+defer vitals_pool.release()
+defer http_pool.release()"#
+    if share {
+        setup.push("\nlet http_group = endpoint.share_pool(vitals_pool)\nhttp_group.push_linear(http_pool.share())")
+    }
+    let validate = if p.route_workers.is_some() {
+        "let (_, ordinary) = regular.split(@budget@)?\nroute_policy.validate(ordinary)?\n"
+    } else { "" }
+    setup.replace("@validate@", validate).replace("@budget@", budget).replace("\n", "\n$indent")
+}
+
+priv fn shared_pools(p: Project) -> str {
+    if reserves_vitals(p) { "move http_group" } else { "endpoint.share_pool(http_pool)" }
+}

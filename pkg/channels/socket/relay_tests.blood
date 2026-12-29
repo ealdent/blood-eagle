@@ -1,0 +1,241 @@
+namespace socket
+
+priv const EXAMPLE_KEY: str = "1.abcdefghijklmnopqrstuvwxyz012345"
+priv const EXAMPLE_BEAT: str = r#"[null,"1","phoenix","heartbeat",{}]"#
+
+priv fn relay_server(owner: u64, remote: u64, capacity: u64 = 8, packets: u64 = 64) -> Server {
+    let limits = PollRelay { pending: capacity, per_peer: capacity, grace_ms: 25, frame_bytes: 1024, queue_bytes: 4096 }
+    let server = start(Options {
+        poll_ms: 50, poll_relay: .Some(limits), channels: channels.Limits { queue_packets: packets },
+    })
+    let exchange = PollExchange { limits }
+    assert exchange.bind(owner, [remote], 1024)
+    assert exchange.link(remote, 10)
+    server.relay.push(Relay { exchange })
+    server.guarded = true
+    move server
+}
+
+priv fn bind_reader(mut server: Server) -> u64 needs { channels.SocketHandler } fails { channels.Access } {
+    let id = server.hub.connect(channels.Connect { target: "/", transport: .LongPoll })?
+    add_session(mut server, EXAMPLE_KEY.clone(), Session { peer: id, audience: "localhost", until_ms: 200 })
+    id
+}
+
+priv fn via_peer(method: str, cookie: str = "session=reader", token: str = EXAMPLE_KEY,
+    host: str = "localhost", body: str = "") -> http.Request fails { std.Malformed } {
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("$method /socket/longpoll?token=$token HTTP/1.1\r\nHost: $host\r\nCookie: $cookie\r\n")
+    wire.push_str("Content-Length: ${body.len()}\r\n\r\n$body")
+    let scan = 0u64
+    let .Whole { req } = http.next_request(wire.view_of(), mut scan, 2048) else { fail std.Malformed { at: 0 } }
+    http.Request.from_wire(req, move wire)
+}
+
+priv fn move_polls(mut sender: Server, mut destination: Server, ms: u64)
+    needs { channels.SocketHandler, channels.Guard, std.sys.Random } {
+    let .Some(relay) = destination.relay.try_pop() else { assert false; return }
+    let peer = PollPeer { node: poll_owner(sender), epoch: 10 }
+    relay.exchange.examined = 0
+    while sender.relay[0].exchange.take() is .Some(frame) {
+        assert frame.peer.node == relay.exchange.owner
+        assert relay.exchange.accept(peer, move frame.bytes)
+    }
+    let awake: Set<u64> = Set.new()
+    let _ = serve_polls(mut destination, mut relay, mut awake, tick(ms))
+    destination.relay.push(move relay)
+}
+
+priv fn logical(reply: http.Response) -> u16 {
+    if reply.status != 200 { return reply.status }
+    let text = std.bytes.to_str(reply.body.as_bytes()) ?? return 0
+    let body = std.json.decode<PollBody>(text) ?? return 0
+    body.status
+}
+
+test "private poll setup rejects missing capabilities, unconfigured links and ambiguous owner labels" {
+    assert token_owner(EXAMPLE_KEY) == .Some(1)
+    assert EXAMPLE_KEY.len() == poll_token_bytes(1)
+    for key in ["1.", "0.abcdefghijklmnopqrstuvwxyz012345", "01.abcdefghijklmnopqrstuvwxyz012345",
+        "x.abcdefghijklmnopqrstuvwxyz012345", "123.abcdefghijklmnopqrstuvwxyz01234+",
+        "18446744073709551616.abcdefghijklmnopqrstuvwxyz012345", "1.abcdefghijklmnopqrstuvwxyz0123456"] {
+        assert token_owner(key).is_none()
+    }
+    let x = PollExchange { limits: PollRelay {} }
+    assert !x.bind(1, [1], 65536) && !x.bind(1, [2, 2], 65536) && !x.bind(1, [], 65536)
+    assert !x.bind(1, [2], 65535)
+    assert x.bind(1, [2], 65536) && !x.link(3, 1)
+    assert !x.accept(PollPeer { node: 2, epoch: 0 }, [1])
+    let config = Options { poll_relay: .Some(PollRelay { per_peer: 0 }) }
+    assert (try config.validate()).is_err()
+    provide { Attachment.None } {
+        let server = start(Options { poll_relay: .Some(PollRelay {}) })
+        assert (try bind_polls(mut server)).is_err()
+    }
+}
+
+test "one connection can resume a GET and the POST that wakes it on a different owner" {
+    provide { Accepted, Access(true), std.sys.Random.Fixed } {
+        let owner = relay_server(1, 2)
+        let front = relay_server(2, 1, 1)
+        let id = bind_reader(mut owner)?
+        let get = via_peer("GET")?
+        let post = via_peer("POST", "session=reader", EXAMPLE_KEY, "localhost", EXAMPLE_BEAT)?
+        let .Waiting(waiting) = front.begin_poll(55, get, tick(1)) else { fail std.Malformed { at: 1 } }
+        move_polls(mut front, mut owner, 2)
+        assert owner.relay[0].parked.len() == 1 && waiting_for(owner, id).is_some()
+        let .Reply(refused) = front.begin_poll(56, get, tick(3)) else { fail std.Malformed { at: 2 } }
+        assert logical(refused) == 500
+        let .Waiting(sent) = front.begin_poll(55, post, tick(4)) else { fail std.Malformed { at: 3 } }
+        move_polls(mut front, mut owner, 5)
+        assert owner.relay[0].parked.is_empty() && waiting_for(owner, id).is_none()
+        move_polls(mut owner, mut front, 7)
+        let .Some(reply) = front.take_poll(mut waiting, tick(8)) else { fail std.Malformed { at: 6 } }
+        let .Some(accepted) = front.take_poll(mut sent, tick(8)) else { fail std.Malformed { at: 7 } }
+        assert logical(reply) == 200 && std.bytes.to_str(reply.body.as_bytes())?.contains("phx_reply")
+        assert logical(accepted) == 200
+        assert front.relay[0].answer_bytes == 0 && front.relay[0].callers.is_empty()
+    }
+}
+
+test "a remote session rechecks both its audience and its owner's private authorization" {
+    provide { Accepted, Access(true), std.sys.Random.Fixed } {
+        let owner = relay_server(1, 2)
+        let front = relay_server(2, 1)
+        let id = bind_reader(mut owner)?
+        for value in [false, true] {
+            let cookie = if value { "wrong" } else { "session=reader" }
+            let host = if value { "localhost" } else { "other" }
+            let post = via_peer("POST", cookie, EXAMPLE_KEY, host, EXAMPLE_BEAT)?
+            let .Waiting(sent) = front.begin_poll(71, post, tick(1)) else { fail std.Malformed { at: 1 } }
+            move_polls(mut front, mut owner, 2)
+            move_polls(mut owner, mut front, 3)
+            let .Some(answer) = front.take_poll(mut sent, tick(4)) else { fail std.Malformed { at: 2 } }
+            assert logical(answer) == 403 && owner.hub.queued_bytes(id) == 0
+            assert owner.hub.connected(id)
+        }
+        let get = via_peer("GET")?
+        let .Waiting(waiting) = front.begin_poll(55, get, tick(10)) else { fail std.Malformed { at: 3 } }
+        move_polls(mut front, mut owner, 11)
+        assert !ready_wait(owner, owner.relay[0].parked[0].wait, tick(12))
+        assert ready_wait(owner, owner.relay[0].parked[0].wait, tick(61))
+        assert owner.hub.receive(id, EXAMPLE_BEAT, false) == .Accepted
+        assert ready_wait(owner, owner.relay[0].parked[0].wait, tick(12))
+        provide { Access(false) } {
+            move_polls(mut front, mut owner, 12)
+            move_polls(mut owner, mut front, 13)
+        }
+        let .Some(answer) = front.take_poll(mut waiting, tick(14)) else { fail std.Malformed { at: 4 } }
+        assert logical(answer) == 403 && session_deadline(owner) == 0
+        assert !std.bytes.to_str(answer.body.as_bytes())?.contains("phx_reply")
+        let awake: Set<u64> = Set.new()
+        expire_due(mut owner, mut awake, tick(14), false)
+        assert !owner.hub.connected(id) && owner.sessions.is_empty()
+    }
+}
+
+test "private waits release on reset, timeout and epoch changes without consuming an unrelated stream" {
+    provide { Accepted, Access(true), std.sys.Random.Fixed } {
+        let owner = relay_server(1, 2)
+        let front = relay_server(2, 1)
+        let id = bind_reader(mut owner)?
+        let get = via_peer("GET")?
+        let .Waiting(waiting) = front.begin_poll(55, get, tick(1)) else { fail std.Malformed { at: 1 } }
+        move_polls(mut front, mut owner, 2)
+        front.cancel_poll(move waiting)
+        move_polls(mut front, mut owner, 3)
+        assert owner.relay[0].parked.is_empty() && waiting_for(owner, id).is_none()
+        let .Waiting(stale) = front.begin_poll(55, get, tick(4)) else { fail std.Malformed { at: 2 } }
+        move_polls(mut front, mut owner, 5)
+        assert owner.relay[0].exchange.link(2, 11)
+        move_polls(mut front, mut owner, 6)
+        assert owner.relay[0].parked.is_empty() && waiting_for(owner, id).is_none()
+        assert front.relay[0].exchange.link(1, 11)
+        assert !front.relay[0].exchange.accept(PollPeer { node: 1, epoch: 10 }, answer_frame(2, 200, b"{}"))
+        let .Some(ended) = front.take_poll(mut stale, tick(7)) else { fail std.Malformed { at: 3 } }
+        assert logical(ended) == 500
+        let .Waiting(old) = front.begin_poll(55, get, tick(9)) else { fail std.Malformed { at: 4 } }
+        assert old.deadline() == 84
+        let .Some(timeout) = front.take_poll(mut old, tick(84)) else { fail std.Malformed { at: 5 } }
+        assert logical(timeout) == 500 && front.relay[0].callers.is_empty()
+        while front.relay[0].exchange.take() is .Some(frame) { assert frame.bytes[0] == POLL_CANCEL }
+        assert owner.hub.connected(id)
+    }
+}
+
+test "a shutdown or dispatch deadline precedes an unsent remote POST" {
+    provide { Accepted, Access(true), std.sys.Random.Fixed } {
+        for shutdown in [false, true] {
+            let front = relay_server(2, 1)
+            let post = via_peer("POST", "session=reader", EXAMPLE_KEY, "localhost", EXAMPLE_BEAT)?
+            let .Waiting(sent) = front.begin_poll(9, post, tick(1)) else { fail std.Malformed { at: 1 } }
+            let now = if shutdown { 2u64 } else { sent.deadline() }
+            discard_late_requests(mut front.relay[0], shutdown, now)
+            assert front.relay[0].exchange.take().is_none()
+            front.cancel_poll(move sent)
+            assert front.relay[0].callers.is_empty()
+        }
+    }
+}
+
+test "a peer cannot open a session and repeating a POST ticket cannot enqueue a second reply" {
+    provide { Accepted, Access(true), std.sys.Random.Fixed } {
+        let owner = relay_server(1, 2)
+        let front = relay_server(2, 1)
+        let id = bind_reader(mut owner)?
+        let post = via_peer("POST", "session=reader", EXAMPLE_KEY, "localhost", EXAMPLE_BEAT)?
+        let .Waiting(sent) = front.begin_poll(9, post, tick(1)) else { fail std.Malformed { at: 1 } }
+        let .Some(frame) = front.relay[0].exchange.take() else { fail std.Malformed { at: 2 } }
+        let peer = PollPeer { node: 2, epoch: 10 }
+        assert owner.relay[0].exchange.accept(peer, frame.bytes.clone())
+        move_polls(mut front, mut owner, 2)
+        let size = owner.hub.queued_bytes(id)
+        assert size > 0
+        assert owner.relay[0].exchange.accept(peer, move frame.bytes)
+        move_polls(mut front, mut owner, 3)
+        assert owner.hub.queued_bytes(id) == size
+        move_polls(mut owner, mut front, 4)
+        let .Some(reply) = front.take_poll(mut sent, tick(5)) else { fail std.Malformed { at: 3 } }
+        assert logical(reply) == 200
+        let opening = via_peer("GET", "session=reader", "null")?
+        let info = channels.Connect { target: "/socket/longpoll?token=null", transport: .LongPoll }
+        info.headers.insert("host", "localhost")
+        let .Some(wire) = encode_call(info, opening, 2, 900, 1024) else { fail std.Malformed { at: 4 } }
+        assert owner.relay[0].exchange.accept(peer, move wire)
+        move_polls(mut front, mut owner, 6)
+        assert owner.sessions.len() == 1
+        let .Some(response) = owner.relay[0].exchange.take() else { fail std.Malformed { at: 5 } }
+        assert std.bytes.load_u16_be(response.bytes, 9) == 400
+    }
+}
+
+test "a held remote GET cannot consume part of an overflowing mailbox" {
+    provide { Accepted, Access(true), std.sys.Random.Fixed } {
+        let owner = relay_server(1, 2, 8, 1)
+        let front = relay_server(2, 1)
+        let id = bind_reader(mut owner)?
+        let get = via_peer("GET")?
+        let .Waiting(waiting) = front.begin_poll(45, get, tick(1)) else { fail std.Malformed { at: 1 } }
+        move_polls(mut front, mut owner, 2)
+        assert owner.hub.receive(id, EXAMPLE_BEAT, false) == .Accepted
+        let _ = owner.hub.receive(id, EXAMPLE_BEAT, false)
+        assert owner.hub.full(id)
+        move_polls(mut front, mut owner, 3)
+        move_polls(mut owner, mut front, 4)
+        let .Some(answer) = front.take_poll(mut waiting, tick(5)) else { fail std.Malformed { at: 2 } }
+        assert logical(answer) == 410 && !owner.hub.connected(id)
+        assert !std.bytes.to_str(answer.body.as_bytes())?.contains("phx_reply")
+    }
+}
+
+test "an oversized peer frame still consumes the receive turn" {
+    let x = PollExchange { limits: PollRelay { frames: 1, frame_bytes: 512 } }
+    assert x.bind(1, [2], 1024) && x.link(2, 11)
+    let peer = PollPeer { node: 2, epoch: 11 }
+    let large: Vec<u8> = []
+    for _ in 0..513 { large.push(0) }
+    assert x.ready(large.len()) && !x.accept(peer, move large)
+    assert !x.ready(1) && x.more && x.incoming.size == 0
+    x.examined = 0
+    assert x.ready(1) && x.accept(peer, [1])
+}

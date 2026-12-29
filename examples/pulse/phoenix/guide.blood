@@ -1,0 +1,130 @@
+/// A survey can search a bounded snapshot of the log while the main
+/// view remains editable. Only the current search can publish its rows.
+namespace phxboard
+
+priv const MATCHES: u64 = 8
+
+@derive(Eq)
+priv struct GuideRow { species: str, starred: bool }
+
+@derive(Copy, Eq)
+priv enum GuideIssue { Busy, Cancelled, Expired, Changed }
+
+priv struct Query {
+    term: str = ""
+    reverse: bool = false
+}
+
+priv struct Guide {
+    attempt: u64 = 0
+    source: u64 = 0
+    query: Query = Query {}
+    task: Option<pulse.Ticket> = .None
+    matches: pulse.AsyncStream<GuideRow, u64, GuideIssue>
+}
+
+priv struct GuideInput {
+    attempt: u64
+    query: Query
+    snapshot: Vec<(str, GuideRow)>
+    target: Option<publisher.Target> = .None
+}
+
+priv fn empty_guide() -> Guide fails { pulse.Error } {
+    Guide { matches: pulse.AsyncStream.new<GuideRow, u64, GuideIssue>(MATCHES, .KeepFirst)? }
+}
+
+priv fn guide_list(root: str) -> phxview.Stream fails { phxview.Error } {
+    phxview.Stream.new("weather-$root", "matches", "guide-list", phxview.StreamOptions {
+        rows: MATCHES, bytes: 16384,
+    })?
+}
+
+priv fn guide_row(row: GuideRow) -> html.Html fails { html.Error } {
+    let badge = if row.starred { html.strict"<span>Starred</span>"? } else { html.Html.empty() }
+    html.strict"<strong>${row.species}</strong>$badge"?
+}
+
+priv fn guide_seed(weather: Weather) -> Vec<phxview.StreamBatch> fails { html.Error, phxview.Error } {
+    let .Some(guide) = weather.guide else { return [] }
+    let list = guide_list(weather.root)?
+    [list.seed(guide.matches.stream(), { _, row => guide_row(row)? })?]
+}
+
+priv fn guide_status(guide: Guide) -> str {
+    let status = guide.matches.status()
+    let note = if status.loading().is_some() { "Searching…" }
+        else if status.failure() is .Some(issue) {
+            match issue {
+                .Busy => "The search queue is busy. Try again.",
+                .Expired => "Search expired. Try again.",
+                .Cancelled => "Search cancelled.",
+                .Changed => "The log changed. Search again.",
+            }
+        } else { "" }
+    if !note.is_empty() {
+        return if status.value().is_some() { "$note Showing the previous results." } else { note }
+    }
+    let latest = status.value() ?? return "Search by name or leave blank for all sightings."
+    if latest.received == 0 { return "No saved sightings matched." }
+    if latest.dropped > 0 { return "Showing ${latest.retained} of ${latest.received} matches." }
+    if latest.received == 1 { "1 saved sighting." } else { "${latest.received} saved sightings." }
+}
+
+priv fn guide_form(state: Weather) -> pulse.Rendered fails { html.Error, pulse.Error } {
+    let .Some(guide) = state.guide else { fail pulse.Error.MissingKey }
+    let path = html.Url.parse_local("/log/${state.root}/weather")?
+    let regular = html.Attrs.new().flag("selected", !guide.query.reverse)
+    let reverse = html.Attrs.new().flag("selected", guide.query.reverse)
+    let working = guide.matches.status().loading().is_some()
+    let busy = if working { "true" } else { "false" }
+    let hidden = html.Attrs.new().flag("hidden", !working)
+    pulse.rendered"""
+        <section id="guide" aria-labelledby="guide-title">
+          <h2 id="guide-title">Find saved sightings</h2>
+          <p id="guide-scope">Search the whole log, including sightings hidden by the current filter.</p>
+          <form id="guide-form" action="$path" method="post" phx-change="guide-search"
+              phx-submit="guide-search" phx-auto-recover="ignore" aria-busy="$busy">
+            <input type="hidden" name="_csrf_token" value="${state.csrf}">
+            <label for="guide-query">Species name</label>
+            <input type="search" id="guide-query" name="find" value="${guide.query.term}" maxlength="60"
+                phx-debounce="180" autocomplete="off" aria-controls="guide-list" aria-describedby="guide-scope">
+            <label for="guide-order">Show in</label>
+            <select id="guide-order" name="order">
+              <option value="log" $regular>Log order</option>
+              <option value="reverse" $reverse>Reverse order</option>
+            </select>
+            <button type="submit">Search log</button>
+          </form>
+          <form id="guide-actions" action="$path" method="post" phx-submit="guide-control" $hidden>
+            <input type="hidden" name="_csrf_token" value="${state.csrf}">
+            <input type="hidden" name="attempt" value="${guide.attempt}">
+            <button type="submit" name="task" value="check">Check search</button>
+            <button type="submit" name="task" value="cancel">Cancel search</button>
+          </form>
+          <p id="guide-status" role="status" aria-atomic="true">${guide_status(guide)}</p>
+        </section>
+        """?
+}
+
+priv fn find_saved(input: GuideInput) -> pulse.Rows<GuideRow> {
+    let query = std.text.lower(input.query.term.trim())
+    let items: Vec<(str, GuideRow)> = []
+    for (key, row) in input.snapshot {
+        if query.is_empty() || std.text.lower(row.species).contains(query) {
+            items.push((key.clone(), row.clone()))
+        }
+    }
+    if input.query.reverse { items.reverse() }
+    pulse.Rows<GuideRow> { items, mode: .Reset }
+}
+
+priv fn search_input(
+    board: Board, guide: Guide, move target: Option<publisher.Target> = .None,
+) -> GuideInput {
+    let snapshot: Vec<(str, GuideRow)> = Vec.with_capacity(board.log.state().items.len())
+    board.log.state().items.for_each { key, bird =>
+        snapshot.push((key.clone(), GuideRow { species: bird.species.clone(), starred: bird.starred }))
+    }
+    GuideInput { attempt: guide.attempt, query: guide.query.clone(), snapshot, target }
+}

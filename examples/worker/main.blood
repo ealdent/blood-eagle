@@ -1,0 +1,91 @@
+namespace worker
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: worker refresh [--direct] | load COUNT | load-ms MS | enqueue DIR ID | drain DIR | list DIR")
+    2
+}
+
+priv fn refresh(direct: bool) -> u8 needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let policy = work.Retry { retries: 2, delay: std.time.millis(20) }
+    let requests = [
+        Refresh { id: 1, book: 42, failures: 1 },
+        Refresh { id: 2, book: 99 },
+    ]
+    let updates = if direct {
+        let .Ok(results) = try controlled(7, requests, policy) else { return 1 }
+        results
+    } else {
+        let report = supervised(7, policy, 2_000_000_000, { inbox =>
+            for request in requests { let _ = inbox.try_send(request) }
+        })
+        if report.timed_out || report.dropped != 0 { return 1 }
+        report.updates
+    }
+    for update in updates {
+        let state = std.text.show(update.job.state)
+        std.sys.Stdio.write_out("job=${update.job.id} state=$state attempts=${update.job.attempts} featured=${update.featured}\n")?
+    }
+    if updates.len() != requests.len() { 1 } else { 0 }
+}
+
+priv fn load(count: u64, time_ns: u64) -> u8 needs { std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+    let start = std.perf.now_ns()
+    let policy = work.Retry { retries: 0, delay: std.time.millis(1) }
+    let done: u64 = 0
+    while done < count && (time_ns == 0 || std.perf.now_ns() - start < time_ns) {
+        let batch = std.num.min<u64>(count - done, 16)
+        let report = supervised(7, policy, 2_000_000_000, { inbox =>
+            for offset in 0..batch {
+                let _ = inbox.try_send(Refresh { id: done + offset, book: 42 })
+            }
+        })
+        if report.timed_out || report.updates.len() != batch { return 1 }
+        for update in report.updates {
+            if update.job.state != .Completed { return 1 }
+        }
+        done += batch
+    }
+    let elapsed = std.perf.now_ns() - start
+    std.sys.Stdio.write_out("{\"jobs\":$done,\"elapsed_ns\":$elapsed}\n")?
+    0
+}
+
+priv fn run(args: [str]) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
+    fails { kv.Error, std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    if args.len() == 1 && args[0] == "refresh" { return refresh(false)? }
+    if args.len() == 2 && args[0] == "refresh" && args[1] == "--direct" { return refresh(true)? }
+    if args.len() < 2 { return usage() }
+    let cmd = args[0]
+    if (cmd == "load" || cmd == "load-ms") && args.len() == 2 {
+        let count = std.num.parse_u64(args[1]) ?? 0
+        if count == 0 || count > 1_000_000 { return usage() }
+        if cmd == "load-ms" { return load(std.u64.MAX, count * 1_000_000)? }
+        return load(count, 0)?
+    }
+    let hold = args[args.len() - 1] == "--hold"
+    let n = if hold { args.len() - 1 } else { args.len() }
+    let id: u64 = 0
+    if cmd == "enqueue" && n == 3 {
+        let parsed: Option<u64> = try std.num.parse_u64(args[2])
+        let .Some(value) = parsed else { return usage() }
+        id = value
+    } else if n != 2 || (cmd != "drain" && (cmd != "list" || hold)) {
+        return usage()
+    }
+    run_exports(cmd, args[1], id, hold)?
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try { run(std.os.args())? }
+        catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("worker I/O failure"); 1 },
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("invalid stored export"); 1 },
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("invalid stored JSON"); 1 },
+            error => { std.sys.Stdio.eprintln("storage failure ($error), reopen and retry with the same ID"); 1 },
+        }
+    }
+}

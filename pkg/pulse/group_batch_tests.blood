@@ -1,0 +1,151 @@
+namespace pulse
+
+priv fn observation_children(key: str, _label: str, _n: u64) -> Vec<Assign<str>> {
+    if key == "bay" { return [card("a", "Bird"), card("b", "Person"), card("c", "Bird")] }
+    if key == "lake" { return [card("d", "Boat"), card("e", "Person"), card("f", "Bird")] }
+    []
+}
+
+priv fn observation_kind(rows: Batch<str, u64>, index: u64) -> str from {} {
+    rows.assign(index).to_owned()
+}
+
+priv fn observation_load(kind: str, rows: Batch<str, u64>) -> Vec<Replacement<u64>> from {} fails { Error } {
+    for i in 0..rows.len() { assert rows.assign(i) == kind }
+    let value = if kind == "Bird" { 1u64 } else if kind == "Person" { 2u64 } else { 3u64 }
+    batch_likes(rows, value) ?? fail Error.InvalidPatch
+}
+
+priv fn observation_tree() -> ComponentTree<str, u64> fails { Error } {
+    let empty = ComponentTree.new<str, u64>(8, 2)?
+    let order: Vec<str> = []
+    let seen: Vec<str> = []
+    let plan = empty.plan([card("bay", "Place"), card("lake", "Place")], { level, batch =>
+        batch.load_by({ rows, index =>
+            seen.push(rows.key(index).to_owned())
+            observation_kind(rows, index)
+        }, { kind, rows =>
+            order.push("$level-$kind")
+            if level == 1 { assert rows.len() == 2 }
+            if kind == "Bird" {
+                assert rows.len() == 3 && rows.key(0) == "a" && rows.key(1) == "c" && rows.key(2) == "f"
+            }
+            if kind == "Person" { assert rows.len() == 2 && rows.key(0) == "b" && rows.key(1) == "e" }
+            if kind == "Boat" { assert rows.len() == 1 && rows.key(0) == "d" }
+            for i in 0..rows.len() { assert rows.prior(i).is_none() }
+            observation_load(kind, rows)?
+        })?
+    }, observation_children)?
+    assert order == ["1-Place", "2-Bird", "2-Person", "2-Boat"]
+    assert seen == ["bay", "lake", "a", "b", "c", "d", "e", "f"]
+    move plan.next
+}
+
+test "grouped load combines kinds from different parents and restores the original display order" {
+    let page = Session.mount<ComponentTree<str, u64>>(observation_tree()?, coast_frame)?
+    let client = TestClient.mount(page)?
+    assert client.keys().to_vec() == ["bay", "a", "b", "c", "lake", "d", "e", "f"]
+    assert client.markup("d") == .Some("<button>Boat (3)</button>")
+    let calls: Vec<str> = []
+    let patch = page.dispatch_leaves(0, ["f", "b", "a", "e"], { batch =>
+        batch.load_by(observation_kind, { kind, items =>
+            calls.push(kind.clone())
+            assert items.len() == 2
+            if kind == "Bird" { assert items.key(0) == "f" && items.key(1) == "a" }
+            let old = items.prior(0) ?? fail Error.MissingKey
+            assert old.assign() == kind
+            observation_load(kind, items)?
+        })?
+    })?
+    assert calls == ["Bird", "Person"] && patch.changes.write.len() == 4
+    assert patch.changes.write[0].key == "f" && patch.changes.write[1].key == "b"
+    client.apply(patch)?
+    assert client.markup("f") == .Some("<button>Bird (2)</button>")
+    assert client.markup("b") == .Some("<button>Person (4)</button>")
+    assert client.markup("c") == .Some("<button>Bird (1)</button>")
+    let update = page.assign_leaves(1, [card("d", "Bird"), card("c", "Boat"), card("b", "Bird")], { batch =>
+        batch.load_by(observation_kind, { kind, items =>
+            if kind == "Bird" {
+                assert (items.prior(0) ?? fail Error.MissingKey).assign() == "Boat"
+                assert (items.prior(1) ?? fail Error.MissingKey).assign() == "Person"
+            }
+            observation_load(kind, items)?
+        })?
+    })?
+    client.apply(update)?
+    assert client.markup("d") == .Some("<button>Bird (4)</button>")
+    assert client.markup("b") == .Some("<button>Bird (5)</button>")
+    assert client.markup("c") == .Some("<button>Boat (4)</button>")
+    assert page.state().parent("d") == .Some("lake") && page.state().parent("b") == .Some("bay")
+}
+
+test "grouped load rejects missing or reordered replies before the next group and rolls back late failures" {
+    let page = Session.mount<ComponentTree<str, u64>>(observation_tree()?, coast_frame)?
+    let before = page.snapshot()
+    let targets = ["a", "b", "c", "d"]
+    let calls: Vec<str> = []
+    let missing = try page.dispatch_leaves(0, targets, { batch =>
+        batch.load_by(observation_kind, { kind, rows =>
+            calls.push(kind.clone())
+            if kind == "Person" { return [] }
+            observation_load(kind, rows)?
+        })?
+    })
+    assert missing is .Err(.InvalidPatch) && calls == ["Bird", "Person"]
+    let reversed = try page.dispatch_leaves(0, targets, { batch =>
+        batch.load_by(observation_kind, { kind, rows =>
+            calls.push(kind.clone())
+            let out = observation_load(kind, rows)?
+            out.reverse()
+            out
+        })?
+    })
+    assert reversed is .Err(.InvalidPatch) && calls == ["Bird", "Person", "Bird"]
+    let denied = try page.dispatch_leaves(0, targets, { batch =>
+        batch.load_by({ rows, index =>
+            if rows.key(index) == "d" { fail Error.InvalidToken }
+            observation_kind(rows, index)
+        }, { kind, rows =>
+            calls.push(kind.clone())
+            observation_load(kind, rows)?
+        })?
+    })
+    assert denied is .Err(.InvalidToken) && calls.len() == 3
+    let late: Result<str, Error> = try page.dispatch_leaves_with(0, targets, { batch =>
+        batch.load_by(observation_kind, observation_load)?
+    }, { proposed, patch =>
+        assert proposed.version() == 1 && patch.changes.write.len() == 4
+        fail Error.InvalidToken
+    })
+    assert late is .Err(.InvalidToken) && page.snapshot() == before
+    assert (page.state().get("c") ?? fail Error.MissingKey).state() == 1
+}
+
+test "grouped load preserves all five-position combinations of three kinds" {
+    let keys = ["a", "b", "c", "d", "e"]
+    for pattern in 0..243 {
+        let labels: Vec<Assign<str>> = []
+        let remaining = pattern
+        for key in keys {
+            let tag = remaining % 3
+            labels.push(card(key, "$tag"))
+            remaining = remaining / 3
+        }
+        let list = Components.new<str, u64>(5)?
+        let calls = [0u64, 0u64, 0u64]
+        let result = list.reconcile_many(labels, { batch =>
+            batch.load_by({ rows, i => std.num.parse_u64(rows.assign(i)) ?? fail Error.InvalidPatch }, { tag, subset =>
+                calls[tag] += 1
+                assert calls[tag] == 1
+                for i in 0..subset.len() { assert subset.assign(i) == "$tag" }
+                batch_likes(subset, tag) ?? fail Error.InvalidPatch
+            })?
+        })?
+        assert result.mounted == keys
+        for i in 0..keys.len() {
+            let instance = list.get(keys[i]) ?? fail Error.MissingKey
+            let expected = std.num.parse_u64(labels[i].value) ?? fail Error.InvalidPatch
+            assert instance.state() == expected && calls[expected] == 1
+        }
+    }
+}

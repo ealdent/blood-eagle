@@ -1,0 +1,109 @@
+namespace generator
+
+/// Reuse the same contract checks for both providers. PostgreSQL catalogs
+/// return resolved object IDs, so an unrelated table on another schema
+/// cannot satisfy a declared foreign key on the active search path.
+priv fn postgres_storage(nullable: bool, matches: bool) -> StorageSource {
+    let columns = r#"if sql.Db.dialect() == .Postgres {
+        sql"""
+            SELECT a.attname::text AS name,
+                   pg_catalog.format_type(a.atttypid, a.atttypmod) AS "type",
+                   CASE WHEN a.attgenerated <> '' OR (a.attname = 'owner_subject' AND NOT coll.collisdeterministic)
+                        THEN -1 WHEN a.attnotnull THEN 1 ELSE 0 END AS "notnull",
+                   CASE WHEN a.attidentity <> '' THEN 'identity'
+                        ELSE pg_catalog.pg_get_expr(d.adbin, d.adrelid) END AS dflt_value,
+                   CASE WHEN i.indnkeyatts = 1 AND i.indkey[0] = a.attnum THEN 1
+                        WHEN a.attnum = ANY(i.indkey) THEN 2 ELSE 0 END AS pk
+              FROM pg_catalog.pg_class c
+              JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+              LEFT JOIN pg_catalog.pg_collation coll ON coll.oid = a.attcollation
+              LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum
+              LEFT JOIN pg_catalog.pg_index i ON i.indrelid = c.oid AND i.indisprimary AND i.indisvalid
+             WHERE c.oid = pg_catalog.to_regclass($table) AND c.relkind IN ('r', 'p')
+               AND a.attnum > 0 AND NOT a.attisdropped
+            """.query_as<EagleColumn>()?
+    } else { @sqlite@ }"#
+    let indexes = r#"if sql.Db.dialect() == .Postgres {
+        sql"""
+            SELECT indexrelid::text AS name, 1 AS "unique",
+                   CASE WHEN indpred IS NULL AND indimmediate THEN 0 ELSE 1 END AS partial,
+                   CASE WHEN indisprimary THEN 'pk'@strict_nulls@ ELSE 'index' END AS origin
+              FROM pg_catalog.pg_index
+             WHERE indrelid = pg_catalog.to_regclass($table)
+               AND indisunique AND indisvalid AND indisready
+            """.query_as<EagleIndex>()?
+    } else { @sqlite@ }"#
+    let terms = r#"if sql.Db.dialect() == .Postgres {
+            sql"""
+                SELECT a.attname::text AS name, 1 AS key,
+                       CASE WHEN col.collisdeterministic IS FALSE THEN 'nondeterministic'
+                            ELSE 'deterministic' END AS coll
+                  FROM pg_catalog.pg_index i
+                  CROSS JOIN LATERAL unnest(i.indkey) WITH ORDINALITY t(attnum, pos)
+                  LEFT JOIN pg_catalog.pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = t.attnum
+                  LEFT JOIN pg_catalog.pg_collation col ON col.oid = i.indcollation[t.pos - 1]
+                 WHERE i.indexrelid = ${index.name}::oid AND t.pos <= i.indnkeyatts
+                 ORDER BY t.pos
+                """.query_as<EagleTerm>()?
+        } else { @sqlite@ }"#
+    let keys = r#"if sql.Db.dialect() == .Postgres {
+        sql"""
+            SELECT c.oid::bigint AS id, t.pos - 1 AS seq,
+                   CASE WHEN pg_catalog.to_regclass(target.relname::text) = c.confrelid
+                        THEN target.relname::text ELSE '' END AS "table",
+                   a.attname::text AS "from", b.attname::text AS "to",
+                   CASE WHEN NOT c.convalidated THEN 'unverified'
+                        WHEN c.confdeltype = 'a' THEN 'NO ACTION'
+                        WHEN c.confdeltype = 'r' THEN 'RESTRICT' ELSE 'other' END AS on_delete,
+                   CASE WHEN c.confupdtype = 'a' THEN 'NO ACTION'
+                        WHEN c.confupdtype = 'r' THEN 'RESTRICT' ELSE 'other' END AS on_update@match@
+              FROM pg_catalog.pg_constraint c
+              JOIN pg_catalog.pg_class target ON target.oid = c.confrelid
+              CROSS JOIN LATERAL unnest(c.conkey, c.confkey) WITH ORDINALITY t(child, parent, pos)
+              JOIN pg_catalog.pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = t.child
+              JOIN pg_catalog.pg_attribute b ON b.attrelid = c.confrelid AND b.attnum = t.parent
+             WHERE c.conrelid = pg_catalog.to_regclass($table) AND c.contype = 'f'
+            """.query_as<EagleForeignKey>()?
+    } else { @sqlite@ }"#
+    let generation = r#"            if id && affinity == "BIGINT" {
+                let default_value = col.dflt_value ?? ""
+                if default_value != "identity" && !default_value.starts_with("nextval(") {
+                    return .Some("expected an identity key in $table")
+                }
+            }
+"#
+    // Use the catalog row as JSON to remain compatible with versions
+    // before PostgreSQL 15, which lack indnullsnotdistinct.
+    let nulls = if nullable {
+        r#" WHEN pg_catalog.to_jsonb(pg_index)->>'indnullsnotdistinct' = 'true' THEN 'strict_nulls'"#
+    } else { "" }
+    // A scoped optional reference pairs a required subject with a
+    // nullable parent ID. MATCH FULL requires both values or neither.
+    let mode = if matches {
+        r#",
+                   CASE WHEN c.confmatchtype = 'f' AND NOT a.attnotnull
+                        THEN 'FULL' ELSE 'NONE' END AS "match""#
+    } else { "" }
+    StorageSource {
+        columns, indexes: indexes.replace("@strict_nulls@", nulls), terms,
+        keys: keys.replace("@match@", mode), generation,
+        collation: r#"!term.coll.eq_ignore_ascii_case("BINARY") && term.coll != "deterministic""#,
+        description: "deterministic",
+    }
+}
+
+priv fn postgres_contract(p: Project, f: Feature) -> str {
+    let primary = sql_primary(f)
+    let kind = if binary_ids(p) { "UUID" } else { "BIGINT" }
+    let columns: Vec<str> = ["(\"$primary\", \"$kind\")", "(\"version\", \"BIGINT\")"]
+    if timestamps(f) {
+        columns.push("(\"inserted_at\", \"TEXT\")")
+        columns.push("(\"updated_at\", \"TEXT\")")
+    }
+    if requested_scope(f) { columns.push("(\"owner_subject\", \"TEXT\")") }
+    for field in f.fields { columns.push("(\"${field.name}\", \"${postgres_kind(p, field)}\")") }
+    let check = r#"    if sql.Db.dialect() == .Postgres {
+        if eagle_columns("@table@", [@pg@]@nullable@)? is .Some(issue) { return .Some(issue) }
+    } else "#
+    check.replace("@pg@", std.text.join(columns, ", "))
+}

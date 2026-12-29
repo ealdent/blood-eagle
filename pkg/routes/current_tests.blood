@@ -1,0 +1,147 @@
+namespace routes
+
+priv fn current_table() -> Vec<Route> {
+    [
+        Route { id: 1, method: .Get, pattern: "/", handler: "home" },
+        Route { id: 2, method: .Get, pattern: "/books", handler: "catalog" },
+        Route { id: 3, method: .Get, pattern: "/books/*rest", handler: "browse" },
+        Route { id: 4, method: .Get, pattern: "/books/featured", handler: "featured" },
+        Route { id: 5, method: .Get, pattern: "/alias/{name}", encoding: .Encoded, handler: "alias" },
+        Route { id: 6, method: .Connect, pattern: "/", handler: "tunnel" },
+        Route { id: 7, method: .Get, pattern: "/foo//bar/", handler: "legacy" },
+        Route { id: 8, method: .Get, pattern: "/foo/bar", handler: "modern" },
+    ]
+}
+
+priv layer CurrentPages: http.App {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        register(mut builder, current_table())?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(response) { return response }
+        http.Response.status(204)
+    }
+}
+
+// Leave the actual parser and router spans on the request for the checks.
+priv fn current_request(urls: Links, target: str, method: str = "GET") -> http.Request fails { std.NotFound } {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("$method $target HTTP/1.1\r\nHost: proxy.invalid\r\n")
+    rx.push_str("Forwarded: host=other.invalid\r\nX-Forwarded-Prefix: /bad\r\n\r\n")
+    let at = 0u64
+    let .Whole { req } = http.next_request(rx.view_of(), mut at, 4096) else { fail std.NotFound {} }
+    let request = http.Request.from_wire(req, move rx)
+    provide { CurrentPages } {
+        let _ = http.dispatch(urls.router, mut request)
+    }
+    move request
+}
+
+test "current keeps the routed path, empty query and raw spelling independently of the incoming authority" {
+    let urls = links(current_table())?
+    let public = Base.parse("https://reader.example:8443/v%201/")?
+    let prefix = "https://reader.example:8443/v%201"
+    for path in [
+        "/", "/?", "/books", "/books/", "/books/A%2bb/?tag=a&tag=b+c&url=https://x/y?q=%23%26%2f",
+        "/alias/a%2fb?tag[]=%2b&tag[]=+", "/foo//bar/", "/foo/bar",
+    ] {
+        let req = current_request(urls, path)?
+        if path == "/books" { assert req.route_id == 2 }
+        if path == "/books/" { assert req.route_id == 3 }
+        if path == "/foo//bar/" { assert req.route_id == 7 }
+        if path == "/foo/bar" { assert req.route_id == 8 }
+        assert urls.current(req)?.path() == path
+        assert urls.current(req)?.path([], "", .Url(public)) == "$prefix$path"
+    }
+    let direct = current_request(urls, "http://private.invalid/books/A%20B/?x=+&q=%2f")?
+    assert urls.current(direct)?.path([], "", .Url(public)) == "$prefix/books/A%20B/?x=+&q=%2f"
+    assert urls.current(direct, .Clear)?.path([], "", .Path(public)) == "/v%201/books/A%20B/"
+    let root = current_request(urls, "http://private.invalid?x")?
+    assert urls.current(root)?.path([], "", .Url(public)) == "$prefix/?x"
+    let empty = current_request(urls, "http://private.invalid?")?
+    assert urls.current(empty)?.path([], "", .Url(public)) == "$prefix/?"
+}
+
+test "clear replaces the query with typed, ordered or nested fields before publication" {
+    let urls = links(current_table())?
+    let public = Base.parse("https://reader.example/shelf")?
+    let directory = Directory.parse("/docs/")?
+    let form = form_query(r#"{"filter":{"status":["open","in review"],"active":true},"page":2}"#, false)?
+    let path = "/books/?private=remove&tag=old"
+    let req = current_request(urls, path)?
+    assert urls.current(req, .Clear)?.path([], "", .Directory(directory)) == "/docs/books/"
+    assert urls.current(req, .Clear)?.path_query(form, "all #1", .Url(public)) ==
+        "https://reader.example/shelf/books/?filter[status][]=open&filter[status][]=in+review&filter[active]=true&page=2#all%20%231"
+    assert urls.current(req, .Clear)?.path_query(form_query("{}")?) == "/books/"
+    let filters = Filters { q: "A + B", tag: ["first", "second"], limit: 2 }
+    let typed = urls.current(req, .Clear)?.path_with<Filters>(filters, "", .Path(public))
+    let prefix = "/shelf/books/?"
+    assert typed.starts_with(prefix)
+    let query: view str = typed[prefix.len()..]
+    assert http.parse_query<Filters>(query.to_owned())? == filters
+    let pairs: Vec<(str, str)> = [("tag", "a+b"), ("tag", "x & y")]
+    let expected = "tag=a%2Bb&tag=x%20%26%20y"
+    assert urls.current(req, .Clear)?.path(pairs) == "/books/?$expected"
+    assert urls.current(req)?.path(pairs) == "$path&$expected"
+}
+
+test "current keeps HEAD through a GET fallback before checking a HEAD-only parent mount" {
+    let urls = links(current_table())?
+    let parent = links(Scope {}.forward(Forward {
+        first_id: 20, path: "/meta", handler: "headers", methods: [.Head],
+    })?)?
+    let path = "/books/featured?q=%2b"
+    let head = current_request(urls, path, "HEAD")?
+    assert head.route_id == 4 && head.method() == .Head
+    assert parent.forward(20, [], urls.current(head)?)?.path() == "/meta$path"
+    let get = current_request(urls, path)?
+    let page = urls.current(get)?
+    assert (try parent.forward(20, [], move page)) is .Err(.UnknownRoute { id: 20 })
+}
+
+test "current rechecks the winning ID and rejects unmatched requests, stale patterns and invalid targets" {
+    let urls = links(current_table())?
+    let missing = current_request(urls, "/missing")?
+    assert (try urls.current(missing)) is .Err(.UnknownRoute { .. })
+    let tunnel = current_request(urls, "private.invalid:443", "CONNECT")?
+    assert (try urls.current(tunnel)) is .Err(.Unroutable { id: 6 })
+    let stale = current_request(urls, "/books/featured?token=private")?
+    stale.head.path_len = stale.head.target.len
+    assert (try urls.current(stale, .Clear)) is .Err(.Unroutable { id: 4 })
+    let req = current_request(urls, "/books/featured?x=1")?
+    req.route_id = 3
+    assert (try urls.current(req)) is .Err(.UnknownRoute { id: 3 })
+    req.pattern = "/books/*rest"
+    assert (try urls.current(req)) is .Err(.UnknownRoute { id: 3 })
+    req.param_count = 1
+    assert (try urls.current(req)) is .Err(.Shadowed { id: 3, by: 4 })
+    req.head.target.len = 1
+    assert (try urls.current(req)) is .Err(.Unroutable { id: 3 })
+}
+
+test "forwarded children keep their own query while the outer destination retains the exact mount path" {
+    let table = Scope {}.forward(Forward {
+        first_id: 20, path: "/store", handler: "catalog", methods: [.Get],
+    })?
+    let outer = links(table)?
+    let pages = links(current_table())?
+    let directory = Directory.parse("/site/")?
+    for path in ["/store", "/store/", "/store/books/"] {
+        let query = "tag=a+b&tag=%2b&next=/a?b"
+        let req = current_request(outer, "https://private.invalid$path?$query")?
+        let original = outer.current(req)?
+        let slot = if req.route_id == 20 { 0u64 } else { 1u64 }
+        let child = table[slot].forwarded(move req)?
+        provide { CurrentPages } {
+            let response = http.dispatch(pages.router, mut child)
+            assert response.status == 204
+        }
+        assert original.path([], "", .Directory(directory)) == "/site$path?$query"
+        let local = if path == "/store/books/" { "/books/" } else { "/" }
+        assert pages.current(child)?.path() == "$local?$query"
+        let mounted = outer.forward(20, [], pages.current(child)?)?
+        let link = mounted.path([], "", .Directory(directory))
+        if path == "/store/" { assert link == "/site/store?$query" }
+        else { assert link == "/site$path?$query" }
+    }
+}

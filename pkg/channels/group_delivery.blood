@@ -1,0 +1,61 @@
+namespace channels
+
+/// A private inbox event being delivered on one socket owner. Keep this
+/// cursor on the hub that created it. Dropping it cancels unvisited work.
+pub struct GroupDelivery {
+    priv members: Vec<u64>
+    priv epoch: u64
+    priv at: u64 = 0
+    priv message: Message
+}
+
+pub fn GroupDelivery.remaining(cursor: GroupDelivery) -> u64 { cursor.members.len() - cursor.at }
+
+/// Select current private memberships and prepare one shared payload.
+/// A new join or a later replacement of its private group list cannot
+/// inherit this event. Ordinary state changes remain visible at dispatch.
+pub fn Hub.begin_notification(mut h: Hub, group: str, move event: Push) -> GroupDelivery fails { Invalid } {
+    let members = select_group(mut h.groups, group, event, h.limits.message_bytes, h.limits.notification_order)?
+    if members.is_empty() {
+        return GroupDelivery { members, epoch: 0, message: Message { topic: "", event: "" } }
+    }
+    if h.groups.epoch == std.u64.MAX { fail .Metadata }
+    let message = if event.payload.bytes.is_some() {
+        Message { topic: "", event: event.event.clone(), binary: std.mem.take(mut event.payload.bytes) }
+    } else { unpack("", event)? }
+    h.groups.epoch += 1
+    GroupDelivery { members, epoch: h.groups.epoch, message }
+}
+
+/// Visit at most limit selected memberships. The receipt covers just this
+/// turn. A departure, revocation or refusal also consumes a visit.
+pub fn Hub.advance_notification(mut h: Hub, mut cursor: GroupDelivery, limit: u64) -> pubsub.Receipt
+    needs { SocketHandler, Guard, Inbox } {
+    let receipt = pubsub.Receipt {}
+    if limit == 0 || cursor.remaining() == 0 { return receipt }
+    let end = cursor.at + std.num.min(cursor.remaining(), limit)
+    // A parked cursor never retains a second encoding of its payload.
+    let compact = ""
+    for i in cursor.at..end {
+        match notify_member(mut h, cursor.members[i], mut cursor.message, mut compact, cursor.epoch) {
+            .Accepted => { receipt.delivered += 1 },
+            .Ignored | .Offline => { receipt.filtered += 1 },
+            _ => { receipt.refused += 1 },
+        }
+    }
+    if end == cursor.members.len() {
+        cursor.members.clear()
+        cursor.at = 0
+        h.groups.scratch = std.mem.take(mut cursor.members)
+        cursor.message = Message { topic: "", event: "" }
+    } else {
+        cursor.at = end
+        // dispatch_inbox already restored both borrowed private maps.
+        // Do not retain the previous recipient's addressing fields.
+        cursor.message.topic = ""
+        cursor.message.join_ref = .None
+        cursor.message.generation = 0
+        cursor.message.revision = 0
+    }
+    receipt
+}

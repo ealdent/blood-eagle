@@ -1,0 +1,177 @@
+namespace socket
+
+test "named socket routes follow HTTP precedence with independent transport paths" {
+    let mounts = Paths.compile([
+        Mount.at("workspace", "/spaces/{space}"),
+        Mount { name: "binary", websocket: "/spaces/public/websocket" },
+        Mount { name: "reader", longpoll: "/books/{book}/pages/{page}.json" },
+    ])?
+    assert mounts.has_poll()
+    assert mounts.transport("/spaces/public/websocket") == .Some(.WebSocket)
+    let .Some(literal) = mounts.resolve("/spaces/public/websocket") else { assert false; return }
+    assert literal.name == "binary" && literal.params.is_empty()
+    let .Some(poll) = mounts.resolve("/spaces/public/longpoll") else { assert false; return }
+    assert poll.name == "workspace" && poll.transport == .LongPoll
+    assert poll.params.get_view("space") == .Some("public")
+    let .Some(reader) = mounts.resolve("/books/a%20b/pages/3.json") else { assert false; return }
+    assert reader.name == "reader" && reader.transport == .LongPoll
+    assert reader.params.get_view("book") == .Some("a%20b") && reader.params.get_view("page") == .Some("3")
+    assert mounts.resolve("/books/a%2Fb/pages/3.json").is_none()
+    assert mounts.resolve("/spaces/x/websocket?space=y").is_none()
+    assert mounts.resolve("/spaces/x#y/websocket").is_none()
+    assert mounts.transport("/socket/websocket").is_none()
+    let options = Options { mounts: .Some(move mounts) }
+    options.validate()?
+    let server = start(options)
+    assert server.transport("/spaces/east/longpoll") == .Some(.LongPoll)
+    assert server.paths().transport("/health").is_none()
+    assert server.transport("/socket/longpoll").is_none()
+}
+
+test "mount conflicts, invalid capture names and disabled paths fail before binding" {
+    assert (try Paths.compile([])).err() == .Some(.InvalidPath)
+    assert (try Paths.compile([Mount { name: "empty" }])).err() == .Some(.InvalidPath)
+    assert (try Paths.compile([Mount.at("bad name", "/app")])).err() == .Some(.InvalidPath)
+    assert (try Paths.compile([Mount.at("a", "/a"), Mount.at("a", "/b")])).err() == .Some(.InvalidPath)
+    assert (try Paths.compile([Mount.at("a", "/{x}"), Mount.at("b", "/{y}")])).err() == .Some(.InvalidPath)
+    assert (try Paths.compile([Mount.at("repeat", "/{x}/{x}")])).err() == .Some(.InvalidPath)
+    assert (try Paths.compile([Mount { name: "same", websocket: "/a", longpoll: "/a" }])).err() == .Some(.InvalidPath)
+    let only = Paths.compile([Mount { name: "web", websocket: "/ws/{id}" }])?
+    assert !only.has_poll()
+    let options = Options { mounts: .Some(move only), poll_sessions: 0, poll_ms: 0 }
+    options.validate()?
+    options.websocket = "/custom"
+    assert (try options.validate()).err() == .Some(.InvalidPath)
+    assert Paths.empty().transport("/").is_none()
+}
+
+priv layer MountedGuard: channels.Guard {
+    fn active(identity: str) -> bool { identity == "reader" }
+    fn resume(identity: str, req: channels.Connect) -> bool {
+        identity == "reader" && req.mount == "teams" && req.path_params.get_view("team") == .Some("socket")
+    }
+}
+
+priv fn mounted_get(team: str, token: str, origin: str = "", version: str = "") -> http.Request fails { std.Malformed } {
+    let wire = std.bytes.Bytes.new()
+    let selector = if version.is_empty() { "" } else { "&vsn=$version" }
+    wire.push_str("GET /$team/longpoll?token=$token&team=wrong$selector HTTP/1.1\r\nHost: localhost\r\nCookie: session=reader\r\n")
+    if !origin.is_empty() { wire.push_str("Origin: $origin\r\n") }
+    wire.push_str("\r\n")
+    let at = 0u64
+    let .Whole { req } = http.next_request(wire.view_of(), mut at, 2048) else { fail std.Malformed { at: 0 } }
+    http.Request.from_wire(req, move wire)
+}
+
+test "pending long polls remain bound to their exact mount path across resume and cancellation" {
+    provide { DeferredConnect, MountedGuard, std.sys.Random.Fixed } {
+        let mounts = Paths.compile([Mount.at("teams", "/{team}"), Mount.at("staff", "/staff")])?
+        let server = start(Options { mounts: .Some(move mounts) })
+        server.guarded = true
+        let first = mounted_get("socket", "null")?
+        let .Waiting(grant) = server.begin_poll(5, first, tick(10)) else { fail std.Malformed { at: 1 } }
+        assert server.hub.complete_connect(1, .Continue(Map.new()))
+        let .Some(reply) = server.take_poll(mut grant, tick(11)) else { fail std.Malformed { at: 2 } }
+        assert std.bytes.to_str(reply.body.as_bytes())?.contains("410")
+        let token = server.sessions.keys_view()[0].clone()
+        assert server.sessions.values_view()[0].path == "/socket/longpoll"
+        // Disable the app guard while checking intrinsic token binding.
+        server.guarded = false
+        for team in ["other", "staff", "Socket", "%73ocket"] {
+            let .Reply(bad) = server.begin_poll(6, mounted_get(team, token)?, tick(12))
+                else { fail std.Malformed { at: 3 } }
+            assert std.bytes.to_str(bad.body.as_bytes())?.contains("403")
+        }
+        server.guarded = true
+        let .Waiting(wait) = server.begin_poll(7, mounted_get("socket", token)?, tick(13))
+            else { fail std.Malformed { at: 4 } }
+        server.cancel_poll(move wait)
+        assert server.sessions.len() == 1 && server.sessions.values_view()[0].waiting.is_none()
+    }
+}
+
+test "the full sixteen on-stack path captures survive admission without reclassification" {
+    let path = "/{a}/{b}/{c}/{d}/{e}/{f}/{g}/{h}/{i}/{j}/{k}/{l}/{m}/{n}/{o}/{p}"
+    let mounts = Paths.compile([Mount.at("archive", path)])?
+    let target = "/01/2/3/4/5/6/7/8/9/10/11/12/13/14/15/x%20y/longpoll"
+    let .Some(route) = match_path(mounts, target) else { assert false; return }
+    assert route.count == 16 && route.transport == .LongPoll
+    let .Some(found) = capture_path(mounts, target, route) else { assert false; return }
+    assert found.name == "archive" && found.params.len() == 16
+    assert found.params.get_view("a") == .Some("01")
+    assert found.params.get_view("h") == .Some("8")
+    assert found.params.get_view("p") == .Some("x%20y")
+}
+
+test "a poll session binds to the mount's required origins even if listener defaults differ" {
+    provide { Accepted, Access(true), std.sys.Random.Fixed } {
+        for required in [true, false] {
+            let rules = OriginRules { policy: .Host, require_origin: required }
+            let paths = Paths.compile([Mount.at("staff", "/staff", .Some(move rules))])?
+            let server = start(Options { mounts: .Some(move paths), require_origin: !required })
+            let initial = mounted_get("staff", "null", "http://localhost")?
+            let .Reply(opened) = server.begin_poll(10, initial, tick(1)) else { fail std.Malformed { at: 1 } }
+            assert opened.status == 200 && server.sessions.len() == 1
+            let token = server.sessions.keys_view()[0].clone()
+            // Both schemes pass .Host. A required origin must also match
+            // the one bound to this session, including its scheme.
+            if required {
+                let changed = mounted_get("staff", token, "https://localhost")?
+                let .Reply(denied) = server.begin_poll(11, changed, tick(2)) else { fail std.Malformed { at: 2 } }
+                assert denied.status == 200 && std.bytes.to_str(denied.body.as_bytes())?.contains("403")
+            }
+            let valid = mounted_get("staff", token, if required { "http://localhost" } else { "" })?
+            let .Waiting(wait) = server.begin_poll(12, valid, tick(3)) else { fail std.Malformed { at: 3 } }
+            server.cancel_poll(move wait)
+            assert server.sessions.len() == 1 && server.sessions.values_view()[0].waiting.is_none()
+        }
+    }
+}
+
+test "mount restrictions remain independent through the last allowed name" {
+    let declarations: Vec<Mount> = []
+    for i in 0u64..32 {
+        let mount = Mount.at("scope$i", "/scope$i")
+        mount.require_v2 = i % 2 != 0
+        mount.disable_deflate = i % 4 >= 2
+        if i == 0 { mount.websocket = "" }
+        if i == 1 { mount.longpoll = "" }
+        declarations.push(move mount)
+    }
+    let paths = Paths.compile(declarations)?
+    for i in 0u64..32 {
+        for suffix in ["websocket", "longpoll"] {
+            let path = paths.resolve("/scope$i/$suffix")
+            if (i == 0 && suffix == "websocket") || (i == 1 && suffix == "longpoll") {
+                assert path.is_none()
+                continue
+            }
+            let .Some(route) = path else { assert false; return }
+            assert route.require_v2 == (i % 2 != 0)
+            assert route.disable_deflate == (i % 4 >= 2)
+        }
+    }
+}
+
+test "a V2-only stream rejects V1 before allocating or renewing a long-poll session" {
+    provide { Accepted, Access(true), std.sys.Random.Fixed } {
+        let staff = Mount.at("staff", "/staff")
+        staff.require_v2 = true
+        let paths = Paths.compile([Mount.at("archive", "/{team}"), move staff])?
+        let server = start(Options { mounts: .Some(move paths), legacy_json: true })
+        let old = mounted_get("staff", "null", "", "1.0.0")?
+        let .Reply(denied) = server.begin_poll(1, old, tick(1)) else { assert false; return }
+        assert denied.status == 400 && server.sessions.is_empty()
+        let current = mounted_get("staff", "null")?
+        let .Reply(opened) = server.begin_poll(2, current, tick(2)) else { assert false; return }
+        assert opened.status == 200 && server.sessions.len() == 1
+        let token = server.sessions.keys_view()[0].clone()
+        let until = server.sessions.values_view()[0].until_ms
+        let stale = mounted_get("staff", token, "", "1.0.0")?
+        let .Reply(wrong) = server.begin_poll(3, stale, tick(3)) else { assert false; return }
+        assert wrong.status == 400 && server.sessions.values_view()[0].until_ms == until
+        let valid = mounted_get("staff", token, "", "2.0.0")?
+        let .Waiting(wait) = server.begin_poll(4, valid, tick(4)) else { assert false; return }
+        server.cancel_poll(move wait)
+    }
+}

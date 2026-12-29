@@ -1,0 +1,134 @@
+namespace library
+
+priv fn draft_fields(required: bool) -> Vec<routes.Property> {
+    [
+        routes.Property { name: "title", required, min_length: .Some(1), max_length: .Some(160) },
+        routes.Property { name: "author", required, min_length: .Some(1), max_length: .Some(100) },
+        routes.Property { name: "year", value: .Integer, required, minimum: .Some(1), maximum: .Some(9999) },
+    ]
+}
+
+priv fn positive(name: str) -> routes.Property {
+    routes.Property { name: name.clone(), value: .Integer, minimum: .Some(1) }
+}
+
+priv fn api_models() -> Vec<routes.ObjectSchema> {
+    let fields = draft_fields(true)
+    fields.push(positive("id"))
+    fields.push(positive("version"))
+    [
+        routes.ObjectSchema { name: "Book", properties: fields },
+        routes.ObjectSchema { name: "BookInput", properties: draft_fields(true) },
+        routes.ObjectSchema { name: "BookPatch", properties: draft_fields(false),
+            description: "Omitted fields keep their current values. Explicit null fails validation." },
+        routes.ObjectSchema { name: "Page", properties: [
+            routes.Property { name: "entries", value: .Object("Book"), array: true, max_items: .Some(50) },
+            routes.Property { name: "previous", value: .Integer, required: false, minimum: .Some(1),
+                description: "First ID when navigating to earlier results. Follow the prev link for the full cursor." },
+            routes.Property { name: "next", value: .Integer, nullable: true, minimum: .Some(1),
+                description: "Last ID if another page exists. Follow Link to preserve the complete cursor." },
+        ] },
+        routes.ObjectSchema { name: "Author", properties: [
+            routes.Property { name: "author" }, positive("books"), positive("years"), positive("earliest"), positive("latest"),
+        ] },
+        routes.ObjectSchema { name: "Submission", properties: [
+            routes.Property { name: "books", value: .Object("Book"), array: true, min_items: .Some(1), max_items: .Some(50) },
+        ] },
+        routes.ObjectSchema { name: "Saved", properties: [positive("updated")] },
+        routes.ObjectSchema { name: "Issue", properties: [
+            routes.Property { name: "field" }, routes.Property { name: "code" }, routes.Property { name: "message" },
+        ] },
+        routes.ObjectSchema { name: "Problems", properties: [
+            routes.Property { name: "errors", value: .Object("Issue"), array: true },
+        ] },
+    ]
+}
+
+priv fn json_input(name: str) -> http.ParamContract {
+    http.ParamContract { name: "data", wire_name: "data", location: .Body, type_name: name.clone(), required: true }
+}
+
+priv fn record_contract(mut item: routes.Route) {
+    let create = item.method == .Post
+    let remove = item.method == .Delete
+    let list = item.handler == "books.index"
+    item.operation.status = .Some(if create { 201 } else if remove { 204 } else { 200 })
+    if !remove { item.operation.response_type = if list { "Page" } else { "Book" } }
+    if create {
+        item.operation.summary = "Create a book. An optional Idempotency-Key identifies retries for 24 hours."
+        item.operation.params.push(http.ParamContract {
+            name: "receipt", wire_name: "Idempotency-Key", location: .Header, type_name: "str", required: false,
+        })
+    }
+    if !create && !list {
+        item.operation.params.push(http.ParamContract {
+            name: "id", wire_name: "id", location: .Path, type_name: "i64", required: true,
+        })
+        item.operation.params.push(http.ParamContract {
+            name: "matching", wire_name: "If-Match", location: .Header, type_name: "str", required: item.method != .Get,
+        })
+        item.operation.params.push(http.ParamContract {
+            name: "different", wire_name: "If-None-Match", location: .Header, type_name: "str", required: false,
+        })
+    }
+    if create || item.method == .Patch || item.method == .Put {
+        item.operation.params.push(json_input(if item.method == .Patch { "BookPatch" } else { "BookInput" }))
+    }
+}
+
+priv fn api_replies(records: [routes.Route]) -> Vec<routes.Reply> {
+    let result: Vec<routes.Reply> = []
+    let tag = routes.ReplyHeader { name: "ETag", required: true, description: "Current version for If-Match." }
+    for item in records {
+        if item.presentation != "json" { continue }
+        let id = item.id
+        if item.handler == "books.create" {
+            result.push(routes.Reply { route_id: id, status: 503, headers: [
+                routes.ReplyHeader { name: "X-Command-Outcome", description: "not-started if withdrawn before execution." },
+            ] })
+        } else { result.push(routes.Reply { route_id: id, status: 503 }) }
+        for code in [400u16, 406u16] {
+            result.push(routes.Reply { route_id: id, status: code })
+        }
+        if item.handler == "authors.index" { continue }
+        if item.handler == "books.index" {
+            result.push(routes.Reply { route_id: id, status: 200, headers: [
+                routes.ReplyHeader { name: "Link", description: "Links to previous and next pages when available." },
+            ] })
+            continue
+        }
+        let batch = item.handler == "books.revise"
+        let create = item.handler == "books.create"
+        if !create { result.push(routes.Reply { route_id: id, status: 404 }) }
+        if !batch && !create {
+            result.push(routes.Reply { route_id: id, status: 412 })
+            if item.method == .Get {
+                result.push(routes.Reply { route_id: id, status: 304, headers: [tag.clone()] })
+            } else {
+                result.push(routes.Reply { route_id: id, status: 428, description: "An explicit current If-Match tag is required." })
+            }
+        }
+        if item.method == .Delete { continue }
+        if batch {
+            result.push(routes.Reply { route_id: id, status: 409, description: "A book changed. No edits were saved." })
+        } else {
+            let fields: Vec<routes.ReplyHeader> = [tag.clone()]
+            if create {
+                fields.push(routes.ReplyHeader { name: "Location", required: true })
+                fields.push(routes.ReplyHeader { name: "Idempotency-Replayed", description: "True on a recovered create." })
+                result.push(routes.Reply { route_id: id, status: 409, description: "Key already used for a different or changed book." })
+                result.push(routes.Reply { route_id: id, status: 504,
+                    description: "Outcome unconfirmed. Retry only with the same key and input.",
+                    headers: [routes.ReplyHeader { name: "X-Command-Outcome", required: true }],
+                })
+            }
+            result.push(routes.Reply { route_id: id, status: if create { 201 } else { 200 }, headers: fields })
+        }
+        if item.method != .Get {
+            result.push(routes.Reply { route_id: id, status: 413 })
+            result.push(routes.Reply { route_id: id, status: 415 })
+            result.push(routes.Reply { route_id: id, status: 422, response_type: "Problems" })
+        }
+    }
+    result
+}

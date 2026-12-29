@@ -1,0 +1,227 @@
+namespace library
+
+priv fn method(name: str) -> Option<http.Method> {
+    match name {
+        "GET" => .Some(.Get), "POST" => .Some(.Post), "PUT" => .Some(.Put),
+        "PATCH" => .Some(.Patch), "DELETE" => .Some(.Delete), "HEAD" => .Some(.Head),
+        _ => .None,
+    }
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: library [serve|linked|migrate|routes|openapi|inspect METHOD PATH]")
+    2
+}
+
+priv fn keys() -> session.Keys needs { std.sys.Env, std.sys.Random } fails { session.Error } {
+    if std.sys.Env.var("BLOOD_SESSION_KEY") is .Some(encoded) {
+        let raw = std.enc.base64_decode_vec(encoded, .UrlNoPad) ?? fail session.Error.Configuration
+        return session.Keys.new(move raw)?
+    }
+    session.Keys.fresh()?
+}
+
+// Every mutation, including form method overrides, enters on a non-read verb.
+// Classification is constant time and reads no client-supplied body.
+priv layer Writes: endpoint.Classifier {
+    fn reserved(_id: u32, req: http.Request) -> bool {
+        req.method() != .Get && req.method() != .Head
+    }
+}
+
+// Only member mutations capture an ID. Share their exact parser across
+// HTML form overrides and JSON. Creates and batches have no single ID.
+priv layer ByBook: keyed.Partition {
+    fn key(_id: u32, req: http.Request) -> Option<u64> {
+        let book = member(req) ?? return .None
+        .Some(book.to_u64())
+    }
+}
+
+priv layer Trace: endpoint.Observer needs { std.sys.Stdio } {
+    fn finish(event: endpoint.Event) { std.sys.Stdio.eprintln(std.json.encode(event)) }
+}
+
+priv struct Application {
+    migrate_only: bool,
+    linked: bool,
+    port: u16,
+    split: bool,
+    readers: u64,
+    writers: u64,
+    per_book: u64,
+    limits: endpoint.Limits,
+    config: session.Config,
+    secrets: session.Keys,
+    records: Vec<routes.Route>,
+    links: routes.Links,
+}
+
+/// Both adapters provide sql.Db. Every read and mutation passes through
+/// the same owner tasks, queues, budgets, version checks and rendering.
+priv fn connected(move app: Application) -> u8 needs {
+    sql.Db, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails {
+    http.RouteConflict, std.sys.IoError, queries.Error, sql.Error, repo.Error, endpoint.InvalidLimits, http.WorkerLimitExceeded,
+} {
+    let Application { migrate_only, linked, port, split, readers, writers, per_book, limits, config, secrets, records, links } = move app
+    let source = book_source()?
+    let applied = migrate()?
+    if migrate_only {
+        std.sys.Stdio.write_out("Applied $applied migrations.\n")?
+        return 0
+    }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let queue = repo.Queue.new<Command, Result<Reply, Failure>>(16)?
+    defer queue.release()
+    let sender = queue.sender()
+    defer sender.release()
+    let queries = repo.Queue.new<Command, Result<Reply, Failure>>(16)?
+    defer queries.release()
+    let reads = if readers == 0 { queue.sender() } else { queries.sender() }
+    defer reads.release()
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..writers {
+            let task = fork { run(queue, source) }
+            tasks.push_linear(move task)
+        }
+        for _ in 0..readers {
+            let task = fork { run(queries, source) }
+            tasks.push_linear(move task)
+        }
+        defer {
+            queue.close()
+            queries.close()
+            for task in move tasks { std.tasks.Task.join_ok<()>(move task) }
+        }
+        let clients = endpoint.Links.new()
+        defer clients.release()
+        provide { Trace, Site(move config, move secrets, move links, sender, reads, clients) } {
+            if split {
+                let budget = endpoint.Reservation {
+                    // Preserve at least one HTTP slot for reads.
+                    workers: std.num.min(std.num.max(2u64, writers), limits.workers - 1),
+                    max_in_flight: 8,
+                }
+                provide { Writes } {
+                    if per_book == 0 {
+                        if linked {
+                            endpoint.serve_reserved_linked_on_signals(port, move records, limits, budget, clients, signals)?
+                        } else {
+                            endpoint.serve_reserved_on_signals(port, move records, limits, budget, signals)?
+                        }
+                    } else {
+                        provide { ByBook } {
+                            let policy = keyed.Policy { parallel: 1, max_in_flight: per_book }
+                            if linked {
+                                keyed.serve_reserved_linked_on_signals(port, move records, limits, budget, policy, clients, signals)?
+                            } else {
+                                keyed.serve_reserved_on_signals(port, move records, limits, budget, policy, signals)?
+                            }
+                        }
+                    }
+                }
+            } else if linked {
+                endpoint.serve_linked_on_signals(port, move records, limits, clients, signals)?
+            } else {
+                endpoint.serve_on_signals(port, move records, limits, signals)?
+            }
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 fails {
+    http.RouteConflict, std.sys.IoError, routes.DeclarationError, session.Error, queries.Error, sql.Error, repo.Error,
+    endpoint.InvalidLimits, http.WorkerLimitExceeded,
+} {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let mode = args.get(0) ?? "serve"
+        let records = table()?
+        if mode == "inspect" {
+            if args.len() != 3 { return usage() }
+            let .Some(verb) = method(args[1]) else { return usage() }
+            let info = routes.inspect(records, verb, args[2])?
+            std.sys.Stdio.write_out("$info\n")?
+            return 0
+        }
+        if args.len() > 1 { return usage() }
+        if mode == "routes" || mode == "openapi" {
+            let out = if mode == "routes" { routes.inventory(records)? } else {
+                routes.openapi_with(records, "Common Shelf", "0.1", api_models(), api_replies(records))?
+            }
+            std.sys.Stdio.write_out("$out\n")?
+            return 0
+        }
+        if mode != "serve" && mode != "linked" && mode != "migrate" { return usage() }
+        let path = std.sys.Env.var("BLOOD_LIBRARY_PATH") ?? "build/library.sqlite3"
+        let port = std.num.parse_u64(std.sys.Env.var("BLOOD_PORT") ?? "4111") ?? 0
+        if port == 0 || port > 65535 || path.is_empty() {
+            std.sys.Stdio.eprintln("Set a nonempty BLOOD_LIBRARY_PATH and a BLOOD_PORT from 1 to 65535.")
+            return 2
+        }
+        let readers = std.num.parse_u64(std.sys.Env.var("BLOOD_LIBRARY_READERS") ?? "2") ?? 9
+        if readers > 8 {
+            std.sys.Stdio.eprintln("Set BLOOD_LIBRARY_READERS to an integer from 0 to 8.")
+            return 2
+        }
+        let writers = std.num.parse_u64(std.sys.Env.var("BLOOD_LIBRARY_WRITERS") ?? "1") ?? 0
+        if writers == 0 || writers > 8 {
+            std.sys.Stdio.eprintln("Set BLOOD_LIBRARY_WRITERS to an integer from 1 to 8.")
+            return 2
+        }
+        if writers > 1 && std.sys.Env.var("BLOOD_LIBRARY_POSTGRES").is_none() {
+            std.sys.Stdio.eprintln("BLOOD_LIBRARY_WRITERS above 1 requires PostgreSQL.")
+            return 2
+        }
+        let limits = endpoint.defaults()
+        let split = match std.sys.Env.var("BLOOD_LIBRARY_SPLIT") {
+            .None => readers > 0 && limits.workers > 1,
+            .Some("true") => true, .Some("false") => false,
+            _ => {
+                std.sys.Stdio.eprintln("Set BLOOD_LIBRARY_SPLIT to true or false.")
+                return 2
+            },
+        }
+        if split && (limits.workers < 2 || readers == 0) {
+            std.sys.Stdio.eprintln("BLOOD_LIBRARY_SPLIT needs at least two HTTP workers and one reader.")
+            return 2
+        }
+        let per_book = std.num.parse_u64(std.sys.Env.var("BLOOD_LIBRARY_PER_BOOK") ?? "0") ?? 8
+        if per_book > 7 || (per_book > 0 && (!split || writers < 2 || limits.workers < 3)) {
+            std.sys.Stdio.eprintln("Set BLOOD_LIBRARY_PER_BOOK to 0 or 1..7 with split pools, at least two writers and three HTTP workers.")
+            return 2
+        }
+        let origin = std.sys.Env.var("BLOOD_PUBLIC_ORIGIN") ?? "http://127.0.0.1:$port"
+        let config = session.Config { origin: .Some(origin), secure: false, name: "_shelf" }
+        session.validate(config)?
+        let secrets = keys() ?? {
+            std.sys.Stdio.eprintln("Expected a session key with at least 32 random bytes in unpadded URL-safe base64.")
+            return 2
+        }
+        let app = Application {
+            migrate_only: mode == "migrate", linked: mode == "linked", port: port.to_u16(), split, readers, writers, per_book, limits, config, secrets,
+            links: routes.links(records)?, records,
+        }
+        if std.sys.Env.var("BLOOD_LIBRARY_POSTGRES") is .Some(url) {
+            if std.sys.Env.var("BLOOD_LIBRARY_PATH").is_some() {
+                std.sys.Stdio.eprintln("Choose one of BLOOD_LIBRARY_PATH and BLOOD_LIBRARY_POSTGRES.")
+                return 2
+            }
+            let db = pg.Config.from_url(url) ?? {
+                std.sys.Stdio.eprintln("BLOOD_LIBRARY_POSTGRES must be a PostgreSQL URL.")
+                return 2
+            }
+            if db.application_name.is_empty() { db.application_name = "blood-eagle-library" }
+            if db.options.is_empty() { db.options = "-c lock_timeout=2000 -c statement_timeout=5000" }
+            let pool = sql.pg.PoolConfig.from_pg(db)
+            pool.max_size = writers + readers
+            pool.acquire_timeout_ms = 2000
+            provide { sql.pg.Open(pool) } { return connected(move app)? }
+        }
+        provide { sql.sqlite.Open(path, readers: readers, busy_ms: 2000) } { connected(move app)? }
+    }
+}

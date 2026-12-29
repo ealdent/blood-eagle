@@ -1,0 +1,236 @@
+/// Keep the ticket private to this visit. The form sequence protects a
+/// replacement task from delayed clicks. Publisher generation protects a
+/// replacement membership from a notice from the previous visit.
+namespace phxboard
+
+priv fn pending_count(board: Board) -> Option<pulse.Ticket> {
+    let .Some(report) = board.summary else { return .None }
+    report.session.state().tally.result.ticket()
+}
+
+priv fn cancel_count(jobs: pulse.Jobs<SurveyWork, SurveyAnswer>, task: Option<pulse.Ticket>) {
+    if task is .Some(ticket) { let _ = jobs.cancel(ticket) }
+}
+
+// Copy only the summary fields that survive this assignment. The old
+// count can hold all forty rows even while just one page is visible.
+priv fn with_tally(prior: Summary, counts: Counts) -> Summary {
+    Summary {
+        root: prior.root.clone(), csrf: prior.csrf.clone(), total: prior.total, stars: prior.stars,
+        sky: prior.sky.clone(), station: prior.station.clone(), tally: counts.clone(),
+    }
+}
+
+/// Keep the current frame and revision until the encoder accepts the
+/// complete reply. The groups region exists only while there are rows.
+priv fn tally_change<R>(
+    mut session: pulse.Session<Summary>, mut wire: phxview.Projection,
+    queue: phxview.Stream, counts: Counts,
+    encode: (mut phxview.Projection, pulse.Session<Summary>, pulse.Patch) -> R from {} fails E,
+) -> R fails { pulse.Error, html.Error, E } {
+    let version = session.version()
+    if wire.version() != version { fail .InvalidPatch }
+    let structural = counts_window(session.state().tally).is_some() != counts_window(counts).is_some()
+    if structural {
+        return session.dispatch_with(version, { prior, _ =>
+            pulse.Transition.render<Summary>(with_tally(prior, counts), { state => summary_frame(state, queue)? })?
+        }, { proposed, patch => encode(mut wire, proposed, patch)? })?
+    }
+    session.dispatch_region_with(version, "tally", { prior =>
+        pulse.Component.render<Summary>(with_tally(prior, counts), { state => tally_panel(state)? })?
+    }, { proposed, patch => encode(mut wire, proposed, patch)? })?
+}
+
+priv fn count_payload(
+    mut report: SummaryView, counts: Counts,
+    move edits: Option<phxview.StreamBatch>,
+) -> channels.Payload fails { pulse.Error } {
+    let seed = edits.is_none() && counts_reseed(counts, report.session.state().tally)
+    let batches: Vec<phxview.StreamBatch> = []
+    if move edits is .Some(delta) { batches.push(move delta) }
+    tally_change(mut report.session, mut report.wire, report.queue, counts, { mut wire, proposed, patch =>
+        if seed {
+            let batch = group_seed(proposed.state(), true)?
+            return wire.reply_stream_payload(proposed, patch, [batch])?
+        }
+        wire.reply_stream_payload(proposed, patch, batches.view_of())?
+    }) ?? fail pulse.Error.InvalidPatch
+}
+
+priv fn count_response(
+    mut board: Board, counts: Counts,
+    move edits: Option<phxview.StreamBatch> = .None,
+) -> channels.Payload fails { pulse.Error } {
+    let report = board.summary.take() ?? fail .MissingKey
+    defer { board.summary = .Some(move report) }
+    count_payload(mut report, counts, move edits)?
+}
+
+/// Replacement and delivery can race cancellation. Keep a separate
+/// candidate until the queue confirms the operation.
+priv fn count_reply(
+    active: SummaryView, counts: Counts,
+) -> (SummaryView, channels.Payload) fails { pulse.Error } {
+    let report = active.clone()
+    let payload = count_payload(mut report, counts, .None)?
+    (move report, move payload)
+}
+
+priv fn count_push(
+    active: SummaryView, counts: Counts,
+) -> (SummaryView, channels.Action) fails { pulse.Error } {
+    let report = active.clone()
+    let previous = active.session.state().tally
+    let push = tally_change(mut report.session, mut report.wire, report.queue, counts, { mut wire, proposed, patch =>
+        if counts_reseed(counts, previous) {
+            let seed = group_seed(proposed.state(), counts_window(previous).is_some())?
+            return wire.push_with_streams(proposed, patch, [seed])?
+        }
+        wire.push(proposed, patch)?
+    }) ?? fail pulse.Error.InvalidPatch
+    (move report, channels.Action { pushes: [move push] })
+}
+
+/// Stage both the updated state and its encoded reply before consuming
+/// the ready result. Check result can retry if the private push failed.
+priv fn deliver_count<R: std.Storable>(
+    board: Board, jobs: pulse.Jobs<SurveyWork, SurveyAnswer>, ticket: pulse.Ticket, counts: Counts,
+    now: u64, prepare: Counts -> R from {} fails E,
+) -> Option<R> fails { pulse.Error, E } {
+    let attempt = counts.attempt
+    let delivery = jobs.consume_async_with(counts.result, ticket, now, { answer =>
+        let .Count(result) = answer else { fail pulse.Error.InvalidPatch }
+        if result.tally.attempt != attempt { fail pulse.Error.InvalidPatch }
+        let log = board.log.state()
+        // A star or reorder cannot change the species totals.
+        if result.next != log.model.next || result.total != log.items.len() {
+            return .Err(.Changed)
+        }
+        .Ok(result.tally.clone())
+    }, |move result| {
+        if result.failure().is_some() { result.invalidate() }
+        prepare(Counts { attempt, result })?
+    })?
+    match move delivery {
+        .Ready(value) => .Some(move value),
+        .Stale | .Pending => .None,
+        .Gone => .Some(prepare(Counts { attempt, result: counts.result.rejected(.Expired) })?),
+    }
+}
+
+/// The submitted attempt was checked under the owner lease. Starting a
+/// second count supersedes the old snapshot even when the inbox is full.
+priv fn start_count(
+    mut board: Board, jobs: pulse.Jobs<SurveyWork, SurveyAnswer>,
+    move target: Option<publisher.Target>, now: u64,
+) -> channels.Payload fails { pulse.Error } {
+    let .Some(active) = board.summary else { fail .MissingKey }
+    let counts = active.session.state().tally
+    let previous = counts.result.ticket()
+    let attempt = counts.attempt + 1
+    let refresh = if counts_current(counts, board) { pulse.Refresh.Keep } else { pulse.Refresh.Clear }
+    let input = count_snapshot(board, attempt, move target)
+    if previous.is_none() {
+        // A first start can undo its admission if encoding fails.
+        let next = if refresh == .Keep { counts.clone() } else { Counts {} }
+        next.attempt = attempt
+        next.restart_refused = false
+        let _ = jobs.assign_async(mut next.result, .Count(move input), now) ?? {
+            next.result = counts.result.rejected(.Busy, refresh)
+            return count_response(mut board, next)?
+        }
+        errdefer { let _ = jobs.retire_async(mut next.result) }
+        return count_response(mut board, next)?
+    }
+    // A restart must encode before relinquishing a previous result.
+    let replacement = jobs.assign_async_with(counts.result, .Count(move input), now, |move result| {
+        count_reply(active, Counts { attempt, result })?
+    }, refresh)?
+    match move replacement {
+        .Ok((report, reply)) => {
+            board.summary = .Some(move report)
+            move reply
+        },
+        .Err(_) => {
+            // The queue can close to new work while the earlier result
+            // is still deliverable. Keep its form sequence and ticket.
+            if previous is .Some(ticket) && jobs.state(ticket) != .Gone {
+                let kept = counts.clone()
+                kept.restart_refused = true
+                return count_response(mut board, kept)?
+            }
+            let expired = Counts { attempt, result: counts.result.rejected(.Expired, refresh) }
+            count_response(mut board, expired)?
+        },
+    }
+}
+
+priv fn count_submit(
+    mut board: Board, jobs: pulse.Jobs<SurveyWork, SurveyAnswer>, message: channels.Message,
+    move target: Option<publisher.Target>, now: u64,
+) -> channels.Payload fails { pulse.Error } {
+    let .Some(active) = board.summary else { fail .MissingKey }
+    let request = active.wire.read(message, "") ?? fail .InvalidPatch
+    let .Event(event) = request else { fail .InvalidPatch }
+    if event.name != "count-species" || event.kind != "form" || event.target != .Some("tally") {
+        fail .InvalidPatch
+    }
+    let form = controller.parse(event.value.as_str() ?? "", text_limits()) ?? fail .InvalidPatch
+    let token = form.require("_csrf_token") ?? fail .InvalidToken
+    if !equal_token(active.session.state().csrf, token) { fail .InvalidToken }
+    let expected = std.num.parse_u64(form.require("attempt") ?? "") ?? fail .InvalidPatch
+    let action = form.require("tally") ?? fail .InvalidPatch
+    if expected != active.session.state().tally.attempt || expected == std.u64.MAX { fail .InvalidPatch }
+
+    let counts = active.session.state().tally
+    if action == "page" {
+        let next = counts.clone()
+        let changed = next.result.update({ saved =>
+            let page = saved.clone()
+            group_page(mut page, form, true)?
+            page
+        })?
+        if !changed { fail .InvalidPatch }
+        return count_response(mut board, next)?
+    }
+    if action == "start" { return start_count(mut board, jobs, move target, now)? }
+    if action != "cancel" && action != "check" { fail .InvalidPatch }
+    if counts.result.ticket() is .Some(ticket) {
+        if action == "cancel" {
+            let cancelled = jobs.cancel_async_with(counts.result, ticket, .Cancelled, |move result| {
+                count_reply(active, Counts { attempt: expected, result })?
+            })?
+            let (report, reply) = move cancelled ?? fail .InvalidPatch
+            board.summary = .Some(move report)
+            return move reply
+        }
+        let ready = deliver_count(board, jobs, ticket, counts, now, { final => count_reply(active, final)? })?
+        if move ready is .Some(result) {
+            let (report, reply) = move result
+            board.summary = .Some(move report)
+            return move reply
+        }
+    }
+    // Completion may have beaten a second click, or the worker may still
+    // be running. Do not send the rows again for an unchanged report.
+    let wire = active.wire.clone()
+    let unchanged = active.session.sync(active.session.version())
+    wire.reply_payload(active.session, unchanged) ?? fail .InvalidPatch
+}
+
+/// Only the server inbox calls this. A client payload cannot complete a
+/// task. The result itself comes from the owner’s current private ticket.
+priv fn count_ready(
+    mut board: Board, jobs: pulse.Jobs<SurveyWork, SurveyAnswer>, message: channels.Message, now: u64,
+) -> channels.Action fails { pulse.Error } {
+    let .Some(active) = board.summary else { fail .MissingKey }
+    let state = active.session.state()
+    let attempt = message.payload.get_view("attempt") ?? fail .InvalidPatch
+    if message.topic != "lv:${state.root}" || message.event != "species-counted" ||
+        message.binary.is_some() || attempt.as_u64() != .Some(state.tally.attempt) { fail .InvalidPatch }
+    let ticket = state.tally.result.ticket() ?? fail .MissingKey
+    let complete = deliver_count(board, jobs, ticket, state.tally, now, { final => count_push(active, final)? })?
+    let (report, action) = move complete ?? fail .InvalidPatch
+    board.summary = .Some(move report)
+    move action
+}

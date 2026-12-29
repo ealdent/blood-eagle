@@ -1,0 +1,200 @@
+namespace channels
+
+@derive(std.Json)
+priv struct PrivateReader { branch: str }
+
+priv fn check_reader(fields: SocketAssigns, id: u64) {
+    assert !fields.is_empty() && fields.bytes() != 0
+    let .Some(reader) = fields.read<PrivateReader>() else { assert false; return }
+    assert reader.branch == "private-$id" && fields.read<str>().is_none()
+}
+
+priv layer LibraryReaders: SocketHandler {
+    fn start_connect(request: Connect, _ticket: u64) -> ConnectStart {
+        if request.target == "lookup" { .Deferred } else { .Local }
+    }
+    fn connect(request: Connect) -> Option<str> {
+        if request.target == "denied" { return .None }
+        if request.target == "lookup" && !request.lookup.contains("approved") { return .None }
+        .Some("shared")
+    }
+    fn assign_socket(request: Connect, identity: str, mut setup: SocketSetup) {
+        assert identity == "shared" && request.target != "denied"
+        if request.target == "empty" { return }
+        let name = if request.target == "lookup" { "private-1" } else { request.target.clone() }
+        setup.assign<PrivateReader>(PrivateReader { branch: move name })
+        if request.target == "twice" { setup.assign<str>("again") }
+    }
+    fn start_join(id: u64, _identity: str, message: Message, _ticket: u64) -> JoinStart {
+        check_reader(message.socket_assigns, id)
+        if message.topic == "pending" { .Deferred } else { .Local }
+    }
+    fn join(id: u64, _identity: str, message: Message) -> Join {
+        check_reader(message.socket_assigns, id)
+        assert message.state.is_empty() == (message.topic != "pending")
+        Join { accept: true, state: color("red"), presence: .Some(Tracking { key: "public" }) }
+    }
+    fn after_join(id: u64, _identity: str, message: Message) {
+        check_reader(message.socket_assigns, id)
+        assert message.state.is_empty() && message.reference().socket_assigns.is_empty()
+    }
+    fn handle(id: u64, _identity: str, message: Message) -> Action {
+        check_reader(message.socket_assigns, id)
+        assert message.reference().socket_assigns.is_empty()
+        assert message.state.contains("color")
+        if message.event == "close" { return Action { close: true } }
+        if message.event == "reset" { return Action { channel_error: true } }
+        Action { reply: .Ok(Payload.empty()), update_state: .Some(color("blue")) }
+    }
+    fn terminate(id: u64, _identity: str, _topic: str, last: Departure) {
+        check_reader(last.socket_assigns, id)
+        assert last.state.contains("color")
+    }
+    fn leave(_id: u64, _identity: str, _topic: str) {}
+}
+
+priv layer AssignedInfo: Inbox {
+    fn handle_info(peer: u64, _identity: str, message: Message) -> Option<Action> {
+        check_reader(message.socket_assigns, peer)
+        .Some(Action {})
+    }
+    fn socket_id(_identity: str) -> Option<str> { .None }
+}
+
+priv layer AssignedCall: Calls {
+    fn handle_call(peer: u64, _identity: str, message: Message) -> Option<Answer> {
+        check_reader(message.socket_assigns, peer)
+        .Some(Answer { value: .Bool { value: true } })
+    }
+}
+
+test "admission validates assign size and repeated setup before allocating a peer" {
+    provide { LibraryReaders } {
+        let exact = std.json.encode(PrivateReader { branch: "private-1" }).len()
+        let h = Hub.new(Limits { socket_assign_bytes: exact })
+        assert (try h.connect(Connect { target: "denied" })).err() == .Some(.Denied)
+        assert (try h.connect(Connect { target: "twice" })).err() == .Some(.Capacity)
+        assert (try h.connect(Connect { target: "private-10" })).err() == .Some(.Capacity)
+        assert h.count() == 0 && h.connection_data.is_empty()
+        assert h.connect(Connect { target: "private-1" })? == 1 && h.connection_data.len() == 1
+        assert h.disconnect(1) && h.connection_data.is_empty()
+        let disabled = Hub.new(Limits { socket_assign_bytes: 0 })
+        assert (try disabled.connect(Connect { target: "a" })).err() == .Some(.Capacity)
+        assert disabled.connect(Connect { target: "empty" })? == 1 && disabled.connection_data.is_empty()
+    }
+}
+
+test "two sockets with the same identity retain separate assignments across local and remote-style messages" {
+    provide { LibraryReaders, Guard.Allow, AssignedInfo, AssignedCall } {
+        let h = Hub.new(Limits {})
+        assert h.instrument(64)
+        assert h.replicate(1, 11) && h.attach(2, 22)
+        let a = h.connect(Connect { target: "private-1", auth_token: .Some("secret-a") })?
+        let b = h.connect(Connect { target: "private-2", auth_token: .Some("secret-b") })?
+        let join = r#"["1","1","room","phx_join",{"socket_assigns":{"branch":"forged"}}]"#
+        for peer in [a, b] {
+            assert h.receive(peer, join, false) == .Accepted
+            assert !next_text(mut h, peer).contains("private-")
+            let snapshot = next_text(mut h, peer)
+            assert snapshot.contains("public") && !snapshot.contains("private-") && !snapshot.contains("secret-")
+        }
+        assert !next_text(mut h, a).contains("private-")
+        for id in [a, b] {
+            assert h.receive(id, r#"["1","2","room","color",{"branch":"forged"}]"#, false) == .Accepted
+            assert !next_text(mut h, id).contains("private-")
+            let reference = Message { topic: "room", event: "color", generation: id, join_ref: .Some("1") }
+            assert h.refresh_state(id, mut reference)
+            check_reader(reference.socket_assigns, id)
+            assert reference.revision == 2 && reference.reference().socket_assigns.is_empty()
+            assert h.info(id, reference, Push { event: "refresh" }) == .Accepted
+            assert h.call(id, reference, Push { event: "has_access" }, 64)? == std.json.Value.Bool { value: true }
+        }
+        let inventory = h.inventory()
+        assert inventory.connected == 2 && inventory.joins.len() == 2
+        let events = h.observations().events
+        assert !events.is_empty()
+        for text in [std.json.encode(inventory), std.json.encode(events), std.json.encode(h.mailbox_usage())] {
+            assert !text.contains("private-") && !text.contains("secret-") && !text.contains("branch")
+        }
+        for packet_set in [h.publications() ?? [], h.local_snapshot() ?? []] {
+            assert !packet_set.is_empty()
+            for packet in packet_set {
+                let text = std.bytes.to_str(packet.body)?
+                assert text.contains("public") && !text.contains("private-") && !text.contains("branch")
+            }
+        }
+        let old = Message { topic: "room", event: "color", generation: 1 }
+        assert h.refresh_state(a, mut old) && !old.socket_assigns.is_empty()
+        assert h.receive(a, join, false) == .Accepted
+        assert !h.refresh_state(a, mut old) && old.socket_assigns.is_empty()
+        assert h.disconnect(a) && !h.connection_data.contains(a) && h.connection_data.contains(b)
+        assert h.disconnect(b) && h.connection_data.is_empty()
+    }
+}
+
+test "deferred setup and join lookup results remain distinct and cancellation releases the only owner copy" {
+    provide { LibraryReaders, Guard.Allow } {
+        let h = Hub.new(Limits {})
+        assert h.begin_connect(Connect { target: "lookup" })? == .Pending(1)
+        let approved: Map<str, std.json.Value> = Map.new()
+        approved.insert("approved", .Bool { value: true })
+        assert h.complete_connect(1, .Continue(move approved))
+        assert h.take_connect(1)? == .Some(1)
+        assert h.receive(1, PREPARING, false) == .Accepted
+        let .Some(held) = h.preparing.requests.get_view(1) else { assert false; return }
+        assert held.values_view()[0].socket_assigns.is_empty()
+        assert h.complete_join(1, joining(2), .Continue(color("green"))) == .Accepted
+        assert next_text(mut h, 1).contains("ok") && !next_text(mut h, 1).contains("private-")
+        assert h.receive(1, PREPARING, false) == .Accepted
+        assert h.pending_joins() == 1 && h.disconnect(1)
+        assert h.connection_data.is_empty() && h.pending_joins() == 0
+    }
+}
+
+test "the owner recovers private assignments before a closing callback terminates its membership" {
+    provide { LibraryReaders } {
+        let h = Hub.new(Limits {})
+        let id = h.connect(Connect { target: "private-1" })?
+        for event in ["close", "reset"] {
+            assert h.receive(id, r#"["1","1","room","phx_join",{}]"#, false) == .Accepted
+            assert next_text(mut h, id).contains("ok") && next_text(mut h, id).contains("presence_state")
+            let packet = "[\"1\",\"2\",\"room\",\"$event\",{}]"
+            assert h.receive(id, packet, false) == .Accepted
+            assert !h.joined(id, "room") && h.connected(id)
+            let expected = if event == "close" { "phx_close" } else { "phx_error" }
+            assert next_text(mut h, id).contains(expected)
+            check_reader(socket_fields(h.connection_data, id), id)
+        }
+        assert h.disconnect(id) && h.connection_data.is_empty()
+    }
+}
+
+test "distinct assignments still share a single public packet per serializer" {
+    provide { LibraryReaders } {
+        let h = Hub.new(Limits {})
+        for id in 1..17 {
+            let wire: Serializer = if id <= 8 { .V1 } else { .V2 }
+            let peer = h.connect(Connect { target: "private-$id", serializer: wire })?
+            let join = if wire == .V1 { r#"{"topic":"room","event":"phx_join","ref":"1","payload":{}}"# }
+                else { r#"["1","1","room","phx_join",{}]"# }
+            assert h.receive(peer, join, false) == .Accepted
+        }
+        for peer in 1..17 {
+            while h.pop(peer).is_some() {}
+        }
+        let event = Push { event: "announcement", payload: Payload.json(color("green")) }
+        assert h.broadcast("room", .None, event)?.delivered == 16
+        let usage = h.mailbox_usage()
+        assert usage.shared_packets == 2 && usage.logical_bytes == usage.retained_bytes * 8
+        let first = h.shared_packet_key(1)
+        let second = h.shared_packet_key(9)
+        assert first.is_some() && second.is_some() && first != second
+        for peer in 1..17 {
+            let expected = if peer <= 8 { first } else { second }
+            assert h.shared_packet_key(peer) == expected
+            let frame = next_text(mut h, peer)
+            assert frame.contains("green") && !frame.contains("private-")
+        }
+        assert h.mailbox_usage() == MailboxUsage {}
+    }
+}

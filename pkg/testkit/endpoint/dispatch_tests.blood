@@ -1,0 +1,142 @@
+namespace endpointtest
+
+priv layer Cart: endpoint.Application {
+    fn routes(mut table: http.RouterBuilder) fails { http.RouteConflict } {
+        routes.register_bounded(mut table, [
+            routes.Route { id: 9, method: .Post, pattern: "/items/{id}", handler: "add", max_body: .Some(4) },
+            routes.Route { id: 35, method: .Get, pattern: "/cart", handler: "show", inline_handler: true },
+            routes.Route { id: 71, method: .Get, pattern: "/fallback", handler: "fallback" },
+        ])?
+    }
+
+    fn worker_reply(req: http.Request, received_ns: u64) -> Option<http.Response> {
+        if req.route_id == 71 { return .None }
+        assert req.route_id == 9 && received_ns == 20_000_000
+        assert req.param(0) == .Some("8") && std.bytes.eq(req.body_bytes(), b"book")
+        .Some(http.Response.empty(303).with_header("Location", "/cart")
+            .with_header("Set-Cookie", "cart=8; Path=/; HttpOnly"))
+    }
+
+    fn reply(req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(reply) { return move reply }
+        if req.route_id == 71 { return http.Response.ok("fallback") }
+        if req.route_id == 35 { return http.Response.ok(http.Cookie.get(req.header("Cookie") ?? "", "cart") ?? "-") }
+        http.Response.empty(500)
+    }
+}
+
+priv layer Headers(closes: std.sync.Atomic<u64>): http.Exchange needs { http.Exchange } {
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        assert meta.start_ns == 20_000_000
+        if req.header("X-Deny").is_some() { return .Reply(http.Response.empty(403)) }
+        .Proceed
+    }
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        assert meta.start_ns == 20_000_000
+        let lane = if meta.body_plan is .Worker { .. } { "worker" } else { "inline" }
+        head.headers.append("X-Sent", lane) ?? { head.status = 500 }
+    }
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        assert meta.start_ns == 20_000_000
+        let _ = closes.fetch_add(1, .Relaxed)
+    }
+    ..
+}
+
+priv layer Audit: http.WorkerHandler needs { http.WorkerHandler } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        assert meta.start_ns == 20_000_000 && meta.route_id == req.route_id
+        assert meta.body_plan is .Worker { .. } && meta.match_status == 200
+        if req.route_id == 9 {
+            assert body is .Buffered && meta.trace.is_some()
+        } else { assert body is .Empty }
+        http.WorkerHandler.handle(meta, mut req, body)
+    }
+}
+
+priv fn item() -> http.TestReq {
+    http.TestReq.post("/items/8").body_text("book").header("Expect", "100-continue")
+        .header("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+}
+
+test "worker dispatch preserves the HTTP gate, metadata, redirects, cookies and send hooks" {
+    let closes = std.sync.Atomic.new<u64>(0)
+    exercise_cart(closes)?
+}
+
+priv fn exercise_cart(closes: std.sync.Atomic<u64>) fails { http.RouteConflict, testkit.Error } {
+    provide { Cart, endpoint.Inline, Headers(closes), endpoint.Worker, Audit, Dispatch, ReceivedAt(20_000_000) } {
+        let tight = testkit.Client.with_config(http.Config { max_body: 3 })?
+        assert tight.send(item())?.status == 413 && closes.load(.Relaxed) == 0
+        let client = testkit.Client.new()?
+        let denied = client.send(item().header("X-Deny", "1"))?
+        assert denied.status == 403 && !denied.saw_continue && denied.header("X-Sent") == .Some("worker")
+        let large = client.send(http.TestReq.post("/items/8").body_text("books"))?
+        assert large.status == 413 && !large.has_header("X-Sent")
+        assert client.cookie("cart").is_none() && closes.load(.Relaxed) == 1
+        let added = client.send(item())?
+        assert added.saw_continue && testkit.redirected_to(added, 303)? == "/cart"
+        assert added.headers_all("X-Sent").len() == 1 && added.header("X-Sent") == .Some("worker")
+        let shown = client.follow(added)?
+        assert std.bytes.eq(testkit.response(shown, 200)?, b"8") && shown.header("X-Sent") == .Some("inline")
+        let fallback = client.get("/fallback")?
+        assert std.bytes.eq(testkit.response(fallback, 200)?, b"fallback") && fallback.header("X-Sent") == .Some("worker")
+        assert client.send(http.TestReq.head("/fallback"))?.body.is_empty()
+        assert client.get("/items/8")?.status == 405 && client.get("/nothing")?.status == 404
+        assert closes.load(.Relaxed) == 7
+    }
+}
+
+test "a plain harness still uses inline dispatch even for a worker route" {
+    provide { Cart, endpoint.Inline, endpoint.Worker } {
+        let client = testkit.Client.new()?
+        assert client.send(item())?.status == 500
+    }
+}
+
+priv layer At(now_ns: u64): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { now_ns }
+    ..
+}
+
+test "worker age at the exact deadline rejects before the application while inline still runs" {
+    let limits = endpoint.Limits { max_worker_delay_ms: 5, retry_after_secs: 4 }
+    provide { std.sys.Clock.Fixed, At(25_000_000), Cart, endpoint.Inline,
+              endpoint.Worker, endpoint.CheckAge(limits), Dispatch } {
+        provide { ReceivedAt(20_000_000) } {
+            let client = testkit.Client.new()?
+            let stale = client.send(item())?
+            assert stale.status == 503 && stale.header("Retry-After") == .Some("4")
+            assert stale.header("Cache-Control") == .Some("no-store")
+            assert client.cookie("cart").is_none() && client.get("/cart")?.status == 200
+        }
+        provide { ReceivedAt(20_000_001) } {
+            assert http.call_exchange(http.TestReq.get("/fallback")).status == 200
+        }
+    }
+}
+
+priv layer StreamPaths: http.WorkerHandler {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.header("Upgrade").is_some() { return .Upgrade { head: http.ResponseHead.new(101) } }
+        .Pull { head: http.ResponseHead.ok() }
+    }
+}
+
+priv layer StreamBody: http.Exchange needs { http.Exchange } {
+    fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        assert meta.start_ns == 123
+        out.push_str("result")
+        .Done
+    }
+    ..
+}
+
+test "a worker pull uses the exchange and a worker upgrade is refused" {
+    provide { Cart, endpoint.Inline, StreamBody, StreamPaths, Dispatch, ReceivedAt(123) } {
+        let client = testkit.Client.new()?
+        assert std.bytes.eq(testkit.response(client.get("/fallback")?, 200)?, b"result")
+        let refused = client.send(http.TestReq.get("/fallback").header("Upgrade", "demo"))?
+        assert refused.status == 501
+    }
+}

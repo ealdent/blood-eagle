@@ -1,0 +1,125 @@
+namespace pulse
+
+priv fn single_file(size: u64) -> File {
+    File { name: "report.txt", media: "text/plain", size }
+}
+
+priv fn entry_failure(file: File, _content: UploadContent) -> UploadDecision<str> fails { Error } {
+    if file.size == 4 { fail Error.InvalidPatch }
+    .Consume("unexpected")
+}
+
+test "one complete middle entry can be postponed, retried and released in every storage mode" {
+    for storage in [UploadStorage.Memory, .Writer, .External] {
+        let uploads = Uploads.new(UploadLimits {
+            storage, files: 3, total_bytes: 9, file_bytes: 4, chunk_bytes: 4, idle_ms: 20,
+        })?
+        uploads.begin_many([("north", single_file(3)), ("bay", single_file(4)), ("south", single_file(2))], 0)?
+        let inspected = 0u64
+        let early = try uploads.consume_entry("bay", 1, { _, _ =>
+            inspected += 1
+            UploadDecision<bool>.Consume(true)
+        })
+        assert early is .Err(.Incomplete) && inspected == 0
+        let result = match storage {
+            .Memory => uploads.chunk("bay", 0, b"Tern", 2)?,
+            .Writer => uploads.write_chunk("bay", 0, b"Tern", 2, { _, _, _, _ => () })?,
+            .External => uploads.confirm_external("bay", 2, { key, meta =>
+                assert key == "bay"
+                meta.size
+            })?,
+        }
+        assert result.complete && uploads.reserved() == 9
+        let later = uploads.consume_entry("bay", 4, { file, content =>
+            inspected += 1
+            assert file.name == "report.txt"
+            match content {
+                .Memory(bytes) => {
+                    assert storage == .Memory && bytes.len() == 4 && std.bytes.starts_with(bytes, b"Tern")
+                },
+                .Writer => { assert storage == .Writer },
+                .External => { assert storage == .External },
+            }
+            UploadDecision<u64>.Postpone(file.size)
+        })?
+        let .Postpone(size) = later else { fail Error.InvalidPatch }
+        assert size == 4 && inspected == 1 && uploads.len() == 3
+        let broken = try { let _ = uploads.consume_entry("bay", 6, entry_failure)?; false }
+            catch { Error.InvalidPatch => true, _ => ? }
+        assert broken && uploads.reserved() == 9 && uploads.progress("bay", 7)?.complete
+        let accepted = uploads.consume_entry("bay", 8, { file, _ =>
+            inspected += 1
+            UploadDecision<str>.Consume(file.name.clone())
+        })?
+        let .Consume(label) = accepted else { fail Error.InvalidPatch }
+        assert label == "report.txt" && inspected == 2
+        assert uploads.len() == 2 && uploads.reserved() == 5 && uploads.buffered() == 0
+        assert uploads.keys()[0] == "north" && uploads.keys()[1] == "south"
+        assert (try uploads.consume_entry("bay", 9, { _, _ => UploadDecision<u64>.Consume(0) })) is .Err(.Missing)
+        let _ = uploads.begin("next", single_file(4), 10)?
+        assert uploads.keys()[2] == "next" && uploads.reserved() == 9
+    }
+}
+
+test "postponing a complete entry never extends its deadline or removes a younger sibling" {
+    let uploads = Uploads.new(UploadLimits { files: 2, idle_ms: 5 })?
+    let _ = uploads.begin("one", single_file(1), 0)?
+    let _ = uploads.chunk("one", 0, b"A", 1)?
+    let _ = uploads.begin("two", single_file(1), 4)?
+    let waiting = uploads.consume_entry("one", 5, { _, _ => UploadDecision<u64>.Postpone(1) })?
+    assert waiting is .Postpone(1)
+    let called = false
+    let late = try uploads.consume_entry("one", 6, { _, _ =>
+        called = true
+        UploadDecision<bool>.Consume(true)
+    })
+    assert late is .Err(.Expired) && !called && uploads.reserved() == 1
+    assert !uploads.progress("two", 6)?.complete
+}
+
+test "an empty external entry needs independent confirmation before any callback" {
+    let uploads = Uploads.new(UploadLimits { storage: .External })?
+    let _ = uploads.begin("empty", single_file(0), 0)?
+    let inspected = false
+    let early = try uploads.consume_entry("empty", 1, { _, _ =>
+        inspected = true
+        UploadDecision<bool>.Consume(true)
+    })
+    assert early is .Err(.Incomplete) && !inspected && uploads.len() == 1
+    let _ = uploads.confirm_external("empty", 2, { _, _ => 0u64 })?
+    let result = uploads.consume_entry("empty", 3, { _, source =>
+        assert source is .External
+        UploadDecision<str>.Consume("verified")
+    })?
+    assert result is .Consume("verified") && uploads.len() == 0
+}
+
+// Budget only the framework and a borrowing callback. User code is
+// free to allocate its own result in ordinary consume_entry callbacks.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn read_without_copy(mut uploads: Uploads, key: str, keep: bool) -> u64 fails { UploadError } {
+    let choice = uploads.consume_entry(key, 5, { _, content =>
+        let .Memory(bytes) = content else { fail UploadError.WrongStorage }
+        let size = bytes.len()
+        if keep { return UploadDecision<u64>.Postpone(size) }
+        UploadDecision<u64>.Consume(size)
+    })?
+    match choice {
+        .Consume(size) => size,
+        .Postpone(size) => size,
+    }
+}
+
+test "postponing and releasing an in-memory upload borrow the payload in place" {
+    let uploads = Uploads.new(UploadLimits { files: 2 })?
+    let block = Vec.filled<u8>(8192, 'a')
+    uploads.begin_many([("left", single_file(8192)), ("right", single_file(8192))], 0)?
+    let _ = uploads.chunk("left", 0, block.view_of(), 1)?
+    let _ = uploads.chunk("right", 0, block.view_of(), 2)?
+    assert read_without_copy(mut uploads, "left", true)? == 8192
+    assert uploads.buffered() == 16384 && uploads.reserved() == 16384
+    assert read_without_copy(mut uploads, "left", false)? == 8192
+    assert uploads.buffered() == 8192 && uploads.keys()[0] == "right"
+    assert read_without_copy(mut uploads, "right", false)? == 8192
+    assert uploads.buffered() == 0 && uploads.reserved() == 0
+}

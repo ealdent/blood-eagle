@@ -1,0 +1,119 @@
+namespace pubsub
+
+test "retire wakes a waiting reader without closing another task's subscriptions" {
+    provide { std.tasks.PoolTasks } {
+        let b = Broker.new(Selection { topics: ["a", "b"] }, 2)?
+        defer b.release()
+        for id in 0..2 {
+            assert b.subscribe(id, "a") == .Added
+            assert b.subscribe(id, "b") == .Added
+        }
+        let wait = std.sync.WaitFlag.new()
+        scope {
+            let reader = fork { b.receive(0, 5000) }
+            for _ in 0..2000 {
+                if b.stats(0) is .Some(s) && s.reading { break }
+                let _ = wait.wait_timeout(1_000_000)
+            }
+            assert b.stats(0) is .Some(s) && s.reading && !s.retired
+            assert !b.retire(2) && b.retire(0) && !b.retire(0)
+            assert b.publish(sample_publication("a", 1)) == Receipt { delivered: 1 }
+            assert b.publish(sample_publication("b", 2)) == Receipt { delivered: 1 }
+            assert std.tasks.Task.join_ok<Delivery>(move reader) is .Closed
+        }
+        assert b.receive(1) is .Message(item) && item.publication.body[0] == 1
+        assert b.receive(1) is .Message(item) && item.publication.body[0] == 2
+        assert b.receive(1) is .Empty
+        assert b.stats(0) is .Some(s) && s.retired && !s.reading && s.pending == 0 && s.accepted == 0
+        assert b.receive(0) is .Closed && b.subscribe(0, "a") == .Closed
+        assert (try b.replace_topics(0, ["a"])).err() == .Some(.Closed)
+        assert b.handoff(0, ["b"])? is .Ready(s) && s.retired && s.accepted == 0
+        assert b.receive(0) is .Empty
+        assert b.publish(sample_publication("a", 3)) == Receipt { delivered: 1 }
+        assert b.publish(sample_publication("b", 4)) == Receipt { delivered: 2 }
+        assert b.receive(0) is .Message(item) && item.publication.body[0] == 4
+        assert b.receive(0) is .Empty
+    }
+}
+
+test "earlier messages and a full mailbox gap drain before a retired receiver closes" {
+    let b = Broker.new(Selection { topics: ["a"] }, 1, BufferLimits { messages: 1 })?
+    defer b.release()
+    assert b.subscribe(0, "a") == .Added
+    assert b.publish(sample_publication("a", 1)) == Receipt { delivered: 1 }
+    for _ in 0..3 { assert b.publish(sample_publication("a", 9)) == Receipt { refused: 1 } }
+    assert b.retire(0)
+    assert b.publish(sample_publication("a", 2)) == Receipt {}
+    assert b.receive(0) is .Message(item) && item.publication.body[0] == 1
+    assert b.receive(0) is .Gap(3)
+    assert b.receive(0) is .Closed
+    assert b.handoff(0, ["a"])? is .Ready(s) && s.retired && s.dropped == 3 && s.pending == 0
+    assert b.publish(sample_publication("a", 4)) == Receipt { delivered: 1 }
+    assert b.retire(0)
+    assert b.handoff(0, ["a"])? is .Ready(s) && s.retired && s.dropped == 0 && s.pending == 1
+    assert b.receive(0) is .Empty
+    b.close()
+    assert !b.retire(0)
+    assert (try b.handoff(0, [])).err() == .Some(.Closed)
+}
+
+test "a terminal wake after an empty read cannot survive handoff or interrupt a borrowed callback" {
+    let b = Broker.new(Selection { topics: ["a"] })?
+    defer b.release()
+    assert b.subscribe(0, "a") == .Added
+    // Simulate timing out just as another task retires us. The terminal
+    // signal arrived after the read but before release of the reading flag.
+    assert b.with_delivery<bool>(0, { next =>
+        assert next is .Empty && b.retire(0)
+        assert b.receive(0) is .Busy
+        assert (try b.handoff(0, ["a"])) is .Ok(.Busy)
+        true
+    })
+    assert b.receive(0) is .Closed
+    assert b.handoff(0, ["a"])? is .Ready(s) && s.retired && s.pending == 0 && s.gap == 0
+    assert b.receive(0) is .Empty
+    assert b.publish(sample_publication("a", 5)) == Receipt { delivered: 1 }
+    assert b.with_delivery<bool>(0, { next =>
+        assert b.retire(0)
+        assert next is .Message(item) && item.publication.body[0] == 5
+        assert b.stats(0) is .Some(s) && s.retired && s.pending == 1 && s.reading
+        assert (try b.handoff(0, [])) is .Ok(.Busy)
+        true
+    })
+    assert b.receive(0) is .Closed
+    assert b.handoff(0, [])? is .Ready(s) && s.retired && s.pending == 0
+    assert b.stats(0) is .Some(s) && !s.retired && !s.reading
+    assert b.receive(0) is .Empty
+}
+
+test "one task can stop between publishes while its sibling sees the full sequence" {
+    provide { std.tasks.PoolTasks } {
+        let b = Broker.new(Selection { topics: ["a"] }, 2, BufferLimits { messages: 256 })?
+        defer b.release()
+        for id in 0..2 { assert b.subscribe(id, "a") == .Added }
+        assert b.publish(sample_publication("a", 0)) == Receipt { delivered: 2 }
+        let start = std.sync.WaitFlag.new()
+        scope {
+            let worker = fork {
+                assert start.wait_timeout(5_000_000_000)
+                let active = true
+                for i in 1..255 {
+                    let result = b.publish(sample_publication("a", i.to_u8()))
+                    if result.delivered == 1 { active = false }
+                    if active { assert result.delivered == 2 } else { assert result.delivered == 1 }
+                }
+            }
+            start.notify_all()
+            assert b.retire(0)
+            std.tasks.Task.join_ok<()>(move worker)
+        }
+        assert b.publish(sample_publication("a", 255)) == Receipt { delivered: 1 }
+        let .Some(s) = b.stats(0) else { assert false; return }
+        assert s.retired && s.accepted == s.pending && s.accepted >= 1 && s.accepted <= 255
+        for i in 0..256 {
+            if i < s.accepted { assert b.receive(0) is .Message(item) && item.publication.body[0] == i.to_u8() }
+            assert b.receive(1) is .Message(item) && item.publication.body[0] == i.to_u8()
+        }
+        assert b.receive(0) is .Closed && b.receive(1) is .Empty
+    }
+}

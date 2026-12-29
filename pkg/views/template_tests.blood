@@ -1,0 +1,99 @@
+namespace views
+
+test "named slots render the same escaped text, HTML, attributes and URLs as the inline strict interpolator" {
+    let source = r#"<article {{attrs:card}}><h1 title="{{title}}">{{ text: title }}</h1><a href="{{url:location}}">{{html:label}}</a></article>"#
+    let template = Template.compile_trusted(source)?
+    assert template.holes() == 5 && template.names().len() == 4
+    assert template.names()[0] == "card" && template.kind("title") == .Some(.Text)
+    assert template.kind("location") == .Some(.Url) && template.kind("label") == .Some(.Html)
+    let title = "Wind & \"rain\" <script>雪</script>"
+    let url = html.Url.parse_local("/shelf?name=a&b=1")?
+    let attrs = html.Attrs.new().class("selected").data("state", "a\"b")
+    let label = html.strict"<strong>$title</strong>"?
+    let expected = html.strict"<article $attrs><h1 title=\"$title\">$title</h1><a href=\"$url\">$label</a></article>"?
+    let actual = template.render([
+        ("label", .Html(label)), ("title", .Text(title)), ("location", .Url(url)), ("card", .Attrs(attrs)),
+    ])?
+    assert actual == expected && !actual.as_str().contains("<script>")
+}
+
+test "empty templates, escaped braces and repeated names are reusable with different bindings" {
+    let empty = Template.compile_trusted("", TemplateLimits { bytes: 0, holes: 0 })?
+    assert empty.render([])?.is_empty()
+    let static_page = Template.compile_trusted("<p>Snow 雪 {{{{example}}</p>")?
+    assert static_page.render([])?.as_str() == "<p>Snow 雪 {{example}}</p>"
+    let template = Template.compile_trusted("☀ {{day}} to {{day}}")?
+    assert template.render([("day", .Text("day & night"))])?.as_str() == "☀ day &amp; night to day &amp; night"
+    assert template.render([("day", .Text("{{other}}"))])?.as_str() == "☀ {{other}} to {{other}}"
+}
+
+test "parse errors identify byte positions and reject conflicting types and excess work" {
+    assert (try Template.compile_trusted("é {{open")) is .Err(.InvalidHole(3))
+    assert (try Template.compile_trusted("{{ }}")) is .Err(.InvalidHole(0))
+    assert (try Template.compile_trusted("{{eval:name}}")) is .Err(.InvalidHole(0))
+    assert (try Template.compile_trusted("{{not a name}}")) is .Err(.InvalidHole(0))
+    assert (try Template.compile_trusted("{{name}}{{html:name}}")) is .Err(.Conflict("name"))
+    assert (try Template.compile_trusted("{{x}}", TemplateLimits { bytes: 4 })) is .Err(.SourceTooLarge)
+    assert (try Template.compile_trusted("{{x}}{{x}}", TemplateLimits { holes: 1 })) is .Err(.TooManyHoles)
+    assert (try Template.compile_trusted("<span title=\"{{value}}")) is .Err(.Markup(_))
+    assert (try Template.compile_trusted("<{{tag}}>")) is .Err(.Markup(_))
+}
+
+test "binding failures are precise and leave the template reusable" {
+    let template = Template.compile_trusted("{{title}}{{html:body}}")?
+    template.check([("body", .Html), ("title", .Text)])?
+    assert (try template.check([("title", .Text)])) == .Err(.Missing("body"))
+    assert (try template.check([("title", .Text), ("body", .Url)])) ==
+        .Err(.WrongType { name: "body", expected: .Html, actual: .Url })
+    assert (try template.render([])) == .Err(.Missing("title"))
+    assert (try template.render([("typo", .Text("value"))])) == .Err(.Unknown("typo"))
+    assert (try template.render([("title", .Text("A")), ("title", .Text("B"))])) == .Err(.Duplicate("title"))
+    assert (try template.render([("title", .Text("A")), ("body", .Text("<p>"))])) ==
+        .Err(.WrongType { name: "body", expected: .Html, actual: .Text })
+    let body = html.strict"<p>Visible</p>"?
+    assert template.render([("body", .Html(body)), ("title", .Text("A"))])?.as_str() == "A<p>Visible</p>"
+}
+
+test "runtime values are checked in context after the trusted source passed preflight" {
+    let template = Template.compile_trusted(r#"<a href="{{href}}">{{label}}</a>"#)?
+    let bad = try template.render([("href", .Text("javascript:alert(1)")), ("label", .Text("Unsafe"))])
+    assert bad is .Err(.Markup(_))
+    let safe = template.render([("href", .Text("/book/1")), ("label", .Text("<Book>"))])?
+    assert safe.as_str() == r#"<a href="/book/1">&lt;Book&gt;</a>"#
+}
+
+test "literal hints retain UTF-8, escaped braces, adjacent and repeated holes" {
+    let template = Template.compile_trusted("☀{{{{ {{day}}{{day}} / {{night}}☾")?
+    assert template.literals() == "☀{{  / ☾"
+    let cuts = template.cuts()
+    assert cuts.len() == 3 && cuts[0] == 6 && cuts[1] == 6 && cuts[2] == 9
+    let first = template.render([("night", .Text("🌘")), ("day", .Text("<"))])?
+    assert first.as_str() == "☀{{ &lt;&lt; / 🌘☾"
+    let other = template.render([("day", .Text("A")), ("night", .Text("B"))])?
+    assert other.as_str() == "☀{{ AA / B☾"
+    assert template.cuts()[2] == 9 && template.literals() == "☀{{  / ☾"
+    let plain = Template.compile_trusted("{{{{")?
+    assert plain.render([])?.as_str() == "{{" && plain.cuts().is_empty()
+}
+
+test "small and large renders share the same binding checks and source order" {
+    for count in [32u64, 33u64, 150u64] {
+        let source = ""
+        let expected = ""
+        let bindings: Vec<(str, Binding)> = []
+        let fields: Vec<(str, Hole)> = []
+        for index in 0..count {
+            source.push("{{field$index}} ")
+            expected.push("$index ")
+            let reverse = count - 1 - index
+            bindings.push(("field$reverse", .Text("$reverse")))
+            fields.push(("field$reverse", .Text))
+        }
+        let template = Template.compile_trusted(source)?
+        template.check(fields.view_of())?
+        assert template.render(bindings.view_of())?.as_str() == expected
+        assert (try template.render(bindings.view_of()[0..count - 1])) == .Err(.Missing("field0"))
+        bindings.push(("field0", .Text("second")))
+        assert (try template.render(bindings.view_of())) == .Err(.Duplicate("field0"))
+    }
+}

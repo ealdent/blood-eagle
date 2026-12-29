@@ -1,0 +1,73 @@
+namespace generator
+
+priv fn persistent_accounts(p: Project) -> bool {
+    for f in p.features {
+        if f.kind == "auth" { return f.options.contains("persistent") }
+    }
+    false
+}
+
+/// The journal and in-memory directory must share one server lifetime.
+/// Inspect, release.check, routes and migrate never enter this wrapper.
+priv fn with_accounts(p: Project, startup: str) -> str {
+    let durable = persistent_accounts(p)
+    let body = startup.replace("@server_entry@", if durable { "run_application" } else { "serve" })
+        .replace("@storage@", if durable { ", auth.Storage" } else { "" })
+    if !durable { return body }
+    body = body.replace("@bind_check@", "")
+    let wrapper = r#"priv fn private_directory(path: str, create: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.trim().is_empty() { return false }
+    let public = std.sys.Fs.resolve("priv/static")?
+    let target = std.sys.Fs.resolve(path)?
+    if target == public || std.path.is_under_in(std.path.host_flavor(), target, public) { return false }
+    if std.sys.Fs.exists(path)? {
+        let current = std.sys.Fs.stat(path)?
+        return current.kind == .Dir && (std.os.target() is .Windows || (current.mode & 63u16) == 0)
+    }
+    if !create { return true }
+    let parent = std.path.parent(path) ?? "."
+    std.sys.Fs.make_dir_all(parent)?
+    std.sys.Fs.create_dir_mode(path, 448)?
+    true
+}
+
+priv fn check_storage(path: str, create: bool) -> bool needs {
+    std.sys.Env, std.sys.Fs
+} fails { std.sys.IoError } {
+    let mail = std.sys.Env.var("BLOOD_MAIL_PATH") ?? "build/mail"
+    let journal = std.sys.Fs.resolve(path)?
+    let mailbox = std.sys.Fs.resolve(mail)?
+    let host = std.path.host_flavor()
+    if journal == mailbox || std.path.is_under_in(host, journal, mailbox) || std.path.is_under_in(host, mailbox, journal) {
+        return false
+    }
+    if !private_directory(path, false)? || !private_directory(mail, false)? { return false }
+    if !create { return true }
+    private_directory(path, true)? && private_directory(mail, true)?
+}
+
+priv fn serve(cfg: Config, move table: Vec<routes.Route>) -> u8 needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks,
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random
+} {
+@bind_check@    let path = std.sys.Env.var("BLOOD_AUTH_PATH") ?? "var/@app@/accounts"
+    if !(check_storage(path, true) ?? false) { return startup_failed("invalid private account or mail directory") }
+    let journal = accountstore.Store.open(path) ?? return startup_failed("cannot open the account journal")
+    let result = provide { accountstore.Journal(journal) } {
+        run_application(cfg, move table@bind_arg@)
+    }
+    accountstore.Store.close(move journal) ?? return startup_failed("cannot close the account journal")
+    result
+}
+
+"#
+    if postgres(p) && contains_kind(p, "schema") {
+        let checked = r#"    if database_config().is_none() { return startup_failed("set BLOOD_DATABASE_URL to a valid PostgreSQL URL") }
+"#
+        wrapper = wrapper.replace("@bind_check@", "@bind_check@$checked")
+            .replace("std.sys.Fs, std.sys.Random", "std.sys.Fs, std.sys.Random, std.sys.Dns, std.sys.TlsRoots")
+    }
+    let text = wrapper.replace("@app@", p.name)
+    text.push(body)
+    text
+}

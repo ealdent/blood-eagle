@@ -1,0 +1,167 @@
+namespace routes
+
+priv fn book_schemas() -> Vec<ObjectSchema> {
+    [
+        ObjectSchema {
+            name: "BookInput",
+            properties: [
+                Property { name: "title", min_length: .Some(1), max_length: .Some(255) },
+                Property { name: "stage", value: .Enum(["draft", "printed"]), required: false },
+                Property { name: "written", value: .Date },
+                Property { name: "modified", value: .DateTime },
+                Property { name: "code", value: .Uuid },
+                Property { name: "metadata", value: .AnyObject },
+                Property { name: "files", value: .Base64, array: true, min_items: .Some(1), max_items: .Some(3), max_length: .Some(16) },
+            ],
+        },
+        ObjectSchema {
+            name: "ShelfPage",
+            properties: [
+                Property { name: "entries", value: .Object("BookInput"), array: true },
+                Property { name: "next", value: .Integer, minimum: .Some(1), maximum: .Some(100), nullable: true },
+            ],
+        },
+    ]
+}
+
+test "OpenAPI matches JSON service inputs and nested page responses against supplied components" {
+    let routes = described_table()?
+    routes.push(Route {
+        id: 450, method: .Get, pattern: "/shelf", handler: "shelf",
+        operation: Operation { status: .Some(200), response_type: "ShelfPage" },
+    })
+    let data = openapi_with(routes, "Library", "1", book_schemas())?
+    let document = std.json.decode<std.json.Value>(data)?
+    let paths = document.get("paths")?
+    let create = paths.get("/orgs/{org}/books")?.get("post")?
+    let body = create.get("requestBody")?.get("content")?.get("application/json")?
+    assert body.get("schema")?.get(r#"$ref"#)? == string_value("#/components/schemas/BookInput")
+    let response = paths.get("/shelf")?.get("get")?.get("responses")?.get("200")?
+    let json = response.get("content")?.get("application/json")?
+    assert json.get("schema")?.get(r#"$ref"#)? == string_value("#/components/schemas/ShelfPage")
+    let components = document.get("components")?.get("schemas")?
+    let input = components.get("BookInput")?
+    let fields = input.get("properties")?
+    assert input.get("required")?.at(1)? == string_value("written")
+    assert fields.get("title")?.get("maxLength")? == numeric_value(255)
+    assert fields.get("stage")?.get("enum")?.at(1)? == string_value("printed")
+    assert fields.get("written")?.get("format")? == string_value("date")
+    assert fields.get("modified")?.get("format")? == string_value("date-time")
+    assert fields.get("code")?.get("format")? == string_value("uuid")
+    let metadata = fields.get("metadata")?
+    assert metadata.get("type")? == string_value("object")
+    assert metadata.get("additionalProperties")? == .Bool { value: true }
+    let files = fields.get("files")?
+    assert files.get("minItems")? == numeric_value(1)
+    assert files.get("maxItems")? == numeric_value(3)
+    assert files.get("items")?.get("contentEncoding")? == string_value("base64")
+    assert files.get("items")?.get("maxLength")? == numeric_value(16)
+    let page = components.get("ShelfPage")?.get("properties")?
+    assert page.get("entries")?.get("items")?.get(r#"$ref"#)? == string_value("#/components/schemas/BookInput")
+    assert page.get("next")?.get("anyOf")?.at(0)?.get("maximum")? == numeric_value(100)
+    assert page.get("next")?.get("anyOf")?.at(1)?.get("type")? == string_value("null")
+    assert openapi(routes, "Library", "1")? == openapi_with(routes, "Library", "1", [])?
+}
+
+priv fn refuses_schema(table: [Route], schemas: [ObjectSchema]) -> bool {
+    let doc: Option<str> = try openapi_with(table, "", "", schemas)
+    doc.is_none()
+}
+
+test "OpenAPI only accepts declared components and consistent field metadata" {
+    let table = described_table()?
+    let first = book_schemas()[0].clone()
+    let duplicate: Vec<ObjectSchema> = [first.clone(), first.clone()]
+    assert refuses_schema(table, duplicate)
+    let invalid = ObjectSchema { name: "../object", properties: [] }
+    assert refuses_schema(table, [invalid])
+    let fields: Vec<Property> = [
+        Property { name: "other", value: .Object("Missing") },
+        Property { name: "bad", value: .Enum(["a", "a"]) },
+        Property { name: "bad", value: .Enum([]) },
+        Property { name: "bad", value: .Boolean, minimum: .Some(0) },
+        Property { name: "bad", value: .AnyObject, max_length: .Some(2) },
+        Property { name: "bad", max_items: .Some(1) },
+        Property { name: "bad", min_items: .Some(1) },
+        Property { name: "bad", array: true, max_items: .Some(1), min_items: .Some(2) },
+        Property { name: "bad", maximum: .Some(4) },
+        Property { name: "bad", value: .Integer, minimum: .Some(10), maximum: .Some(4) },
+        Property { name: "bad", value: .Number, min_length: .Some(1) },
+        Property { name: "bad", min_length: .Some(10), max_length: .Some(1) },
+        Property { name: "title" },
+        Property { name: "" },
+    ]
+    for field in fields {
+        let item = first.clone()
+        item.properties.push(field.clone())
+        assert refuses_schema(table, [item])
+    }
+    let node = ObjectSchema { name: "Node", properties: [
+        Property { name: "children", value: .Object("Node"), array: true, required: false },
+    ] }
+    assert openapi_with(table, "", "", [node])?.contains("#/components/schemas/Node")
+}
+
+test "OpenAPI resolves JSON arrays and attaches headers to both primary and alternative statuses" {
+    let route = Route {
+        id: 77, method: .Post, pattern: "/bulk", handler: "bulk",
+        operation: Operation {
+            status: .Some(201), response_type: "Vec<ShelfPage>",
+            params: [http.ParamContract {
+                name: "body", wire_name: "body", location: .Body, type_name: "std.Vec<BookInput>", required: true,
+            }],
+        },
+    }
+    let extras: Vec<Reply> = [
+        Reply { route_id: 77, status: 201, headers: [ReplyHeader { name: "ETag", required: true }] },
+        Reply { route_id: 77, status: 422, description: "Invalid entry", response_type: "BookInput" },
+        Reply { route_id: 77, status: 503, headers: [ReplyHeader { name: "Retry-After", type_name: "u64" }] },
+    ]
+    let data = openapi_with([route.clone()], "Library", "2", book_schemas(), extras)?
+    let document = std.json.decode<std.json.Value>(data)?
+    let post = document.get("paths")?.get("/bulk")?.get("post")?
+    let body = post.get("requestBody")?.get("content")?.get("application/json")?.get("schema")?
+    assert body.get("type")? == string_value("array")
+    assert body.get("items")?.get(r#"$ref"#)? == string_value("#/components/schemas/BookInput")
+    let outcomes = post.get("responses")?
+    let done = outcomes.get("201")?
+    let page = done.get("content")?.get("application/json")?.get("schema")?
+    assert page.get("type")? == string_value("array")
+    assert page.get("items")?.get(r#"$ref"#)? == string_value("#/components/schemas/ShelfPage")
+    assert done.get("headers")?.get("ETag")?.get("required")? == .Bool { value: true }
+    let error = outcomes.get("422")?
+    assert error.get("description")? == string_value("Invalid entry")
+    let issue = error.get("content")?.get("application/json")?.get("schema")?
+    assert issue.get(r#"$ref"#)? == string_value("#/components/schemas/BookInput")
+    let delay = outcomes.get("503")?.get("headers")?.get("Retry-After")?
+    assert delay.get("schema")?.get("minimum")? == numeric_value(0)
+    let plain = openapi([route], "", "")?
+    assert plain.contains("Vec<ShelfPage>")
+    assert !plain.contains("#/components/schemas/")
+}
+
+test "OpenAPI rejects conflicting response documentation and headers with no wire representation" {
+    let table: Vec<Route> = [Route {
+        id: 12, method: .Get, pattern: "/", handler: "index",
+        operation: Operation { status: .Some(200), response_type: "Vec<BookInput>" },
+    }]
+    let primary = Reply { route_id: 12, status: 200 }
+    let examples: Vec<Vec<Reply>> = [
+        [primary.clone(), primary.clone()],
+        [Reply { route_id: 13, status: 200 }],
+        [Reply { route_id: 12, status: 99 }],
+        [Reply { route_id: 12, status: 600 }],
+        [Reply { route_id: 12, status: 304, response_type: "BookInput" }],
+        [Reply { route_id: 12, status: 200, response_type: "BookInput" }],
+        [Reply { route_id: 12, status: 200, headers: [
+            ReplyHeader { name: "ETag" }, ReplyHeader { name: "etag" },
+        ] }],
+    ]
+    for name in ["", "Last Modified", "Content-Type", "X-Test:", "Multi\nLine"] {
+        examples.push([Reply { route_id: 12, status: 304, headers: [ReplyHeader { name: name.clone() }] }])
+    }
+    for invalid in examples {
+        let doc: Option<str> = try openapi_with(table, "", "", book_schemas(), invalid)
+        assert doc.is_none()
+    }
+}

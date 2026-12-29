@@ -1,0 +1,341 @@
+namespace channelwork
+
+test "private answers do not enlarge each slot in the pool completion queue" {
+    assert std.mem.size_of<Outcome>() <= std.mem.size_of<channels.Action>() + std.mem.size_of<u64>()
+}
+
+priv fn call_selected(topic: str, name: str) -> bool {
+    topic == "room:local" && name != "sync"
+}
+
+priv layer SameOwner: channels.Calls {
+    fn handle_call(_id: u64, _identity: str, m: channels.Message) -> Option<channels.Answer> {
+        .Some(channels.Answer { value: .Str { value: "inline-${m.event}" } })
+    }
+}
+
+priv layer InspectState: Handler needs { std.sys.Clock } {
+    fn call(ctx: Context, identity: str, m: channels.Message) -> Option<channels.Answer> {
+        assert identity == "reader" && !ctx.cancelled() && m.reply_ref.is_none()
+        assert m.socket_assigns.read<str>() == .Some("paid")
+        if m.event == "absent" { return .None }
+        if m.event == "finish" {
+            return .Some(channels.Answer {
+                value: .Str { value: "closed" }, action: channels.Action { close: true },
+            })
+        }
+        if m.event == "illegal" {
+            return .Some(channels.Answer {
+                value: .Null, action: channels.Action { reply: .Ok(channels.Payload.empty()), close: true },
+            })
+        }
+        let update: Map<str, std.json.Value> = Map.new()
+        if m.event == "change" {
+            assert m.state.is_empty()
+            assert (try m.payload.get("reason")) is .Ok(value) && value.as_str() == .Some("task")
+            update.insert("step", .Str { value: "one" })
+            let notice = channels.Push { event: "changed" }
+            return .Some(channels.Answer {
+                value: .Str { value: "first" }, action: channels.Action { update_state: .Some(move update), pushes: [notice] },
+            })
+        }
+        if m.event == "read" {
+            assert m.state.get_view("step") is .Some(value) && value.as_str() == .Some("one")
+            return .Some(channels.Answer { value: .Str { value: "second" } })
+        }
+        if m.event == "binary" { assert m.binary == .Some([255u8, 0u8]) }
+        .Some(channels.Answer { value: .Str { value: m.event.clone() } })
+    }
+    fn perform(_ctx: Context, _identity: str, m: channels.Message) -> channels.Action {
+        assert m.event == "read" && m.reply_ref == .Some("client") && m.state.contains("step")
+        channels.Action { reply: .Ok(channels.Payload.json(m.state)) }
+    }
+}
+
+priv fn issue_call(pool: Pool, mut h: channels.Hub, move request: channels.Push,
+    response: std.sync.Channel<channels.CallResponse>, stop: std.sync.Shared<std.sync.WaitFlag>,
+    limit: u64 = 256) -> channels.CallStatus needs { std.sys.Clock, channels.SocketHandler, channels.Guard, channels.Calls } {
+    let port = channels.CallSender.new(response.sink(), stop.share(), limit)
+    provide { DispatchCalls(pool, CallRules { choose: call_selected }) } {
+        h.request_call(1, message(1, "unused"), request, move port)
+    }
+}
+
+priv fn held_calls(pool: Pool) -> u64 {
+    pool.state.with_mutex { state =>
+        assert state.replies.slots.len() == state.replies.live.len_linear()
+        state.replies.slots.len()
+    }
+}
+
+priv fn private_value(response: std.sync.Channel<channels.CallResponse>) -> str {
+    let .Ok(.Answer(value)) = response.try_recv() else { assert false; return "" }
+    value.as_str() ?? ""
+}
+
+test "private calls share one lane with client events and reload state on promotion" {
+    let pool = Pool.new(Config { max_input_bytes: 1024, timings: true, per_channel: 3 })?
+    defer pool.release()
+    let h = opened(.Some("paid"))?
+    let first = std.sync.Channel.new<channels.CallResponse>(1)
+    defer first.release()
+    let second = std.sync.Channel.new<channels.CallResponse>(1)
+    defer second.release()
+    let stop = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer { std.sync.Shared.release<std.sync.WaitFlag>(move stop) }
+    provide { std.sys.Clock.Test, Reader, channels.Guard.Allow, SameOwner, InspectState } {
+        let change = channels.Push { event: "change", payload: channels.Payload.json(ErrorReply { reason: "task" }) }
+        assert issue_call(pool, mut h, move change, first, stop) == .Deferred
+        assert issue_call(pool, mut h, channels.Push { event: "read" }, second, stop) == .Deferred
+        assert dispatch_frame(pool, mut h, r#"["1","client","room:local","read",{}]"#) == .Accepted
+        assert held_calls(pool) == 2 && pool.stats().pending == 3 && pool.ready.len() == 1
+        timed_step(pool)
+        let _ = harvest(pool, mut h, 0)
+        assert private_value(first) == "first" && held_calls(pool) == 1
+        assert has_text(mut h, "changed") && h.pop(1).is_none() && second.try_recv().is_err()
+        timed_step(pool)
+        let _ = harvest(pool, mut h, 0)
+        assert private_value(second) == "second" && held_calls(pool) == 0 && h.pop(1).is_none()
+        timed_step(pool)
+        let _ = harvest(pool, mut h, 0)
+        assert has_text(mut h, "step") && h.pop(1).is_none()
+        assert pool.stats().pending == 0 && pool.stats().input_bytes == 0
+        assert pool.timings() is .Some(times) && times.event.callbacks == 3
+    }
+}
+
+test "worker calls preserve local routing, private response limits and error isolation" {
+    let pool = Pool.new(Config { max_input_bytes: 1024, result_bytes: 2048 })?
+    defer pool.release()
+    let h = opened(.Some("paid"))?
+    let response = std.sync.Channel.new<channels.CallResponse>(1)
+    defer response.release()
+    let holder = response.sink()
+    defer holder.release()
+    let stop = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer { std.sync.Shared.release<std.sync.WaitFlag>(move stop) }
+    provide { std.sys.Clock.Test, Reader, channels.Guard.Allow, SameOwner, InspectState } {
+        assert issue_call(pool, mut h, channels.Push { event: "sync" }, response, stop) == .Answered
+        assert private_value(response) == "inline-sync" && pool.stats().submitted == 0
+        let large = channels.Push { event: "large", payload: channels.Payload.binary(Vec.filled<u8>(2048, 0)) }
+        assert issue_call(pool, mut h, move large, response, stop) == .Failed(.Busy)
+        assert response.try_recv() is .Ok(.Failed(.Busy)) && held_calls(pool) == 0
+        assert issue_call(pool, mut h, channels.Push { event: "absent" }, response, stop) == .Deferred
+        timed_step(pool)
+        let _ = harvest(pool, mut h, 0)
+        assert response.try_recv() is .Ok(.Failed(.Unhandled))
+        assert issue_call(pool, mut h, channels.Push { event: "illegal" }, response, stop) == .Deferred
+        timed_step(pool)
+        let _ = harvest(pool, mut h, 0)
+        assert response.try_recv() is .Ok(.Failed(.Invalid)) && h.current(1, message(1, "ref"))
+        let change = channels.Push { event: "change", payload: channels.Payload.json(ErrorReply { reason: "task" }) }
+        assert issue_call(pool, mut h, move change, response, stop, 6) == .Deferred
+        timed_step(pool)
+        let _ = harvest(pool, mut h, 0)
+        assert response.try_recv() is .Ok(.Failed(.TooLarge)) && h.pop(1).is_none()
+        let binary = channels.Push { event: "binary", payload: channels.Payload.binary([255, 0]) }
+        assert issue_call(pool, mut h, move binary, response, stop, 8) == .Deferred
+        timed_step(pool)
+        let _ = harvest(pool, mut h, 0)
+        assert private_value(response) == "binary" && h.pop(1).is_none()
+        assert held_calls(pool) == 0 && pool.stats().pending == 0 && pool.stats().input_bytes == 0
+    }
+}
+
+test "abandoned private calls drop running effects and skip waiting work in place" {
+    let pool = Pool.new(Config { max_input_bytes: 1024 })?
+    defer pool.release()
+    let h = opened(.Some("paid"))?
+    let response = std.sync.Channel.new<channels.CallResponse>(3)
+    defer response.release()
+    let old = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer { std.sync.Shared.release<std.sync.WaitFlag>(move old) }
+    let current = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer { std.sync.Shared.release<std.sync.WaitFlag>(move current) }
+    provide { std.sys.Clock.Test, Reader, channels.Guard.Allow, SameOwner, InspectState } {
+        let change = channels.Push { event: "change", payload: channels.Payload.json(ErrorReply { reason: "task" }) }
+        assert issue_call(pool, mut h, move change, response, old) == .Deferred
+        assert issue_call(pool, mut h, channels.Push { event: "expired" }, response, old) == .Deferred
+        assert issue_call(pool, mut h, channels.Push { event: "current" }, response, current) == .Deferred
+        timed_step(pool)
+        old.with({ flag => flag.notify_all() })
+        assert held_calls(pool) == 3
+        let _ = harvest(pool, mut h, 0)
+        assert h.pop(1).is_none() && held_calls(pool) == 1 && pool.stats().pending == 1
+        timed_step(pool)
+        let _ = harvest(pool, mut h, 0)
+        assert private_value(response) == "current" && response.try_recv().is_err()
+        assert held_calls(pool) == 0 && pool.stats().pending == 0 && pool.stats().cancelled == 2
+    }
+}
+
+test "private call deadlines and shutdown consume each running or waiting reply port once" {
+    let pool = Pool.new(Config { max_input_bytes: 1024, timeout_ms: 10 })?
+    defer pool.release()
+    let h = opened(.Some("paid"))?
+    let responses = std.sync.Channel.new<channels.CallResponse>(4)
+    defer responses.release()
+    let holder = responses.sink()
+    defer holder.release()
+    let stop = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer { std.sync.Shared.release<std.sync.WaitFlag>(move stop) }
+    provide { std.sys.Clock.Test, Reader, channels.Guard.Allow, SameOwner, InspectState } {
+        for _ in 0..2 {
+            assert issue_call(pool, mut h, channels.Push { event: "late" }, responses, stop) == .Deferred
+        }
+        timed_step(pool)
+        std.sys.Clock.Test.advance(std.time.millis(10))
+        let _ = harvest(pool, mut h, 10)
+        for _ in 0..2 { assert responses.try_recv() is .Ok(.Timeout) }
+        assert responses.try_recv().is_err() && held_calls(pool) == 0 && h.pop(1).is_none()
+        assert pool.stats().pending == 0 && pool.stats().timed_out == 2 && pool.ready.len() == 0
+        for _ in 0..3 {
+            assert issue_call(pool, mut h, channels.Push { event: "stopping" }, responses, stop) == .Deferred
+        }
+        close(pool)
+        close(pool)
+        for _ in 0..3 { assert responses.try_recv() is .Ok(.Closed) }
+        assert responses.try_recv().is_err() && held_calls(pool) == 0 && h.pop(1).is_none()
+        assert pool.stats().pending == 0 && pool.stats().cancelled == 3 && pool.stats().input_bytes == 0
+    }
+}
+
+test "revocation blocks a worker answer and stale promotion releases all private handles" {
+    let pool = Pool.new(Config { max_input_bytes: 1024 })?
+    defer pool.release()
+    let h = opened(.Some("paid"))?
+    let responses = std.sync.Channel.new<channels.CallResponse>(4)
+    defer responses.release()
+    let stop = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer { std.sync.Shared.release<std.sync.WaitFlag>(move stop) }
+    provide { std.sys.Clock.Test, Reader, SameOwner, InspectState } {
+        provide { channels.Guard.Allow } {
+            for _ in 0..3 {
+                let change = channels.Push { event: "change", payload: channels.Payload.json(ErrorReply { reason: "task" }) }
+                assert issue_call(pool, mut h, move change, responses, stop) == .Deferred
+            }
+            timed_step(pool)
+        }
+        provide { InboxRevoked } { let _ = harvest(pool, mut h, 0) }
+        for _ in 0..3 { assert responses.try_recv() is .Ok(.Failed(.Stale)) }
+        assert held_calls(pool) == 0 && h.pop(1).is_none() && pool.ready.len() == 0
+        assert pool.stats().pending == 0 && pool.stats().input_bytes == 0 && pool.stats().cancelled == 3
+    }
+}
+
+test "late worker answers cannot overwrite state or push after another update" {
+    let pool = Pool.new(Config { max_input_bytes: 1024 })?
+    defer pool.release()
+    let h = opened(.Some("paid"))?
+    let responses = std.sync.Channel.new<channels.CallResponse>(1)
+    defer responses.release()
+    let stop = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer { std.sync.Shared.release<std.sync.WaitFlag>(move stop) }
+    provide { std.sys.Clock.Test, Reader, channels.Guard.Allow, SameOwner, InspectState } {
+        let change = channels.Push { event: "change", payload: channels.Payload.json(ErrorReply { reason: "task" }) }
+        assert issue_call(pool, mut h, move change, responses, stop) == .Deferred
+        timed_step(pool)
+        let .Some(reference) = h.member_reference(1, "room:local") else { assert false; return }
+        let values: Map<str, std.json.Value> = Map.new()
+        values.insert("saved", .Bool { value: true })
+        let action = channels.Action { update_state: .Some(move values) }
+        assert h.complete_inbox(1, reference, .Info, move action) == .Accepted
+        let _ = harvest(pool, mut h, 0)
+        assert responses.try_recv() is .Ok(.Failed(.Invalid)) && h.pop(1).is_none()
+        assert h.refresh_state(1, mut reference) && reference.state.contains("saved") && !reference.state.contains("step")
+        assert held_calls(pool) == 0 && pool.stats().pending == 0
+    }
+}
+
+test "private call cancellation frees a pressured waiting slot without overtaking its neighbors" {
+    let h = opened(.Some("paid"))?
+    let sample = message(1, "unused")
+    sample.reply_ref = .None
+    sample.event = "one"
+    sample.payload = std.json.object().finish()
+    assert h.refresh_state(1, mut sample)
+    let bytes = compact("reader", sample).bytes
+    for budget in ["all", "channel", "peer", "topic", "bytes"] {
+        let pool = Pool.new(Config {
+            workers: 1, max_in_flight: if budget == "all" { 3 } else { 4 },
+            per_channel: if budget == "channel" || budget == "all" { 3 } else { 4 },
+            per_peer: if budget == "peer" { 3 } else { 0 }, per_topic: if budget == "topic" { 3 } else { 0 },
+            max_input_bytes: if budget == "bytes" { 3 * bytes } else { 1024 },
+        })?
+        defer pool.release()
+        let response = std.sync.Channel.new<channels.CallResponse>(4)
+        defer response.release()
+        let old = std.sync.Shared.new(std.sync.WaitFlag.new())
+        defer { std.sync.Shared.release<std.sync.WaitFlag>(move old) }
+        let keep = std.sync.Shared.new(std.sync.WaitFlag.new())
+        defer { std.sync.Shared.release<std.sync.WaitFlag>(move keep) }
+        provide { std.sys.Clock.Test, Reader, channels.Guard.Allow, SameOwner, InspectState } {
+            assert issue_call(pool, mut h, channels.Push { event: "one" }, response, keep) == .Deferred
+            assert issue_call(pool, mut h, channels.Push { event: "old" }, response, old) == .Deferred
+            assert issue_call(pool, mut h, channels.Push { event: "two" }, response, keep) == .Deferred
+            old.with({ flag => flag.notify_all() })
+            assert issue_call(pool, mut h, channels.Push { event: "end" }, response, keep) == .Deferred
+            assert pool.stats().pending == 3 && held_calls(pool) == 3
+            assert pool.stats().cancelled == 1 && pool.stats().rejected == 0
+            for name in ["one", "two", "end"] {
+                timed_step(pool)
+                let _ = harvest(pool, mut h, 0)
+                assert private_value(response) == name
+            }
+            assert pool.stats().pending == 0 && pool.stats().input_bytes == 0 && held_calls(pool) == 0
+            assert usage(pool, 1) == 0 && response.try_recv().is_err() && h.pop(1).is_none()
+        }
+    }
+}
+
+priv fn apply_private(pool: Pool, mut h: channels.Hub)
+    needs { channels.SocketHandler, channels.Guard, std.sys.Clock } {
+    provide { Dispatch(pool) } { let _ = harvest(pool, mut h, 0) }
+}
+
+test "a private call can end its own membership while replying and retire only later handles" {
+    let pool = Pool.new(Config { max_input_bytes: 1024 })?
+    defer pool.release()
+    let h = opened(.Some("paid"))?
+    let current = std.sync.Channel.new<channels.CallResponse>(1)
+    defer current.release()
+    let later = std.sync.Channel.new<channels.CallResponse>(1)
+    defer later.release()
+    let stop = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer { std.sync.Shared.release<std.sync.WaitFlag>(move stop) }
+    provide { std.sys.Clock.Test, Reader, channels.Guard.Allow, SameOwner, InspectState } {
+        assert issue_call(pool, mut h, channels.Push { event: "finish" }, current, stop) == .Deferred
+        assert issue_call(pool, mut h, channels.Push { event: "later" }, later, stop) == .Deferred
+        timed_step(pool)
+        apply_private(pool, mut h)
+        assert private_value(current) == "closed" && later.try_recv() is .Ok(.Failed(.Stale))
+        assert has_text(mut h, "phx_close") && h.pop(1).is_none()
+        assert pool.stats().completed == 1 && pool.stats().cancelled == 1
+        assert pool.stats().pending == 0 && pool.stats().input_bytes == 0 && held_calls(pool) == 0
+    }
+}
+
+test "the worker cancellation check observes a private timeout before starting a submitted read" {
+    let pool = Pool.new(Config { workers: 1 })?
+    defer pool.release()
+    let h = opened(.Some("paid"))?
+    let response = std.sync.Channel.new<channels.CallResponse>(1)
+    defer response.release()
+    let stop = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer { std.sync.Shared.release<std.sync.WaitFlag>(move stop) }
+    provide { std.sys.Host, std.tasks.PoolTasks, Reader, channels.Guard.Allow, SameOwner, InspectState } {
+        assert issue_call(pool, mut h, channels.Push { event: "early" }, response, stop) == .Deferred
+        stop.with({ flag => flag.notify_all() })
+        let .Ok(work) = pool.ready.try_recv() else { assert false; return }
+        let (peer, key, deadline) = match work {
+            .Channel(job) => (job.peer, job_key(job), job.deadline_ms),
+            .Connect(_) => { assert false; return },
+        }
+        let result = execute(pool, work, peer, key, deadline)
+        assert result is .Cancelled && pool.stats().pending == 1 && held_calls(pool) == 1
+        assert pool.done.try_send(Finished { generation: key, result }).is_ok()
+        let _ = harvest(pool, mut h, 0)
+        assert pool.stats().cancelled == 1 && pool.stats().pending == 0 && held_calls(pool) == 0
+        assert response.try_recv().is_err() && h.pop(1).is_none()
+    }
+}

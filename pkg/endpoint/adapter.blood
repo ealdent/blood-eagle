@@ -1,0 +1,166 @@
+namespace endpoint
+
+/// Mutable state for a single dispatch. Request bytes remain owned by the
+/// transport. Use only static, public stage names in diagnostic events.
+pub struct Exchange {
+    pub request_id: u64,
+    /// Present only on linked workers. Ask the listener's Links for a
+    /// cancellation source if a disposable operation can be abandoned.
+    pub client: Option<Client> = .None,
+    pub stage: str,
+    pub response: http.Response,
+    /// Origin of an explicitly reported failure before response hooks.
+    /// Retain public status only, never the application error value.
+    pub failure: Option<Failure> = .None,
+    /// Active only while a tracing wrapper runs route code.
+    pub trace: Option<std.log.SpanContext> = .None,
+}
+
+/// Use Steps for the built-in enter and leave callbacks. With Explicit,
+/// handle owns the entire pipeline, including the decision to run each step.
+@derive(Copy, Eq)
+pub enum Middleware { Steps, Explicit }
+
+/// Site implementations choose how to interpret route and middleware names.
+pub shareable service Site {
+    fn middleware() -> Middleware { .Steps }
+    /// Render a routing miss or method error before the observer sees it.
+    /// This callback can run on the listener and must not block.
+    fn unmatched(_req: http.Request, mut _tx: Exchange) {}
+    /// Run once after middleware unwinds, also on routing errors. This may
+    /// run on the listener. The final request ID is attached after this hook.
+    fn before_send(_req: http.Request, mut _tx: Exchange) {}
+    /// Decide once before each declared step. A skipped step has no leave.
+    /// The default runs every declaration. Use enter to reject the request.
+    fn applies(_step: str, _route: routes.Route, _req: http.Request, _tx: Exchange) -> bool { true }
+    /// A declaration with steps and no implementation fails closed.
+    fn enter(_step: str, _req: http.Request, mut tx: Exchange) -> bool {
+        tx.stage = "missing_middleware"
+        tx.reject(http.Response.empty(500))
+        false
+    }
+    fn handle(route: routes.Route, req: http.Request, mut tx: Exchange)
+    fn leave(_step: str, mut _tx: Exchange) {}
+}
+
+/// Diagnostic data has no raw target, headers, request body or environment.
+@derive(std.Json)
+pub struct Event {
+    pub request_id: u64,
+    pub route: str,
+    pub stage: str,
+    pub status: u16,
+    /// Origin explicitly carried by the exchange at completion. A final
+    /// hook may have selected a different response status.
+    @std.Json(omit_empty: true) pub failure: Option<Failure> = .None,
+    pub method: str = "",
+    pub elapsed_ns: u64 = 0,
+    /// Transport turn to worker dispatch, with the transport's millisecond
+    /// clock resolution. Includes any time spent reading a buffered body.
+    pub worker_delay_ms: Option<u64> = .None,
+    pub request_bytes: u64 = 0,
+    pub response_bytes: u64 = 0,
+}
+
+pub shareable service Observer {
+    /// Skip gathering metadata entirely when tracing is disabled.
+    fn enabled() -> bool { true }
+    /// Supply a monotonic clock to measure middleware and handler work.
+    fn now_ns() -> u64 { 0 }
+    fn start(_id: u64, _method: str, _route: str) {}
+    fn finish(event: Event)
+    /// A transport close can occur without any application dispatch, e.g.
+    /// when admission is full or a client leaves while its response is queued.
+    fn closed(_reason: http.StreamCloseReason) {}
+    /// Listener-wide input pressure. No worker offer or route label.
+    fn pending_refused(_event: PendingBodyRefusal) {}
+    /// Rejected by a worker before application dispatch. The route is a
+    /// declared pattern. There is no request ID or start/finish pair.
+    fn expired(_method: str, _route: str, _age: Expiry) {}
+    /// A listener using ReportRefusals could not offer this request.
+    /// No request ID, client input or worker timing is available.
+    fn refused(_method: str, _route: str, _reason: http.Overloaded) {}
+}
+
+pub layer Silent: Observer {
+    fn enabled() -> bool { false }
+    fn finish(_event: Event) {}
+}
+
+/// Run the active site’s declared middleware and handler on a matched route.
+/// A Site wrapper with Explicit middleware can delegate to this function
+/// to preserve the wrapped site’s own choice of pipeline.
+pub fn dispatch(route: routes.Route, req: http.Request, mut tx: Exchange) needs { Site } {
+    if Site.middleware() == .Explicit {
+        Site.handle(route, req, mut tx)
+        return
+    }
+    flow.run_when<Exchange>(
+        route.middleware.len(), mut tx,
+        { i, state => Site.applies(route.middleware[i], route, req, state) },
+        { i, mut state => Site.enter(route.middleware[i], req, mut state) },
+        { mut state => Site.handle(route, req, mut state) },
+        { i, mut state => Site.leave(route.middleware[i], mut state) },
+    )
+}
+
+priv fn respond(declarations: [routes.Route], slots: routes.Index, request_id: u64, req: http.Request,
+    received_ns: u64 = 0, client: Option<Client> = .None) -> http.Response needs { Site, Observer } {
+    let recording = Observer.enabled()
+    let received = if recording && received_ns != 0 { Observer.now_ns() } else { 0 }
+    let start = if recording {
+        Observer.start(request_id, http.method_name(req.method()), req.pattern)
+        Observer.now_ns()
+    } else { 0 }
+    let tx = Exchange { request_id, client, stage: "routing", response: http.Response.empty(500) }
+    if http.unmatched_response(req) is .Some(answer) {
+        tx.failure = .Some(.Routing(answer.status))
+        tx.response = move answer
+        Site.unmatched(req, mut tx)
+    } else if slots.find(req.route_id) is .Some(slot) {
+        dispatch(declarations[slot], req, mut tx)
+    }
+    Site.before_send(req, mut tx)
+    if req.match_status == 405 && tx.response.status == 405 && tx.response.header("Allow").is_none() {
+        tx.response = tx.response.with_header("Allow", req.allow)
+    }
+    if recording {
+        let stop = Observer.now_ns()
+        Observer.finish(Event {
+            request_id, route: req.pattern.clone(), stage: tx.stage, status: tx.response.status, failure: tx.failure,
+            method: http.method_name(req.method()), elapsed_ns: if stop > start { stop - start } else { 0 },
+            worker_delay_ms: if received_ns > 0 && received >= received_ns {
+                .Some((received - received_ns) / 1000000)
+            } else { .None },
+            request_bytes: req.body_bytes().len(), response_bytes: tx.response.body.len(),
+        })
+    }
+    tx.response.with_header("X-Request-Id", "$request_id")
+}
+
+/// Supply this layer as http.App. Blood's router matches the wire request once.
+/// Keep the declaration table alive for the same lifetime as the compiled router.
+pub layer Adapter(move declarations: Vec<routes.Route>): http.App needs { Site, Observer } {
+    let slots: routes.Index = routes.index(declarations)
+    let serial: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        routes.register(mut b, declarations)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        respond(declarations, slots, serial.fetch_add(1, .Relaxed), req)
+    }
+}
+
+/// The listener is local. On a normal stop, drain outstanding connections and
+/// close the watcher and socket even if startup or the reactor returns an error.
+pub fn serve(port: u16) needs {
+    http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals
+} fails { std.sys.IoError, http.RouteConflict } {
+    let listener = http.listen(port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+}

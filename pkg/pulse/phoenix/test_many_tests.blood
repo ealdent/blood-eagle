@@ -1,0 +1,135 @@
+namespace phxview
+
+priv fn panel_pair(n: u64, control: Control) -> pulse.Frame fails { html.Error, pulse.Error, Error } {
+    let frame = pulse.Frame.new()
+    let attrs = control.attributes()?
+    frame.add("controls", html.strict"<button id=\"refresh\" $attrs>Refresh</button>"?)?
+    if n == 0 { frame.add("north", html.strict"<p id=\"panel-a\">North</p>"?)? }
+    frame.add("south", html.strict"<p id=\"panel-b\">South</p>"?)?
+    if n == 1 || n == 3 { frame.add("north", html.strict"<p id=\"panel-a\">North</p>"?)? }
+    frame
+}
+
+test "one control sends a separate event in current display order to each surviving target" {
+    let control = Control { event: "refresh", target_ids: ["panel-b", "panel-a"] }
+    let page = pulse.Session.mount<u64>(0, { n => panel_pair(n, control)? })?
+    let wire = Projection.mount("shelf", page)?
+    let client = TestClient.new("shelf")?
+    assert (try client.trigger_targets("refresh")) is .Err(.NotJoined)
+    client.mount(wire.join(page)?.get("rendered")?)?
+    assert client.render("controls")?.contains("phx-target=\"#panel-b,#panel-a\"")
+    let original = client.trigger_targets("refresh")?
+    assert original.len() == 2
+    let .Event(first) = wire.read(original[0], "")? else { fail Error.InvalidMessage }
+    assert first.target == .Some("north") && control.read(first, "north")?.is_object()
+    assert (try control.read(first, "south")) is .Err(.UnknownTarget)
+    assert (try client.trigger("refresh")) is .Err(.UnknownTarget)
+    for step in 1..4 {
+        let patch = page.dispatch(page.version(), { n =>
+            pulse.Transition.render<u64>(n + 1, { next => panel_pair(next, control)? })?
+        })?
+        let _ = client.reply(wire.reply_payload(page, patch)?)?
+        let query = ElementQuery { tag: "button", text: .Some("Refresh") }
+        let messages = client.trigger_element_targets(query)?
+        assert messages[0].payload.get("cid")?.as_u64() == client.id("south")
+        if step == 2 { assert messages.len() == 1 }
+        else {
+            assert messages.len() == 2
+            assert messages[1].payload.get("cid")?.as_u64() == client.id("north")
+        }
+        if step > 1 { assert (try wire.read(original[0], "")) is .Err(.UnknownTarget) }
+    }
+    assert client.id("north") != first.cid
+}
+
+test "selector lists resolve once per element and keep multiple requests to a shared owner" {
+    let client = controls_client(html.strict"""
+        <button id="both" type="button" phx-click="inspect" phx-hook="Inspect"
+            phx-target="#notice, #missing, #again, #again, #shelf, #both" value="source">Inspect</button>
+        <span id="again">Also in toolbar</span>
+        <button id="one" type="button" phx-click="inspect" phx-target="2">Direct</button>
+        <button id="root" type="button" phx-click="inspect">Root</button>
+        """?)?
+    let messages = client.trigger_targets("both")?
+    assert messages.len() == 4 && messages[0].payload.get_view("cid").is_none()
+    for i in 1..3 {
+        assert messages[i].payload.get("cid")?.as_u64() == client.id("toolbar")
+        assert messages[i].payload.get("value")?.get("value")?.as_str() == .Some("source")
+    }
+    assert messages[3].payload.get("cid")?.as_u64() == client.id("editor")
+    let direct = client.event_targets("click", "inspect", ["notice", "both", "again", "shelf"])?
+    assert direct.len() == 4 && direct[0].payload.get_view("cid").is_none()
+    let input = std.json.Value.parse(r#"["one","two"]"#)?
+    let hooks = client.hook_targets("both", "custom", input)?
+    assert hooks.len() == 4
+    for i in 0..4 {
+        assert hooks[i].payload.get("type")?.as_str() == .Some("hook")
+        assert hooks[i].payload.get("value")? == input
+        if i > 0 { assert hooks[i].payload.get("cid")? == direct[i].payload.get("cid")? }
+    }
+    let numeric = client.trigger_targets("one")?
+    assert numeric.len() == 1 && numeric[0].payload.get("cid")?.as_u64() == client.id("editor")
+    let root = client.trigger_targets("root")?
+    assert root.len() == 1 && root[0].payload.get_view("cid").is_none()
+    assert (try client.hook("both", "custom")) is .Err(.UnknownTarget)
+    assert (try client.hook_targets("one", "custom")) is .Err(.InvalidCommand)
+}
+
+test "a command list overrides a numeric binding and applies key and metadata rules once" {
+    let actions = Actions.new()
+    actions.focus("notice")?
+    actions.push_targets("inspect", ["notice", "key"], member("origin", string("command")), Loading { page: true })?
+    let command = actions.encode()
+    let opts = std.json.Value.parse(command)?.at(1)?.at(1)?
+    assert opts.get("target")?.as_str() == .Some("#notice,#key")
+    assert opts.get("page_loading")?.as_bool() == .Some(true)
+    let client = controls_client(html.strict"""
+        <input id="key" value="before" phx-keydown="$command" phx-key="Enter" phx-target="2" phx-value-origin="input">
+        """?)?
+    let press = ControlInput { key: "enter", value: .Some("after") }
+    let requests = client.trigger_targets("key", .Keydown, press)?
+    assert requests.len() == 2 && requests[0].payload.get("cid")?.as_u64() == client.id("toolbar")
+    assert requests[1].payload.get("cid")?.as_u64() == client.id("editor")
+    for request in requests {
+        let data = request.payload.get("value")?
+        assert data.get("key")?.as_str() == .Some("enter")
+        assert data.get("origin")?.as_str() == .Some("command")
+        assert data.get("value")?.as_str() == .Some("after")
+    }
+    press.key = "Escape"
+    assert (try client.trigger_targets("key", .Keydown, press)) is .Err(.InvalidMessage)
+}
+
+test "invalid declarations and ambiguous origins or targets yield no partial batch" {
+    let actions = Actions.new()
+    let ids: Vec<str> = []
+    for i in 0..32 { ids.push("row-$i") }
+    assert target_selector(ids.view_of())?.ends_with("#row-31")
+    ids.push("overflow")
+    assert (try target_selector(ids.view_of())) is .Err(.CounterLimit)
+    assert (try actions.push_targets("test", [])) is .Err(.InvalidCommand)
+    assert (try actions.push_targets("test", ["valid", "#invalid"])) is .Err(.InvalidCommand)
+    assert (try actions.push_targets("test", ["twice", "twice"])) is .Err(.DuplicateItem)
+    assert actions.encode() == "[]"
+    let control = Control { event: "two", target_id: "other", target_ids: ["first", "second"] }
+    assert (try control.pairs()) is .Err(.InvalidCommand)
+    control.target_id = ""
+    control.target_cid = .Some(2)
+    assert (try control.pairs()) is .Err(.InvalidCommand)
+    let client = controls_client(html.strict"""
+        <button id="missing" phx-click="inspect" phx-target="#gone,#absent">Gone</button>
+        <button id="disabled" disabled phx-click="inspect" phx-target="#notice,#shelf">Off</button>
+        <button id="other" phx-click="inspect" phx-target="#notice,#foreign">Foreign</button>
+        <button id="invalid" phx-click="inspect" phx-target="#notice, .entry">Invalid</button>
+        <button id="ambiguous" phx-click="inspect" phx-target="#notice,#repeat">Duplicate</button>
+        <span id="repeat"></span><span id="repeat"></span>
+        <div id="subtree" data-phx-session="ticket"><p id="foreign">Child</p></div>
+        """?)?
+    for id in ["missing", "other", "invalid", "ambiguous"] {
+        assert (try client.trigger_targets(id)) is .Err(.UnknownTarget)
+    }
+    assert (try client.trigger_targets("disabled")) is .Err(.InvalidCommand)
+    assert (try client.event_targets("click", "try", ["notice", "repeat"])) is .Err(.UnknownTarget)
+    client.disconnect()
+    assert (try client.event_targets("click", "try", ["notice"])) is .Err(.NotJoined)
+}

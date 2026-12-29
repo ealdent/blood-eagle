@@ -1,0 +1,91 @@
+namespace testkit
+
+priv layer Receiver: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/upload", 1)?
+        b.add(.Put, "/edit", 2)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        let body = controller.multipart(req) ?? return http.Response.status(400)
+        if req.route_id == 2 {
+            assert req.header("X-Mark") == .Some("put") && body.files.is_empty()
+            return http.Response.no_content()
+        }
+        assert req.header("Cookie") == .Some("sid=test")
+        assert body.fields.all("tag") == ["one", "two"]
+        assert body.files.len() == 2 && body.files[0].field == "cover"
+        assert body.files[0].filename == "a \"word\"; ☀.png"
+        assert body.files[0].content_type == "image/png"
+        assert std.bytes.eq(body.files[0].data, b"\x00\xff")
+        assert body.files[1].filename.is_empty() && body.files[1].data.is_empty()
+        http.Response.ok("ok")
+    }
+}
+
+test "client sends real multipart fields, repeated files, cookies, binary data and non-POST edits" {
+    provide { Receiver, http.Exchange.FromApp } {
+        let client = Client.new()?
+        client.set_cookie("sid=test; Path=/")?
+        let form = Multipart.new()?
+        form.field("tag", "one")?
+        form.file("cover", "a \"word\"; ☀.png", b"\x00\xff", "image/png")?
+        form.file("cover", "", b"")?
+        form.field("tag", "two")?
+        assert client.post_multipart("/upload", move form)?.status == 200
+        let edit = Multipart.new(7, "x")?
+        assert client.send(edit.request(.Put, "/edit").header("X-Mark", "put"))?.status == 204
+    }
+}
+
+test "bad metadata, ambiguous delimiters and size failures do not partially append a part" {
+    assert (try Multipart.new(6, "x")).is_err()
+    assert (try Multipart.new(70, "has space")).is_err()
+    let form = Multipart.new(200, "abc")?
+    assert (try form.field("", "a")).is_err()
+    assert (try form.field("tag\r\nX-T: foo", "b")).is_err()
+    assert (try form.file("file", "bad\nname", b"c")).is_err()
+    assert (try form.file("file", "x", b"d", "text/plain\r\nX-T: foo")).is_err()
+    assert (try form.file("file", "x", b"d\r\n--abc--\r\n")).is_err()
+    let large = std.text.join(Vec.filled<str>(200, "x"), "")
+    assert (try form.field("big", large)).is_err()
+    form.field("ok", "value")?
+    let req = form.request(.Post, "/test")
+    let body = controller.parse_multipart("multipart/form-data; boundary=abc", req.body_view())?
+    assert body.files.is_empty() && body.fields.pairs.len() == 1 && body.fields.require("ok")? == "value"
+}
+
+test "nested form fields and repeated array names preserve their position among multipart files" {
+    let form = Multipart.new()?
+    form.field("label[tag][]", "first")?
+    form.file("proof", "a.bin", b"\xff\x00")?
+    form.encoded_fields("label%5Bname%5D=A%2BB+%26+caf%C3%A9&label[tag][]=z&label[tag][]=&label[tag][]=a&note=%2520")?
+    form.file("proof", "b.bin", b"\x01\x02")?
+    form.encoded_fields("label[tag][]=last")?
+    let request = form.request(.Patch, "/edit")
+    let body = controller.parse_multipart("multipart/form-data; boundary=eagle-test-form", request.body_view())?
+    assert body.fields.require("label[name]")? == "A+B & café"
+    assert body.fields.all("label[tag][]") == ["first", "z", "", "a", "last"]
+    assert body.fields.require("note")? == "%20"
+    assert body.files.len() == 2 && body.files[0].filename == "a.bin" && body.files[1].filename == "b.bin"
+    assert std.bytes.eq(body.files[0].data, b"\xff\x00")
+}
+
+test "a failed multipart field batch cannot leave a prefix or remove previous files" {
+    let form = Multipart.new(320, "m")?
+    form.file("proof", "a.bin", b"\xff\x00")?
+    let start = form.contents.len()
+    for invalid in ["tag=discard&bad=%", "tag=discard&bad=%FF", "tag=discard&%0Dname=v",
+        "tag=discard&=empty", "tag=discard&note=hello%0D%0A--m--", "a=1&b=2&c=3&d=4&e=5"] {
+        assert (try form.encoded_fields(invalid)) is .Err(.InvalidRequest)
+        assert form.contents.len() == start
+    }
+    let lots = std.text.join(Vec.filled<str>(321, "%20"), "")
+    assert (try form.encoded_fields(lots)) is .Err(.InvalidRequest)
+    form.encoded_fields("")?
+    form.encoded_fields("tag=ok")?
+    let request = form.request(.Post, "/upload")
+    let body = controller.parse_multipart("multipart/form-data; boundary=m", request.body_view())?
+    assert body.fields.pairs.len() == 1 && body.fields.require("tag")? == "ok"
+    assert body.files.len() == 1 && std.bytes.eq(body.files[0].data, b"\xff\x00")
+}

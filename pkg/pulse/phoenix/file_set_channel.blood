@@ -1,0 +1,190 @@
+namespace phxview
+
+pub struct GroupGrant {
+    priv reference: str
+    priv entries: Map<str, str>
+    priv chunk_bytes: u64
+    priv timeout_ms: u64
+}
+
+priv fn owner_event(input: FileSet, message: channels.Message, event: str) -> bool {
+    if message.topic != "lv:${input.root}" || message.event != event || message.binary.is_some() {
+        return false
+    }
+    let cid: Option<u64> = .None
+    if message.payload.get_view("cid") is .Some(value) {
+        if !value.is_null() { cid = .Some(value.as_u64() ?? return false) }
+    }
+    cid == input.cid && (field(message.payload, "ref") ?? "") == input.reference
+}
+
+/// Authorize a subset of selected files together. Supply one fresh random
+/// ticket per incoming entry, in the order received. Validation failure
+/// leaves the control without partially issued grants.
+pub fn FileSet.allow(
+    mut input: FileSet, p: Projection, id: u64, message: channels.Message, tickets: [str], now_ms: u64,
+) -> GroupGrant fails { Error, pulse.UploadError } {
+    if input.external { fail pulse.UploadError.WrongStorage }
+    check_member(mut input, p, id, now_ms)?
+    let (grant, slots) = prepare_grant(input, message, tickets)?
+    activate_grant(mut input, slots.view_of(), tickets)
+    move grant
+}
+
+priv fn prepare_grant(
+    input: FileSet, message: channels.Message, tickets: [str],
+) -> (GroupGrant, Vec<u64>) fails { Error } {
+    if !owner_event(input, message, "allow_upload") { fail Error.InvalidMessage }
+    let incoming = message.payload.get_view("entries") ?? fail Error.InvalidMessage
+    if !incoming.is_array() || incoming.len() == 0 || incoming.len() > input.files.len() ||
+        tickets.len() != incoming.len() { fail Error.InvalidMessage }
+    let entries = Map.with_capacity<str, str>(incoming.len())
+    let used = Map.with_capacity<str, ()>(input.files.len())
+    for active in input.files.values_view() {
+        if !active.ticket.is_empty() { used.insert_str_view(active.ticket, ()) }
+    }
+    let slots = Vec.with_capacity<u64>(incoming.len())
+    for i in 0..incoming.len() {
+        let item = incoming.at_view(i) ?? fail Error.InvalidMessage
+        let (key, file) = entry_metadata(item)?
+        let slot = input.files.index_of_str_opt(key) ?? fail Error.InvalidMessage
+        let current = input.files.values_view()[slot].state
+        if current.preflighted || current.file != .Some(move file) || entries.contains_str(key) {
+            fail Error.InvalidMessage
+        }
+        let ticket = tickets[i]
+        if ticket.is_empty() || ticket.len() > 256 || used.contains_str(ticket) {
+            fail Error.InvalidTicket
+        }
+        used.insert_str_view(ticket, ())
+        entries.insert(key, ticket.clone())
+        slots.push(slot)
+    }
+    let grant = GroupGrant {
+        reference: input.reference.clone(), entries,
+        chunk_bytes: input.chunk_bytes, timeout_ms: input.timeout_ms,
+    }
+    (move grant, move slots)
+}
+
+priv fn activate_grant(mut input: FileSet, slots: [u64], tickets: [str]) {
+    let external = input.external
+    let files = input.files.values_view_mut()
+    for i in 0..slots.len() {
+        let slot = slots[i]
+        files[slot].ticket = tickets[i].clone()
+        files[slot].state.preflighted = true
+        files[slot].joined = external
+    }
+}
+
+pub fn GroupGrant.reply(grant: GroupGrant, reply: std.json.Value) -> std.json.Value fails { Error } {
+    let entries = std.json.object()
+    let keys = grant.entries.keys_view()
+    let values = grant.entries.values_view()
+    for i in 0..keys.len() { put(mut entries, keys[i], string(values[i])) }
+    approved_uploads(reply, grant.reference, grant.chunk_bytes, grant.timeout_ms, entries.finish())?
+}
+
+pub fn FileSet.reject(input: FileSet, reply: std.json.Value, reason: str) -> std.json.Value fails { Error } {
+    rejected_uploads(reply, input.reference, reason)?
+}
+
+priv fn file_slot(input: FileSet, topic: str) -> u64 fails { Error } {
+    if !topic.starts_with("lvu:") { fail .InvalidMessage }
+    input.files.index_of_str_opt(topic[4..topic.len()]) ?? fail .InvalidMessage
+}
+
+pub fn FileSet.join(
+    mut input: FileSet, p: Projection, id: u64, message: channels.Message, now_ms: u64,
+) fails { Error, pulse.UploadError } {
+    check_member(mut input, p, id, now_ms)?
+    if input.external || message.event != "phx_join" || message.binary.is_some() { fail Error.InvalidMessage }
+    let slot = file_slot(input, message.topic)?
+    let token = field(message.payload, "token")?
+    let active = input.files.values_view_mut()
+    if !active[slot].state.preflighted || active[slot].joined || token.is_empty() ||
+        token.len() != active[slot].ticket.len() || !std.crypto.ct_eq(active[slot].ticket, token) {
+        fail Error.InvalidTicket
+    }
+    active[slot].ticket = ""
+    active[slot].joined = true
+}
+
+priv fn chunk_slot(
+    mut input: FileSet, p: Projection, id: u64, message: channels.Message, now_ms: u64,
+) -> u64 fails { Error, pulse.UploadError } {
+    check_member(mut input, p, id, now_ms)?
+    if input.external || message.event != "chunk" { fail Error.InvalidMessage }
+    let slot = file_slot(input, message.topic)?
+    if !input.files.values_view()[slot].joined { fail Error.InvalidMessage }
+    slot
+}
+
+pub fn FileSet.chunk(
+    mut input: FileSet, p: Projection, id: u64, message: channels.Message, now_ms: u64,
+) -> pulse.Progress fails { Error, pulse.UploadError } {
+    let slot = chunk_slot(mut input, p, id, message, now_ms)?
+    let .Some(bytes) = message.binary else { fail Error.InvalidMessage }
+    let key = message.topic[4..message.topic.len()]
+    let offset = input.files.values_view()[slot].state.received
+    let result = input.data.chunk(key, offset, bytes.view_of(), now_ms)?
+    let files = input.files.values_view_mut()
+    files[slot].state.received = result.received
+    result
+}
+
+/// Deliver a validated chunk to the application. The first argument
+/// identifies the browser entry within the active selection.
+pub fn FileSet.write_chunk(
+    mut input: FileSet, p: Projection, id: u64, message: channels.Message, now_ms: u64,
+    write: (str, pulse.File, u64, [u8]) -> () from {} fails E,
+) -> pulse.Progress fails { Error, pulse.UploadError, E } {
+    let slot = chunk_slot(mut input, p, id, message, now_ms)?
+    let .Some(bytes) = message.binary else { fail Error.InvalidMessage }
+    let key = input.files.keys_view()[slot].clone()
+    let offset = input.files.values_view()[slot].state.received
+    let result = input.data.write_chunk(key, offset, bytes.view_of(), now_ms, write)?
+    let files = input.files.values_view_mut()
+    files[slot].state.received = result.received
+    result
+}
+
+/// Final browser progress is an acknowledgement. It cannot advance byte
+/// counts or promote a still-incomplete file to the completed set.
+/// This strict group API rejects missing entries and client errors.
+pub fn FileSet.progress(
+    mut input: FileSet, p: Projection, id: u64, message: channels.Message, now_ms: u64,
+) fails { Error, pulse.UploadError } {
+    let update = input.progress_event(p, id, message, now_ms)?
+    if !(update is .Update { .. }) { fail Error.InvalidMessage }
+}
+
+priv fn completed_set(
+    mut input: FileSet, p: Projection, id: u64, now_ms: u64,
+) fails { Error, pulse.UploadError } {
+    check_member(mut input, p, id, now_ms)?
+    for entry in input.files.values_view() {
+        if !entry.state.done { fail pulse.UploadError.Incomplete }
+    }
+}
+
+pub fn FileSet.consume<R>(
+    mut input: FileSet, p: Projection, id: u64, now_ms: u64, save: pulse.CompletedFiles -> R from {} fails E,
+) -> R fails { Error, pulse.UploadError, E } {
+    completed_set(mut input, p, id, now_ms)?
+    let result = input.data.consume_all(now_ms, save)?
+    input.files.clear()
+    input.peer = .None
+    result
+}
+
+pub fn FileSet.consume_written<R>(
+    mut input: FileSet, p: Projection, id: u64, now_ms: u64, commit: pulse.WrittenFiles -> R from {} fails E,
+) -> R fails { Error, pulse.UploadError, E } {
+    completed_set(mut input, p, id, now_ms)?
+    let result = input.data.consume_written_all(now_ms, commit)?
+    input.files.clear()
+    input.peer = .None
+    result
+}

@@ -1,0 +1,190 @@
+/// LiveView 1.2 stream rows use a keyed comprehension with a one-shot
+/// descriptor. New bodies are sealed markup and every ID is generated
+/// from two validated parts. Browser event JSON never supplies a diff.
+namespace phxview
+
+priv fn check_stream(
+    p: Projection, frame: pulse.Frame, batch: StreamBatch, initial: bool,
+) -> u64 fails { Error } {
+    let stream = batch.stream
+    if stream.root != p.root { fail .UnknownTarget }
+    let id = p.id(stream.region_key) ?? fail .UnknownTarget
+    let body = frame.body(stream.region_key) ?? fail .OutOfSync
+    if frame.slots(stream.region_key).is_some() || body.as_str() != stream.shell.as_str() { fail .InvalidStream }
+    // Equal HTML preserves the last transmitted field boundaries. Slot 0
+    // still identifies the component in the previously sent wrapper.
+    if !p.layouts.is_empty() && p.layouts.get_view_str(stream.region_key) is .Some(prior) {
+        if prior.body == body.as_str() { fail .InvalidStream }
+    }
+    // Native HTML and the initial channel render must agree on order.
+    // Positions, pruning and mutations are for connected edits only.
+    if initial {
+        for item in batch.edits.values_view() {
+            if item.operation != .Insert || item.limit != 0 || item.at != -1 { fail .InvalidStream }
+        }
+    }
+    id
+}
+
+priv fn stream_regions<S>(
+    p: Projection, session: pulse.Session<S>, batches: [StreamBatch], initial: bool,
+) -> Map<str, u64> fails { Error } {
+    if session.version() != p.version { fail .OutOfSync }
+    frame_streams(p, session.frame(), batches, initial)?
+}
+
+priv fn frame_streams(
+    p: Projection, frame: pulse.Frame, batches: [StreamBatch], initial: bool,
+) -> Map<str, u64> fails { Error } {
+    if batches.len() > frame.len() { fail .InvalidStream }
+    let regions = Map.with_capacity<str, u64>(batches.len())
+    let ids = Map.with_capacity<str, ()>(batches.len())
+    for i in 0..batches.len() {
+        let batch = batches[i]
+        let stream = batch.stream
+        let _ = check_stream(p, frame, batch, initial)?
+        if regions.contains_str(stream.region_key) || ids.contains_str(stream.id) { fail .InvalidStream }
+        regions.insert_str_view(stream.region_key, i)
+        ids.insert_str_view(stream.id, ())
+    }
+    // The stock client applies row edits by document-wide ID. Reserve
+    // each stream prefix, including against another stream in this batch.
+    if ids.len() > 1 {
+        for id in ids.keys_view() {
+            for i in 1..id.len() {
+                if id.byte(i) == '-' && ids.contains_str(id[0..i]) { fail .InvalidStream }
+            }
+        }
+    }
+    regions
+}
+
+priv fn stream_static(batch: StreamBatch) -> html.Html fails { html.Error } {
+    let stream = batch.stream
+    let container = stream_tag(stream.options.kind)
+    let tag = item_tag(stream.options.kind)
+    let keys = batch.edits.keys_view()
+    let items = batch.edits.values_view()
+    // The batch includes keys and bodies. Add the ordinary HTTP wrappers.
+    let wrapper = stream.id.len() + 2 * tag.len() + 14
+    let markup = html.Buffer.with_capacity(batch.bytes + stream.shell.as_str().len() + keys.len() * wrapper)
+    markup.element_with(container, { attrs =>
+        stream_attributes(mut attrs, stream.root, stream.region_key, stream.id, stream.viewport)
+    }) { list =>
+        let id = ""
+        for i in 0..keys.len() {
+            wrapper_id(mut id, stream.id, keys[i])
+            list.element_with(tag, { attrs =>
+                attrs.attr("id", id)
+            }) { row => row.html(items[i].body) }
+        }
+    }
+    markup.finish_strict()?
+}
+
+priv fn insert_spec(id: str, item: Item) -> std.json.Value {
+    let fields = std.buf.new<std.json.Value>()
+    fields.push(string(id))
+    fields.push(std.json.Value.from_i64(item.at))
+    if item.limit == 0 { fields.push(.Null) }
+    else { fields.push(std.json.Value.from_i64(item.limit)) }
+    fields.push(.Bool { value: item.operation == .Update })
+    .List { items: fields }
+}
+
+priv fn stream_body(batch: StreamBatch, reset_seed: bool = false) -> std.json.Value {
+    let stream = batch.stream
+    let container = stream_tag(stream.options.kind)
+    let tag = item_tag(stream.options.kind)
+    let keys = batch.edits.keys_view()
+    let items = batch.edits.values_view()
+    let plan = row_plan(items)
+    let rows = std.json.object()
+    let insertions = std.buf.new<std.json.Value>()
+    let deletions = std.buf.new<std.json.Value>()
+    let count = 0u64
+    let id = ""
+    for i in 0..keys.len() {
+        wrapper_id(mut id, stream.id, keys[i])
+        let item = items[i]
+        if item.operation == .Delete || item.operation == .Move { deletions.push(string(id)) }
+        if item.operation != .Delete {
+            insertions.push(insert_spec(id, item))
+            let row = std.json.object()
+            put(mut row, "0", string(id))
+            let body = if plan is .Some(layout) { row_binding(item, layout) }
+                else { std.json.Value.Str { value: item.body.as_str().to_owned() } }
+            put(mut row, "1", move body)
+            put(mut rows, "$count", row.finish())
+            count += 1
+        }
+    }
+    put(mut rows, "kc", std.json.Value.from_u64(count))
+    let descriptor = std.buf.new<std.json.Value>()
+    descriptor.push(string(stream.id))
+    descriptor.push(.List { items: move insertions })
+    descriptor.push(.List { items: move deletions })
+    // The stock client detects reset by presence, even if given false.
+    if reset_seed || batch.clearing { descriptor.push(.Bool { value: true }) }
+    let statics = std.buf.new<std.json.Value>()
+    statics.push(string("<$tag id=\""))
+    statics.push(string("\">"))
+    statics.push(string("</$tag>"))
+    let list = std.json.object()
+    put(mut list, "s", .List { items: move statics })
+    if plan is .Some(layout) { put(mut list, "p", row_template(items, layout)) }
+    put(mut list, "k", rows.finish())
+    put(mut list, "stream", .List { items: move descriptor })
+    let start = stream_open(stream)
+    let out = std.json.object()
+    put(mut out, "s", pair(start.to_owned(), string("</$container>")))
+    put(mut out, "0", list.finish())
+    out.finish()
+}
+
+/// Render a script-free page or the initial HTML for a connected page.
+/// Recreate the seed from application data whenever a browser reconnects.
+pub fn Projection.document_with_streams<S>(
+    p: Projection, session: pulse.Session<S>, streams: [StreamBatch], token: str = "",
+) -> html.Html fails { Error, html.Error } {
+    p.document_seeded(session, streams, [], token)?
+}
+
+/// Build the full LiveView join response using append-only seed rows.
+pub fn Projection.join_with_streams<S>(
+    p: Projection, session: pulse.Session<S>, streams: [StreamBatch], title: str = "", replace_path: str = "",
+    events: [pulse.Command] = [],
+) -> std.json.Value fails { Error } {
+    let regions = stream_regions(p, session, streams, true)?
+    join_projection(p, session, title, replace_path, streams, regions, events)?
+}
+
+priv fn stream_diff<S>(
+    p: Projection, session: pulse.Session<S>, streams: [StreamBatch],
+) -> std.json.Value fails { Error } {
+    let _ = stream_regions(p, session, streams, false)?
+    let components = std.json.object()
+    for batch in streams {
+        if batch.edits.is_empty() && !batch.clearing { continue }
+        let cid = p.id(batch.stream.region_key) ?? fail .UnknownTarget
+        put(mut components, "$cid", member("0", stream_body(batch)))
+    }
+    if components.keys.len() == 0 { return std.json.object().finish() }
+    member("c", components.finish())
+}
+
+/// One-shot edits to current stream regions leave the frame, component
+/// IDs and version untouched. Send an ordinary successful event reply.
+pub fn Projection.stream_reply<S>(
+    p: Projection, session: pulse.Session<S>, streams: [StreamBatch],
+) -> std.json.Value fails { Error } {
+    member("diff", stream_diff(p, session, streams)?)
+}
+
+/// Send the same one-shot edits to an existing channel membership.
+pub fn Projection.stream_push<S>(
+    p: Projection, session: pulse.Session<S>, streams: [StreamBatch],
+) -> channels.Push fails { Error } {
+    let payload = write_streams(p, session, streams, false, { message => channels.Payload.json(message) })?
+    channels.Push { event: "diff", payload }
+}

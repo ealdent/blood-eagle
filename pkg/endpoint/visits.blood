@@ -1,0 +1,218 @@
+namespace endpoint
+
+/// Opaque identity within one listener. Only linked worker dispatches
+/// carry a client. A keep-alive request gets a fresh identity.
+@derive(Copy, Eq)
+pub struct Client { priv connection: u64, priv request: u64 }
+
+/// A replacement listener supplies its slot with generation and an ID
+/// that does not repeat during that slot's lifetime.
+pub fn Client.new(connection: u64, request: u64) -> Client {
+    Client { connection, request }
+}
+
+pub fn Client.from_http(meta: http.RequestMeta) -> Client {
+    Client.new(meta.conn_id.raw(), meta.request_id)
+}
+
+@derive(Copy)
+priv struct Tracked { request: u64, slot: Option<u64> = .None, parked: bool = false }
+priv struct Visit { connection: u64, request: u64, source: std.tasks.CancelSource }
+
+priv struct Visits {
+    position: Map<u64, Tracked>
+    active: Vec<Visit>
+    limit: u64
+    started: bool = false
+    withdrawn: Vec<Client> = []
+    owner: Option<u64> = .None
+    wake: http.OffloadWake = http.OffloadWake.none()
+}
+
+priv fn visits(limit: u64) -> Visits {
+    Visits { position: Map.new(), active: Vec.new_linear<Visit>(), limit }
+}
+
+priv fn register(mut table: Visits, key: u64, id: u64) -> bool {
+    if table.position.len() >= table.limit || table.position.contains(key) { return false }
+    table.position.insert(key, Tracked { request: id })
+    true
+}
+
+priv fn watching(t: Visits, key: u64, id: u64) -> bool {
+    let entry = t.position.lookup(key) ?? return false
+    entry.request == id
+}
+
+/// Allocate one cancellation source only for work that requests it.
+/// Multiple readers of the same connection observe the same signal.
+priv fn borrow_stop(mut t: Visits, key: u64, id: u64) -> Option<std.tasks.CancelSource> {
+    let entry = t.position.lookup(key) ?? return .None
+    if entry.request != id { return .None }
+    if entry.slot is .Some(i) { return .Some(t.active.view_linear()[i].source.share()) }
+    let source = std.tasks.CancelSource.new()
+    entry.parked = false
+    entry.slot = .Some(t.active.len_linear())
+    t.position.insert(key, entry)
+    t.active.push_linear(Visit { connection: key, request: id, source: source.share() })
+    .Some(move source)
+}
+
+priv fn detach(mut t: Visits, key: u64, id: u64, abandoned: bool = false) -> Option<std.tasks.CancelSource> {
+    if !watching(t, key, id) { return .None }
+    let entry = t.position.remove(key) ?? return .None
+    // Only a transport departure can revoke an outstanding queue entry.
+    // The listener drains these when collecting its worker completions.
+    if abandoned && entry.parked && t.withdrawn.len() < t.limit {
+        t.withdrawn.push(Client.new(key, id))
+    }
+    let at = entry.slot ?? return .None
+    let last = t.active.len_linear() - 1
+    if at != last {
+        let other = t.active.view_linear()[last].connection
+        let request = t.active.view_linear()[last].request
+        t.active.swap(at, last)
+        t.position.insert(other, Tracked { request, slot: .Some(at) })
+    }
+    let Visit { source, .. } = t.active.pop_linear() ?? return .None
+    .Some(move source)
+}
+
+priv fn shutdown(move table: Visits) {
+    let Visits { active, wake, .. } = move table
+    wake.release()
+    for visit in move active {
+        let Visit { source, .. } = move visit
+        source.cancel()
+        source.close()
+    }
+}
+
+/// Requests eligible for withdrawal before dispatch. The safe
+/// default leaves writes on the ordinary admission path.
+@derive(Copy, Eq)
+pub enum DisconnectPolicy { Reads, All }
+
+/// One instance per server lifetime. Pass it to application code and the
+/// listener. The owner releases it after the listener and workers stop.
+pub struct Links {
+    priv policy: DisconnectPolicy
+    priv visits: std.sync.Shared<std.sync.Mutex<Visits>>
+}
+
+pub fn Links.new(policy: DisconnectPolicy = .Reads) -> Links {
+    Links { policy, visits: std.sync.Shared.new_mutex<Visits>(visits(0)) }
+}
+
+pub fn Links.tracks(links: Links, method: http.Method) -> bool {
+    links.policy == .All || method == .Get || method == .Head
+}
+
+pub fn Links.release(move links: Links) {
+    let Links { visits, .. } = move links
+    std.sync.Shared.release_mutex_with<Visits>(move visits) { move table => shutdown(move table) }
+}
+
+/// Borrow a token from the returned handle and close the handle when
+/// done. None means the connection already left or the request finished.
+pub fn Links.watch(links: Links, id: Client) -> Option<std.tasks.CancelSource> {
+    links.visits.with_mutex { mut t => borrow_stop(mut t, id.connection, id.request) }
+}
+
+pub fn Links.connected(links: Links, id: Client) -> bool {
+    links.visits.with_mutex { t => watching(t, id.connection, id.request) }
+}
+
+/// Claim exactly once. One owner registers, retires and stops its jobs.
+pub fn Links.start(links: Links, limit: u64) -> bool {
+    if limit == 0 || limit > MAX_IN_FLIGHT { return false }
+    links.visits.with_mutex { mut t =>
+        if t.started { false }
+        else { t.started = true; t.limit = limit; true }
+    }
+}
+
+/// Register before sending to a worker. Retire the identity on any
+/// admission failure. No watch can be obtained before admission.
+pub fn Links.admit(links: Links, id: Client) -> bool {
+    links.visits.with_mutex { mut t => register(mut t, id.connection, id.request) }
+}
+
+/// Ask for a notification if this client leaves before its reply.
+/// Mark only admitted, parked jobs. Ineligible methods have no entry.
+pub fn Links.park(links: Links, id: Client) {
+    links.visits.with_mutex { mut t =>
+        if t.position.lookup(id.connection) is .Some(entry) {
+            if entry.request == id.request && entry.slot.is_none() {
+                let updated = entry
+                updated.parked = true
+                t.position.insert(id.connection, updated)
+            }
+        }
+    }
+}
+
+/// The first value indexes a connection (including its generation).
+/// Compare the entire Client against the queued job before withdrawing it.
+/// A job already submitted to the pool still needs its real completion.
+pub fn Links.withdrawn(links: Links) -> Option<(u64, Client)> {
+    links.visits.with_mutex { mut t =>
+        let id = t.withdrawn.pop() ?? return .None
+        .Some((id.connection, id))
+    }
+}
+
+priv fn attach_queue(links: Links, owner: u64, move wake: http.OffloadWake) {
+    let old = links.visits.with_mutex { mut t =>
+        t.owner = .Some(owner)
+        std.mem.replace<http.OffloadWake>(mut t.wake, move wake)
+    }
+    old.release()
+}
+
+priv fn detach_queue(links: Links, owner: u64) {
+    let old = links.visits.with_mutex { mut t =>
+        if t.owner != .Some(owner) { return http.OffloadWake.none() }
+        t.owner = .None
+        std.mem.replace<http.OffloadWake>(mut t.wake, http.OffloadWake.none())
+    }
+    old.release()
+}
+
+priv fn cancel_visit(move found: Option<std.tasks.CancelSource>) {
+    if move found is .Some(source) {
+        source.cancel()
+        source.close()
+    }
+}
+
+/// A lost peer can leave a completion in the holding queue before
+/// any worker finishes. Wake the listener on the first such completion.
+/// Signal only after releasing the registry lock.
+pub fn Links.abandon(links: Links, id: Client) {
+    let (found, wake) = links.visits.with_mutex { mut t =>
+        let empty = t.withdrawn.is_empty()
+        let source = detach(mut t, id.connection, id.request, true)
+        let signal = if empty && !t.withdrawn.is_empty() { t.wake.share() } else { http.OffloadWake.none() }
+        (move source, move signal)
+    }
+    wake.signal()
+    wake.release()
+    cancel_visit(move found)
+}
+
+/// Worker completion and admission failure never produce a second ticket.
+pub fn Links.retire(links: Links, id: Client) {
+    let found = links.visits.with_mutex { mut t => detach(mut t, id.connection, id.request) }
+    cancel_visit(move found)
+}
+
+/// Close admission and wake any remaining watchers before joining workers.
+pub fn Links.stop(links: Links) {
+    let all = links.visits.with_mutex { mut t =>
+        let closed = visits(0)
+        closed.started = true
+        std.mem.replace<Visits>(mut t, move closed)
+    }
+    shutdown(move all)
+}

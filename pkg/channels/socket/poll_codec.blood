@@ -1,0 +1,173 @@
+namespace socket
+
+@derive(Copy, Eq, Show)
+pub enum PollError { Batch, MessageBytes, JsonValues }
+
+priv fn validate_text(bytes: [u8], limit: u64, values: u64, serializer: channels.Serializer = .V2)
+    -> channels.Prepared fails { PollError } {
+    if bytes.len() > limit { fail .MessageBytes }
+    try { channels.prepare(bytes, false, limit, serializer, values)? } catch {
+        channels.Invalid.TooLarge => fail .JsonValues,
+        _ => fail .Batch,
+    }
+}
+
+priv fn poll_line(input: [u8], ndjson: bool, serializer: channels.Serializer) -> [u8] {
+    if serializer != .Custom { return input.trim_ascii() }
+    // Preserve the application's whitespace except for a CRLF delimiter.
+    if ndjson && !input.is_empty() && input[input.len() - 1] == 13 { return input[0..input.len() - 1] }
+    input
+}
+
+priv fn application_frame(line: [u8], limits: channels.Limits, values: u64)
+    -> channels.Prepared fails { PollError } {
+    let .Some(codec) = limits.codec else { fail .Batch }
+    if codec.poll == .Disabled { fail .Batch }
+    let budget = channels.CodecBudget { bytes: limits.message_bytes, json_values: values }
+    if codec.poll == .Binary {
+        if !fits_decoded(line, budget.bytes, true) { fail .MessageBytes }
+        let bytes = std.enc.base64_decode_vec(line, .Standard) ?? fail .Batch
+        if bytes.len() > budget.bytes { fail .MessageBytes }
+        try { codec.prepare(bytes, true, budget)? } catch {
+            channels.Invalid.TooLarge => fail .JsonValues,
+            _ => fail .Batch,
+        }
+    } else {
+        if line.len() > budget.bytes { fail .MessageBytes }
+        try { codec.prepare(line, false, budget)? } catch {
+            channels.Invalid.TooLarge => fail .JsonValues,
+            _ => fail .Batch,
+        }
+    }
+}
+
+/// Validate one text or base64-encoded binary frame, or an entire NDJSON
+/// batch. An adapter must bound the request body before buffering it.
+pub fn decode_poll(input: [u8], options: Options, ndjson: bool = false, serializer: channels.Serializer = .V2)
+    -> Vec<channels.Prepared> fails { PollError } {
+    if serializer == .V1 && !options.legacy_json { fail .Batch }
+    if input.len() > options.http_body_bytes { fail .MessageBytes }
+    if input.is_empty() { fail .Batch }
+    let batch: Vec<channels.Prepared> = []
+    let remaining = options.poll_json_values
+    if remaining == std.u64.MAX && ndjson && options.poll_dispatch is .Some(work) &&
+        work.pending_json_values != std.u64.MAX {
+        // MAX skips counting. Ask for exact charges even without a
+        // per-request limit. Only parked batches spend pending capacity.
+        remaining = std.u64.MAX - 1
+    }
+    let at: u64 = 0
+    while at < input.len() {
+        if batch.len() >= options.poll_batch { fail .Batch }
+        let next = if ndjson { std.bytes.find_byte(input, at, input.len(), 10) } else { input.len() }
+        let line = poll_line(input[at..next], ndjson && next < input.len(), serializer)
+        if line.is_empty() { fail .Batch }
+        at = next + 1
+        // Borrow text directly from the HTTP body. Only the decoded
+        // envelope survives validation. A bad final line dispatches none.
+        let limit = options.channels.message_bytes
+        let values = std.num.min(options.channels.json_values, remaining)
+        let packet = if serializer == .Custom {
+            application_frame(line, options.channels, values)?
+        } else if serializer == .V1 {
+            if line[0] != '{' { fail .Batch }
+            validate_text(line, limit, values, serializer)?
+        } else if line[0] == '[' {
+            validate_text(line, limit, values)?
+        } else {
+            if !fits_decoded(line, limit, true) { fail .MessageBytes }
+            let bytes = std.enc.base64_decode_vec(line, .Standard) ?? fail .Batch
+            try { channels.prepare_binary(move bytes, limit)? } catch {
+                channels.Invalid.TooLarge => fail .MessageBytes,
+                _ => fail .Batch,
+            }
+        }
+        // A finite aggregate limit requests an exact count for every line.
+        if remaining != std.u64.MAX { remaining -= packet.json_value_bound() }
+        batch.push(move packet)
+        // Once four valid lines have arrived, reserve the rest in one
+        // allocation. Keep normal small POSTs on the original path and
+        // avoid a large reservation for a tail of empty delimiters.
+        if batch.len() == 4 && at < input.len() {
+            let tail = input[at..input.len()]
+            let lines = std.bytes.count_byte(tail, 10)
+            if tail[tail.len() - 1] != 10 { lines += 1 }
+            if lines <= tail.len() / 8 && batch.len() + lines <= std.num.min(options.poll_batch, 1024) {
+                batch.reserve(lines)
+            }
+        }
+    }
+    batch
+}
+
+/// Phoenix long poll uses an HTTP 200 response and a logical status
+/// inside the envelope. Text packets are strings and binary is base64.
+priv fn poll_start(token: str, status: u16, queued: u64, maximum: u64 = std.u64.MAX) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.with_capacity(std.num.min(maximum, 128 + queued + queued / 3))
+    body.push_str("{\"status\":")
+    body.push_u64(status.to_u64())
+    body.push_str(",\"token\":")
+    std.json.push_str(mut body, token)
+    body.push_str(",\"messages\":[")
+    move body
+}
+
+priv fn empty_poll(token: str, status: u16) -> Vec<u8> {
+    let body = poll_start(token, status, 0)
+    body.push_str("]}")
+    body.into_vec()
+}
+
+priv fn append_binary(mut body: std.bytes.Bytes, bytes: [u8]) {
+    body.push_str("{\"binary\":\"")
+    let start = body.len()
+    let end = start + std.enc.base64_encoded_len(bytes.len(), .Standard)
+    body.resize(end, 0)
+    let output = body.slice_mut(start, end)
+    let _ = std.enc.base64_encode_into(bytes, .Standard, mut output)
+    body.push_str("\"}")
+}
+
+priv fn append_poll(mut body: std.bytes.Bytes, packet: channels.Packet) {
+    if packet.binary { append_binary(mut body, packet.bytes) }
+    else { std.json.push_str_bytes(mut body, packet.bytes) }
+}
+
+priv fn append_more(mut body: std.bytes.Bytes, packet: channels.Packet) {
+    body.push_byte(',')
+    append_poll(mut body, packet)
+}
+
+// Only the built-in V1 encoder emits trusted JSON objects. Never infer
+// the wire format from the first byte of application-defined text.
+priv fn append_legacy(mut body: std.bytes.Bytes, packet: channels.Packet) { body.push_bytes(packet.bytes) }
+
+priv fn append_more_legacy(mut body: std.bytes.Bytes, packet: channels.Packet) {
+    body.push_byte(',')
+    append_legacy(mut body, packet)
+}
+
+priv fn write_poll_packet(mut hub: channels.Hub, id: u64, mut body: std.bytes.Bytes, legacy: bool, first: bool) -> bool {
+    if legacy {
+        if first { return channels.Hub.write_next<std.bytes.Bytes>(mut hub, id, mut body, append_legacy) }
+        return channels.Hub.write_next<std.bytes.Bytes>(mut hub, id, mut body, append_more_legacy)
+    }
+    if first { return channels.Hub.write_next<std.bytes.Bytes>(mut hub, id, mut body, append_poll) }
+    channels.Hub.write_next<std.bytes.Bytes>(mut hub, id, mut body, append_more)
+}
+
+/// Serialize and consume one authorized peer's current mailbox as a
+/// Phoenix long-poll GET response. The HTTP adapter owns session checks.
+pub fn drain_poll(mut hub: channels.Hub, id: u64, token: str) -> Vec<u8> {
+    if !hub.connected(id) { return empty_poll("", 410) }
+    if hub.full(id) { return empty_poll("", 500) }
+    let bytes = hub.queued_bytes(id)
+    if bytes == 0 { return empty_poll(token, 204) }
+    let body = poll_start(token, 200, bytes)
+    let legacy = hub.serializer(id) == .V1
+    if write_poll_packet(mut hub, id, mut body, legacy, true) {
+        while write_poll_packet(mut hub, id, mut body, legacy, false) {}
+    }
+    body.push_str("]}")
+    body.into_vec()
+}

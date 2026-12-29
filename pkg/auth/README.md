@@ -1,0 +1,51 @@
+# Account sessions
+
+**Experimental, for local test data.** The default directory lives in one process and loses its accounts, passwords, links and active sessions at exit. Blood's [cryptography](https://github.com/anomalyco/blood/blob/v0.0.25/std/crypto/README.md) is unaudited. The package has no HTTP, template, mail or database dependency. The application supplies delivery, abuse controls and cookie policy.
+
+The [Accounts service](accounts.blood) follows the user-facing operations in the [Phoenix account generator](https://github.com/phoenixframework/phoenix/blob/v1.8.19/priv/templates/phx.gen.auth/context_functions.ex.eex). A different store can implement it directly. The built-in layer needs `std.sys.Random`. The caller supplies trusted Unix seconds on each call.
+
+```blood
+let db = std.sync.Shared.new_mutex(auth.Directory.new(auth.Config {})?)
+defer std.sync.Shared.release_mutex(move db)
+provide { auth.Memory(db) } {
+    // Start the server here and keep the directory alive until it drains.
+}
+```
+
+## Browser flow
+
+1. Call `Accounts.request(email, now, register)` after verifying the browser's forgery token. With `register: true`, a new address can request a link. The account is created only on redemption. Otherwise an unknown address produces `.None`. Repeat requests within the cooldown produce `.None` too. Show the same response either way. Send a returned delivery **only** to its address, through the application's notifier.
+2. Use the link to open a confirmation form. Never consume it on GET. Keep link and session tokens out of logs, analytics and referrers. On the protected POST, `consume(proof, now)` atomically checks and redeems the proof, then returns a grant with a private session token and a user scope. An optional password sign-in via `sign_in(email, password, now)` returns the same grant.
+3. On sign-in, reset the [browser session](../session/README.md), save the token in its encrypted state and commit the cookie. Treat the token as a bearer credential. On each authenticated action call `resume(token, now)` and restrict every resource query to the returned user ID. An encrypted cookie alone grants no access. Rotate a token with `renew` without extending the original expiry.
+4. `change_email` requires recent authentication and returns a delivery for the proposed address. `confirm_email` requires both a recent account session and the confirmation proof. Email and password updates revoke existing sessions and pending links, issue one replacement token and preserve the original authentication time. Replace the cookie token with the returned value.
+5. On sign-out call `logout(token)?` before discarding the browser session. `logout_all(token, now)` removes all the account's active sessions and pending links. A false return means the token was already absent. Propagate any storage error before reporting a successful sign-out. A closed account session stays invalid even if an older cookie is presented again. Tell connected sockets to leave or revalidate on further events.
+
+## Bounds and trade-offs
+
+The [directory](directory.blood) stores only token digests. It caps links, sessions, users and the number of sessions per user. A new session beyond the per-user limit retires the oldest one. Overall exhaustion returns `Capacity`. A refused registration retains its unconsumed proof until expiry. Run `Directory.prune` periodically to reclaim expired entries early. Login requires a normalized ASCII address. The local part is case insensitive and supports letters, digits, dot, dash, underscore and plus.
+
+The [password path](password.blood) requires 12 Unicode scalar values and at most 256 bytes. It calls the standard library's [Argon2id](https://github.com/anomalyco/blood/blob/v0.0.25/std/crypto/argon2.blood) with 64 MiB of working memory, three passes and four lanes, using a fresh 16-byte salt. The default two-job limit permits about 128 MiB of hashing memory per directory. Excess attempts fail promptly. Password work runs outside the directory mutex, then the result is checked against current state before issuing a session. Account creation by password alone is disabled. Establish ownership of the address first.
+
+Run `blood test pkg/auth` for [account lifecycle and concurrency tests](accounts_tests.blood) and [password checks](password_tests.blood).
+
+## Persist accounts
+
+The optional [accountstore adapter](kv/README.md) preserves account records, outstanding links, active grants and the effects of revocation across restarts. Use `auth.Durable.open` once with a single exclusive `auth.Storage` and pass its shared mutex to `auth.Persistent`. Use the same `Accounts` operations as the memory layer. Never open multiple caches over the same journal. Schedule `Durable.prune` under the mutex to reclaim expired rows outside the request path.
+
+To supply a different backing store, implement the [Storage service](storage.blood). Load every record in any order, reporting an error if the limit is exceeded. Commit a nonempty batch of puts and removals atomically in the supplied order. A key can appear more than once. Preserve the final value. The application must see durable success before it can issue or retire a token. A commit failure, including an unknown outcome, disables the cache and returns `Storage` on further reads and writes. Reload exclusively from storage to recover.
+
+Only changed rows are written. Keys for links and sessions include a digest of a random token. Public user IDs increase monotonically and the credential records contain a salted password verifier when configured. No raw token or cleartext password goes into the journal. The [fault tests](storage_tests.blood) cover uncertain writes, index consistency, capacity, rotation, pruning and missing session records. Run `blood test pkg/auth pkg/auth/kv` to include [on-disk recovery and password checks](kv/store_tests.blood).
+
+## Stable ownership across stores
+
+Use the verified `scope.user.subject` in resource queries. This public string is a random 32-byte identifier encoded as 43 unpadded URL-safe characters. It is assigned once, never derived from a credential, and stays the same through address changes, login and token rotation. Two independent directories can both have a numeric user 1. They assign **different subjects**. A replacement account directory therefore does not grant a newly registered user ownership of someone else's existing SQL rows.
+
+Obtain the subject from `Accounts.resume` or a just-issued grant on the server. A subject from a client has no authority. Include the subject in reads and writes and recheck access to long-lived subscriptions. Back up related stores together. Restoring older data can revive sessions revoked after the backup.
+
+`Durable.open` now needs the random service too. On first open it upgrades the original, canonical account rows in one commit before returning a usable directory. Upgraded records require the new reader. Back up the directory before upgrading. It refuses a malformed or duplicate subject. Existing application tables that use numeric IDs need an application-owned migration to associate them with verified subjects.
+
+## Reads in a connection loop
+
+For a latency-sensitive callback holding a shared directory, call `db.try_with_mutex { d => d.resume(token, now)? }`. Both `Directory.resume` and `Durable.resume` read only the local indexes, validate expiry and return the current verified scope. An uncertain durable commit still returns `Storage`. The blocking `Accounts.resume` service uses the same checks.
+
+Treat a missing result from the nonblocking lock as busy. Refuse delivery and allow the client to reconnect. It does not imply that a session was revoked. Run password verification, logins and journal commits on a worker.

@@ -1,0 +1,122 @@
+namespace phxboard
+
+priv fn guide_event(message: channels.Message) -> bool {
+    if message.event != "event" { return false }
+    let name = message.payload.get_view("event") ?? return false
+    name.as_str() == .Some("guide-search") || name.as_str() == .Some("guide-control")
+}
+
+priv fn guide_refresh(
+    board: Board, mut station: Station, jobs: pulse.Jobs<SurveyWork, SurveyAnswer>,
+    form: controller.Params, move target: Option<publisher.Target>, now: u64,
+) -> channels.Action fails { pulse.Error } {
+    let .Some(active) = station.session.state().guide else { fail .MissingKey }
+    let previous = active.task
+    let next = guide_start(active, form, board.items_version)?
+    let input = search_input(board, next, move target)
+    if previous is .Some(old) {
+        let _ = jobs.prune(now)
+        if jobs.state(old) == .Gone { previous = .None }
+    }
+
+    // The loading frame and reply must be encodable before an earlier
+    // ticket can be retired. Keep one slot even at full queue capacity.
+    let pending = Option.Some(move next)
+    let job = jobs.start_with(previous, .Find(move input), now, { ticket =>
+        let draft = pending.take() ?? fail pulse.Error.InvalidPatch
+        draft.task = .Some(ticket)
+        let ready = guide_change(mut station, move draft, false)?
+        (ticket, move ready)
+    })?
+    if move job is .Ok((ticket, ready)) {
+        errdefer { let _ = jobs.cancel(ticket) }
+        return install_guide(mut station, move ready, false)?
+    }
+
+    let .Some(current) = station.session.state().guide else { fail .MissingKey }
+    let retry = guide_start(current, form, board.items_version)?
+    let failed = guide_finish(retry, .Err(.Busy))?
+    let prepared = guide_change(mut station, move failed, false)?
+    let response = install_guide(mut station, move prepared, false)?
+    if previous is .Some(old) { let _ = jobs.cancel(old) }
+    response
+}
+
+/// The worker produces only data. Validate the captured revision, render
+/// the next rows and encode the payload before consuming the job ticket.
+priv fn collect_guide(
+    board: Board, mut station: Station, jobs: pulse.Jobs<SurveyWork, SurveyAnswer>,
+    now: u64, push: bool,
+) -> Option<GuideChange> fails { pulse.Error } {
+    let .Some(active) = station.session.state().guide else { fail .MissingKey }
+    let ticket = active.task ?? fail .MissingKey
+    let delivery = jobs.consume(ticket, now, { answer =>
+        let .Find(result) = answer else { fail pulse.Error.InvalidPatch }
+        let .Some(latest) = station.session.state().guide else { fail pulse.Error.MissingKey }
+        let next = if latest.source == board.items_version {
+            guide_finish(latest, result)?
+        } else { guide_finish(latest, .Err(.Changed))? }
+        guide_change(mut station, move next, push)?
+    })?
+    match move delivery {
+        .Ready(change) => .Some(move change),
+        .Pending => .None,
+        .Gone => {
+            let .Some(latest) = station.session.state().guide else { fail pulse.Error.MissingKey }
+            let expired = guide_finish(latest, .Err(.Expired))?
+            .Some(guide_change(mut station, move expired, push)?)
+        },
+    }
+}
+
+priv fn guide_submit(
+    mut board: Board, id: u64, parent: str, jobs: pulse.Jobs<SurveyWork, SurveyAnswer>,
+    message: channels.Message, move target: Option<publisher.Target>, now: u64,
+) -> channels.Action fails { pulse.Error } {
+    let station = board.station.take() ?? fail .MissingKey
+    defer restore(mut board, move station)
+    if board.summary.is_some() { fail .InvalidToken }
+    let request = station.gate.read(id, parent, message, station.projection) ?? fail .InvalidToken
+    let .Event(event) = request else { fail .InvalidPatch }
+    if event.kind != "form" || event.target.is_some() { fail .InvalidPatch }
+    let form = controller.parse(event.value.as_str() ?? "", text_limits()) ?? fail .InvalidPatch
+    if !equal_token(station.session.state().csrf, form.require("_csrf_token") ?? "") { fail .InvalidToken }
+    if event.name == "guide-search" {
+        return guide_refresh(board, mut station, jobs, form, move target, now)?
+    }
+    if event.name != "guide-control" { fail .InvalidPatch }
+    let .Some(current) = station.session.state().guide else { fail .MissingKey }
+    let attempt = std.num.parse_u64(form.require("attempt") ?? "") ?? fail .InvalidPatch
+    let task = form.require("task") ?? fail .InvalidPatch
+    if attempt != current.attempt || (task != "cancel" && task != "check") { fail .InvalidPatch }
+    if current.task is .Some(ticket) {
+        if task == "cancel" {
+            let cancelled = guide_finish(current, .Err(.Cancelled))?
+            let change = guide_change(mut station, move cancelled, false)?
+            let reply = install_guide(mut station, move change, false)?
+            let _ = jobs.cancel(ticket)
+            return reply
+        }
+        let answer = collect_guide(board, mut station, jobs, now, false)?
+        if move answer is .Some(change) { return install_guide(mut station, move change, false)? }
+    }
+    // A ready notification can win the race with a second click.
+    let patch = station.session.sync(station.session.version())
+    let payload = station.projection.reply_payload(station.session, patch) ?? fail .InvalidPatch
+    channels.Action { reply: .Ok(move payload) }
+}
+
+priv fn guide_ready(
+    mut board: Board, id: u64, jobs: pulse.Jobs<SurveyWork, SurveyAnswer>, message: channels.Message, now: u64,
+) -> channels.Action fails { pulse.Error } {
+    let station = board.station.take() ?? fail .MissingKey
+    defer restore(mut board, move station)
+    if !station.gate.bound(id) || board.summary.is_some() || message.topic != "lv:${station.projection.root()}" ||
+        message.event != "guide-results" || message.binary.is_some() { fail .InvalidToken }
+    let .Some(current) = station.session.state().guide else { fail .MissingKey }
+    let attempt = message.payload.get_view("attempt") ?? fail .InvalidPatch
+    if attempt.as_u64() != .Some(current.attempt) { fail .InvalidPatch }
+    let delivery = collect_guide(board, mut station, jobs, now, true)?
+    let change = move delivery ?? fail .InvalidPatch
+    install_guide(mut station, move change, true)?
+}

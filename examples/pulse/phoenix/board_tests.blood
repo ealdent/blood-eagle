@@ -1,0 +1,272 @@
+namespace phxboard
+
+priv fn verified(board: Board) -> bool fails { pulse.Error, html.Error, phxview.Error } {
+    if board.log.version() != board.wire.version() { return false }
+    let from_scratch = render(board.log.state())?
+    pulse.diff(board.log.frame(), from_scratch).is_empty()
+}
+
+test "submission policy checks a form token, a unique sequence and visible event targets" {
+    let board = mount("private", "csrf", "ticket")?
+    let form = controller.parse("action=record&_csrf_token=csrf&species=Tern+%26+Gull&next=4")?
+    let wrong = controller.parse("action=record&_csrf_token=other&species=Tern&next=4")?
+    assert submission(board.log.state(), wrong, false).is_none()
+    let intent = submission(board.log.state(), form, false) ?? fail pulse.Error.InvalidPatch
+    let reply = apply(mut board, intent)?
+    assert submission(board.log.state(), form, false).is_none()
+    assert reply.get("diff")?.get("0")?.get("k")?.get("kc")?.as_u64() == .Some(board.log.frame().len())
+    assert page(board, .Native)?.as_str().contains("Tern &amp; Gull")
+    assert !page(board, .Native)?.as_str().contains("<script")
+    assert page(board, .Socket)?.as_str().contains("data-phx-session=\"ticket\"")
+    let _ = apply(mut board, .Filter(true))?
+    assert target(board.log.state(), "bird-1", "delete").is_none()
+    let _ = apply(mut board, .Record("Petrel"))?
+    assert !board.log.state().model.stars && verified(board)?
+}
+
+test "connected form components must match the key in the submission" {
+    let board = mount("private", "csrf", "ticket")?
+    let event = phxview.Event {
+        kind: "form", name: "change", target: .Some("bird-2"), meta: .Null,
+        value: .Str { value: "key=bird-3&_csrf_token=csrf&action=delete" },
+    }
+    assert (try receive(mut board, .Event(event.clone()))) is .Err(.InvalidPatch)
+    assert board.log.version() == 0 && board.log.state().items.len() == 3
+    event.target = .Some("bird-3")
+    let browser = phxview.TestClient.new("private")?
+    browser.mount(board.wire.join(board.log)?.get("rendered")?)?
+    let .Encoded(edit) = receive(mut board, .Event(move event))? else { fail pulse.Error.InvalidPatch }
+    let response = browser.reply(edit)?
+    assert response.get("diff")?.get("0")?.get("k")?.get("kc")?.as_u64() == .Some(board.log.frame().len())
+    assert board.wire.id("bird-3").is_none() && verified(board)?
+}
+
+test "move and component updates retain unaffected statics and recover with an authoritative join" {
+    let board = mount("private", "csrf", "ticket")?
+    let mark = apply(mut board, .Mark { key: "bird-1", starred: true })?
+    let diff = mark.get("diff")?
+    assert diff.get_view("0").is_none() && diff.get("c")?.len() == 1
+    assert diff.get("c")?.get("4")?.get_view("s").is_none()
+    let moved = apply(mut board, .First("bird-2"))?
+    assert moved.get("diff")?.get_view("c").is_none()
+    assert moved.get("diff")?.get("0")?.get("k")?.encode() == r#"{"kc":8,"3":4,"4":3}"#
+    assert verified(board)?
+    let _ = apply(mut board, .Filter(true))?
+    let added = apply(mut board, .Record("Turnstone"))?
+    assert added.get("live_patch")?.get("to")?.as_str() == .Some("/log/private")
+    let join = board.wire.join(board.log, "Log", "/log/private")?
+    assert join.get("live_patch")?.get("kind")?.as_str() == .Some("replace")
+    assert join.get("rendered")?.get_view("e").is_none()
+    assert verified(board)?
+}
+
+test "mounting authorizes the cookie separately from the root ticket and the form token" {
+    let headers: Map<str, str> = Map.new()
+    headers.insert("host", "localhost:4200")
+    let cookie = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    headers.insert("cookie", "field_log=$cookie")
+    let request = channels.Connect {
+        target: "/live/websocket?root=log-0123456789abcdef0123456789abcdef", transport: .WebSocket, origin: "http://localhost:4200", headers,
+    }
+    assert identified(request, 4200, .Native).is_none()
+    assert identified(request, 4200, .Socket) == .Some("localhost:4200|$cookie|log-0123456789abcdef0123456789abcdef")
+    request.origin = ""
+    assert identified(request, 4200, .Socket).is_none()
+    request.transport = .LongPoll
+    assert identified(request, 4200, .Polling).is_none()
+    request.headers.insert("sec-fetch-site", "same-origin")
+    assert identified(request, 4200, .Polling).is_some()
+    let board = mount("private", "csrf", "ticket")?
+    let join = phxview.JoinRequest {
+        root: "private", token: "ticket", path: "/log/private",
+        params: std.json.Value.parse(r#"{"_csrf_token":"csrf"}"#)?,
+    }
+    authorize_root(board, join)?
+    let first = pulse.Connection { id: 1, peers: 0, phase: .First }
+    assert connected(mut board, join, first)?.accept
+    join.token = "other"
+    assert (try authorize_root(board, join)) is .Err(.InvalidToken)
+    join.token = "ticket"
+    join.path = "/log/not-this-log"
+    assert (try authorize_root(board, join)) is .Err(.InvalidToken)
+    join.path = "/log/private"
+    join.params = std.json.Value.parse(r#"{"_csrf_token":"other"}"#)?
+    assert (try authorize_root(board, join)) is .Err(.InvalidToken)
+}
+
+test "single-region dispatch matches complete rendering for edits, upload progress and filtering" {
+    let fast = mount("private", "csrf", "ticket")?
+    let full = mount("private", "csrf", "ticket")?
+    let intents: Vec<Intent> = [
+        .Check("Kite"), .Selection(ImportBox { issue: "No file" }), .Check(""),
+        .Mark { key: "bird-3", starred: true },
+        .Mark { key: "bird-3", starred: true },
+        .First("bird-3"), .Filter(true), .Mark { key: "bird-3", starred: false },
+        .Station(html.strict"<p>Dry</p>"?), .Filter(false), .Filter(true),
+        .Record("Sparrow"), .Import(["Lark", "Gull"]), .Delete("bird-1"),
+        .Mark { key: "bird-6", starred: true }, .Selection(ImportBox {}),
+    ]
+    for intent in intents {
+        let projected = apply(mut fast, intent)?
+        let baseline = dispatch_log(mut full.log, mut full.wire, intent, { mut wire, next, patch =>
+            wire.reply(next, patch)?
+        }, true)?
+        assert projected.encode() == baseline.encode()
+        assert verified(fast)? && verified(full)?
+        assert fast.log.frame().bytes() == full.log.frame().bytes()
+    }
+}
+
+test "a full survey keeps the guide separate from upload and row changes" {
+    let board = mount("private", "csrf", "ticket")?
+    install_station(mut board, "weather-ticket", .Socket)?
+    for i in 4..41 {
+        let _ = apply(mut board, .Record("Species $i"))?
+    }
+    assert board.log.frame().len() == 46 && board.log.state().items.len() == 40
+    let guide = board.wire.id("guide") ?? fail pulse.Error.MissingKey
+    let edit = apply(mut board, .Selection(ImportBox { issue: "No room" }))?
+    assert edit.get("diff")?.get("c")?.len() == 1
+    assert board.wire.id("guide") == .Some(guide) && verified(board)?
+}
+
+test "a full survey of maximum-length escaped species stays within the existing frame limit" {
+    let board = mount("log-12345678901234567890123456789012", "csrf", "ticket")?
+    install_station(mut board, "weather", .Socket)?
+    for i in 1..4 { let _ = apply(mut board, .Delete("bird-$i"))? }
+    let names: Vec<str> = []
+    let long = ""
+    for _ in 0..24 { long = "$long&&&&&&&&&&" }
+    assert long.len() == 240
+    for _ in 0..40 { names.push(long.clone()) }
+    let _ = apply(mut board, .Import(move names))?
+    assert board.log.state().items.len() == 40 && board.log.frame().bytes() <= 196608
+    let first = board.log.frame().body("bird-4") ?? fail pulse.Error.MissingKey
+    assert first.as_str().contains(r#"aria-labelledby="star name-bird-4""#)
+    assert first.as_str().contains(r#"aria-labelledby="move name-bird-4 to-top""#)
+    assert first.as_str().contains(r#"aria-labelledby="remove name-bird-4""#)
+    assert !first.as_str().contains(r#"aria-label="Star &amp;"#)
+    assert !first.as_str().contains(r#"aria-label="Move &amp;"#)
+    assert verified(board)?
+}
+
+test "a refused log projection leaves edits, order, saved sequence and guide revision addressable" {
+    let board = mount("private", "csrf", "ticket")?
+    let _ = apply(mut board, .Record("Merlin"))?
+    let saved = board.items_version
+    let before = board.log.snapshot()
+    let original = board.wire.join(board.log)?.encode()
+    let affected: Vec<Intent> = [
+        .Check("Draft"), .Mark { key: "bird-3", starred: true }, .First("bird-2"),
+        .Delete("bird-2"), .Record("Plover"), .Filter(true), .Station(html.strict"<p>Dry</p>"?),
+        .Selection(ImportBox { issue: "Unreadable" }), .Notice { text: "Review", dismiss: false },
+    ]
+    let calls = 0u64
+    for intent in affected {
+        let advanced = update_board(mut board, intent, { mut wire, next, patch =>
+            calls += 1
+            assert next.version() == saved + 1 && patch.version == next.version()
+            let rejected = patch.clone()
+            rejected.version += 1
+            let _ = wire.reply_payload(next, rejected)?
+            true
+        }) ?? false
+        assert !advanced && board.log.snapshot() == before && verified(board)?
+        assert board.wire.join(board.log)?.encode() == original
+        assert board.items_version == saved && board.log.state().model.next == 5
+        assert board.log.state().model.draft.is_empty() && board.log.state().model.notice.is_empty()
+    }
+    assert calls == affected.len()
+    let _ = apply(mut board, .Record("Plover"))?
+    assert board.log.state().items.get("bird-5").is_some()
+    assert board.items_version == saved + 1 && verified(board)?
+}
+
+test "a preview may render a different listing without advancing its connected owner" {
+    let board = mount("private", "csrf", "ticket")?
+    install_station(mut board, "weather-ticket", .Socket)?
+    let _ = apply(mut board, .Check("Draft tern"))?
+    let version = board.items_version
+    let before = board.log.snapshot()
+    let message = board.wire.encode_join(board.log)?
+    let original = page(board, .Socket)?
+    assert prepare_preview(mut board, .Socket, false, "")? == original
+    let document = prepare_preview(mut board, .Socket, true, "")?
+    assert document.as_str().contains("Starred sightings") && document.as_str().contains("Black oystercatcher")
+    assert !document.as_str().contains("Brown pelican") && document.as_str().contains("Draft tern")
+    assert document.as_str().contains("weather-ticket") && board.document_notice.is_none()
+    assert board.items_version == version && board.log.snapshot() == before && verified(board)?
+    assert board.wire.encode_join(board.log)? == message
+    let _ = apply(mut board, .Filter(true))?
+    assert document == page(board, .Socket)?
+    let full = prepare_preview(mut board, .Socket, false, "")?
+    assert full == original && board.log.state().model.stars
+}
+
+test "a fresh mount adopts the document filter and a rejoin recovers the committed route" {
+    let board = mount("private", "csrf", "ticket")?
+    install_notice(mut board, "Old review")?
+    let request = phxview.JoinRequest {
+        root: "private", token: "ticket", path: "/log/private/starred",
+        params: std.json.Value.parse(r#"{"_csrf_token":"csrf","_mounts":0}"#)?,
+    }
+    let client = pulse.Connection { id: 2, peers: 1, phase: .Reconnect }
+    let document = prepare_preview(mut board, .Polling, true, "Reviewed & recorded")?
+    assert document.as_str().contains("Reviewed &amp; recorded") && !document.as_str().contains("Old review")
+    assert board.log.state().model.notice == "Old review" && !board.log.state().model.stars
+    assert connected(mut board, request, client)?.accept
+    assert board.log.state().model.stars && board.log.state().model.notice == "Reviewed & recorded"
+    assert board.document_notice.is_none() && page(board, .Polling)? == document
+    let reload = prepare_preview(mut board, .Polling, true, "")?
+    assert board.log.state().model.notice == "Reviewed & recorded" && !reload.as_str().contains("review-notice")
+    assert connected(mut board, request, client)?.accept
+    assert board.log.state().model.notice.is_empty() && board.document_notice.is_none()
+    let _ = prepare_preview(mut board, .Polling, false, "Not visited")?
+    request.path = "/log/private"
+    request.params = std.json.Value.parse(r#"{"_csrf_token":"csrf","_mounts":1}"#)?
+    assert connected(mut board, request, client)?.accept
+    assert board.log.state().model.stars && board.log.state().model.notice.is_empty()
+    assert board.document_notice.is_none() && verified(board)?
+}
+
+test "ordinary HTTP edits cannot silently bypass a connected listing or survey" {
+    let board = mount("private", "csrf", "ticket")?
+    install_station(mut board, "weather-ticket", .Socket)?
+    let original = board.log.snapshot()
+    let form = controller.parse("_csrf_token=csrf&action=star&key=bird-1")?
+    let forged = controller.parse("_csrf_token=other&action=star&key=bird-1")?
+    let notes = controller.parse("_csrf_token=csrf&notes_revision=0&sheet=print&survey[site]=Pier&survey[recorder]=Lea")?
+    assert (competing_edit(board, 4, form) ?? fail pulse.Error.InvalidPatch).status == 409
+    assert (competing_edit(board, 4, forged) ?? fail pulse.Error.InvalidPatch).status == 403
+    assert (competing_edit(board, 12, notes) ?? fail pulse.Error.InvalidPatch).status == 409
+    let mark = controller.parse("_csrf_token=csrf&mark=star:false:bird-1")?
+    let count = controller.parse("_csrf_token=csrf&tally=all")?
+    assert (competing_edit(board, 16, mark) ?? fail pulse.Error.InvalidPatch).status == 409
+    assert competing_edit(board, 16, count).is_none() && competing_edit(board, 3, form).is_none()
+    assert original == board.log.snapshot() && verified(board)?
+    let before = board.log.version()
+    assert visit(mut board, 4, form, .Native).status == 303
+    assert board.log.version() == before + 1 && verified(board)?
+}
+
+test "query parameters and anchors leave the authorized log pathname intact" {
+    let board = mount("private", "csrf", "ticket")?
+    let request = phxview.JoinRequest {
+        root: "private", token: "ticket", path: "/log/private/starred?via=home#name-bird-2",
+        params: std.json.Value.parse(r#"{"_csrf_token":"csrf"}"#)?,
+    }
+    let client = pulse.Connection { id: 2, peers: 0, phase: .First }
+    authorize_root(board, request)?
+    assert connected(mut board, request, client)?.accept && board.log.state().model.stars
+    let _ = receive(mut board, .Patch("/log/private?sort=recent#x"))?
+    assert !board.log.state().model.stars
+    let .Json(redirect) = receive(mut board, .Patch("/log/private/summary#totals"))? else { fail pulse.Error.InvalidPatch }
+    assert redirect.encode() == r#"{"link_redirect":true}"#
+    request.path = "/log/private/summary?via=all"
+    authorize_root(board, request)?
+    assert connected(mut board, request, client)?.accept && board.summary.is_some()
+    request.path = "/log/not-this-log?next=/log/private"
+    assert (try authorize_root(board, request)) is .Err(.InvalidToken)
+    request.path = "/log/private%3F/starred#name-bird-2"
+    assert (try authorize_root(board, request)) is .Err(.InvalidToken)
+}

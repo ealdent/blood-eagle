@@ -1,0 +1,157 @@
+namespace channels
+
+/// POST framing for the optional application serializer. One text or
+/// base64-encoded binary packet per line. Outbound packets carry their
+/// own type. WebSocket applications may leave long polling disabled.
+@derive(Copy, Eq, Show)
+pub enum PollFrames { Disabled, Text, Binary }
+
+/// Reply receives the response body and a success flag. Broadcast has no
+/// reader-specific fields and can reuse its encoding across the room.
+@derive(Copy, Eq, Show)
+pub enum FrameKind { Push, Broadcast, Reply(bool) }
+
+/// The wire format cannot set or read the owner's generation, revision,
+/// private socket assignments or channel state.
+pub struct Header {
+    pub topic: str
+    pub event: str
+    pub join_ref: Option<str> = .None
+    pub reply_ref: Option<str> = .None
+}
+
+/// A nonbinary payload contains a single JSON object. A binary payload
+/// holds only the body after the application envelope has been removed.
+pub struct Incoming {
+    pub header: Header
+    pub payload: Packet
+}
+
+@derive(Copy)
+pub struct CodecBudget {
+    pub bytes: u64
+    pub json_values: u64 = std.u64.MAX
+}
+
+/// Only an owner with a SocketHandler can end a membership and invite
+/// the client to rejoin. Pure delivery always uses Disconnect.
+@derive(Copy, Eq, Show)
+pub enum BroadcastFailure { Disconnect, Rejoin }
+
+/// Pure callbacks run on the socket owner. Bound any expansion or JSON
+/// work before allocating. The owner checks all returned values as well.
+pub struct Codec {
+    pub version: str
+    pub poll: PollFrames = .Disabled
+    /// Preflight keys and values in a JSON text envelope before decode.
+    pub json_text: bool = false
+    /// Applies to application broadcasts in an Action or Hub.publish.
+    pub on_broadcast_failure: BroadcastFailure = .Disconnect
+    pub decode: fn([u8], bool, CodecBudget, mut Incoming) -> Result<(), Invalid>
+    pub encode: fn(FrameKind, Header, Payload, u64, mut Packet) -> Result<(), Invalid>
+}
+
+pub fn Codec.valid(codec: Codec) -> bool {
+    let name = codec.version
+    if name.is_empty() || name.len() > 32 || name == "1.0.0" || name == "2.0.0" { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b != '.' && b != '-' && b != '_' && !std.text.is_ascii_digit(b)
+            && !(b >= 'a' && b <= 'z') && !(b >= 'A' && b <= 'Z') { return false }
+    }
+    true
+}
+
+pub fn Payload.is_binary(value: Payload) -> bool { value.bytes.is_some() }
+
+/// An empty view indicates binary data. Even an empty text payload is "{}".
+pub fn Payload.json_body(value: Payload) -> view str {
+    if value.bytes.is_some() { return "" }
+    value.text
+}
+
+pub fn Payload.binary_body(value: Payload) -> [u8] {
+    if value.bytes is .Some(data) { return data.view_of() }
+    b""
+}
+
+priv fn custom_allowed(limits: Limits, transport: Transport) -> bool {
+    let .Some(codec) = limits.codec else { return false }
+    codec.valid() && (transport != .LongPoll || codec.poll != .Disabled)
+}
+
+priv fn meta_bytes(header: Header) -> u64 {
+    let size = header.topic.len() + header.event.len()
+    if header.join_ref is .Some(joined) { size += joined.len() }
+    if header.reply_ref is .Some(reply) { size += reply.len() }
+    size
+}
+
+/// Apply the wire and normalized budgets independently. Text uses the
+/// same five envelope values as V2, plus the complete returned object.
+pub fn Codec.prepare(codec: Codec, bytes: [u8], binary: bool, budget: CodecBudget)
+    -> Prepared fails { Invalid } {
+    if bytes.len() > budget.bytes { fail .TooLarge }
+    if !codec.valid() || (!binary && !std.bytes.is_valid_utf8(bytes)) { fail .Shape }
+    let wire_values = if binary || !codec.json_text { 0u64 }
+        else if budget.json_values == std.u64.MAX { bytes.len() }
+        else { count_values(bytes, budget.json_values)? }
+    let decode = codec.decode
+    let frame = Incoming { header: Header { topic: "", event: "" }, payload: Packet { binary: false, bytes: [] } }
+    if decode(bytes, binary, budget, mut frame) is .Err(reason) { fail reason }
+    let Incoming { header, payload } = move frame
+    let size = meta_bytes(header).saturating_add(payload.bytes.len())
+    if size > budget.bytes { fail .TooLarge }
+    let Header { topic, event, join_ref, reply_ref } = move header
+    let message = Message { topic, event, join_ref, reply_ref }
+    check_metadata(message)?
+    let value_bound = 0u64
+    if payload.binary {
+        message.binary = .Some(move payload.bytes)
+    } else {
+        if budget.json_values < 5 { fail .TooLarge }
+        let data = payload.bytes.view_of()
+        if !std.bytes.is_valid_utf8(data) { fail .Payload }
+        value_bound = 5 + if budget.json_values == std.u64.MAX { data.len() }
+            else { count_values(data, budget.json_values - 5)? }
+        let at = 0u64
+        message.payload = std.Json.from_json_at<std.json.Value>(data, mut at, 1) ?? fail .Payload
+        if !message.payload.is_object() || std.json.skip_ws(data, at) != data.len() { fail .Payload }
+    }
+    prepared_frame(move message, std.num.max(bytes.len(), size), .Custom,
+        std.num.max(wire_values, value_bound), codec.version.clone())
+}
+
+priv fn prepare_custom(limits: Limits, bytes: [u8], binary: bool) -> Prepared fails { Invalid } {
+    let .Some(codec) = limits.codec else { fail .Shape }
+    codec.prepare(bytes, binary, CodecBudget { bytes: limits.message_bytes, json_values: limits.json_values })?
+}
+
+priv fn custom_packet(limits: Limits, kind: FrameKind, topic: str, event: str, join_ref: Option<str>,
+    reply_ref: Option<str>, payload: Payload) -> Packet fails { Invalid } {
+    let .Some(codec) = limits.codec else { fail .Shape }
+    if !valid_name(topic) || !valid_name(event) || !valid_ref(join_ref) || !valid_ref(reply_ref) { fail .Metadata }
+    if !payload.valid() { fail .Payload }
+    let header = Header {
+        topic: topic.clone(), event: event.clone(), join_ref: join_ref.clone(), reply_ref: reply_ref.clone(),
+    }
+    let encode = codec.encode
+    let packet = Packet { binary: false, bytes: [] }
+    if encode(kind, header, payload, limits.queue_bytes, mut packet) is .Err(reason) { fail reason }
+    if packet.bytes.len() > limits.queue_bytes { fail .TooLarge }
+    if packet.bytes.is_empty() || (!packet.binary && !std.bytes.is_valid_utf8(packet.bytes)) { fail .Payload }
+    move packet
+}
+
+priv fn wire_push(topic: str, join_ref: Option<str>, push: Push, wire: Serializer, limits: Limits)
+    -> Packet fails { Invalid } {
+    if wire == .Custom { return custom_packet(limits, .Push, topic, push.event, join_ref, .None, push.payload)? }
+    encode_push(topic, join_ref, push, wire)?
+}
+
+/// A broken encoder cannot silently drop a single Presence diff or reply
+/// and then keep its stream open. Other serializers continue normally.
+priv fn encoder_failed(mut mail: Mailboxes, id: u64, topic: str) {
+    observe(mut mail, .Failure, id, topic, .Application)
+    refuse_mailbox(mut mail, id)
+}

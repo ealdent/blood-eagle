@@ -1,0 +1,241 @@
+namespace generator
+
+priv fn validate_storage(p: Project, f: Feature) fails { Error } {
+    let .Some(policy) = f.storage else { return }
+    if f.kind != "schema" && f.kind != "context" && f.kind != "resource" &&
+        f.kind != "pulse" && !web_feature(f.kind) {
+        fail reject("--table, --primary-key, --timestamps and --no-migration need a persistent model")
+    }
+    if !policy.table.is_empty() && !sql_name(policy.table) {
+        fail reject("invalid or reserved table name ${policy.table}")
+    }
+    if !policy.primary_key.is_empty() {
+        let name = policy.primary_key
+        if (name != "id" && !sql_name(name)) || name == "owner_subject" {
+            fail reject("invalid or reserved primary key $name")
+        }
+        for field in f.fields {
+            if field.name == name { fail reject("primary key $name cannot be an editable field") }
+        }
+    }
+    if !policy.timestamp_type.is_empty() {
+        if !timestamps(f) { fail reject("unsupported automatic timestamp type") }
+        if timestamp_column(policy.primary_key) { fail reject("automatic timestamp cannot be a primary key") }
+        for field in f.fields {
+            if timestamp_column(field.name) { fail reject("automatic timestamp cannot be an editable field") }
+        }
+    }
+    if policy.table.is_empty() && !policy.external && policy.primary_key.is_empty() && !timestamps(f) {
+        fail reject("empty storage policy")
+    }
+    if !policy.reference_match.is_empty() && (policy.reference_match != "simple" || !postgres(p) || !optional_scoped_parent(f)) {
+        fail reject("reference_match requires a scoped PostgreSQL table with optional references")
+    }
+    if policy.external {
+        for field in f.fields {
+            if field.name == "owner_subject" { fail reject("owner_subject is reserved for scoped external storage") }
+        }
+    }
+    if p.runtime == 0 { fail reject("custom SQL storage needs a current application startup") }
+}
+
+priv fn timestamp_column(name: str) -> bool { name == "inserted_at" || name == "updated_at" }
+
+priv fn timestamps(f: Feature) -> bool {
+    if f.storage is .Some(policy) { return policy.timestamp_type == "utc_datetime" }
+    false
+}
+
+priv fn external_table(f: Feature) -> bool {
+    if f.storage is .Some(policy) { return policy.external }
+    false
+}
+
+priv fn uses_external_tables(p: Project) -> bool {
+    for f in p.features {
+        if f.kind == "schema" && external_table(f) { return true }
+    }
+    false
+}
+
+priv fn sql_table(f: Feature) -> str {
+    if f.storage is .Some(policy) && !policy.table.is_empty() { return policy.table.clone() }
+    f.plural.clone()
+}
+
+/// Public IDs and route captures stay named id. Only the SQL
+/// projection, lookup, migration and reference targets change.
+priv fn sql_primary(f: Feature) -> str {
+    if f.storage is .Some(policy) && !policy.primary_key.is_empty() { return policy.primary_key.clone() }
+    "id"
+}
+
+/// Both references:books and references:catalog_rows resolve to one
+/// model when books uses --table catalog_rows. Validation reserves both
+/// names and only admits earlier schemas with the same ownership policy.
+priv fn reference_target(p: Project, name: str) -> (str, str, bool) {
+    for item in p.features {
+        if item.kind != "schema" { continue }
+        if item.plural == name || (item.storage.is_some() && sql_table(item) == name) {
+            return (sql_table(item), sql_primary(item), external_table(item))
+        }
+    }
+    (name.clone(), "id", false)
+}
+
+priv fn parent_is_needed(needed: Set<str>, f: Feature) -> bool {
+    needed.contains(f.plural) || (f.storage.is_some() && needed.contains(sql_table(f)))
+}
+
+priv fn migration_entries(p: Project) -> str {
+    let migrations = ""
+    for item in p.features {
+        if item.kind == "schema" && !external_table(item) {
+            migrations.push("        ${snake(item.model)}_migration(),\n")
+        } else if item.kind == "migration" {
+            migrations.push("        eagle_step_${item.options[0]}_sql(),\n")
+        }
+    }
+    migrations
+}
+
+priv fn migration_body(p: Project) -> str {
+    if split_layout(p) { return "${domain_prefix(p)}migrate()?" }
+    let migrations = migration_entries(p)
+    if migrations.is_empty() { return "0" }
+    if contains_kind(p, "migration_status") { return "sql.migrate(eagle_migration_plan())?" }
+    "sql.migrate([\n${migrations}    ])?"
+}
+
+/// Check the contract before migrations and before starting the database
+/// owner. A split web package delegates the check to its data package.
+priv fn prefix_preflight(p: Project) -> str {
+    let checks = ""
+    if !p.database_prefix.is_empty() {
+        // PostgreSQL silently skips absent or inaccessible names on the
+        // search path. Check effective selection before touching tables.
+        checks.push(r#"            let active = sql"SELECT COALESCE(pg_catalog.array_to_string(pg_catalog.current_schemas(false), ','), '')".scalar<str>()?
+            if active != "@prefix@" { return startup_failed("PostgreSQL schema @prefix@ is missing or unavailable") }
+"#.replace("@prefix@", p.database_prefix))
+    }
+    checks
+}
+
+priv fn storage_preflight(p: Project) -> str {
+    "${prefix_preflight(p)}${external_preflight(p)}"
+}
+
+priv fn external_preflight(p: Project) -> str {
+    let checks = ""
+    if uses_external_tables(p) {
+        checks.push("            if ${domain_prefix(p)}verify_storage()? is .Some(issue) { return startup_failed(issue) }\n")
+    }
+    checks
+}
+
+priv fn optional_scoped_parent(item: Feature) -> bool {
+    if item.kind != "schema" || !external_table(item) || !requested_scope(item) { return false }
+    for field in item.fields {
+        if optional_field(field) && reference(field).is_some() { return true }
+    }
+    false
+}
+
+/// Persist this choice only when creating a table declaration or during an
+/// explicit upgrade. Old generated files must still compare byte for byte.
+priv fn select_reference_match(mut p: Project, start: u64) {
+    for i in start..p.features.len() {
+        if !optional_scoped_parent(p.features[i]) { continue }
+        let .Some(policy) = p.features[i].storage else { continue }
+        if !policy.reference_match.is_empty() { continue }
+        let next = policy.clone()
+        next.reference_match = "simple"
+        p.features[i].storage = .Some(move next)
+    }
+}
+
+priv fn check_match(item: Feature) -> bool {
+    let .Some(policy) = item.storage else { return false }
+    policy.reference_match == "simple"
+}
+
+priv fn needs_match_check(p: Project) -> bool {
+    for item in p.features {
+        if check_match(item) { return true }
+    }
+    false
+}
+
+/// Tighten catalog checks without regenerating migrations, SQL schema
+/// sources or handlers. Shared registry changes use the usual preflight.
+pub fn upgrade_storage(p: Project) -> Plan fails { Error } {
+    p.validate()?
+    let next = p.clone()
+    if postgres(p) { select_reference_match(mut next, 0) }
+    if p == next { fail reject("no storage contract upgrades available") }
+    next.validate()?
+    let plan = Plan {}
+    shared_files(mut plan, p, next)
+    plan
+}
+
+priv fn storage_checks(p: Project) -> str {
+    if split_layout(p) || !uses_external_tables(p) { return "" }
+    let nullable = for item in p.features {
+        if item.kind == "schema" && external_table(item) && has_optional(item) { break true }
+    } else { false }
+    let matches = nullable && postgres(p) && needs_match_check(p)
+    let out = storage_runtime(nullable, postgres(p), matches)
+    if library(p) { out.push("pub ") } else { out.push("priv ") }
+    out.push("fn verify_storage() -> Option<str> needs { sql.Db } fails { sql.Error } {\n")
+    let referenced: Set<str> = Set.new()
+    for f in p.features {
+        if f.kind != "schema" || !requested_scope(f) { continue }
+        for field in f.fields {
+            if reference(field) is .Some(name) { let _ = referenced.insert(name.clone()) }
+        }
+    }
+    let seen: Set<str> = Set.new()
+    for f in p.features {
+        if f.kind != "schema" || !external_table(f) { continue }
+        let table = sql_table(f)
+        let scoped = requested_scope(f)
+        let primary = sql_primary(f)
+        let columns: Vec<str> = ["(\"$primary\", \"${sql_kind(id_type(p))}\")", "(\"version\", \"INTEGER\")"]
+        let indexes: Vec<str> = []
+        let keys: Vec<str> = []
+        if timestamps(f) {
+            columns.push("(\"inserted_at\", \"TEXT\")")
+            columns.push("(\"updated_at\", \"TEXT\")")
+        }
+        if scoped {
+            columns.push("(\"owner_subject\", \"TEXT\")")
+            if parent_is_needed(referenced, f) { indexes.push("\"$primary\"") }
+        }
+        for field in f.fields {
+            columns.push("(\"${field.name}\", \"${sql_kind(value_type(p, field))}\")")
+            if unique_field(field) { indexes.push("\"${field.name}\"") }
+            if reference(field) is .Some(name) {
+                let (parent, target, external) = reference_target(p, name)
+                keys.push("(\"${field.name}\", \"$parent\", \"$target\")")
+                if scoped && !external && seen.insert(parent.clone()) {
+                    out.push("    if eagle_indexes(\"$parent\", true, [\"$target\"])? is .Some(issue) { return .Some(issue) }\n")
+                }
+            }
+        }
+        let contract = r#"@dialect@if eagle_columns("@table@", [@columns@]@nullable@)? is .Some(issue) { return .Some(issue) }
+    if eagle_indexes("@table@", @scoped@, [@indexes@]@nullable_indexes@)? is .Some(issue) { return .Some(issue) }
+    if eagle_foreign_keys("@table@", @scoped@, [@keys@]@match@)? is .Some(issue) { return .Some(issue) }
+"#
+        let names = nullable_names(f)
+        let dialect = if postgres(p) { postgres_contract(p, f) } else { "    " }
+        contract = contract.replace("@dialect@", dialect).replace("@nullable@", names)
+            .replace("@nullable_indexes@", if postgres(p) { names.clone() } else { "" })
+        contract = contract.replace("@match@", if check_match(f) { ", true" } else { "" })
+        out.push(contract.replace("@table@", table).replace("@scoped@", if scoped { "true" } else { "false" })
+            .replace("@columns@", std.text.join(columns, ", "))
+            .replace("@indexes@", std.text.join(indexes, ", ")).replace("@keys@", std.text.join(keys, ", ")))
+    }
+    out.push("    .None\n}\n\n")
+    out
+}

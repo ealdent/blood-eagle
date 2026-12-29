@@ -1,0 +1,140 @@
+namespace generator
+
+priv fn browser_text(p: Project, f: Feature, schema: Feature, first: u64) -> str {
+    let source = r#"namespace @app@
+
+@routes@
+priv fn @key@_browser_action(handler: str, req: http.Request, links: routes.Links, @config@: session.Config,
+    mut state: session.Session) -> http.Response needs { @store@ }
+    fails { controller.Error, @data@Failure, session.Error, views.Error, html.Error, routes.LinkError } {
+    let query = controller.query(req)?
+    let _ = query.accepts(req, [.Html])?
+@actions@}
+
+priv fn @key@_html(handler: str, req: http.Request, links: routes.Links, config: session.Config, keys: session.Keys@session_args@)
+    -> http.Response needs { @store@@clock@, std.sys.Random } {
+@load_session@    let result: Result<http.Response, u16> = try {
+        .Ok(@key@_browser_action(handler, req, links, config, mut state)?)
+    } catch {
+        @data@Failure.Missing => .Err(404),
+@related@        @data@Failure.Stale => .Err(409),
+        @data@Failure.Unavailable => .Err(503),
+        session.Error.Forbidden => .Err(403),
+        controller.Error.NotAcceptable => .Err(406),
+        controller.Error.BadInput | controller.Error.Missing | controller.Error.Duplicate => .Err(400),
+        controller.Error.TooLarge => .Err(413),
+        controller.Error.Unsupported => .Err(415),
+        _ => .Err(500),
+    }
+    let response = controller.action<u16>(move result, { code => controller.problem(.Html, code) })
+    let secured = controller.browser_headers(move response).with_header("Vary", "Accept")
+    state.commit(config, keys, now, move secured) ?? controller.problem(.Html, 500)
+}
+"#
+    let scoped = owned(p, f)
+    let load = if scoped { "    let state = supplied.clone()\n" } else {
+        r#"    let time = std.sys.Clock.wall().ns
+    if time < 0 { return controller.problem(.Html, 500) }
+    let now = time.to_u64() / 1000000000
+    let state = session.load(req, config, keys, now) ?? return controller.problem(.Html, 500)
+"#
+    }
+    let command = browser_write(f)
+    let enabled = context_constraints(p, f)
+    let save = if enabled {
+        let action = r#"try {
+        @command@
+    } catch {
+        @data@Failure.Invalid(issue) => return @key@_edit(id, version, attrs, [issue.clone()], state, links)?,
+        err => fail err,
+    }"#
+        action.replace("@command@", command)
+    } else { command }
+    let related = if enabled { "        @data@Failure.Referenced => .Err(409),\n" } else { "" }
+    let name = if writes_body(f) || override_enabled(f) { "config" } else { "_config" }
+    source = source.replace("@actions@", browser_actions(p, f)).replace("@config@", name)
+    if !f.uploads.is_empty() {
+        let accepts = if exposes(f, "update") {
+            r#"creating || handler == "@table@.update" || handler == "@table@.mutate""#
+        } else { "creating" }
+        let read = r#"let form = if @accepts@ {
+        @key@_form(req, creating)?
+    } else { controller.form(req)? }"#
+        source = source.replace("@routes@\n", "@routes@\n${upload_handler(f, schema)}")
+            .replace("let form = controller.form(req)?", read.replace("@accepts@", accepts))
+    }
+    if exposes(f, "update") && (has_redacted(schema) || !f.uploads.is_empty()) {
+        source = source.replace("    let draft = match @data@validate_@key@(attrs.pairs) {", retained_values(p, schema, f.uploads))
+    }
+    let body = source.replace("@cursor@", read_cursor(p)).replace("@member@", read_member(p, "n"))
+        .replace("@row_id@", stored_key(p, f, "row.id")).replace("@key_type@", key_type(p))
+        .replace("@clock@", if scoped { "" } else { ", std.sys.Clock" })
+        .replace("@load_session@", load).replace("@save@", save).replace("@related@", related)
+        .replace("@session_args@", if scoped { ", supplied: session.Session, now: u64" } else { "" })
+    template(reply_deadline(p, move body, "Html").replace("@routes@", route_source(p, f, first, upload_contract(f, schema))), p, f)
+}
+
+priv fn add_html(mut plan: Plan, p: Project, f: Feature, schema: Feature, first: u64) {
+    let tests = r#"namespace @app@
+
+priv layer @model@HtmlTest(move links: routes.Links, move config: session.Config, move keys: session.Keys): Features
+    needs { @store@, std.sys.Random, std.sys.Clock } {
+    fn respond(route: routes.Route, req: http.Request) -> http.Response {
+@test_session@        @key@_html(route.handler, req, links, config, keys@test_args@)
+    }
+}
+
+test "@table@ browser actions render forms and guard writes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _ = migrate()?
+@seed@        let queue = repo.Queue.new<Command, Result<Reply, Failure>>(8)?
+        defer queue.release()
+        let sender = queue.sender()
+        defer sender.release()
+        let table = @key@_html_routes()?
+        let links = routes.links(table)?
+        let config = session.Config { secure: false }
+        let keys = session.Keys.fresh()?
+        scope {
+            let owner = fork { database_owner(queue) }
+            defer { queue.close(); std.tasks.Task.join_ok<()>(move owner) }
+            provide { @model@Repository(sender), @model@HtmlTest(move links, move config, move keys),
+                      @test_site@, endpoint.Silent, endpoint.Adapter(move table) } {
+@checks@            }
+        }
+    }
+}
+"#
+    let scoped = requested_scope(schema)
+    let load = if scoped { "        let state = session.load(req, config, keys, 100) ?? return http.Response.status(500)\n" } else { "" }
+    let out = tests.replace("@checks@", browser_checks(f))
+        .replace("@examples@", examples(p, schema)).replace("@first_field@", schema.fields[0].name)
+        .replace("@seed@", setup_fixture(schema))
+        .replace("@test_session@", load).replace("@test_args@", if scoped { ", state, 100" } else { "" })
+    let stem = f.plural
+    plan.create(p.file("${stem}_html.blood"), browser_text(p, f, schema, first))
+    plan.create(p.file("${stem}_pages.blood"), pages_text(p, f, schema))
+    plan.create(p.file("${stem}_html_tests.blood"), template(presentation_test(p, out, schema), p, f))
+}
+
+priv fn browser_startup(p: Project) -> str {
+    if !browser_enabled(p) { return "" }
+    let source = r#"    let origin = std.sys.Env.var("BLOOD_PUBLIC_ORIGIN") ?? "http://127.0.0.1:${cfg.port}"
+    let secure = origin.starts_with("https://")
+    if !secure && !origin.starts_with("http://127.0.0.1:") && !origin.starts_with("http://localhost:") {
+        return startup_failed("expected HTTPS or a local development origin")
+    }
+    let config = session.Config { name: "_@app@", secure, origin: .Some(origin) }
+    session.validate(config) ?? return startup_failed("invalid BLOOD_PUBLIC_ORIGIN")
+    let keys = if std.sys.Env.var("BLOOD_SESSION_KEY") is .Some(encoded) {
+        let raw = std.enc.base64_decode_vec(encoded, .UrlNoPad) ?? return startup_failed("invalid BLOOD_SESSION_KEY")
+        session.Keys.new(move raw) ?? return startup_failed("session key must contain at least 32 random bytes")
+    } else {
+        session.Keys.fresh() ?? return startup_failed("cannot generate session key")
+    }
+"#
+    if contains_kind(p, "https") {
+        source = source.replace(r#""http://127.0.0.1:${cfg.port}""#, "https_origin(cfg.port)")
+    }
+    source.replace("@app@", p.name)
+}

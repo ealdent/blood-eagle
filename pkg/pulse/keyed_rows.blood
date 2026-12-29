@@ -1,0 +1,273 @@
+/// Optional identities for a list inside one template field. Only the
+/// final, sealed HTML can be sent to a browser. Keys stay on the server.
+namespace pulse
+
+pub const MAX_KEYED_ROWS: u64 = 256
+
+pub struct KeyedRows {
+    priv entries: Map<str, RowSpan> = Map.new()
+    priv markup: Vec<html.Html> = []
+    priv bytes: u64 = 0
+}
+
+/// A capacity hint avoids growing the temporary list as each row
+/// arrives. It does not change the limit on admitted rows.
+pub fn KeyedRows.new(capacity: u64 = 0) -> KeyedRows {
+    if capacity == 0 { return KeyedRows {} }
+    let n = if capacity > MAX_KEYED_ROWS { MAX_KEYED_ROWS } else { capacity }
+    KeyedRows { entries: Map.with_capacity<str, RowSpan>(n), markup: Vec.with_capacity<html.Html>(n) }
+}
+
+pub fn KeyedRows.len(rows: KeyedRows) -> u64 { rows.entries.len() }
+
+pub fn KeyedRows.add(mut rows: KeyedRows, key: view str, move row: Rendered) fails { Error } {
+    if !valid_key(key) { fail .InvalidKey }
+    let index = rows.len()
+    if index >= MAX_KEYED_ROWS {
+        if rows.entries.contains_str(key) { fail .DuplicateKey { key: key.to_owned() } }
+        fail .TooManyRegions
+    }
+    // The binding matches exactly one field, whose offsets fit in u32.
+    // Oversized HTML stays renderable but can never match a field.
+    let Rendered { markup, slots } = move row
+    let Split { ranges, .. } = move slots
+    let next = rows.bytes + markup.as_str().len()
+    let span = RowSpan { start: 0, end: 0, fields: move ranges }
+    if next <= 4294967295 {
+        span.start = rows.bytes.to_u32()
+        span.end = next.to_u32()
+    }
+    if rows.entries.ensure_str(key, move span) != index { fail .DuplicateKey { key: key.to_owned() } }
+    rows.markup.push(move markup)
+    rows.bytes = next
+}
+
+impl html.Render for KeyedRows {
+    fn render_into(rows: Self, mut template: html.Interpolator) {
+        template.with_buffer { out =>
+            for item in rows.markup { out.html(item) }
+        }
+    }
+}
+
+/// A row's byte offsets are relative to its field. Its own dynamic
+/// offsets are relative to the row. All ranges end on UTF-8 boundaries.
+pub struct RowSpan {
+    pub start: u32
+    pub end: u32
+    priv fields: Vec<Slot>
+}
+
+pub fn RowSpan.slots(span: RowSpan) -> [Slot] { span.fields.view_of() }
+
+pub struct Repeated {
+    pub field: u64
+    priv entries: Map<str, RowSpan>
+}
+
+pub fn Repeated.keys(group: Repeated) -> [str] { group.entries.keys_view() }
+pub fn Repeated.rows(group: Repeated) -> [RowSpan] { group.entries.values_view() }
+pub fn Repeated.position(group: Repeated, key: str) -> Option<u64> { group.entries.index_of_str_opt(key) }
+
+priv fn refresh_span(mut span: RowSpan, next: RowSpan) {
+    span.start = next.start
+    span.end = next.end
+    if span.fields.len() != next.fields.len() {
+        span.fields = next.fields.clone()
+    } else {
+        for i in 0..next.fields.len() { span.fields[i] = next.fields[i] }
+    }
+}
+
+priv fn same_order(previous: [str], current: [str]) -> bool {
+    if previous.len() != current.len() { return false }
+    for i in 0..previous.len() { if previous[i] != current[i] { return false } }
+    true
+}
+
+/// Refresh a retained copy after a successful delivery. Every boundary
+/// comes from next, even when growing digits shift every later row.
+pub fn Repeated.refresh(mut prior: Repeated, next: Repeated) {
+    prior.field = next.field
+    let steady = same_order(prior.keys(), next.keys())
+    let current = prior.entries.values_view_mut()
+    let fresh = next.rows()
+    if steady {
+        for i in 0..fresh.len() { refresh_span(mut current[i], fresh[i]) }
+        return
+    }
+    // A move needs a new key index. Recycle only storage by position.
+    // No row identity or field offset survives from that position.
+    let entries = Map.with_capacity<str, RowSpan>(fresh.len())
+    for i in 0..fresh.len() {
+        let span = RowSpan { start: 0, end: 0, fields: [] }
+        if i < current.len() { std.mem.swap(mut current[i], mut span) }
+        refresh_span(mut span, fresh[i])
+        entries.insert_str_view(next.keys()[i], move span)
+    }
+    prior.entries = move entries
+}
+
+priv struct Split {
+    ranges: Vec<Slot> = []
+    repeats: Vec<Repeated> = []
+}
+
+pub fn Rendered.repeats(body: Rendered) -> [Repeated] { body.slots.repeats.view_of() }
+
+pub fn Frame.repeats(frame: Frame, key: str) -> Option<[Repeated]> from { frame } {
+    if frame.slots.is_empty() { return .None }
+    let split = frame.slots.get_view_str(key)?
+    if split.repeats.is_empty() { return .None }
+    .Some(split.repeats.view_of())
+}
+
+priv fn row_count(split: Split) -> u64 {
+    let count = 0u64
+    for group in split.repeats { count += group.entries.len() }
+    count
+}
+
+/// Charge for each retained pair of offsets. Over budget, keep the
+/// ordinary field split if possible. The markup itself never changes.
+priv fn fit_slots(mut split: Split, limit: u64) -> bool {
+    if split.ranges.is_empty() || split.ranges.len() > limit { return false }
+    if !rows_fit(split, limit) { split.repeats = [] }
+    true
+}
+
+priv fn rows_fit(split: Split, limit: u64) -> bool {
+    let used = split.ranges.len()
+    for group in split.repeats {
+        for row in group.rows() {
+            used += 1 + row.fields.len()
+            if used > limit { return false }
+        }
+    }
+    true
+}
+
+priv fn matches_rows(text: [u8], rows: KeyedRows) -> bool {
+    if text.len() != rows.bytes { return false }
+    let offset = 0u64
+    for item in rows.markup {
+        let row = item.as_str()
+        let end = offset + row.len()
+        if !std.bytes.starts_with(text[offset..end], row) { return false }
+        offset = end
+    }
+    true
+}
+
+priv fn matching_field(body: Rendered, rows: KeyedRows) -> Option<u64> {
+    if rows.len() + row_count(body.slots) > MAX_KEYED_ROWS { return .None }
+    let index = std.u64.MAX
+    let text = body.markup.as_str()
+    for i in 0..body.slots.ranges.len() {
+        let span = body.slots.ranges[i]
+        // Borrow before converting the text to a byte slice. Slicing a
+        // string directly into a byte parameter can allocate a copy.
+        let field: view str = text[span.start.to_u64()..span.end.to_u64()]
+        if !matches_rows(field, rows) { continue }
+        if index != std.u64.MAX { return .None }
+        index = i
+    }
+    if index == std.u64.MAX { return .None }
+    for previous in body.slots.repeats {
+        if previous.field == index { return .None }
+    }
+    .Some(index)
+}
+
+/// A generous caller hint is for construction only. Keep ordinary map
+/// growth, but release an empty or substantially over-reserved index
+/// before retaining it for the life of a component.
+priv fn retained_entries(move entries: Map<str, RowSpan>) -> Map<str, RowSpan> {
+    let n = entries.len()
+    if n == 0 { return Map.new() }
+    if entries.capacity() <= 4 * n + 16 { return move entries }
+    let compact = Map.with_capacity<str, RowSpan>(n)
+    let pairs = entries.into_entries()
+    for (key, span) in move pairs { compact.insert(move key, move span) }
+    compact
+}
+
+/// Reserve storage for a total number of independent list fields.
+/// Plain panels allocate no list index. The first successful bind
+/// reserves one entry by default. An explicit hint cannot exceed
+/// the number of substitutions in the current layout.
+pub fn Rendered.reserve_lists(mut body: Rendered, count: u64) {
+    let bound = std.num.min(body.slots.ranges.len(), count)
+    let used = body.slots.repeats.len()
+    if bound > used { body.slots.repeats.reserve(bound - used) }
+}
+
+/// Bind an exact, unambiguous interpolation. If the template folded
+/// adjacent values, or the list occurs twice, keep the ordinary field.
+/// A second bind to the same field cannot overwrite its identities.
+pub fn Rendered.track_rows(mut body: Rendered, rows: KeyedRows) -> bool {
+    let field = matching_field(body, rows) ?? return false
+    body.reserve_lists(1)
+    body.slots.repeats.push(Repeated { field, entries: retained_entries(rows.entries.clone()) })
+    true
+}
+
+/// Use when the list is complete and no later render needs it.
+/// On success the panel adopts the keys and ranges without copying.
+/// A failed match still consumes the list and leaves the panel intact.
+pub fn Rendered.take_rows(mut body: Rendered, move rows: KeyedRows) -> bool {
+    let field = matching_field(body, rows) ?? return false
+    let KeyedRows { entries, .. } = move rows
+    body.reserve_lists(1)
+    body.slots.repeats.push(Repeated { field, entries: retained_entries(move entries) })
+    true
+}
+
+/// A nested template can shift existing list fields. Expand the child
+/// once for each exact occurrence, with a hard bound before any copying.
+priv fn merge_repeats(mut parent: Split, child: Split, matches: [bool]) {
+    if parent.repeats.is_empty() && child.repeats.is_empty() { return }
+    let occurrences = 0u64
+    for i in 0..parent.ranges.len() {
+        if matches[i] { occurrences += 1 }
+    }
+    let count = occurrences * row_count(child)
+    for group in parent.repeats {
+        if !matches[group.field] { count += group.entries.len() }
+    }
+    if count > MAX_KEYED_ROWS {
+        parent.repeats = []
+        return
+    }
+    // Children contribute the same groups at every matched field.
+    if !child.repeats.is_empty() { parent.repeats.reserve(occurrences * child.repeats.len()) }
+    // The prefix holds the final fields in display order. The tail
+    // holds this parent's original groups in any binding order. Move
+    // them across the boundary instead of cloning each key and span.
+    let placed = 0u64
+    let offset = 0u64
+    for i in 0..parent.ranges.len() {
+        if matches[i] {
+            // The caller still owns the child. Each occurrence needs
+            // its own copy, even when the same template appears twice.
+            for group in child.repeats {
+                let end = parent.repeats.len()
+                parent.repeats.push(Repeated { field: i + offset + group.field, entries: group.entries.clone() })
+                if end != placed { parent.repeats.swap(placed, end) }
+                placed += 1
+            }
+            offset += child.ranges.len() - 1
+        } else {
+            for j in placed..parent.repeats.len() {
+                if parent.repeats[j].field != i { continue }
+                if j != placed { parent.repeats.swap(placed, j) }
+                parent.repeats[placed].field += offset
+                placed += 1
+                break
+            }
+        }
+    }
+    // Only a parent field replaced by the child can remain here.
+    if placed == 0 { parent.repeats = [] }
+    else { parent.repeats.truncate(placed) }
+}

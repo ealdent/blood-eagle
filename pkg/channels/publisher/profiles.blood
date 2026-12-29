@@ -1,0 +1,59 @@
+namespace publisher
+
+/// A bounded, local request for public profile fields. Never use profile
+/// enrichment as an admission or authorization step. Devices may already
+/// be visible while the background lookup runs.
+pub struct ProfileWork {
+    priv owner: Owner
+    priv ticket: channels.ProfileTicket
+}
+
+pub fn ProfileWork.topic(work: ProfileWork) -> view str { work.ticket.topic() }
+pub fn ProfileWork.keys(work: ProfileWork) -> [str] from { work } { work.ticket.keys() }
+
+pub enum ProfileResult {
+    Ready(ProfileWork),
+    Rejected(Admission),
+    Failed(channels.CallError),
+    Timeout,
+    Closed,
+}
+
+/// Only an independent task may wait on a publisher request. Take the
+/// current public keys for one explicitly configured PresenceWatch topic.
+pub fn Publisher.profile_ticket(p: Publisher, topic: str, timeout_ms: u64 = 1000) -> ProfileResult {
+    let valid = !topic.is_empty() && topic.len() <= 255
+    let name = if valid { topic.clone() } else { "" }
+    let response = request(p, .ProfileKeys(move name), topic.len(), valid, timeout_ms)
+    match move response {
+        .Ticket(ticket) => {
+            let owner = std.sync.Mutex.with<Mailbox, Option<Owner>>(p.queue, { box =>
+                if box.active { .Some(box.owner) } else { .None }
+            })
+            let .Some(id) = owner else { return .Closed }
+            .Ready(ProfileWork { owner: id, ticket })
+        },
+        .Regular(result) => match result {
+            .Rejected(reason) => .Rejected(reason),
+            .Failed(reason) => .Failed(reason),
+            .Timeout => .Timeout,
+            .Closed => .Closed,
+            .Answer(_) => .Failed(.Invalid),
+        },
+        _ => .Failed(.Invalid),
+    }
+}
+
+/// Validate the replacement on the producer. A queued result can still be
+/// stale at dispatch. Never retry failed work against a new generation.
+pub fn Publisher.apply_profiles(p: Publisher, move work: ProfileWork,
+    move profiles: Map<str, presence.Profile>) -> Admission {
+    let update = try { work.ticket.resolve(move profiles)? } catch {
+        failure => {
+            if failure == .TooLarge { return .TooLarge }
+            return .Invalid
+        },
+    }
+    let bytes = update.bytes()
+    offer(p, .Local, true, bytes, .Profiles { owner: work.owner, change: move update })
+}

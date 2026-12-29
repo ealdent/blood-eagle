@@ -1,0 +1,51 @@
+namespace channels
+
+priv layer Capture(log: std.sync.Mutex<Vec<Message>>): SocketHandler {
+    fn connect(req: Connect) -> Option<str> { .Some(req.target.clone()) }
+    fn join(_id: u64, _identity: str, msg: Message) -> Join {
+        assert msg.generation == 0
+        Join { accept: msg.topic != "denied" }
+    }
+    fn after_join(id: u64, identity: str, msg: Message) {
+        assert id == 1 && identity == "reader" && msg.event == "phx_join"
+        assert msg.generation != 0 && msg.reply_ref.is_none()
+        assert (try msg.payload.get("watch")).is_ok()
+        std.sync.Mutex.with<Vec<Message>, ()>(log, { mut events => events.push(msg.reference()) })
+    }
+    fn handle(_id: u64, _identity: str, _msg: Message) -> Action { Action {} }
+    fn leave(_id: u64, _identity: str, _topic: str) {}
+}
+
+test "an accepted join supplies a usable target after its reply and fences reused client references" {
+    let log = std.sync.Mutex.new<Vec<Message>>([])
+    defer { let _ = std.sync.Mutex.into_inner<Vec<Message>>(move log) }
+    verify_target(log)
+}
+
+priv fn verify_target(log: std.sync.Mutex<Vec<Message>>) {
+    provide { Capture(log), Guard.Allow } {
+        let h = Hub.new(Limits {})
+        let peer = h.connect(Connect { target: "reader" }) ?? 0
+        assert h.receive(peer, r#"["1","1","denied","phx_join",{}]"#, false) == .Accepted
+        let _ = h.pop(peer)
+        let frame = r#"["1","1","books","phx_join",{"watch":true}]"#
+        assert h.receive(peer, frame, false) == .Accepted
+        assert std.sync.Mutex.with<Vec<Message>, u64>(log, { saved => saved.len() }) == 1
+        let first = std.sync.Mutex.with<Vec<Message>, Message>(log, { events => events[0].clone() })
+        assert h.current(peer, first) && first.payload is .Null
+        let notify = Action { pushes: [Push { event: "ready" }] }
+        assert h.complete(peer, first, move notify) == .Accepted
+        assert next_text(mut h, peer).contains("phx_reply")
+        assert next_text(mut h, peer).contains("ready")
+        assert h.receive(peer, frame, false) == .Accepted
+        let events = std.sync.Mutex.with<Vec<Message>, Vec<Message>>(log, { saved => saved.clone() })
+        assert events.len() == 2 && events[1].generation > events[0].generation
+        assert !h.current(peer, first) && h.current(peer, events[1])
+        assert h.complete(peer, first, Action { close: true }) == .Ignored && h.joined(peer, "books")
+        assert h.disconnect(peer) && !h.current(peer, events[1])
+        let overloaded = Hub.new(Limits { queue_bytes: 1 })
+        let next = overloaded.connect(Connect { target: "reader" }) ?? 0
+        assert overloaded.receive(next, frame, false) == .Full
+        assert std.sync.Mutex.with<Vec<Message>, u64>(log, { saved => saved.len() }) == 2
+    }
+}

@@ -1,0 +1,53 @@
+namespace endpoint
+
+/// Borrow one pool for one adapter. The caller still releases the original.
+pub fn share_pool(pool: http.WorkerPool) -> Vec<http.WorkerPool> {
+    let handles = Vec.new_linear<http.WorkerPool>()
+    handles.push_linear(pool.share())
+    move handles
+}
+
+/// Check aggregate limits before registering an owner or launching any tasks.
+pub fn validate_pools(pools: [http.WorkerPool], limits: Limits)
+    needs { http.WorkerLane, std.tasks.Tasks } fails { InvalidLimits } {
+    if pools.len() == 0 || pools.len() > limits.workers || limits.workers > http.WorkerPool.max_workers() ||
+        limits.max_in_flight < limits.workers || limits.max_in_flight > MAX_IN_FLIGHT ||
+        !http.WorkerLane.is_active() || http.WorkerLane.is_closed() {
+        fail InvalidLimits {}
+    }
+}
+
+/// One pool needs no scheduler. For several pools the listener still
+/// has a single task to join after closing all lanes together.
+pub fn run_group(pools: [http.WorkerPool]) needs {
+    http.WorkerHandler, http.SseHub, std.tasks.Tasks,
+} {
+    if pools.len() == 1 { pools[0].run(); return }
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..pools.len() {
+            let task = fork { pools[i].run() }
+            tasks.push_linear(move task)
+        }
+        for task in move tasks { std.tasks.Task.join_ok<()>(move task) }
+    }
+}
+
+/// Run an already validated worker group for one listener lifetime. The
+/// caller owns the pool handles and the optional client registry. Stop
+/// waiting readers before joining workers even if the listener fails.
+@inline
+pub fn with_group(pools: [http.WorkerPool], limits: Limits, links: Option<view Links>,
+    listen: || -> () from { listen } fails E)
+    needs { http.WorkerHandler, http.SseHub, std.tasks.Tasks } fails { InvalidLimits, E } {
+    if links is .Some(registry) && !registry.start(limits.max_in_flight) { fail InvalidLimits {} }
+    scope {
+        let workers = fork { run_group(pools) }
+        defer {
+            if links is .Some(registry) { registry.stop() }
+            for i in 0..pools.len() { pools[i].close() }
+            std.tasks.Task.join_ok<()>(move workers)
+        }
+        listen()?
+    }
+}

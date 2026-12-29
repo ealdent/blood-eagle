@@ -1,0 +1,97 @@
+namespace accountstore
+
+priv fn register(path: str) -> auth.Delivery needs { std.sys.Fs, std.sys.Random } fails { auth.Error } {
+    let store = Store.open(path)?
+    defer Store.release(move store)
+    provide { Journal(store) } {
+        let d = std.sync.Shared.new_mutex(auth.Durable.open()?)
+        defer std.sync.Shared.release_mutex(move d)
+        provide { auth.Persistent(d) } {
+            auth.Accounts.request("reader@example.org", 100, true)? ?? fail auth.Error.InvalidCredentials
+        }
+    }
+}
+
+priv fn login(path: str, proof: str) -> auth.Grant needs { std.sys.Fs, std.sys.Random } fails { auth.Error } {
+    let store = Store.open(path)?
+    defer Store.release(move store)
+    provide { Journal(store) } {
+        let d = std.sync.Shared.new_mutex(auth.Durable.open()?)
+        defer std.sync.Shared.release_mutex(move d)
+        provide { auth.Persistent(d) } {
+            let first = auth.Accounts.consume(proof, 101)?
+            auth.Accounts.renew(first.token, 102)?
+        }
+    }
+}
+
+test "one-time proofs, rotated grants and revocation survive reopening the kv directory" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("eagle_accounts")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.r#test.TempDir.path(td)
+        let link = register(path)?
+        let grant = login(path, link.token)?
+        for round in 0..2 {
+            let store = Store.open(path)?
+            defer Store.release(move store)
+            provide { Journal(store) } {
+                let d = std.sync.Shared.new_mutex(auth.Durable.open()?)
+                defer std.sync.Shared.release_mutex(move d)
+                provide { auth.Persistent(d) } {
+                    assert (try auth.Accounts.consume(link.token, 103)).is_err()
+                    if round == 0 {
+                        assert auth.Accounts.resume(grant.token, 104)? == grant.scope
+                        assert auth.Accounts.logout(grant.token)?
+                    } else {
+                        assert (try auth.Accounts.resume(grant.token, 105)).is_err()
+                    }
+                }
+            }
+        }
+        let final = Store.open(path)?
+        Store.close(move final)?
+    }
+}
+
+priv fn set_password(path: str, token: str, input: str) -> auth.Grant needs { std.sys.Fs, std.sys.Random } fails { auth.Error } {
+    let store = Store.open(path)?
+    defer Store.release(move store)
+    provide { Journal(store) } {
+        let d = std.sync.Shared.new_mutex(auth.Durable.open()?)
+        defer std.sync.Shared.release_mutex(move d)
+        provide { auth.Persistent(d) } {
+            auth.Accounts.set_password(token, input, 103)?
+        }
+    }
+}
+
+test "restored password checks use the stored salt, never the cleartext password" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("eagle_passwords")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.r#test.TempDir.path(td)
+        let link = register(path)?
+        let grant = login(path, link.token)?
+        let input = "disposable test account only"
+        let next = set_password(path, grant.token, input)?
+        let store = Store.open(path)?
+        defer Store.release(move store)
+        provide { Journal(store) } {
+            let rows = auth.Storage.load(2)?
+            assert rows.len() == 2
+            for row in rows {
+                assert !row.value.contains(input) && !row.value.contains(next.token)
+            }
+            let d = std.sync.Shared.new_mutex(auth.Durable.open()?)
+            defer std.sync.Shared.release_mutex(move d)
+            provide { auth.Persistent(d) } {
+                assert (try auth.Accounts.resume(grant.token, 104)).is_err()
+                assert auth.Accounts.resume(next.token, 104)? == next.scope
+                let session = auth.Accounts.sign_in(link.address, input, 105)?
+                assert session.scope.user == grant.scope.user
+                assert auth.Accounts.logout_all(session.token, 106)? == 2
+            }
+        }
+    }
+}

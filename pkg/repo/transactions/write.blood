@@ -1,0 +1,52 @@
+namespace transactions
+
+/// Index is zero based. Preserve a cleanup failure alongside the primary cause.
+pub enum Failure<F> {
+    Begin(sql.Error),
+    Step { index: u64, name: str, cause: F, rollback_error: Option<sql.Error> },
+    Commit { cause: sql.Error, rollback_error: Option<sql.Error> },
+}
+
+/// Borrowed by one operation. Pass the ID to sql.InTx to bind existing
+/// functions needing sql.Db to the current transaction.
+pub linear struct Context { priv id: u64 }
+
+pub fn Context.id(tx: Context) -> u64 { tx.id }
+
+priv fn rollback(move tx: Context) -> Option<sql.Error> needs { sql.Db } {
+    let Context { id } = move tx
+    (try sql.Db.rollback(id)).err()
+}
+
+/// Keep side effects inside the transaction. A failure consumes the handle
+/// and rolls back before returning. Only a commit returns accumulated state.
+pub fn Multi.write<C, S, F>(
+    m: Multi<C>, move state: S, perform: (Context, C, S) -> Result<S, F> from {},
+) -> Result<S, Failure<F>> needs { sql.Db } {
+    if m.items.is_empty() { return .Ok(move state) }
+    let id = match (try sql.Db.begin(.Immediate)) {
+        .Ok(n) => n,
+        .Err(reason) => return .Err(.Begin(reason)),
+    }
+    let tx = Context { id }
+    for i in 0..m.items.len() {
+        match perform(tx, m.items[i].command, state) {
+            .Ok(next) => state = move next,
+            .Err(cause) => {
+                let rollback_error = rollback(move tx)
+                return .Err(.Step { index: i, name: m.items[i].name.clone(), cause, rollback_error })
+            },
+        }
+    }
+    commit<S, F>(move tx, move state)
+}
+
+priv fn commit<S, F>(move tx: Context, move state: S) -> Result<S, Failure<F>> needs { sql.Db } {
+    match (try sql.Db.commit(tx.id)) {
+        .Ok(_) => {
+            let Context { id: _ } = move tx
+            .Ok(move state)
+        },
+        .Err(cause) => .Err(.Commit { cause, rollback_error: rollback(move tx) }),
+    }
+}

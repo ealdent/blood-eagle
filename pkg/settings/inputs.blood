@@ -1,0 +1,152 @@
+/// The caller chooses which settings can be overridden and which may be
+/// displayed. This package cannot read the environment or the filesystem.
+namespace settings
+
+@derive(Copy, Eq, Show)
+pub enum Source { File, Environment, Permanent }
+
+@derive(Copy, Eq, Show)
+pub enum Reason { InvalidKey, Duplicate, Missing, Invalid, OutOfRange, Unknown }
+
+/// Never include a raw setting value in diagnostics.
+@derive(Eq, Show)
+pub struct Error {
+    pub key: str
+    pub reason: Reason
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Field {
+    pub key: str
+    pub origin: str
+    pub value: Option<str>
+    pub redacted: bool
+}
+
+pub struct Secret {
+    priv text: str
+}
+
+pub fn Secret.reveal(secret: Secret) -> view str from { secret } { secret.text }
+
+priv struct Candidate {
+    text: str
+    source: Source
+    levels: u8
+}
+
+pub struct Inputs {
+    priv values: Map<str, Candidate> = Map.new()
+    priv fields: Map<str, Field> = Map.new()
+}
+
+pub fn Inputs.new() -> Inputs { Inputs {} }
+
+priv fn bit(src: Source) -> u8 {
+    match src { .File => 1, .Environment => 2, .Permanent => 4 }
+}
+
+priv fn source_name(src: Source) -> str {
+    match src { .File => "file", .Environment => "environment", .Permanent => "permanent" }
+}
+
+priv fn problem(key: str, why: Reason) -> Error { Error { key: key.clone(), reason: why } }
+
+priv fn check(key: str) fails { Error } {
+    if key.is_empty() || key.len() > 128 { fail problem("", .InvalidKey) }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if std.text.is_ascii_upper(b) || std.text.is_ascii_lower(b) || b == '_' ||
+           (i > 0 && ((b >= '0' && b <= '9') || b == '.' || b == '-')) { continue }
+        fail problem("", .InvalidKey)
+    }
+}
+
+/// Collect all overrides before reading a key. A source may contribute
+/// once per key. Precedence is independent of insertion order.
+pub fn Inputs.set(mut inputs: Inputs, key: str, source: Source, value: Option<str>) fails { Error } {
+    check(key)?
+    let .Some(text) = value else { return }
+    if inputs.fields.contains_str(key) { fail problem(key, .Duplicate) }
+    let mask = bit(source)
+    if inputs.values.index_of_str_opt(key) is .Some(i) {
+        let candidates = inputs.values.values_view_mut()
+        if (candidates[i].levels & mask) != 0 { fail problem(key, .Duplicate) }
+        candidates[i].levels = candidates[i].levels | mask
+        if mask > bit(candidates[i].source) {
+            candidates[i].source = source
+            candidates[i].text = text.clone()
+        }
+    } else {
+        inputs.values.insert(key.clone(), Candidate { text: text.clone(), source, levels: mask })
+    }
+}
+
+priv fn select(inputs: Inputs, key: str, fallback: Option<str>) -> (str, str) fails { Error } {
+    check(key)?
+    if inputs.fields.contains_str(key) { fail problem(key, .Duplicate) }
+    if inputs.values.lookup(key) is .Some(choice) {
+        return (source_name(choice.source), choice.text.clone())
+    }
+    let value = fallback.clone() ?? fail problem(key, .Missing)
+    ("default", move value)
+}
+
+priv fn record(mut inputs: Inputs, key: str, move origin: str, move value: Option<str>) {
+    let redacted = value.is_none()
+    inputs.fields.insert(key.clone(), Field { key: key.clone(), origin, value, redacted })
+}
+
+pub fn Inputs.number(mut inputs: Inputs, key: str, fallback: u64, min: u64, max: u64) -> u64 fails { Error } {
+    let (origin, raw) = select(inputs, key, .Some("$fallback"))?
+    let parsed = std.num.parse_u64(raw) ?? fail problem(key, .Invalid)
+    if parsed < min || parsed > max { fail problem(key, .OutOfRange) }
+    record(mut inputs, key, move origin, .Some("$parsed"))
+    parsed
+}
+
+pub fn Inputs.flag(mut inputs: Inputs, key: str, fallback: bool = false) -> bool fails { Error } {
+    let (origin, raw) = select(inputs, key, .Some(if fallback { "on" } else { "off" }))?
+    let parsed = match raw {
+        "on" | "true" => true,
+        "off" | "false" => false,
+        _ => fail problem(key, .Invalid),
+    }
+    record(mut inputs, key, move origin, .Some(if parsed { "on" } else { "off" }))
+    parsed
+}
+
+/// Only use this method for public text such as a locale or base path.
+pub fn Inputs.text(mut inputs: Inputs, key: str, fallback: Option<str> = .None) -> str fails { Error } {
+    let (origin, raw) = select(inputs, key, fallback)?
+    record(mut inputs, key, move origin, .Some(raw.clone()))
+    raw
+}
+
+pub fn Inputs.choice(mut inputs: Inputs, key: str, fallback: str, choices: [str]) -> str fails { Error } {
+    let (origin, raw) = select(inputs, key, .Some(fallback.clone()))?
+    for value in choices {
+        if value == raw {
+            record(mut inputs, key, move origin, .Some(raw.clone()))
+            return move raw
+        }
+    }
+    fail problem(key, .Invalid)
+}
+
+pub fn Inputs.secret(mut inputs: Inputs, key: str, min_bytes: u64 = 1) -> Secret fails { Error } {
+    let (origin, raw) = select(inputs, key, .None)?
+    if raw.len() < min_bytes { fail problem(key, .OutOfRange) }
+    record(mut inputs, key, move origin, .None)
+    Secret { text: move raw }
+}
+
+/// Refuse unrecognized keys and return public diagnostics in declaration order.
+pub fn Inputs.finish(move inputs: Inputs) -> Vec<Field> fails { Error } {
+    for key in inputs.values.keys_view() {
+        if !inputs.fields.contains_str(key) { fail problem(key, .Unknown) }
+    }
+    let out: Vec<Field> = []
+    for field in inputs.fields.values_view() { out.push(field.clone()) }
+    move out
+}

@@ -1,0 +1,78 @@
+namespace routes
+
+priv fn child_table() -> Vec<Route> {
+    [
+        Route { id: 44, method: .Get, pattern: "/", handler: "home" },
+        Route { id: 45, method: .Post, pattern: "/logs/{code}", handler: "write", max_body: .Some(4) },
+    ]
+}
+
+priv layer Child: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register(mut b, child_table())?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(response) { return response }
+        let path = std.bytes.to_str(req.path()) ?? return http.Response.status(400)
+        let query = std.bytes.to_str(req.query()) ?? return http.Response.status(400)
+        let body = std.bytes.to_str(req.body_bytes()) ?? return http.Response.status(400)
+        let marker = req.header("X-Marker") ?? ""
+        let code = req.param(0) ?? ""
+        http.Response.text(200, "${req.route_id}|$path|$query|$marker|$code|$body")
+    }
+}
+
+priv layer Parent(move table: Vec<Route>, move child: http.Router): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register(mut b, table)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(response) { return response }
+        for route in table {
+            if route.id != req.route_id { continue }
+            if route.forward_prefix.is_empty() { return http.Response.text(200, "parent") }
+            let response = provide { Child } { route.forward_to(req, child) }
+            let tenant = req.param(0) ?? "unknown"
+            return response.with_header("X-Tenant", tenant)
+        }
+        http.Response.status(500)
+    }
+}
+
+test "forward preserves query, body and headers, strips parent captures and checks child limits" {
+    let scope = Scope { prefix: "/org/{tenant}", through: [Pipeline { name: "account", steps: ["auth"] }] }
+    let table = scope.forward(Forward { first_id: 20, path: "/admin", handler: "admin", methods: [.Get, .Post] })?
+    table.push(scope.route(Route { id: 777, method: .Get, pattern: "/admin/help", handler: "parent" })?)
+    assert table.len() == 5
+    let info = std.json.decode<Inspection>(inspect(table, .Get, "/org/42/admin/path")?)?
+    assert info.pattern == "/org/{tenant}/admin/*rest" && info.forward_prefix == "/org/{tenant}/admin"
+    assert info.middleware == ["auth"] && info.id == .Some(21)
+    provide { Parent(move table, compile(child_table())?) } {
+        let bare = http.call(.Get, "/org/42/admin?tab=new")
+        assert std.bytes.to_str(bare.body.as_bytes())? == "44|/|tab=new|||"
+        assert bare.header("X-Tenant") == .Some("42")
+        let slash = http.call(.Get, "/org/42/admin/")
+        assert std.bytes.to_str(slash.body.as_bytes())? == "44|/||||"
+        let posted = http.call(.Post, "/org/team/admin/logs/a%20b?q=a+b&n=3", "X-Marker: seen", "data")
+        assert posted.header("X-Tenant") == .Some("team")
+        assert std.bytes.to_str(posted.body.as_bytes())? == "45|/logs/a%20b|q=a+b&n=3|seen|a%20b|data"
+        assert http.call(.Post, "/org/42/admin/logs/a", "", "extra").status == 413
+        assert http.call(.Get, "/org/42/admin/logs/a").status == 405
+        assert http.call(.Get, "/org/42/admin/unknown").status == 404
+        assert http.call(.Delete, "/org/42/admin/logs/a").status == 405
+        assert http.call(.Get, "/org/42/admin//bad").status == 400
+        let help = http.call(.Get, "/org/42/admin/help")
+        assert std.bytes.to_str(help.body.as_bytes())? == "parent"
+    }
+}
+
+test "forwarded mounts keep stable method slots and reject malformed definitions" {
+    let root = Scope {}
+    let first = root.forward(Forward { first_id: 1, path: "/", handler: "dash", methods: [.Post] })?
+    let nested = Scope { prefix: "/apps" }.mount(first)?
+    assert nested[0].id == 3 && nested[0].pattern == "/apps" && nested[0].forward_prefix == "/apps"
+    assert nested[1].id == 4 && nested[1].pattern == "/apps/*rest" && nested[1].forward_prefix == "/apps"
+    assert (try root.forward(Forward { first_id: 1, path: "/", handler: "dash", methods: [.Get, .Get] })).is_err()
+    assert (try root.forward(Forward { first_id: 1, path: "/", handler: "dash", methods: [.Connect] })).is_err()
+    assert (try root.forward(Forward { first_id: std.u32.MAX, path: "/", handler: "dash" })).is_err()
+}

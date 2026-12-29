@@ -1,0 +1,114 @@
+namespace controller
+
+priv fn csrf_name(key: str) -> bool {
+    key == "_csrf_token" || key.starts_with("_csrf_token[")
+}
+
+priv fn form_csrf(fields: Params, files: [FilePart]) -> Option<str> fails { Error } {
+    for file in files {
+        if csrf_name(file.field) { fail Error.BadInput }
+    }
+    let result: Option<str> = .None
+    for (key, value) in fields.pairs {
+        if !csrf_name(key) { continue }
+        if key != "_csrf_token" { fail Error.BadInput }
+        if result.is_some() { fail Error.Duplicate }
+        result = .Some(value.clone())
+    }
+    move result
+}
+
+/// A single text field in an already decoded form. The session layer
+/// still verifies the submitted value against the original request.
+pub fn MultipartIndex.csrf_field(body: MultipartIndex) -> Option<str> fails { Error } {
+    form_csrf(body.fields, body.files)?
+}
+
+/// Deliberately skip merged lookup. Neither a route capture nor the
+/// query string can supply or replace a submitted forgery token.
+pub fn ActionParams.csrf_field(inputs: ActionParams) -> Option<str> fails { Error } {
+    let .Some(body) = inputs.json else { return form_csrf(inputs.form, inputs.files)? }
+    if !inputs.form.pairs.is_empty() || !inputs.files.is_empty() { fail Error.BadInput }
+    let .Object { keys, values } = body else { return .None }
+    let result: Option<str> = .None
+    for i in 0..keys.len() {
+        if !csrf_name(keys[i]) { continue }
+        if keys[i] != "_csrf_token" { fail Error.BadInput }
+        if result.is_some() { fail Error.Duplicate }
+        let .Str { value } = values[i] else { fail Error.BadInput }
+        result = .Some(value.clone())
+    }
+    move result
+}
+
+/// A response guard for a session-backed browser pipeline. Only install
+/// it on private routes. Public scripts and JSONP use a different pipeline.
+pub struct PrivateScripts {
+    priv origin: str,
+}
+
+priv fn browser_origin(origin: str) -> bool {
+    let url = std.url.parse(origin) ?? return false
+    (url.scheme == "http" || url.scheme == "https") && url.origin() == origin &&
+        url.userinfo.is_empty() && safe_location(origin)
+}
+
+/// Supply the public HTTP(S) origin from trusted deployment configuration.
+/// No request header can change this origin.
+pub fn PrivateScripts.new(origin: str) -> PrivateScripts fails { Error } {
+    if !browser_origin(origin) { fail Error.InvalidLocation }
+    PrivateScripts { origin: origin.clone() }
+}
+
+// Modern browsers describe same-origin reads through Fetch Metadata.
+// On older browsers require the conventional XMLHttpRequest marker.
+// A supplied but inconsistent signal never falls back to another one.
+priv fn script_read(policy: PrivateScripts, req: http.Request) -> bool fails { Error } {
+    if single_header(req, "Origin")? is .Some(origin) && origin != policy.origin { return false }
+    let marker = single_header(req, "X-Requested-With", 64)?
+    if marker is .Some(value) && !value.eq_ignore_ascii_case("XMLHttpRequest") { return false }
+    let site = single_header(req, "Sec-Fetch-Site", 32)?
+    let destination = single_header(req, "Sec-Fetch-Dest", 32)?
+    if site.is_none() && destination.is_none() { return marker.is_some() }
+    site == .Some("same-origin") && destination == .Some("empty")
+}
+
+// Match the JavaScript MIME essences browsers recognize, including
+// historical aliases. Ignore content-type parameters such as charset.
+@budget(max_heap_allocs: 0)
+priv fn script_media(content_type: str) -> bool {
+    let end = std.text.find_byte_in(content_type, 0, content_type.len(), ';')
+    let start = 0u64
+    while start < end && (content_type.byte(start) == ' ' || content_type.byte(start) == '\t') { start += 1 }
+    while end > start && (content_type.byte(end - 1) == ' ' || content_type.byte(end - 1) == '\t') { end -= 1 }
+    let slash = std.text.find_byte_in(content_type, start, end, '/')
+    if slash == end { return false }
+    let text = std.bytes.eq_ignore_ascii_case(content_type, start, slash, "text")
+    if !text && !std.bytes.eq_ignore_ascii_case(content_type, start, slash, "application") { return false }
+    start = slash + 1
+    if std.bytes.eq_ignore_ascii_case(content_type, start, end, "javascript") ||
+        std.bytes.eq_ignore_ascii_case(content_type, start, end, "ecmascript") ||
+        std.bytes.eq_ignore_ascii_case(content_type, start, end, "x-javascript") ||
+        std.bytes.eq_ignore_ascii_case(content_type, start, end, "x-ecmascript") { return true }
+    if !text { return false }
+    if std.bytes.eq_ignore_ascii_case(content_type, start, end, "jscript") ||
+        std.bytes.eq_ignore_ascii_case(content_type, start, end, "livescript") { return true }
+    if end - start != 13 || !std.bytes.eq_ignore_ascii_case(content_type, start, end - 1, "javascript1.") {
+        return false
+    }
+    let version = content_type.byte(end - 1)
+    version >= '0' && version <= '5'
+}
+
+/// Run after the final content type is known and before committing browser
+/// state. A refusal discards the entire original response. Keep private
+/// scripts out of caches regardless of any earlier public cache setting.
+pub fn PrivateScripts.apply(policy: PrivateScripts, req: http.Request, move response: http.Response)
+    -> http.Response {
+    let method = req.method()
+    if (method != .Get && method != .Head) || !script_media(response.content_type) { return move response }
+    if !(script_read(policy, req) ?? false) { response = http.Response.empty(403) }
+    response.with_header("Cache-Control", "private, no-store")
+        .with_header("Cross-Origin-Resource-Policy", "same-origin")
+        .with_header("X-Content-Type-Options", "nosniff")
+}

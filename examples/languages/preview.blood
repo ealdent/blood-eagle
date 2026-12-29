@@ -1,0 +1,148 @@
+namespace languages
+
+@derive(Copy, Eq)
+priv enum Part { Full, Count, Data }
+
+@derive(Copy)
+priv enum Frame { Article, Document }
+
+// An HTML action can ask to inherit the pipeline article or opt out.
+// Both choices can share the same body renderer.
+@derive(Copy)
+priv struct Presentation {
+    part: Part
+    article: controller.LayoutChoice<Frame> = .Inherit
+}
+
+// Compile named templates once. All actions share a JSON projection.
+priv fn preview_views() -> controller.Rendering<Presentation, Frame> fails { controller.RenderingError } {
+    let pages = controller.Variants.new<Presentation, Frame>()
+    pages.put(.Html, controller.Template { view: Presentation { part: .Full } })
+    pages.put(.Json, controller.Template { view: Presentation { part: .Data } })
+    let site = pages.with_rules([
+        controller.ViewRule { format: .Html, root: .Use(.Document) },
+    ])
+    let views = controller.Rendering.new<Presentation, Frame>()
+    views.add("card", site.with_rules([
+        controller.ViewRule { format: .Html, view: .Some(Presentation { part: .Count }), root: .Disable },
+    ]))?
+    views.add("print", site.with_rules([
+        controller.ViewRule { format: .Html, view: .Some(Presentation { part: .Full, article: .Disable }) },
+    ]))?
+    views.add("show", move site)?
+    move views
+}
+
+priv fn previews() -> Vec<routes.Route> {
+    let table: Vec<routes.Route> = []
+    for (suffix, action) in [("", "show"), ("/card", "card"), ("/print", "print"), ("/feed", "feed")] {
+        let id = table.len().to_u32() + 1
+        table.push(routes.Route {
+            id, method: .Get, pattern: "/{language}/shelf$suffix",
+            handler: action.clone(), middleware: ["locale", "article"],
+            presentation: if action == "feed" { "json" } else { "negotiated" }, max_body: .Some(0),
+            source: "examples/languages/preview.blood", services: ["Preview"],
+        })
+    }
+    table
+}
+
+priv struct Selection {
+    index: u64 = 0
+    language: str = ""
+    frame: controller.ViewRule<Presentation, Frame>
+}
+
+priv struct Content {
+    language: str
+    page: Page
+}
+
+@derive(Copy)
+priv struct ExpectedHtml {}
+
+priv fn show(selection: Presentation, data: Content) -> html.Html fails { html.Error, ExpectedHtml } {
+    match selection.part {
+        .Full => html.strict"<h1>${data.page.heading}</h1><p>${data.page.detail}</p>"?,
+        .Count => html.strict"<p>${data.page.detail}</p>"?,
+        .Data => fail ExpectedHtml {},
+    }
+}
+
+priv fn wrap(frame: Frame, data: Content, body: html.Html) -> html.Html fails { html.Error } {
+    match frame {
+        .Article => html.strict"<article lang=\"${data.language}\">$body</article>"?,
+        .Document => html.strict"""
+            <!doctype html>
+            <html lang="${data.language}">
+              <head><meta charset="utf-8"><title>${data.page.heading}</title></head>
+              <body><main>$body</main></body>
+            </html>
+            """?,
+    }
+}
+
+priv fn decorated(
+    chosen: controller.SelectedView<Presentation, Frame>, article: controller.ViewRule<Presentation, Frame>,
+) -> controller.Template<Presentation, Frame> {
+    let action = controller.ViewRule<Presentation, Frame> { format: .Html, layout: chosen.plan.view.article }
+    chosen.plan.with_rules(chosen.format, [action, article])
+}
+
+priv fn preview_page(
+    library: Library, views: controller.Rendering<Presentation, Frame>, action: str,
+    feed: bool, req: http.Request, state: Selection,
+) -> http.Response fails { controller.Error } {
+    let params = controller.query(req, controller.Limits { bytes: 1024, fields: 4 })?
+    let target: controller.RenderTarget = if feed { .Named("show.json") } else { .Query(action, params) }
+    let chosen = views.resolve(req, target) catch { err => return http.Response.empty(err.status()) }
+    let name = params.optional("name")? ?? "Sam"
+    if name.is_empty() || name.len() > 128 { fail controller.Error.BadInput }
+    let count = params.optional("count")? ?? "1"
+    let (status, page) = translate_page(library.messages[state.index], move name, count) ??
+        return http.Response.empty(500)
+    if chosen.format == .Json { return http.Response.json(status, page) }
+    let plan = decorated(chosen, state.frame)
+    let data = Content { language: state.language.clone(), page }
+    let body = controller.render<Presentation, Frame, Content>(plan, data, show, wrap) ?? return http.Response.empty(500)
+    http.Response.html(status, move body)
+}
+
+priv layer Preview(move library: Library, move views: controller.Rendering<Presentation, Frame>): endpoint.Site {
+    fn middleware() -> endpoint.Middleware { .Explicit }
+    fn handle(route: routes.Route, req: http.Request, mut tx: endpoint.Exchange) {
+        endpoint.pipeline<Selection>(
+            route, req, mut tx, Selection { frame: controller.ViewRule { format: .Html } },
+            { step, request, mut ctx =>
+                if step == "locale" {
+                    let tag = request.param(0) ?? ""
+                    let .Some(index) = library.supported.find(tag) else {
+                        ctx.tx.reject(http.Response.empty(404))
+                        return false
+                    }
+                    ctx.assigns.index = index
+                    ctx.assigns.language = library.supported.names()[index].clone()
+                    return true
+                }
+                if step == "article" {
+                    ctx.assigns.frame.layout = .Use(.Article)
+                    return true
+                }
+                ctx.tx.reject(http.Response.empty(500))
+                false
+            },
+            { hit, request, mut ctx =>
+                let feed = hit.handler == "feed"
+                let page = preview_page(library, views, hit.handler, feed, request, ctx.assigns) catch {
+                    err => http.Response.empty(err.status()),
+                }
+                ctx.tx.response = if feed { move page } else { controller.vary_accept(move page) }
+            },
+            { step, _, mut ctx =>
+                if step == "locale" && !ctx.assigns.language.is_empty() {
+                    ctx.tx.response = ctx.tx.response.with_header("Content-Language", ctx.assigns.language)
+                }
+            },
+        )
+    }
+}

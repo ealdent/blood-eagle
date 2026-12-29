@@ -1,0 +1,156 @@
+namespace transactions
+
+/// Include these statements as separate application migrations. The table
+/// holds opaque application results. Framework code never logs a key or result.
+pub const RECEIPTS: str = "CREATE TABLE eagle_receipts (namespace TEXT NOT NULL, token TEXT NOT NULL, expires_at BIGINT NOT NULL, result TEXT NOT NULL, PRIMARY KEY (namespace, token))"
+pub const RECEIPT_EXPIRY: str = "CREATE INDEX eagle_receipt_expiry ON eagle_receipts (namespace, expires_at, token)"
+
+/// A namespace belongs to one operation and one visibility boundary. The
+/// caller, not the request, chooses it. Both names are bounded ASCII.
+pub struct ReceiptKey {
+    priv group: str
+    priv token: str
+}
+
+priv fn component(value: str) -> bool {
+    if value.is_empty() || value.len() > 128 { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' { continue }
+        if b != '.' && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+pub fn receipt_key(group: str, token: str) -> Option<ReceiptKey> {
+    if !component(group) || !component(token) { return .None }
+    .Some(ReceiptKey { group: group.clone(), token: token.clone() })
+}
+
+/// Use a common time base for all writers. A replay does not extend the
+/// window. Limit cleanup to a few expired rows per successful new command.
+@derive(Copy)
+pub struct Retention {
+    pub now: i64,
+    pub seconds: u64,
+    pub sweep: u64 = 0,
+}
+
+@derive(Copy)
+pub struct Receipt<T> {
+    pub value: T,
+    pub replayed: bool,
+}
+
+@derive(Copy)
+pub enum ReceiptError<F> {
+    InvalidRetention,
+    InvalidResult,
+    Storage(sql.Error),
+    Operation(F),
+}
+
+/// PostgreSQL locks a conflicting record even when the update predicate
+/// is false. SQLite's immediate transaction already owns its write lock.
+priv fn reserve(key: ReceiptKey, retention: Retention) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let expires = retention.now + retention.seconds.to_i64()
+    let changed = sql"""
+        INSERT INTO eagle_receipts(namespace, token, expires_at, result)
+        VALUES(${key.group}, ${key.token}, $expires, '')
+        ON CONFLICT(namespace, token) DO UPDATE SET expires_at = excluded.expires_at, result = ''
+        WHERE eagle_receipts.expires_at <= ${retention.now}
+    """.exec()?
+    if changed == 0 {
+        return .Some(sql"SELECT result FROM eagle_receipts WHERE namespace=${key.group} AND token=${key.token}".scalar<str>()?)
+    }
+    if retention.sweep > 0 { cleanup(key.group, retention.now, retention.sweep.to_i64())? }
+    .None
+}
+
+@derive(sql.Row)
+priv struct Expired { token: str }
+
+priv fn cleanup(group: str, now: i64, limit: i64) needs { sql.Db } fails { sql.Error } {
+    if sql.Db.dialect() is .Postgres {
+        let _ = sql"""
+            DELETE FROM eagle_receipts WHERE namespace=$group AND expires_at <= $now
+            AND token IN (SELECT token FROM eagle_receipts WHERE namespace=$group
+              AND expires_at <= $now ORDER BY expires_at, token LIMIT $limit)
+        """.exec()?
+        return
+    }
+    // In Blood 0.0.24 SQLite the compound DELETE visits live receipts
+    // even when nothing expired. Select the bounded index range first.
+    // The enclosing immediate transaction excludes concurrent writers.
+    let expired = sql"""
+        SELECT token FROM eagle_receipts WHERE namespace=$group
+          AND expires_at <= $now ORDER BY expires_at, token LIMIT $limit
+    """.query_as<Expired>()?
+    for entry in expired {
+        let _ = sql"DELETE FROM eagle_receipts WHERE namespace=$group AND token=${entry.token} AND expires_at <= $now".exec()?
+    }
+}
+
+priv fn valid_result(value: str) -> bool {
+    !value.is_empty() && value.len() <= 4096 && !value.contains("\0")
+}
+
+priv fn process<T, F>(
+    tx: Context, key: ReceiptKey, retention: Retention,
+    create: Context -> Result<(T, str), F> from {},
+    replay: (Context, str) -> Result<T, F> from {},
+) -> Result<Receipt<T>, ReceiptError<F>> needs { sql.Db } {
+    if retention.now < 0 || retention.seconds == 0 || retention.sweep > 256 ||
+        retention.seconds > (std.i64.MAX - retention.now).to_u64() {
+        return .Err(.InvalidRetention)
+    }
+    let reserved = provide { sql.InTx(tx.id()) } { try reserve(key, retention) }
+    let prior = match move reserved {
+        .Ok(result) => move result,
+        .Err(error) => return .Err(.Storage(error)),
+    }
+    if prior is .Some(saved) {
+        if !valid_result(saved) { return .Err(.InvalidResult) }
+        return match replay(tx, saved) {
+            .Ok(value) => .Ok(Receipt { value: move value, replayed: true }),
+            .Err(reason) => .Err(.Operation(move reason)),
+        }
+    }
+
+    let (value, saved) = match create(tx) {
+        .Ok(result) => move result,
+        .Err(reason) => return .Err(.Operation(move reason)),
+    }
+    if !valid_result(saved) { return .Err(.InvalidResult) }
+    let recorded = provide { sql.InTx(tx.id()) } {
+        try sql"UPDATE eagle_receipts SET result=$saved WHERE namespace=${key.group} AND token=${key.token}".exec()
+    }
+    match recorded {
+        .Ok(1) => .Ok(Receipt { value: move value, replayed: false }),
+        .Ok(_) => .Err(.InvalidResult),
+        .Err(error) => .Err(.Storage(error)),
+    }
+}
+
+/// Reserve the key, execute the application's write and store a short result
+/// in one transaction. Repeated keys use replay instead. Both callbacks must
+/// bind sql.InTx(tx.id()) for any database work. Reject nonmatching input
+/// inside replay. Never perform external side effects in either callback.
+pub fn once<T, F>(
+    key: ReceiptKey, retention: Retention,
+    create: Context -> Result<(T, str), F> from {},
+    replay: (Context, str) -> Result<T, F> from {},
+) -> Result<Receipt<T>, Failure<ReceiptError<F>>> needs { sql.Db } {
+    let id = match (try sql.Db.begin(.Immediate)) {
+        .Ok(value) => value,
+        .Err(reason) => return .Err(.Begin(reason)),
+    }
+    let tx = Context { id }
+    match process<T, F>(tx, key, retention, create, replay) {
+        .Ok(receipt) => commit<Receipt<T>, ReceiptError<F>>(move tx, move receipt),
+        .Err(cause) => {
+            let rollback_error = rollback(move tx)
+            .Err(.Step { index: 0, name: "receipt", cause: move cause, rollback_error })
+        },
+    }
+}

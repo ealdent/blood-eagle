@@ -1,0 +1,103 @@
+namespace socket
+
+priv layer TestInput(bytes: std.sync.Mutex<Vec<u8>>, pause: bool): Ingress {
+    fn begin(_token: u64, _peer: u64, move req: http.Request, plan: http.BodyPlan, limit: u64) -> Receipt {
+        if req.route_id() != 9 || req.param(0) != .Some("item") || limit != 5 ||
+            !(plan is .Spool { max_bytes: 5 }) || !req.body_bytes().is_empty() {
+            return .Reply(http.Response.empty(400))
+        }
+        if pause { .Wait } else { .Ready }
+    }
+    fn push(_token: u64, data: [u8], last: bool) -> Receipt {
+        std.sync.Mutex.with<Vec<u8>, ()>(bytes, { mut out => out.push_bytes(data) })
+        if last { .Reply(http.Response.no_content()) } else { .Ready }
+    }
+    fn poll(_token: u64) -> Receipt { .Ready }
+    fn cancel(_token: u64) { std.sync.Mutex.with<Vec<u8>, ()>(bytes, { mut out => out.push(0) }) }
+}
+
+priv fn input_table() -> http.Router fails { http.RouteConflict } {
+    let b = http.RouterBuilder.new()
+    b.add_with_plan(.Post, "/files/{name}", 9, .Spool { max_bytes: 5 })?
+    b.compile()?
+}
+
+priv fn input_client(raw: str, router: http.Router, options: Options) -> Client needs { Ingress, http.WorkerLane } {
+    let client = Client { fd: 1, token: 5, timer: 0, until_ms: 10 }
+    client.rx.push_str(raw)
+    if prepare(mut client.reader, client.rx, options) is .Whole { head, .. } {
+        assert start_input(mut client, router, options, tick(1), head, false)
+    } else { assert false }
+    client
+}
+
+priv const INPUT_FIXED: str = "POST /files/item?q=1 HTTP/1.1\r\nHost: local\r\nExpect: 100-continue\r\nContent-Length: 5\r\n\r\n"
+priv const INPUT_CHUNKS: str = "POST /files/item HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+test "only an accepted head permits Continue and consuming the body before a pipeline" {
+    let router = input_table()?
+    let bytes = std.sync.Mutex.new<Vec<u8>>([])
+    let options = Options { http_body_bytes: 1 }
+    wait_input(bytes, router, options) catch { err => { let _ = std.sync.Mutex.into_inner<Vec<u8>>(move bytes); fail err } }
+    assert std.bytes.eq(std.sync.Mutex.into_inner<Vec<u8>>(move bytes), b"hello")
+}
+
+test "incremental request chunks charge body and framing separately across every split" {
+    let router = input_table()?
+    let wire = "2;v=1\r\nAB\r\n3\r\nCDE\r\n0\r\nCheck: hello\r\n\r\n"
+    let options = Options { http_chunk_overhead: wire.len() - 5 }
+    for pos in 0..wire.len() {
+        let bytes = std.sync.Mutex.new<Vec<u8>>([])
+        chunks_input(bytes, router, options, wire, pos) catch { err => { let _ = std.sync.Mutex.into_inner<Vec<u8>>(move bytes); fail err } }
+        assert std.bytes.eq(std.sync.Mutex.into_inner<Vec<u8>>(move bytes), b"ABCDE")
+    }
+}
+
+test "rejected size never opens a sink, framing and timeout failures cancel exactly once" {
+    let router = input_table()?
+    let bytes = std.sync.Mutex.new<Vec<u8>>([])
+    let options = Options { http_chunk_overhead: 7, http_body_ms: 10 }
+    bad_input(bytes, router, options) catch { err => { let _ = std.sync.Mutex.into_inner<Vec<u8>>(move bytes); fail err } }
+    assert std.bytes.eq(std.sync.Mutex.into_inner<Vec<u8>>(move bytes), b"\x00\x00")
+}
+
+priv fn wait_input(bytes: std.sync.Mutex<Vec<u8>>, router: http.Router, options: Options) fails { std.Malformed } {
+    provide { TestInput(bytes, true), http.WorkerLane.None } {
+        let client = input_client(INPUT_FIXED, router, options)
+        assert client.tx.is_empty() && !wants_read(client)
+        receive_input(mut client, options, tick(2))
+        assert client.tx.to_str()? == "HTTP/1.1 100 Continue\r\n\r\n" && wants_read(client)
+        client.rx.push_str("helloGET / HTTP/1.1\r\nHost: local\r\n\r\n")
+        receive_input(mut client, options, tick(3))
+        assert client.tx.to_str()?.contains("204 No Content") && client.mode == .Writing
+        assert client.rx.to_str()? == "GET / HTTP/1.1\r\nHost: local\r\n\r\n"
+    }
+}
+
+priv fn chunks_input(bytes: std.sync.Mutex<Vec<u8>>, router: http.Router, options: Options, wire: str, pos: u64) fails { std.Malformed } {
+    provide { TestInput(bytes, false), http.WorkerLane.None } {
+        let client = input_client(INPUT_CHUNKS, router, options)
+        client.rx.push_str(wire[0..pos])
+        receive_input(mut client, options, tick(2))
+        assert client.reader.input.active && client.rx.is_empty()
+        client.rx.push_str(wire[pos..wire.len()])
+        client.rx.push_str("GET /")
+        receive_input(mut client, options, tick(3))
+        assert client.mode == .Writing && client.rx.to_str()? == "GET /"
+    }
+}
+
+priv fn bad_input(bytes: std.sync.Mutex<Vec<u8>>, router: http.Router, options: Options) fails { std.Malformed } {
+    provide { TestInput(bytes, false), http.WorkerLane.None } {
+        let too_big = input_client(INPUT_FIXED.replace("Length: 5", "Length: 6"), router, options)
+        assert too_big.mode == .Closing && too_big.tx.to_str()?.starts_with("HTTP/1.1 413 ")
+        let client = input_client(INPUT_CHUNKS, router, options)
+        client.rx.push_str("1\r\nA\r\n0\r\n\r\n")
+        receive_input(mut client, options, tick(2))
+        assert client.mode == .Closing && client.tx.to_str()?.starts_with("HTTP/1.1 413 ")
+        let late = input_client(INPUT_FIXED, router, options)
+        receive_input(mut late, options, tick(11))
+        assert late.mode == .Closing && late.tx.to_str()?.contains("408 ")
+        assert !late.reader.input.active
+    }
+}

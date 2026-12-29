@@ -1,0 +1,58 @@
+namespace http2
+
+test "chunk headers own framing and reject an oversized head without touching a preceding 100 Continue" {
+    let head = http.ResponseHead.ok().with_header("Transfer-Encoding", "gzip")?
+        .with_header("Content-Length", "99")?.with_header("Date", "wrong")?
+        .with_header("Connection", "keep-alive")?.with_added_header("Set-Cookie", "a=1")?
+        .with_added_header("Set-Cookie", "b=2")?
+    let tx = std.bytes.Bytes.new()
+    tx.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+    let start = tx.len()
+    let now = http.Now { ms: 5, date: [0; 37] }
+    assert !chunk_headers(mut tx, head, false, now, 56, .None)
+    assert tx.len() == start
+    assert chunk_headers(mut tx, head, false, now, 512, .None)
+    let reply = tx.to_str()?
+    assert reply.contains("set-cookie: a=1\r\nset-cookie: b=2\r\n")
+    assert reply.contains("Connection: close\r\n")
+    assert reply.ends_with("Transfer-Encoding: chunked\r\n\r\n")
+    assert !reply.contains("keep-alive") && !reply.contains("gzip")
+    assert !reply.contains("ontent-length") && !reply.contains("wrong")
+}
+
+test "stream writers park under pressure, resume once and release the last chunk" {
+    provide { Blocks, http.SseHub.None } {
+        let cfg = Options { pull_timeout_ms: 100 }
+        let sources = Sources {}
+        let tickets = Tickets {}
+        let tx = std.bytes.Bytes.new()
+        register_source(mut sources, mut tickets, 9, CHUNKED, http.RequestMeta {},
+            .Pull(http.FlightId.new(3)), 500, cfg)
+        let pending = pull_chunks(mut sources, mut tickets, mut tx, 510, cfg, false, true)
+        assert pending is .Pending { again: true, until_ms: 600 }
+        assert tx.is_empty() && sources.held == 0
+        assert pull_chunks(mut sources, mut tickets, mut tx, 540, cfg, false, false) is .End
+        assert tx.to_str()? == "4\r\ntest\r\n0\r\n\r\n"
+        assert sources.held == 0 && sources.open.is_empty()
+    }
+}
+
+test "a wait timeout never sends a successful terminator while event shutdown does" {
+    provide { Blocks, http.SseHub.None } {
+        let cfg = Options { pull_timeout_ms: 100 }
+        let sources = Sources {}
+        let tickets = Tickets {}
+        let tx = std.bytes.Bytes.new()
+        register_source(mut sources, mut tickets, 9, CHUNKED, http.RequestMeta {},
+            .Pull(http.FlightId.new(0)), 1, cfg)
+        assert pull_chunks(mut sources, mut tickets, mut tx, 50, cfg, false, false) is .Pending { again: false, .. }
+        assert pull_chunks(mut sources, mut tickets, mut tx, 101, cfg, false, true) is .Abort
+        assert tx.is_empty() && sources.open.is_empty()
+        register_source(mut sources, mut tickets, 10, CHUNKED, http.RequestMeta {},
+            .Events(http.SseConfig {}), 120, cfg)
+        assert tickets.feeds.len() == 1
+        assert pull_chunks(mut sources, mut tickets, mut tx, 124, cfg, true, false) is .End
+        assert tx.to_str()? == "0\r\n\r\n"
+        assert sources.open.is_empty() && tickets.feeds.is_empty()
+    }
+}

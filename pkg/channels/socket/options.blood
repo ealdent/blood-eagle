@@ -1,0 +1,133 @@
+namespace socket
+
+pub struct Options {
+    pub channels: channels.Limits = channels.Limits {}
+    /// Allow an explicit vsn=1.0.0. Unversioned clients keep V2.
+    pub legacy_json: bool = false
+    /// Optional additional accepted vsn values, compiled before serving.
+    pub versions: Versions = Versions {}
+    /// Call SocketHandler.handle_control on incoming Ping and Pong frames.
+    pub websocket_controls: bool = false
+    /// Actively check idle WebSockets. Disabled by default.
+    pub websocket_probe: Option<Probe> = .None
+    /// Both peers reset compression history between messages. Leave this
+    /// disabled when secrets and client-controlled content can mix.
+    pub deflate: Option<Deflate> = .None
+    /// A compiled named path table replaces the two default literal paths.
+    pub mounts: Option<Paths> = .None
+    /// Static public errors selected only by explicit application refusals.
+    pub websocket_errors: Vec<WebSocketError> = []
+    pub websocket: str = "/socket/websocket"
+    pub longpoll: str = "/socket/longpoll"
+    pub connections: u64 = 2048
+    /// Origin checks apply to upgrades, preflight and every poll request.
+    pub origin_policy: OriginPolicy = .Host
+    pub allowed_origins: Vec<str> = []
+    /// Explicitly trust both these canonical origins and their subdomains.
+    pub allowed_subdomains: Vec<str> = []
+    pub require_origin: bool = false
+    pub auth_token_bytes: u64 = 4096
+    /// Optional server preference list. Empty retains optional Phoenix negotiation.
+    pub subprotocols: Vec<str> = []
+    pub require_subprotocol: bool = false
+    /// Additional private fields for connection and guarded long-poll resumption.
+    pub connect_headers: Vec<str> = []
+    pub connect_header_bytes: u64 = 4096
+    pub poll_sessions: u64 = 1024
+    pub poll_batch: u64 = 100
+    /// Optionally split dispatch of a validated POST over listener turns.
+    pub poll_dispatch: Option<PollDispatch> = .None
+    /// Per GET response. The POST batch limit is independent.
+    pub poll_output: PollOutput = PollOutput {}
+    /// One sweep's budget for JSON strings or wrapped base64 packets
+    /// shared across long-poll responses. Zero disables reuse.
+    pub poll_shared_bytes: u64 = 0
+    /// Trusted authenticated peers only. Default tokens remain owner-local.
+    pub poll_relay: Option<PollRelay> = .None
+    /// Maximum number of JSON values across all text frames in one POST.
+    pub poll_json_values: u64 = std.u64.MAX
+    /// Payload bytes per inbound WebSocket data frame, before inflation.
+    /// Control frames retain their independent RFC 6455 limit.
+    pub websocket_frame_bytes: u64 = std.u64.MAX
+    pub fragments: u64 = 128
+    pub fragment_ms: u64 = 15000
+    pub websocket_write_ms: u64 = 15000
+    pub websocket_batch: u64 = 8
+    pub http_head_bytes: u64 = http.MAX_HEAD
+    pub http_headers: u64 = http.MAX_HEADERS
+    pub http_body_bytes: u64 = 262144
+    /// Maximum socket read after a streamed route has been admitted.
+    /// A custom transport can still use its own smaller record size.
+    pub http_input_bytes: u64 = 65536
+    pub http_chunk_overhead: u64 = 65536
+    pub http_requests: u64 = 1000
+    pub http_keepalive_ms: u64 = 15000
+    pub http_body_ms: u64 = 15000
+    pub http_write_ms: u64 = 5000
+    pub response_ms: u64 = 15000
+    pub handshake_ms: u64 = 5000
+    pub idle_ms: u64 = 60000
+    pub poll_ms: u64 = 10000
+    /// Optional deadline from the start of the last accepted long-poll
+    /// GET. Without it, both GET and POST renew the usual idle timeout.
+    pub poll_receive_idle_ms: Option<u64> = .None
+    pub drain_ms: u64 = 1000
+    /// Optional pacing for established WebSockets on graceful shutdown.
+    pub websocket_drain: Option<DrainBatches> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Configuration {
+    InvalidPath, InvalidLimit, InvalidTimeout, InvalidOrigin, InvalidHeader, InvalidSubprotocol, InvalidRefusal, InvalidVersion,
+}
+
+pub fn Options.validate(options: Options) fails { Configuration } {
+    let polling = !options.longpoll.is_empty()
+    if options.mounts is .Some(routes) {
+        if routes.router.is_none() || options.websocket != "/socket/websocket"
+            || options.longpoll != "/socket/longpoll" { fail .InvalidPath }
+        polling = routes.has_poll()
+    } else if !options.websocket.starts_with("/") || options.websocket.contains("?")
+        || (!options.longpoll.is_empty() && (!options.longpoll.starts_with("/")
+        || options.longpoll.contains("?") || options.longpoll == options.websocket)) { fail .InvalidPath }
+    validate_metadata(options)?
+    validate_versions(options)?
+    validate_probe(options)?
+    validate_refusals(options.websocket_errors)?
+    validate_drain(options)?
+    if options.poll_relay is .Some(limits) && (!polling || !relay_valid(limits)) { fail .InvalidLimit }
+    if options.poll_dispatch is .Some(work) && (!polling || !valid_dispatch(work)) { fail .InvalidLimit }
+    if options.poll_shared_bytes != 0 && (!polling || options.poll_shared_bytes < MIN_POLL_FRAGMENT
+        || options.poll_shared_bytes > 1_048_576) { fail .InvalidLimit }
+    if polling && (options.poll_output.packets == 0 || options.poll_output.bytes < 128) {
+        fail .InvalidLimit
+    }
+    if options.deflate is .Some(config) && !valid_deflate(config) { fail .InvalidLimit }
+    let limits = options.channels
+    if limits.codec is .Some(codec) && !codec.valid() { fail .InvalidLimit }
+    if options.connections == 0 || options.connections > std.sys.TIMER_SLOTS
+        || limits.peers == 0 || limits.message_bytes == 0
+        || limits.queue_packets == 0 || limits.queue_bytes == 0 { fail .InvalidLimit }
+    if options.websocket_frame_bytes == 0 || options.fragments == 0
+        || options.websocket_batch == 0 || options.websocket_batch > 64
+        || options.poll_batch == 0 || options.poll_batch > 1024
+        || (polling && options.poll_sessions == 0) { fail .InvalidLimit }
+    if options.http_input_bytes == 0 || options.http_input_bytes > 65536 ||
+        options.http_head_bytes == 0 || options.http_headers == 0 || options.http_requests == 0
+        || options.http_head_bytes > 0xffff_ffff || options.http_body_bytes > 0xffff_ffff - options.http_head_bytes
+        || options.http_chunk_overhead > 0xffff_ffff - options.http_head_bytes - options.http_body_bytes {
+        fail .InvalidLimit
+    }
+    let receive_idle = options.poll_receive_idle_ms ?? options.idle_ms
+    if options.fragment_ms == 0 || options.websocket_write_ms == 0 ||
+        options.http_keepalive_ms == 0 || options.http_body_ms == 0 || options.http_write_ms == 0 ||
+        options.response_ms == 0 || options.handshake_ms == 0 || options.idle_ms == 0
+        || receive_idle == 0 || (polling && (options.poll_ms == 0 || options.poll_ms >= receive_idle)) {
+        fail .InvalidTimeout
+    }
+    for ms in [options.fragment_ms, options.websocket_write_ms, options.http_keepalive_ms, options.http_body_ms, options.http_write_ms,
+        options.response_ms, options.handshake_ms, options.idle_ms, options.poll_ms, receive_idle, options.drain_ms] {
+        if ms > std.u64.MAX / 1_000_000 { fail .InvalidTimeout }
+    }
+    validate_origins(options)?
+}

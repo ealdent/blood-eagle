@@ -1,0 +1,279 @@
+namespace channels
+
+priv fn mark_sibling(_recipient: Recipient, input: Message) -> Outgoing {
+    if input.event != "notice" { return .Suppress }
+    if input.binary.is_some() { return .Forward }
+    .Replace(Push { event: "headline", payload: Payload.json(input.payload) })
+}
+
+priv layer SiblingRooms: SocketHandler {
+    fn connect(req: Connect) -> Option<str> { .Some(req.target.clone()) }
+    fn join(_id: u64, _name: str, m: Message) -> Join {
+        if m.topic == "news" { return Join { accept: true } }
+        let source = Subscriptions { topics: ["news"], handle: mark_sibling }
+        Join { accept: true, subscriptions: .Some(move source) }
+    }
+    fn handle(_id: u64, _name: str, m: Message) -> Action {
+        let action = Action {
+            reply: .Ok(Payload.empty()),
+            broadcast_from: [Push { event: "notice", payload: Payload.json(m.payload) }],
+        }
+        if m.event == "announce" { action.broadcast_sender = .Channel }
+        move action
+    }
+    fn leave(_id: u64, _name: str, _topic: str) {}
+}
+
+priv fn join_news(mut h: Hub, peer: u64) needs { SocketHandler } {
+    assert h.receive(peer, r#"["s","s","news","phx_join",{}]"#, false) == .Accepted
+    assert next_text(mut h, peer).contains("ok")
+}
+
+test "broadcast sender defaults to the socket and can skip only a publishing channel" {
+    provide { SiblingRooms } {
+        let h = Hub.new(Limits {})
+        assert h.watch_broadcasts(pubsub.Selection { topics: ["news"] })
+        let sender = subscribe(mut h, "reader")?
+        let other = subscribe(mut h, "reader")?
+        join_news(mut h, sender)
+        join_news(mut h, other)
+        assert h.receive(sender, r#"["2","2","totals","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut h, sender).contains("ok")
+        for event in ["quiet", "announce"] {
+            let frame = "[\"s\",\"7\",\"news\",\"$event\",{}]"
+            assert h.receive(sender, frame, false) == .Accepted
+            assert next_text(mut h, sender) == r#"["s","7","news","phx_reply",{"status":"ok","response":{}}]"#
+            if event == "announce" {
+                assert next_text(mut h, sender) == r#"["1",null,"public","headline",{}]"#
+                assert next_text(mut h, sender) == r#"["2",null,"totals","headline",{}]"#
+            }
+            assert h.pop(sender).is_none()
+            assert next_text(mut h, other) == r#"[null,null,"news","notice",{}]"#
+            assert next_text(mut h, other) == r#"["1",null,"public","headline",{}]"#
+            assert h.pop(other).is_none()
+            let .Message(item) = h.next_broadcast() else { fail std.Malformed { at: 1 } }
+            assert item.publication.topic == "news" && item.publication.event == "notice"
+            assert item.remote.is_none() && !h.has_broadcasts()
+        }
+        // Explicit hub exclusions still apply to every channel of that socket.
+        assert h.publish("news", .Some(sender), Push { event: "notice" })? == pubsub.Receipt { delivered: 2 }
+        assert h.pop(sender).is_none()
+    }
+}
+
+test "broadcast sender reaches current binary destinations on this socket and the same peer ID on another owner" {
+    provide { SiblingRooms, Guard.Allow } {
+        let a = Hub.new(Limits {})
+        let b = Hub.new(Limits {})
+        assert a.replicate(1, 11) && b.replicate(2, 22)
+        assert a.attach(2, 22) && b.attach(1, 11)
+        let sender = subscribe(mut a, "reader")?
+        let other = subscribe(mut b, "reader")?
+        assert other == sender
+        join_news(mut a, sender)
+        join_news(mut b, other)
+        let .Some(address) = a.member_reference(sender, "news") else { fail std.Malformed { at: 2 } }
+        assert a.receive(sender, r#"["3","3","public","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut a, sender).contains("phx_close") && next_text(mut a, sender).contains("ok")
+        let push = Push { event: "notice", payload: Payload.binary([0u8, 255u8]) }
+        let action = Action { broadcast_from: [push.clone()], broadcast_sender: .Channel }
+        assert a.complete(sender, address, move action) == .Accepted
+        let local = encode_push("public", .Some("3"), push)?
+        assert a.pop(sender) is .Some(p) && p.binary && p.bytes == local.bytes
+        assert a.pop(sender).is_none()
+        let .Some(items) = a.publications() else { fail std.Malformed { at: 3 } }
+        assert items.len() == 1 && items[0].topic == "news" && items[0].event == "notice"
+        assert b.relay(1, 11, items[0].clone())
+        let room = encode_broadcast("news", push)?
+        let panel = encode_push("public", .Some("1"), push)?
+        assert b.pop(other) is .Some(p) && p.binary && p.bytes == room.bytes
+        assert b.pop(other) is .Some(p) && p.binary && p.bytes == panel.bytes
+        assert b.pop(other).is_none() && !b.has_publications()
+        // The same client tag cannot resurrect the old sender.
+        assert a.receive(sender, r#"["s","s","news","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut a, sender).contains("phx_close") && next_text(mut a, sender).contains("ok")
+        let late = Action { broadcast_from: [move push], broadcast_sender: .Channel }
+        assert a.complete(sender, address, move late) == .Ignored
+        assert a.pop(sender).is_none() && !a.has_publications()
+    }
+}
+
+test "broadcast sender excludes the author even when the sibling callback ends its own membership" {
+    provide { StopRooms, Guard.Allow } {
+        let h = Hub.new(Limits {})
+        let peer = subscribe(mut h, "close")?
+        join_news(mut h, peer)
+        let .Some(address) = h.member_reference(peer, "news") else { fail std.Malformed { at: 4 } }
+        let action = Action { broadcast_sender: .Channel,
+            broadcast_from: [Push { event: "finish" }, Push { event: "text" }] }
+        assert h.complete(peer, address, move action) == .Accepted
+        assert next_text(mut h, peer) == r#"["1","1","public","phx_close",{}]"#
+        assert h.pop(peer).is_none() && !h.joined(peer, "public") && h.current(peer, address)
+        assert h.sources.destinations.is_empty() && h.departures() == 1
+    }
+}
+
+test "broadcast sender shares its socket budget with sibling notifications without blocking other readers" {
+    provide { SiblingRooms } {
+        let h = Hub.new(Limits { queue_packets: 1 })
+        let sender = subscribe(mut h, "reader")?
+        let other = subscribe(mut h, "other")?
+        join_news(mut h, sender)
+        // Reply fills this socket. Its sibling push cannot displace the
+        // reply or prevent the next destination from receiving the post.
+        assert h.receive(sender, r#"["s","9","news","announce",{}]"#, false) == .Full
+        assert next_text(mut h, sender).contains("phx_reply") && h.pop(sender).is_none()
+        assert next_text(mut h, other) == r#"["1",null,"public","headline",{}]"#
+        assert h.pop(other).is_none() && !h.full(other)
+    }
+}
+
+test "broadcast sender and scope are independent and local actions still reach the public feed" {
+    provide { SiblingRooms, Guard.Allow } {
+        let h = Hub.new(Limits {})
+        assert h.watch_broadcasts(pubsub.Selection { topics: ["news"] })
+        assert h.replicate(1, 11) && h.attach(2, 22)
+        let author = subscribe(mut h, "author")?
+        let reader = subscribe(mut h, "local")?
+        join_news(mut h, author)
+        let .Some(address) = h.member_reference(author, "news") else { fail std.Malformed { at: 5 } }
+        let both = Action {
+            broadcasts: [Push { event: "notice" }],
+            broadcast_from: [Push { event: "notice" }],
+            broadcast_scope: .Local, broadcast_sender: .Channel,
+        }
+        assert h.complete(author, address, move both) == .Accepted
+        assert next_text(mut h, author) == r#"[null,null,"news","notice",{}]"#
+        for _ in 0..2 {
+            assert next_text(mut h, author) == r#"["1",null,"public","headline",{}]"#
+            assert next_text(mut h, reader) == r#"["1",null,"public","headline",{}]"#
+            assert h.next_broadcast() is .Message(item) && item.publication.topic == "news"
+        }
+        let local = Action { broadcast_scope: .Local, broadcast_from: [Push { event: "notice" }] }
+        assert h.complete(author, address, move local) == .Accepted
+        assert h.pop(author).is_none() && next_text(mut h, reader).contains("headline")
+        assert h.next_broadcast() is .Message(item) && item.publication.event == "notice"
+        assert !h.has_publications() && !h.has_broadcasts()
+        let normal = Action { broadcasts: [Push { event: "notice" }] }
+        assert h.complete(author, address, move normal) == .Accepted
+        assert h.publications() is .Some(items) && items.len() == 1 && items[0].event == "notice"
+    }
+}
+
+test "broadcast sender local scope cannot hide a real Presence change from another owner" {
+    provide { Rooms, Guard.Allow } {
+        let h = Hub.new(Limits {})
+        assert h.replicate(1, 11) && h.attach(2, 22)
+        let peer = h.connect(Connect { target: "reader" })?
+        join_lifetime(mut h, peer, "1", "room:one")
+        let .Some(address) = h.member_reference(peer, "room:one") else { fail std.Malformed { at: 6 } }
+        let _ = h.publications()
+        let local = Action {
+            broadcast_scope: .Local, broadcasts: [Push { event: "notice" }], close: true,
+        }
+        assert h.complete(peer, address, move local) == .Accepted
+        assert next_text(mut h, peer).contains("notice") && next_text(mut h, peer).contains("phx_close")
+        let .Some(items) = h.publications() else { fail std.Malformed { at: 7 } }
+        assert items.len() == 1 && items[0].event.is_empty() && !items[0].binary && items[0].topic == "room:one"
+        assert !h.joined(peer, "room:one")
+    }
+}
+
+test "server broadcasts skip exactly the originating member before applying source policies" {
+    provide { SiblingRooms, Guard.Allow } {
+        let h = Hub.new(Limits {})
+        assert h.watch_broadcasts(pubsub.Selection { topics: ["news"] })
+        let id = subscribe(mut h, "reader")?
+        let .Some(source) = h.member_reference(id, "public") else { assert false; return }
+        // This subscription is the entire audience. Calling its rule would
+        // count a suppression. Sender exclusion precedes policy evaluation.
+        let quiet = Push { event: "quiet" }
+        assert h.publish_from(id, source, "news", quiet)? == pubsub.Receipt {}
+        assert h.pop(id).is_none()
+        assert h.next_broadcast() is .Message(item) && item.publication.event == "quiet"
+        let other = subscribe(mut h, "reader")?
+        join_news(mut h, id)
+        join_news(mut h, other)
+        assert h.receive(id, r#"["2","2","totals","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("ok")
+        let update = Push { event: "notice" }
+        assert h.publish_from(id, source, "news", update)? == pubsub.Receipt { delivered: 4 }
+        assert next_text(mut h, id) == r#"[null,null,"news","notice",{}]"#
+        assert next_text(mut h, id) == r#"["2",null,"totals","headline",{}]"#
+        assert h.pop(id).is_none()
+        assert next_text(mut h, other) == r#"[null,null,"news","notice",{}]"#
+        assert next_text(mut h, other) == r#"["1",null,"public","headline",{}]"#
+        assert h.pop(other).is_none()
+        let .Message(item) = h.next_broadcast() else { assert false; return }
+        assert item.publication.topic == "news" && item.publication.event == "notice" && !h.has_broadcasts()
+
+        let .Some(direct) = h.member_reference(id, "news") else { assert false; return }
+        assert h.publish_from(id, direct, "news", update)? == pubsub.Receipt { delivered: 4 }
+        assert next_text(mut h, id) == r#"["1",null,"public","headline",{}]"#
+        assert next_text(mut h, id) == r#"["2",null,"totals","headline",{}]"#
+        assert h.pop(id).is_none()
+        assert next_text(mut h, other).contains("notice") && next_text(mut h, other).contains("headline")
+        assert h.pop(other).is_none()
+    }
+}
+
+test "a server publication preserves binary bytes and never exports the local sender exclusion" {
+    provide { SiblingRooms, Guard.Allow } {
+        let a = Hub.new(Limits {})
+        let b = Hub.new(Limits {})
+        assert a.replicate(1, 11) && b.replicate(2, 22)
+        assert a.attach(2, 22) && b.attach(1, 11)
+        let sender = subscribe(mut a, "reader")?
+        let other = subscribe(mut b, "reader")?
+        assert other == sender
+        join_news(mut a, sender)
+        join_news(mut b, other)
+        let .Some(address) = a.member_reference(sender, "public") else { assert false; return }
+        let push = Push { event: "notice", payload: Payload.binary([0u8, 255u8]) }
+        let direct = encode_broadcast("news", push)?
+        let panel = encode_push("public", .Some("1"), push)?
+        for scope in [BroadcastScope.Local, BroadcastScope.All] {
+            assert a.publish_from(sender, address, "news", push, scope)? == pubsub.Receipt { delivered: 1 }
+            assert a.pop(sender) is .Some(p) && p.binary && p.bytes == direct.bytes
+            assert a.pop(sender).is_none()
+            if scope == .Local { assert !a.has_publications() }
+        }
+        let .Some(items) = a.publications() else { assert false; return }
+        assert items.len() == 1 && items[0].topic == "news" && items[0].event == "notice"
+        assert b.relay(1, 11, items[0].clone())
+        assert b.pop(other) is .Some(p) && p.binary && p.bytes == direct.bytes
+        assert b.pop(other) is .Some(p) && p.binary && p.bytes == panel.bytes
+        assert b.pop(other).is_none() && !b.has_publications()
+    }
+}
+
+test "a stale, revoked or malformed originating publication cannot reach local, public or peer delivery" {
+    provide { SiblingRooms } {
+        let h = Hub.new(Limits {})
+        assert h.watch_broadcasts(pubsub.Selection { topics: ["news"] })
+        assert h.replicate(1, 11) && h.attach(2, 22)
+        let id = subscribe(mut h, "revoked")?
+        let other = subscribe(mut h, "reader")?
+        join_news(mut h, other)
+        let source = Message { topic: "public", event: "phx_join", join_ref: .Some("1"), generation: 1 }
+        assert h.current(id, source)
+        let event = Push { event: "notice" }
+        provide { GroupAccess } {
+            let revoked: Option<pubsub.Receipt> = try h.publish_from(id, source, "news", event)
+            assert revoked.is_none()
+        }
+        assert h.receive(id, r#"["1","1","public","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("phx_close") && next_text(mut h, id).contains("ok")
+        provide { Guard.Allow } {
+            let .Some(fresh) = h.member_reference(id, "public") else { assert false; return }
+            let stale: Option<pubsub.Receipt> = try h.publish_from(id, source, "news", event)
+            assert stale.is_none()
+            let bad_topic: Option<pubsub.Receipt> = try h.publish_from(id, fresh, "", event)
+            assert bad_topic.is_none()
+            let reserved: Option<pubsub.Receipt> = try h.publish_from(id, fresh, "news", Push { event: "phx_close" })
+            assert reserved.is_none()
+        }
+        assert h.pop(id).is_none() && h.pop(other).is_none()
+        assert !h.has_broadcasts() && !h.has_publications()
+    }
+}

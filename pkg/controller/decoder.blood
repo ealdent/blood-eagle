@@ -1,0 +1,206 @@
+namespace controller
+
+/// Drain next() after each feed. File data borrows the reader until the
+/// next operation. Only Done commits the message, including the epilogue.
+pub enum MultipartEvent {
+    More,
+    File { field: str, filename: str, content_type: str },
+    Data,
+    FileEnd,
+    Field { name: str, value: str },
+    Done,
+}
+
+@derive(Copy)
+priv enum MultipartPhase { First, Headers, Field, File, Epilogue, Failed }
+
+/// At most one caller chunk plus the unconsumed delimiter, header or field.
+/// Set field_bytes independently of the file limit for large uploads.
+pub struct MultipartDecoder {
+    priv marker: str,
+    priv limits: Limits,
+    priv phase: MultipartPhase = .First,
+    priv window: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv at: u64 = 0,
+    priv scan: u64 = 0,
+    priv data_start: u64 = 0,
+    priv total: u64 = 0,
+    priv fields: u64 = 0,
+    priv files: u64 = 0,
+    priv file_size: u64 = 0,
+    priv name: str = "",
+    priv ready: bool = true,
+    priv last: bool = false,
+}
+
+pub fn MultipartDecoder.new(content_type: str, limits: Limits = Limits {}) -> MultipartDecoder fails { Error } {
+    let boundary = multipart_boundary(content_type, limits)?
+    MultipartDecoder { marker: "\r\n--$boundary", limits }
+}
+
+/// Submit one bounded slice. Set last on the last slice or pass an empty
+/// slice with last set once the transport has validated the entire body.
+pub fn MultipartDecoder.feed(mut d: MultipartDecoder, bytes: [u8], last: bool = false) fails { Error } {
+    if d.last || !d.ready || d.phase is .Failed {
+        d.phase = .Failed
+        fail Error.BadInput
+    }
+    if bytes.len() > d.limits.bytes - d.total {
+        d.phase = .Failed
+        fail Error.TooLarge
+    }
+    d.total += bytes.len()
+    d.last = last
+    d.ready = false
+    d.window.consume(d.at)
+    d.at = 0
+    d.data_start = 0
+    if !(d.phase is .Epilogue) { d.window.push_bytes(bytes) }
+}
+
+/// Valid only for the current Data event. No file bytes are accumulated
+/// across events apart from a possible boundary prefix.
+pub fn MultipartDecoder.data(d: MultipartDecoder) -> [u8] from { d } {
+    d.window.view_range(d.data_start, d.at)
+}
+
+pub fn MultipartDecoder.pending(d: MultipartDecoder) -> u64 { d.window.len() - d.at }
+
+@derive(Copy)
+priv enum Suffix { Next, Last, Wait, Invalid }
+
+priv fn suffix(b: [u8], last: bool) -> Suffix {
+    if std.bytes.starts_with(b, b"\r\n") { return .Next }
+    if std.bytes.starts_with(b, b"--\r\n") { return .Last }
+    if last {
+        if std.bytes.eq(b, b"--") { return .Last }
+        return .Invalid
+    }
+    if std.bytes.starts_with(b"\r\n", b) || std.bytes.starts_with(b"--\r\n", b) { return .Wait }
+    .Invalid
+}
+
+@derive(Copy)
+priv struct PartStop {
+    end: u64,
+    tail: Suffix,
+}
+
+/// Distinguish lookalikes in binary data from delimiters, including a
+/// closing "--" whose following CRLF has not yet arrived.
+priv fn part_stop(b: [u8], scan: u64, marker: [u8], last: bool) -> PartStop {
+    let at = scan
+    loop {
+        let pos = std.bytes.find(b, at, b.len(), marker)
+        if pos == b.len() { break }
+        let tail = suffix(b[pos + marker.len()..b.len()], last)
+        if !(tail is .Invalid) { return PartStop { end: pos, tail } }
+        at = pos + marker.len()
+    }
+    // The only CR in a marker is its first byte. No earlier suffix
+    // containing another CR can be a proper prefix.
+    let start = b.len()
+    while start > at && b.len() - start < marker.len() - 1 {
+        start -= 1
+        if b[start] == '\r' {
+            if std.bytes.starts_with(marker, b[start..b.len()]) {
+                return PartStop { end: start, tail: .Wait }
+            }
+            break
+        }
+    }
+    PartStop { end: b.len(), tail: .Wait }
+}
+
+priv fn after_marker(mut d: MultipartDecoder, tail: Suffix) fails { Error } {
+    d.scan = 0
+    match tail {
+        .Next => { d.at += 2; d.phase = .Headers },
+        .Last => { d.at = d.window.len(); d.phase = .Epilogue },
+        _ => fail Error.BadInput,
+    }
+}
+
+priv fn read_event(mut d: MultipartDecoder) -> MultipartEvent fails { Error } {
+    let len = d.window.len()
+    loop {
+        d.data_start = d.at
+        match d.phase {
+            .Failed => fail Error.BadInput,
+            .First => {
+                let first = d.marker[2..d.marker.len()]
+                if len < first.len() { return .More }
+                if !std.bytes.starts_with(d.window.view_of(), first) { fail Error.BadInput }
+                let tail = suffix(d.window.view_range(first.len(), len), d.last)
+                if tail is .Wait { return .More }
+                d.at = first.len()
+                after_marker(mut d, tail)?
+            },
+            .Headers => {
+                let end = std.bytes.find(d.window.view_of(), d.at + d.scan, len, b"\r\n\r\n")
+                if end == len {
+                    let count = len - d.at
+                    d.scan = if count > 3 { count - 3 } else { 0 }
+                    if d.scan > d.limits.header_bytes { fail Error.TooLarge }
+                    return .More
+                }
+                if end - d.at > d.limits.header_bytes { fail Error.TooLarge }
+                let h = d.window.to_str_range(d.at, end) ?? fail Error.BadInput
+                let PartHeaders { field, filename, content_type } = part_headers(h, d.limits)?
+                d.at = end + 4
+                d.scan = 0
+                if filename is .Some(file) {
+                    if d.files >= d.limits.files { fail Error.TooLarge }
+                    d.files += 1
+                    d.file_size = 0
+                    d.phase = .File
+                    return .File { field, filename: file, content_type }
+                }
+                if d.fields >= d.limits.fields { fail Error.TooLarge }
+                d.fields += 1
+                d.name = field
+                d.phase = .Field
+            },
+            .File | .Field => {
+                let stop = part_stop(d.window.view_range(d.at, len), d.scan, d.marker, d.last)
+                if d.phase is .File {
+                    if stop.end > d.limits.file_bytes - d.file_size { fail Error.TooLarge }
+                    if stop.end > 0 {
+                        d.file_size += stop.end
+                        d.at += stop.end
+                        return .Data
+                    }
+                    if stop.tail is .Wait { return .More }
+                    d.at += d.marker.len()
+                    after_marker(mut d, stop.tail)?
+                    return .FileEnd
+                }
+                if stop.end > d.limits.field_bytes { fail Error.TooLarge }
+                if stop.tail is .Wait { d.scan = stop.end; return .More }
+                let value = d.window.to_str_range(d.at, d.at + stop.end) ?? fail Error.BadInput
+                d.at += stop.end + d.marker.len()
+                after_marker(mut d, stop.tail)?
+                return .Field { name: std.mem.take(mut d.name), value }
+            },
+            .Epilogue => {
+                if d.last { return .Done }
+                return .More
+            },
+        }
+    }
+}
+
+/// An error makes the entire message unusable, including earlier events.
+/// A consumer should release its partial outputs on error or cancellation.
+pub fn MultipartDecoder.next(mut d: MultipartDecoder) -> MultipartEvent fails { Error } {
+    let event = match try read_event(mut d) {
+        .Ok(e) => e,
+        .Err(err) => { d.phase = .Failed; fail err },
+    }
+    if event is .More {
+        if d.last { d.phase = .Failed; fail Error.BadInput }
+        d.ready = true
+    }
+    if !(event is .Data) { d.data_start = d.at }
+    event
+}

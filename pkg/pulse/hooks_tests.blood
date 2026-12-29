@@ -1,0 +1,165 @@
+namespace pulse
+
+@derive(Copy)
+priv enum Control { Count, Redirect, Ignore }
+
+test "hooks run in order only at their stage, after revision and target checks" {
+    let session = counter(2)?
+    let hooks = Hooks.new<Control>(4)?
+    hooks.attach(.Event, "count", .Count)?
+    hooks.attach(.Params, "count", .Ignore)?
+    hooks.attach(.Event, "redirect", .Redirect)?
+    hooks.attach(.Event, "later", .Ignore)?
+    assert (try hooks.attach(.Event, "count", .Ignore)) == .Err(.DuplicateKey("count"))
+    let msg = Message<u64> { stage: .Event, name: "update", target: "value", payload: 5 }
+    let called = 0u64
+    let patch = session.handle(0, hooks, msg, { hook, _, state =>
+        match hook {
+            .Count => { called += 1; .Continue },
+            .Ignore => fail Error.InvalidKey,
+            .Redirect => {
+                let tx = Transition.render<u64>(state, { n => count(n) ?? fail Error.InvalidKey })?
+                .Halt(tx.send(Command.navigate("/sign-in", .Redirect) ?? fail Error.InvalidKey))
+            },
+        }
+    }, { _, _, _ => fail Error.InvalidKey })?
+    assert called == 1 && session.state() == 2
+    assert patch.commands == [Command.navigate("/sign-in", .Redirect)?]
+    let stale = try session.handle(0, hooks, msg, { _, _, _ =>
+        called += 1
+        Decision<u64>.Continue
+    }, { _, _, _ => fail Error.InvalidKey })
+    assert stale == .Err(.Stale(1)) && called == 1
+    assert hooks.detach(.Event, "redirect") && !hooks.detach(.Event, "redirect")
+    assert hooks.detach(.Event, "later")
+    let changed = session.handle(1, hooks, msg, { _, _, _ => Decision<u64>.Continue }, { message, state, _ =>
+        Transition.render<u64>(state + message.payload, { n => count(n) ?? fail Error.InvalidKey })?
+    })?
+    assert changed.version == 2 && session.state() == 7
+}
+
+test "the Pulse test client sends typed input and reconnects after an independent edit" {
+    let session = counter(1)?
+    let active = TestClient.mount(session)?
+    let background = TestClient.mount(session)?
+    let patch = active.send(mut session, 4u64, { mut page, version, input =>
+        page.dispatch(version, { prior => Transition.render<u64>(prior + input, { n => count(n)? })? })?
+    })?
+    assert patch.version == 1 && active.version() == 1
+    assert !active.reconnect(session)?
+    assert background.reconnect(session)?
+    assert background.markup("value") == active.markup("value")
+}
+
+test "a stale component target is rejected before running any hooks" {
+    let hooks = Hooks.new<Control>()?
+    hooks.attach(.Event, "watch", .Count)?
+    let session = counter(4)?
+    let ran = false
+    let message = Message<u64> { stage: .Event, name: "update", target: "unknown", payload: 2 }
+    let response = try session.handle(0, hooks, message, { _, _, _ =>
+        ran = true
+        Decision<u64>.Continue
+    }, { _, _, _ => fail Error.InvalidKey })
+    assert response == .Err(.MissingKey) && !ran && session.version() == 0
+}
+
+priv fn note_frame(note: str) -> Frame fails { Error } {
+    let frame = Frame.new()
+    frame.add("notice", html.strict"<p>$note</p>" ?? fail Error.InvalidPatch)?
+    frame
+}
+
+test "mount policies assign in order before one initial render and release temporary inputs" {
+    let hooks = Hooks.new<str>()?
+    hooks.attach(.Event, "hidden", "unused")?
+    hooks.attach(.Mount, "owner", "Ada")?
+    hooks.attach(.Mount, "guard", "")?
+    hooks.attach(.Mount, "greeting", "<hello>")?
+    let start = Message<u64> { stage: .Mount, name: "enter", payload: 3 }
+    let renders = 0u64
+    let draft = hooks.mount(start, "", { policy, message, state =>
+        if message.payload != 3 { fail Error.InvalidPatch }
+        if policy.is_empty() {
+            if state != "Ada" { fail Error.InvalidToken }
+            return Decision<str>.Continue
+        }
+        .Assign("$state$policy")
+    }, { _, state =>
+        renders += 1
+        Transition.render(state.clone(), { note => note_frame(note)? })?
+            .send(Command.announce(state))
+    })?
+    let (session, commands) = draft.after_render({ mut state, frame =>
+        if frame.len() != 1 || state != "Ada<hello>" { fail Error.InvalidPatch }
+        state = ""
+    })?.start()
+    assert renders == 1 && session.version() == 0 && session.state().is_empty()
+    assert commands == [Command.announce("Ada<hello>")]
+    let client = TestClient.mount(session)?
+    assert client.markup("notice") == .Some("<p>Ada&lt;hello&gt;</p>")
+    assert session.snapshot().commands.is_empty()
+}
+
+test "an assignment reaches later hooks and a halt bypasses the application handler" {
+    let session = counter(2)?
+    let hooks = Hooks.new<u64>()?
+    hooks.attach(.Info, "first", 5u64)?
+    hooks.attach(.Info, "second", 3u64)?
+    hooks.attach(.Info, "limit", 0u64)?
+    hooks.attach(.Info, "later", 9u64)?
+    let input = Message<u64> { stage: .Info, name: "tick", payload: 7 }
+    let called = 0u64
+    let patch = session.handle(0, hooks, input, { amount, _, state =>
+        called += 1
+        if amount == 0 {
+            let change = Transition.render<u64>(state, { next => count(next) ?? fail Error.InvalidPatch })?
+            return Decision<u64>.Halt(move change)
+        }
+        .Assign(state + amount)
+    }, { _, _, _ => fail Error.InvalidPatch })?
+    assert session.state() == 10 && patch.version == 1 && called == 3
+    assert patch.changes.write[0].markup == "<output>10</output>"
+}
+
+test "a failed policy or cleanup discards proposed state, commands and markup together" {
+    let session = counter(3)?
+    let hooks = Hooks.new<u64>()?
+    hooks.attach(.Async, "assign", 5u64)?
+    hooks.attach(.Async, "reject", 0u64)?
+    let input = Message<u64> { stage: .Async, name: "finish", target: "value", payload: 2 }
+    let blocked = try session.handle(0, hooks, input, { amount, _, state =>
+        if amount == 0 && state == 8 { fail Error.InvalidToken }
+        Decision<u64>.Assign(state + amount)
+    }, { _, _, _ => fail Error.InvalidPatch })
+    assert blocked == .Err(.InvalidToken)
+    assert session.state() == 3 && session.version() == 0
+    assert hooks.detach(.Async, "reject")
+    let rejected = try session.handle(0, hooks, input, { amount, _, state =>
+        Decision<u64>.Assign(state + amount)
+    }, { msg, state, _ =>
+        let next = Transition.render<u64>(state + msg.payload, { n => count(n) ?? fail Error.InvalidPatch })?
+        next.send(Command.title("Rejected")).after_render({ mut proposed, frame =>
+            if proposed != 10 || frame.len() != 2 { fail Error.InvalidPatch }
+            proposed = 0
+            fail Error.Full
+        })?
+    })
+    assert rejected == .Err(.Full)
+    assert session.state() == 3 && session.version() == 0
+    let current = session.snapshot()
+    assert current.commands.is_empty() && current.changes.write[1].markup == "<output>3</output>"
+}
+
+test "only unaddressed mount messages enter the pre-render pipeline" {
+    let hooks = Hooks.new<u64>()?
+    hooks.attach(.Mount, "initial", 4u64)?
+    let target = Message<u64> { stage: .Mount, name: "load", target: "old", payload: 1 }
+    let bad = try hooks.mount(target, 0u64, { _, _, _ => fail Error.InvalidKey },
+        { _, _ => fail Error.InvalidKey })
+    assert bad is .Err(.MissingKey)
+    let later = Message<u64> { stage: .Params, name: "load", payload: 1 }
+    let late = try hooks.mount(later, 0u64, { _, _, _ => fail Error.InvalidKey },
+        { _, _ => fail Error.InvalidKey })
+    assert late is .Err(.InvalidPatch)
+}

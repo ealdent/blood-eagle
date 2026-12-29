@@ -1,0 +1,192 @@
+namespace mesh
+
+test "a quiet link releases both burst buffers independently without losing the peer" {
+    let source = Origin { node: 1, incarnation: 10 }
+    let config = Config { node: 1, port: 4000, peers: [] }
+    let burst = pubsub.Publication {
+        topic: "room", event: "say", binary: true, body: Vec.filled<u8>(196_567, 42u8),
+    }
+    let size = burst.size() + HEADER_BYTES
+    assert size == 3 * 65_536
+    let members: Map<u64, Link> = Map.new()
+    let targets: Map<u64, Target> = Map.new()
+    let stats = Stats {}
+    let notices: Vec<Notice> = []
+    let retained = 0u64
+    for node in 2u64..10 {
+        let peer = Origin { node, incarnation: node + 1 }
+        let link = fake_link(node)
+        link.order = .Some(Order.new(peer))
+        assert enqueue(mut link, source, config, burst, mut stats)
+        sent(mut link, size)
+        let wire = std.bytes.Bytes.new()
+        encode(mut wire, peer, 1, burst, config.max_publication_bytes)?
+        for i in 0u64..3 {
+            link.rx.push_bytes(wire.view_range(i * 65_536, (i + 1) * 65_536))
+            assert consume(mut link, config, 10, mut targets, mut stats, mut notices)
+        }
+        assert link.tx.is_empty() && link.rx.is_empty()
+        retained += link.tx.cap() + link.rx.cap()
+        members.insert(node, move link)
+    }
+    assert retained >= 16 * size && notices.len() == 8
+    let small = pubsub.Publication { topic: "room", event: "say", body: [1u8] }
+    let links = members.values_view_mut()
+    for link in mut links {
+        let .Some(order) = link.order else { assert false; return }
+        let peer = order.origin
+        // A replay has no effect on the receive clock or retained storage.
+        heartbeat(mut link.rx, peer, 1)
+        assert consume(mut link, config, 20, mut targets, mut stats, mut notices)
+        assert link.last_rx == 10 && link.small_rx == 0 && link.rx.cap() >= size
+        link.sent_sequence += 1
+        heartbeat(mut link.tx, source, 2)
+        sent(mut link, HEADER_BYTES - 1)
+        assert link.tx.cap() >= size
+        sent(mut link, 1)
+        assert link.tx.cap() == 0 && link.rx.cap() >= size
+        heartbeat(mut link.rx, peer, 2)
+        assert consume(mut link, config, 30, mut targets, mut stats, mut notices)
+        assert link.rx.cap() == 0 && link.last_rx == 30
+        // Each direction must keep its sequence and accept the next message.
+        assert enqueue(mut link, source, config, small, mut stats)
+        assert link.sent_sequence == 3 && link.queued == 1
+        sent(mut link, small.size() + HEADER_BYTES)
+        encode(mut link.rx, peer, 3, small, config.max_publication_bytes)?
+        assert consume(mut link, config, 40, mut targets, mut stats, mut notices)
+        assert link.tx.cap() <= REUSE_BYTES && link.rx.cap() <= REUSE_BYTES
+        assert link.queued == 0 && !link.failed
+    }
+    assert stats.received == 16 && stats.queued == 16 && stats.duplicates == 8
+    assert stats.gaps == 0 && stats.rejected == 0 && notices.len() == 16
+    // Delivered publications own their data beyond the lifetime of rx.
+    for i in 0u64..8 {
+        let .Message { origin, publication } = notices[i] else { assert false; return }
+        assert origin.node == i + 2 && publication.body.len() == burst.body.len()
+        assert publication.body[0] == 42
+    }
+}
+
+test "consecutive small drains age only oversized buffers and a new burst restarts reuse" {
+    let bytes = std.bytes.Bytes.with_capacity(REUSE_BYTES)
+    let small = 0u8
+    for _ in 0..16 {
+        bytes.resize(42, 0)
+        drained(mut bytes, mut small, false)
+    }
+    assert bytes.cap() == REUSE_BYTES && small == 0
+    bytes.reserve(REUSE_BYTES + 1)
+    let peak = bytes.cap()
+    assert peak > REUSE_BYTES
+    for _ in 0..3 {
+        for _ in 0..7 {
+            bytes.resize(SMALL_DRAIN_BYTES, 0)
+            drained(mut bytes, mut small, false)
+        }
+        assert small == 7 && bytes.cap() == peak
+        bytes.resize(SMALL_DRAIN_BYTES + 1, 0)
+        drained(mut bytes, mut small, false)
+        assert small == 0 && bytes.cap() == peak
+    }
+    for _ in 0..8 {
+        bytes.resize(42, 0)
+        drained(mut bytes, mut small, false)
+    }
+    assert small == 0 && bytes.cap() == 0 && bytes.is_empty()
+}
+
+// The next protection record is a close. A pending public frame batch
+// must be delivered before the transport asks for that record.
+priv layer EndOfRecords: Protection {
+    fn accepts(_config: Config) -> bool { true }
+    fn begin(_slot: u64, _expected: u64) -> bool { false }
+    fn ingest(_slot: u64, mut incoming: std.bytes.Bytes, mut _outgoing: std.bytes.Bytes,
+        mut _plain: std.bytes.Bytes) -> Input {
+        incoming.clear()
+        Input { peer: 1, closed: true }
+    }
+    fn seal(_slot: u64, _data: [u8], mut _outgoing: std.bytes.Bytes) -> bool { false }
+    fn finish(_slot: u64, mut _outgoing: std.bytes.Bytes) {}
+    fn release(_slot: u64) {}
+}
+
+test "one read of 1536 publications needs 24 bounded turns and no tail shifts" {
+    let source = Origin { node: 1, incarnation: 1 }
+    let config = Config { node: 2, port: 4000, peers: [], security: .Authenticated }
+    let link = live_sender()
+    let packet = pubsub.Publication { topic: "room", event: "say", body: [1u8] }
+    for seq in 1u64..1537 { encode(mut link.rx, source, seq, packet, 8)? }
+    let bytes = link.rx.len()
+    assert bytes == 64_512
+    link.protected = Protected { slot: 0, started: true, peer: 1, buffered: true }
+    link.protected.incoming.push_byte(1)
+    let targets: Map<u64, Target> = Map.new()
+    let stats = Stats {}
+    let notices: Vec<Notice> = []
+    provide { std.sys.Net.Live, EndOfRecords } {
+        for turn in 1u64..25 {
+            if turn > 1 {
+                assert protected_input(mut link, mut stats)
+                assert link.protected.incoming.len() == 1
+            }
+            assert consume(mut link, config, turn, mut targets, mut stats, mut notices)
+            assert notices.len() == 64 && stats.received == turn * 64
+            notices.clear()
+            if turn < 24 { assert link.rx_start == turn * 64 * 42 && link.rx.len() == bytes }
+        }
+        assert link.rx.is_empty() && link.rx_start == 0 && stats.gaps == 0
+        assert !protected_input(mut link, mut stats)
+        assert link.protected.incoming.is_empty() && !link.protected.started
+    }
+}
+
+test "partial headers and bodies survive the 64 frame boundary and next read" {
+    let source = Origin { node: 1, incarnation: 1 }
+    let config = Config { node: 2, port: 4000, peers: [] }
+    let packet = pubsub.Publication { topic: "room", event: "say", body: [7u8] }
+    let targets: Map<u64, Target> = Map.new()
+    for count in [63u64, 64u64, 65u64, 127u64, 128u64, 129u64] {
+        for part in [1u64, 3u64, 4u64, 33u64, 34u64, 40u64, 41u64] {
+            let link = live_sender()
+            let stats = Stats {}
+            let notices: Vec<Notice> = []
+            for i in 0..count { encode(mut link.rx, source, i + 1, packet, 8)? }
+            let tail = std.bytes.Bytes.new()
+            encode(mut tail, source, count + 1, packet, 8)?
+            link.rx.push_bytes(tail.view_range(0, part))
+            for turn in 1u64..5 {
+                assert consume(mut link, config, turn, mut targets, mut stats, mut notices)
+                if link.rx_start == 0 { break }
+                assert link.rx.len() == count * 42 + part
+            }
+            assert notices.len() == count && link.rx_start == 0
+            assert std.bytes.eq(link.rx.view_of(), tail.view_range(0, part))
+            link.rx.push_bytes(tail.view_range(part, tail.len()))
+            assert consume(mut link, config, 5, mut targets, mut stats, mut notices)
+            assert link.rx.is_empty() && link.rx_start == 0
+            assert stats.received == count + 1 && stats.duplicates == 0 && stats.gaps == 0
+        }
+    }
+}
+
+test "private messages share sequence checks across deferred turns without entering notices" {
+    let source = Origin { node: 1, incarnation: 1 }
+    let config = private_config()
+    let link = private_link(config)
+    let packet = pubsub.Publication { topic: "room", event: "say", body: [1u8] }
+    for i in 1u64..65 { heartbeat(mut link.rx, source, i) }
+    header(mut link.rx, 42, POLL_FRAME, 0, 0, source, 65)
+    link.rx.push_str("private!")
+    for seq in [65u64, 66u64, 68u64] { encode(mut link.rx, source, seq, packet, 8)? }
+    let targets: Map<u64, Target> = Map.new()
+    let stats = Stats {}
+    let notices: Vec<Notice> = []
+    assert consume(mut link, config, 1, mut targets, mut stats, mut notices)
+    assert link.rx_start == 64 * HEADER_BYTES && notices.is_empty()
+    assert link.poll_frames[0].incoming.is_empty()
+    assert !consume(mut link, config, 2, mut targets, mut stats, mut notices)
+    assert stats.duplicates == 1 && stats.gaps == 1 && stats.received == 1
+    assert notices.len() == 1 && link.poll_frames[0].incoming.len() == 1
+    let .Some(body) = link.poll_frames[0].incoming.pop_front() else { assert false; return }
+    assert std.bytes.eq(body, b"private!")
+}

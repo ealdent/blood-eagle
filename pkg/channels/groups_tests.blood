@@ -1,0 +1,345 @@
+namespace channels
+
+priv layer GroupViews: SocketHandler {
+    fn connect(request: Connect) -> Option<str> { .Some(request.target.clone()) }
+    fn assign_socket(_request: Connect, identity: str, mut setup: SocketSetup) {
+        if identity != "anonymous" { setup.assign<str>(identity) }
+    }
+    fn start_join(_id: u64, _identity: str, m: Message, _ticket: u64) -> JoinStart {
+        if m.topic == "pending" { .Deferred } else { .Local }
+    }
+    fn join(_id: u64, _identity: str, m: Message) -> Join {
+        if m.topic == "private" { return Join { accept: true } }
+        if m.topic == "duplicate" { return Join { accept: true, info_groups: ["private", "private"] } }
+        if m.topic == "empty" { return Join { accept: true, info_groups: [""] } }
+        if m.topic == "both" { return Join { accept: true, info_groups: ["other", "private"] } }
+        if m.topic == "other" { return Join { accept: true, info_groups: ["other"] } }
+        if m.topic == "denied" { return Join { accept: false, info_groups: ["private"] } }
+        if m.topic == "one" { return Join { accept: true, info_groups: ["private"], state: color("red") } }
+        Join { accept: true, info_groups: ["private"] }
+    }
+    fn handle(_id: u64, _identity: str, _m: Message) -> Action { Action {} }
+    fn leave(_id: u64, _identity: str, _topic: str) {}
+}
+
+priv layer GroupAccess: Guard {
+    fn active(identity: str) -> bool { identity != "revoked" }
+    fn resume(_identity: str, _request: Connect) -> bool { true }
+}
+
+priv layer GroupInbox: Inbox {
+    fn socket_id(_identity: str) -> Option<str> { .None }
+    fn handle_info(_peer: u64, identity: str, m: Message) -> Option<Action> {
+        assert m.topic != "private" && m.reply_ref.is_none() && m.generation != 0
+        assert identity != "revoked" && identity != "full"
+        if identity == "anonymous" { assert m.socket_assigns.is_empty() }
+        else { assert m.socket_assigns.read<str>() == .Some(identity.clone()) }
+        if m.topic == "one" { assert m.revision >= 1 && m.state.contains("color") }
+        else { assert m.revision == 0 && m.state.is_empty() }
+        if m.event == "quiet" { return .Some(Action {}) }
+        if m.event == "end" { return .Some(Action { close: true }) }
+        if m.event == "bytes" {
+            assert m.binary == .Some([0u8, 255u8])
+            return .Some(Action {})
+        }
+        if m.topic == "skip" { return .None }
+        if m.topic == "bad" { return .Some(Action { reply: .Ok(Payload.empty()) }) }
+        if m.topic == "end" { return .Some(Action { channel_error: true }) }
+        let action = Action { pushes: [Push { event: "view", payload: Payload.json(m.state) }] }
+        if m.topic == "one" { action.update_state = .Some(color("blue")) }
+        .Some(move action)
+    }
+}
+
+priv fn group_join(mut h: Hub, peer: u64, topic: str, success: bool = true) needs { SocketHandler } {
+    let request = "[\"$topic\",\"2\",\"$topic\",\"phx_join\",{}]"
+    assert h.receive(peer, request, false) == .Accepted
+    let packet = next_text(mut h, peer)
+    assert packet.contains(if success { "\"ok\"" } else { "\"error\"" })
+}
+
+test "private inbox groups keep real topics, state and assignments separate from public delivery" {
+    provide { GroupViews, GroupAccess, GroupInbox } {
+        let h = Hub.new(Limits {})
+        assert h.instrument(64) && h.replicate(1, 11)
+        assert h.watch_broadcasts(pubsub.Selection { topics: ["private", "one", "two"] })
+        assert h.attach(2, 22)
+        let a = h.connect(Connect { target: "a" })?
+        let b = h.connect(Connect { target: "anonymous" })?
+        let guest = h.connect(Connect { target: "guest" })?
+        group_join(mut h, a, "one")
+        group_join(mut h, a, "two")
+        group_join(mut h, b, "three")
+        group_join(mut h, guest, "private")
+        assert h.members("private").len() == 1
+        let event = Push { event: "private-update", payload: Payload.json(color("private-data")) }
+        assert h.notify("private", event)? == pubsub.Receipt { delivered: 3 }
+        assert next_text(mut h, a) == r#"["one",null,"one","view",{"color":"red"}]"#
+        assert next_text(mut h, a) == r#"["two",null,"two","view",{}]"#
+        assert next_text(mut h, b) == r#"["three",null,"three","view",{}]"#
+        assert h.notify("private", event)?.delivered == 3
+        assert next_text(mut h, a) == r#"["one",null,"one","view",{"color":"blue"}]"#
+        let _ = h.pop(a)
+        let _ = h.pop(b)
+        let binary = Push { event: "bytes", payload: Payload.binary([0u8, 255u8]) }
+        assert h.notify("private", binary)?.delivered == 3
+        assert h.pop(guest).is_none() && h.pop(a).is_none() && h.pop(b).is_none()
+        assert !h.has_publications() && !h.has_broadcasts()
+        assert !std.json.encode(h.observations().events).contains("private")
+        assert !std.json.encode(h.inventory()).contains("private")
+        assert h.broadcast_local("private", .None, Push { event: "public" })?.delivered == 1
+        assert next_text(mut h, guest).contains("public") && h.pop(a).is_none() && h.pop(b).is_none()
+    }
+}
+
+test "group registration is atomic, bounded and expires on every departure" {
+    provide { GroupViews, GroupAccess, GroupInbox } {
+        let h = Hub.new(Limits { info_groups: pubsub.Limits {
+            topics: 2, subscribers: 2, per_topic: 1, per_subscriber: 2,
+        } })
+        let a = h.connect(Connect { target: "first" })?
+        let b = h.connect(Connect { target: "second" })?
+        for topic in ["empty", "denied", "duplicate"] { group_join(mut h, a, topic, false) }
+        let event = Push { event: "quiet" }
+        assert h.notify("private", event)? == pubsub.Receipt {}
+        group_join(mut h, a, "one")
+        group_join(mut h, b, "both", false)
+        assert h.notify("other", event)? == pubsub.Receipt {} && !h.joined(b, "both")
+        group_join(mut h, b, "other")
+        assert h.notify("private", event)?.delivered == 1 && h.notify("other", event)?.delivered == 1
+        assert h.disconnect(a)
+        assert h.notify("private", event)?.delivered == 0
+        assert h.notify("other", Push { event: "end" })?.delivered == 1
+        assert !h.joined(b, "other") && next_text(mut h, b).contains("phx_close")
+        group_join(mut h, b, "both")
+        assert h.notify("private", event)?.delivered == 1 && h.notify("other", event)?.delivered == 1
+        assert h.retire(b) && h.groups.addresses.is_empty() && h.groups.routes.topic_count() == 0
+    }
+}
+
+test "full, departing and revoked members cannot interrupt unrelated inbox notifications" {
+    provide { GroupViews, GroupAccess, GroupInbox } {
+        let h = Hub.new(Limits { queue_packets: 1 })
+        let full = h.connect(Connect { target: "full" })?
+        group_join(mut h, full, "full")
+        assert h.push(full, "full", Push { event: "first" })?
+        assert !h.push(full, "full", Push { event: "second" })?
+        let revoked = h.connect(Connect { target: "revoked" })?
+        group_join(mut h, revoked, "revoked")
+        let departing = h.connect(Connect { target: "departing" })?
+        group_join(mut h, departing, "end")
+        let remaining = h.connect(Connect { target: "remaining" })?
+        for name in ["skip", "bad", "last"] { group_join(mut h, remaining, name) }
+        h.acknowledge()
+        let result = h.notify("private", Push { event: "update" })?
+        assert result == pubsub.Receipt { delivered: 2, refused: 2, filtered: 2 }
+        assert h.mail.changed.contains(revoked) && h.pop(revoked).is_none()
+        assert next_text(mut h, departing).contains("phx_error") && !h.joined(departing, "end")
+        assert next_text(mut h, remaining) == r#"["last",null,"last","view",{}]"#
+        assert !h.full(remaining) && h.full(full)
+        assert h.notify("private", Push { event: "quiet" })?.delivered == 3
+    }
+}
+
+test "no queued authorization or reused reference becomes a private group address" {
+    provide { GroupViews, GroupAccess, GroupInbox } {
+        let h = Hub.new(Limits { message_bytes: 128 })
+        let id = h.connect(Connect { target: "reader" })?
+        let update = Push { event: "quiet" }
+        assert (try h.notify("", update)).err() == .Some(.Metadata)
+        assert (try h.notify("private", Push { event: "phx_close" })).err() == .Some(.Payload)
+        let large = Push { event: "big", payload: Payload.binary([0u8; 128].to_vec()) }
+        assert (try h.notify("private", large)).err() == .Some(.TooLarge)
+        assert h.receive(id, PREPARING, false) == .Accepted
+        assert h.notify("private", update)? == pubsub.Receipt {}
+        assert h.complete_join(id, joining(1), .Continue(Map.new())) == .Accepted
+        assert h.notify("private", update)?.delivered == 1
+        assert h.receive(id, PREPARING, false) == .Accepted
+        assert h.notify("private", update)? == pubsub.Receipt {}
+        assert h.complete_join(id, joining(1), .Continue(Map.new())) == .Ignored
+        assert h.complete_join(id, joining(2), .Reject(Payload.empty())) == .Accepted
+        assert h.notify("private", update)? == pubsub.Receipt {}
+        assert h.receive(id, PREPARING, false) == .Accepted
+        assert h.complete_join(id, joining(3), .Continue(Map.new())) == .Accepted
+        assert h.notify("private", update)?.delivered == 1
+        assert h.receive(id, r#"["1","3","pending","phx_leave",{}]"#, false) == .Accepted
+        assert h.notify("private", update)? == pubsub.Receipt {}
+    }
+}
+
+priv fn permit_notice(user: Recipient, _m: Message) -> Outgoing {
+    let .Some(mode) = user.assigns.get_view("color") else { return .Suppress }
+    if mode.as_str() == .Some("live") { .Forward } else { .Suppress }
+}
+
+priv layer Panels: SocketHandler {
+    fn connect(req: Connect) -> Option<str> { .Some(req.target.clone()) }
+    fn join(_id: u64, _identity: str, _m: Message) -> Join {
+        let watch = Intercept { events: ["notice"], handle: permit_notice, assigns: color("live") }
+        let feed = Subscriptions { topics: ["public"], handle: permit_notice, assigns: color("live") }
+        Join { accept: true, intercept: .Some(move watch), subscriptions: .Some(move feed) }
+    }
+    fn handle(_id: u64, _identity: str, m: Message) -> Action {
+        if m.event == "watch" {
+            return Action { update_info_groups: .Some(["first"]), reply: .Ok(Payload.empty()) }
+        }
+        if m.event == "mute" {
+            return Action { update_assigns: .Some(color("muted")), reply: .Ok(Payload.empty()) }
+        }
+        Action { reply: .Error(Payload.empty()) }
+    }
+    fn leave(_id: u64, _identity: str, _topic: str) {}
+}
+
+priv layer Updates: Inbox {
+    fn socket_id(_identity: str) -> Option<str> { .None }
+    fn handle_info(_peer: u64, identity: str, m: Message) -> Option<Action> {
+        assert m.topic == identity && m.join_ref == .Some(identity.clone()) && m.reply_ref.is_none()
+        if m.event == "switch" {
+            assert m.revision == 1 && m.state.is_empty()
+            return .Some(Action {
+                update_info_groups: .Some(["second"]), update_assigns: .Some(color("muted")),
+                update_subscriptions: .Some([]), update_state: .Some(color("blue")),
+            })
+        }
+        if m.event == "stop" {
+            assert m.revision == 2 && m.state.contains("color")
+            return .Some(Action { update_info_groups: .Some([]) })
+        }
+        .Some(Action {})
+    }
+}
+
+test "an inbox can switch groups and stop without losing the real join reference or other subscribers" {
+    provide { Panels, Updates, GroupAccess } {
+        let h = Hub.new(Limits { info_groups: pubsub.Limits { topics: 2 } })
+        let first = h.connect(Connect { target: "first-panel" })?
+        let other = h.connect(Connect { target: "other" })?
+        for (peer, topic) in [(first, "first-panel"), (other, "other")] {
+            group_join(mut h, peer, topic)
+            let request = "[null,\"2\",\"$topic\",\"watch\",{}]"
+            assert h.receive(peer, request, false) == .Accepted && next_text(mut h, peer).contains("ok")
+        }
+        let stale = Message { generation: 1, revision: 1, topic: "first-panel", event: "late", reply_ref: .Some("3") }
+        assert h.notify("first", Push { event: "switch" })? == pubsub.Receipt { delivered: 2 }
+        assert h.notify("first", Push { event: "quiet" })? == pubsub.Receipt {}
+        let update = Action { update_info_groups: .Some(["first"]), pushes: [Push { event: "stale" }] }
+        assert h.complete(first, stale, move update) == .Accepted
+        let error = next_text(mut h, first)
+        assert error.contains("error") && !error.contains("\"first\"") && h.pop(first).is_none()
+        assert h.broadcast_local("first-panel", .None, Push { event: "notice" })?.filtered == 1
+        assert h.broadcast_local("public", .None, Push { event: "notice" })?.delivered == 0
+        assert h.notify("second", Push { event: "stop" })? == pubsub.Receipt { delivered: 2 }
+        assert h.groups.addresses.is_empty() && h.groups.routes.topic_count() == 0
+        let current = stale.reference()
+        assert h.refresh_state(first, mut current) && current.revision == 3 && std.json.encode(current.state) == r#"{"color":"blue"}"#
+        assert h.joined(first, "first-panel") && h.joined(other, "other")
+        assert h.pop(first).is_none() && h.pop(other).is_none()
+    }
+}
+
+test "a later mute prevents stale assignment and group completions from restoring private access" {
+    provide { Panels, Updates, GroupAccess } {
+        let h = Hub.new(Limits {})
+        let owner = h.connect(Connect { target: "panel" })?
+        group_join(mut h, owner, "panel")
+        let stale = Message { generation: 1, topic: "panel", event: "late", reply_ref: .Some("4") }
+        assert h.receive(owner, r#"["panel","3","panel","mute",{}]"#, false) == .Accepted
+        assert next_text(mut h, owner).contains("ok")
+        let restore = Action { update_assigns: .Some(color("live")), broadcasts: [Push { event: "late" }] }
+        assert h.complete(owner, stale, move restore) == .Accepted
+        assert next_text(mut h, owner).contains("error")
+        assert h.complete(owner, stale, Action { update_info_groups: .Some(["first"]) }) == .Accepted
+        assert next_text(mut h, owner).contains("error")
+        assert h.notify("first", Push { event: "quiet" })? == pubsub.Receipt {}
+        assert h.broadcast_local("panel", .None, Push { event: "notice" })?.filtered == 1
+        let latest = stale.reference()
+        assert h.refresh_state(owner, mut latest) && latest.revision == 1 && latest.state.is_empty()
+        assert h.pop(owner).is_none()
+    }
+}
+
+test "invalid or full private groups reject all other effects and replacements can reclaim their own slots" {
+    provide { Panels, Updates, GroupAccess } {
+        let h = Hub.new(Limits { info_groups: pubsub.Limits { topics: 2, subscribers: 2, per_topic: 1 } })
+        let a = h.connect(Connect { target: "a" })?
+        let b = h.connect(Connect { target: "b" })?
+        group_join(mut h, a, "a")
+        group_join(mut h, b, "b")
+        let request = Message { generation: 1, topic: "a", event: "update", reply_ref: .Some("2") }
+        let other = Message { generation: 2, topic: "b", event: "update", reply_ref: .Some("3") }
+        assert h.complete(a, request, Action { update_info_groups: .Some(["first"]) }) == .Accepted
+        assert h.complete(b, other, Action { update_info_groups: .Some(["blocked"]) }) == .Accepted
+        let next = request.reference()
+        assert h.refresh_state(a, mut next) && next.revision == 1
+        for name in ["blocked", "", "dupe"] {
+            let names: Vec<str> = if name == "dupe" { ["dupe", "dupe"] } else { [name.clone()] }
+            let action = Action {
+                update_info_groups: .Some(move names), update_assigns: .Some(color("muted")),
+                update_state: .Some(color("changed")), update_subscriptions: .Some([]),
+                tracking: .Track(Tracking { key: "a" }), pushes: [Push { event: "leaked" }], close: true,
+            }
+            assert h.complete(a, next, move action) == .Accepted
+            let error = next_text(mut h, a)
+            assert error.contains("channel subscription unavailable") && !error.contains("blocked")
+            assert h.pop(a).is_none() && h.pop(b).is_none()
+        }
+        assert h.refresh_state(a, mut next) && next.revision == 1 && next.state.is_empty()
+        let notice = Push { event: "notice" }
+        assert h.broadcast_local("a", .None, notice)?.delivered == 1
+        assert h.broadcast_local("public", .None, notice)?.delivered == 2
+        assert h.notify("first", notice)?.delivered == 1 && h.notify("blocked", notice)?.delivered == 1
+        assert h.complete(a, next, Action { update_info_groups: .Some(["replacement"]) }) == .Accepted
+        assert h.notify("first", notice)?.delivered == 0 && h.notify("replacement", notice)?.delivered == 1
+    }
+}
+
+test "worker result budgets include public and private subscription names together" {
+    let action = Action { update_subscriptions: .Some(["abc"]), update_info_groups: .Some(["defg"]) }
+    assert action.fits(7, 2) && !action.fits(6, 2) && !action.fits(7, 1)
+    action.pushes.push(Push { event: "msg" })
+    assert action.fits(12, 3) && !action.fits(11, 3) && !action.fits(12, 2)
+}
+
+test "one group can close every subscriber and then reuse all slots and references" {
+    provide { GroupViews, GroupAccess, GroupInbox } {
+        let h = Hub.new(Limits {})
+        let ids: Vec<u64> = []
+        for i in 0u64..64 { ids.push(h.connect(Connect { target: "reader$i" })?) }
+        for _ in 0u64..2 {
+            for id in ids { group_join(mut h, id, "panel$id") }
+            assert h.notify("private", Push { event: "quiet" })?.delivered == 64
+            assert h.notify("private", Push { event: "end" })?.delivered == 64
+            assert h.groups.addresses.is_empty() && h.groups.routes.subscriber_count() == 0
+            for id in ids {
+                let .Some(packet) = h.pop(id) else { assert false; return }
+                let close = decode(packet.bytes, false, 4096)?
+                assert close.topic == "panel$id" && close.join_ref == .Some("panel$id")
+                assert close.event == "phx_close" && h.pop(id).is_none()
+            }
+        }
+    }
+}
+
+test "owned notifications validate before dispatch and reuse binary input for every current subscriber" {
+    provide { GroupViews, GroupAccess, GroupInbox } {
+        let h = Hub.new(Limits { message_bytes: 128 })
+        let a = h.connect(Connect { target: "a" })?
+        let b = h.connect(Connect { target: "b" })?
+        group_join(mut h, a, "one")
+        group_join(mut h, b, "two")
+        let bytes = Push { event: "bytes", payload: Payload.binary([0u8, 255u8]) }
+        for _ in 0u64..3 {
+            assert h.notify_owned("private", bytes.clone())? == pubsub.Receipt { delivered: 2 }
+            assert h.notify_owned("private", Push { event: "quiet" })?.delivered == 2
+            assert h.groups.scratch.is_empty() && h.pop(a).is_none() && h.pop(b).is_none()
+        }
+        assert h.notify_owned("elsewhere", bytes.clone())? == pubsub.Receipt {}
+        assert (try h.notify_owned("", bytes.clone())).err() == .Some(.Metadata)
+        let reserved = Push { event: "phx_reply", payload: Payload.binary([1u8]) }
+        assert (try h.notify_owned("private", move reserved)).err() == .Some(.Payload)
+        let large = Push { event: "bytes", payload: Payload.binary(Vec.filled<u8>(128, 1)) }
+        assert (try h.notify_owned("elsewhere", move large)).err() == .Some(.TooLarge)
+        assert h.notify_owned("private", move bytes)?.delivered == 2
+    }
+}

@@ -1,0 +1,118 @@
+namespace generator
+
+/// One identifier strategy per new project, including all references in
+/// the data package of a split workspace.
+priv fn binary_ids(p: Project) -> bool { p.id_type == "uuidv7" }
+
+/// SQL rows and JSON use canonical UUID text. Commands and route helpers
+/// take a typed key so a string cannot reach the query builder by mistake.
+priv fn id_type(p: Project) -> str { if binary_ids(p) { "str" } else { "i64" } }
+priv fn key_type(p: Project) -> str { if binary_ids(p) { "std.Uuid" } else { "i64" } }
+priv fn first_cursor(p: Project) -> str { if binary_ids(p) { "std.Uuid.nil()" } else { "0" } }
+priv const SAMPLE_ID: str = "018f3c77-253c-7441-92e1-264171580006"
+
+priv fn owner_services(p: Project) -> str {
+    if binary_ids(p) { return "sql.Db, std.sys.Clock, std.sys.Random" }
+    for item in p.features {
+        if timestamps(item) { return "sql.Db, std.sys.Clock" }
+    }
+    "sql.Db"
+}
+
+priv fn id_column(p: Project, primary: str) -> str {
+    if !binary_ids(p) { return "$primary INTEGER PRIMARY KEY AUTOINCREMENT" }
+    // Keep the TEXT representation sortable by the standard BINARY
+    // collation and reject malformed identifiers from direct SQL.
+    let id = "$primary TEXT NOT NULL PRIMARY KEY CHECK (length($primary)=36 AND substr($primary,9,1)='-' AND substr($primary,14,2)='-7'"
+    id.push(" AND substr($primary,19,1)='-' AND substr($primary,20,1) IN ('8','9','a','b') AND substr($primary,24,1)='-'")
+    id.push(" AND length(replace($primary,'-',''))=32 AND replace($primary,'-','') NOT GLOB '*[^0-9a-f]*')")
+    id
+}
+
+priv fn key_parser(p: Project) -> str {
+    if !binary_ids(p) || !contains_kind(p, "schema") || split_layout(p) { return "" }
+    let code = r#"/// Record IDs are UUIDv7 with the RFC 9562 variant. Nil denotes only
+/// the beginning of a page, never a persisted record.
+pub fn parse_resource_id(raw: str, cursor: bool = false) -> std.Uuid fails { std.Malformed } {
+    let id = std.Uuid.parse(raw)?
+    if cursor && id == std.Uuid.nil() { return id }
+    if id.version() != 7 { fail std.Malformed { at: 14 } }
+    let b = raw.byte(19)
+    if b != '8' && b != '9' && b != 'a' && b != 'A' && b != 'b' && b != 'B' {
+        fail std.Malformed { at: 19 }
+    }
+    id
+}
+
+"#
+    code
+}
+
+priv fn id_tests(p: Project, code: str) -> str {
+    let uuid = binary_ids(p)
+    let check = if uuid {
+        "let key = parse_resource_id(first.id)?\n                assert key.version() == 7 && first.version == 1"
+    } else { "assert first.id > 0 && first.version == 1" }
+    code.replace("@random_clock@", if uuid { ", std.sys.Random.Live" } else { "" })
+        .replace("@first_page@", first_cursor(p))
+        .replace("@id_assertion@", check)
+        .replace("@first_key@", if uuid { "key" } else { "first.id" })
+        .replace("@other_key@", if uuid { "            let key = parse_resource_id(row.id)?\n" } else { "" })
+        .replace("@row_key@", if uuid { "key" } else { "row.id" })
+}
+
+priv fn sequence_parameter(p: Project) -> str {
+    if binary_ids(p) { ", ids: view std.sync.Mutex<std.uuid.Sequence>" } else { "" }
+}
+
+/// The HTTP codec validates user input before invoking a context. A stored
+/// row goes through the route codec and reports a data error independently.
+priv fn read_cursor(p: Project) -> str {
+    if binary_ids(p) {
+        return r#"        let cursor = query.optional("after")?
+        let after = if cursor is .Some(value) {
+            @data@parse_resource_id(value, true) ?? fail controller.Error.BadInput
+        } else { std.Uuid.nil() }
+"#
+    }
+    r#"        let cursor = query.optional("after")? ?? "0"
+        let after = std.num.parse_i64(cursor) ?? fail controller.Error.BadInput
+        if after < 0 { fail controller.Error.BadInput }
+"#
+}
+
+priv fn read_member(p: Project, name: str) -> str {
+    let source = if binary_ids(p) {
+        r#"        let @name@ = @data@parse_resource_id(req.param(0) ?? "") ?? fail controller.Error.BadInput
+"#
+    } else {
+        r#"        let @name@ = std.num.parse_i64(req.param(0) ?? "") ?? fail controller.Error.BadInput
+        if @name@ <= 0 { fail controller.Error.BadInput }
+"#
+    }
+    source.replace("@name@", name)
+}
+
+priv fn stored_key(p: Project, f: Feature, field: str) -> str {
+    if binary_ids(p) { "${link_type(p, f)}.key($field)?" } else { field.clone() }
+}
+
+priv fn id_guide() -> str {
+    r#"
+## Resource IDs
+
+This project uses UUIDv7 for all generated records and references.
+The SQLite owner creates each key with `std.uuid.Sequence`. Its task
+needs `std.sys.Clock` and `std.sys.Random`. Sequence order holds within
+one owner lifetime. A restart or another writer can change that order.
+
+SQLite and JSON carry the canonical lowercase UUID text. Context
+operations and route helpers take `std.Uuid`. For a stored row, call
+`@data@parse_resource_id(row.id)?` before requesting another operation.
+Use `std.Uuid.nil()` as the starting cursor. Account ownership and
+optimistic versions are checked separately from the public record ID.
+
+Keep `id_type` in `eagle.json` unchanged. Converting an existing integer
+database would require a separate migration of every key and reference.
+"#
+}

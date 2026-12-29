@@ -1,0 +1,297 @@
+/// One connection's mapping from pulse.Frame keys to LiveView component IDs.
+/// Replacing or reconnecting the browser always starts with a complete render.
+namespace phxview
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidRoot, InvalidMessage, InvalidRoute, InvalidCommand, Unsupported,
+    InvalidStream, DuplicateItem, StreamCapacity,
+    UnknownTarget, OutOfSync, CounterLimit, NotJoined, InvalidTicket, Occupied,
+}
+
+// A fresh render always starts in component order. Scan short lists
+// after reorders. Larger views use a compact vector for nearby IDs
+// and a map when a long history of deletions leaves large gaps.
+priv const INDEX_AT: u64 = 32
+
+priv enum Positions {
+    Ordered,
+    Scan,
+    Dense { first: u64, slots: Vec<u32> },
+    Sparse(Map<u64, ()>),
+}
+
+pub struct Projection {
+    priv root: str
+    priv ids: Map<str, u64> = Map.new()
+    priv layouts: Map<str, Layout> = Map.new()
+    priv positions: Positions = .Ordered
+    priv next: u64 = 1
+    priv version: u64 = 0
+}
+
+/// Used in element IDs, selectors and channel topics.
+priv fn valid_root(id: str) -> bool {
+    if id.is_empty() || id.len() > 96 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { continue }
+        if i == 0 || !(b == '-' || b == '_' || (b >= '0' && b <= '9')) { return false }
+    }
+    true
+}
+
+pub fn Projection.mount<S>(root: str, session: pulse.Session<S>) -> Projection fails { Error } {
+    if !valid_root(root) { fail .InvalidRoot }
+    let view_state = Projection { root: root.clone(), version: session.version() }
+    index_frame(mut view_state, session.frame(), true)
+    view_state
+}
+
+priv fn index_frame(mut p: Projection, frame: pulse.Frame, track_layouts: bool) {
+    p.ids.reserve(frame.len())
+    for key in frame.keys() {
+        p.ids.insert_str_view(key, p.next)
+        if track_layouts && frame.has_slots() { remember(mut p, frame, key) }
+        p.next += 1
+    }
+}
+
+pub fn Projection.root(p: Projection) -> view str { p.root }
+pub fn Projection.version(p: Projection) -> u64 { p.version }
+pub fn Projection.id(p: Projection, key: str) -> Option<u64> {
+    let .Some(i) = p.ids.index_of_str_opt(key) else { return .None }
+    .Some(p.ids.values_view()[i])
+}
+
+/// Reverse lookup is restricted to the currently rendered keys. A new
+/// incarnation of an old key never inherits a retired component number.
+pub fn Projection.key(p: Projection, cid: u64) -> Option<view str> {
+    if cid == 0 || cid >= p.next { return .None }
+    let index = match p.positions {
+        .Ordered => {
+            if cid > p.ids.len() { return .None }
+            cid - 1
+        },
+        .Scan => {
+            let ids = p.ids.values_view()
+            for i in 0..ids.len() {
+                if ids[i] == cid { return .Some(p.ids.keys_view()[i]) }
+            }
+            return .None
+        },
+        .Dense { first, slots } => {
+            if cid < first || cid - first >= slots.len() { return .None }
+            let slot = slots[cid - first]
+            if slot == 0 { return .None }
+            slot.to_u64() - 1
+        },
+        .Sparse(positions) => positions.index_of_opt(cid)?,
+    }
+    .Some(p.ids.keys_view()[index])
+}
+
+/// Build only on a newly reconstructed mapping. The dense table stores
+/// position + 1, leaving zero for missing IDs. The sparse map mirrors
+/// insertion order, so its entry index equals the key position. Both
+/// representations are bounded by the live view, never the lifetime count.
+priv fn index_positions(mut p: Projection) {
+    let ids = p.ids.values_view()
+    if ids.len() < INDEX_AT {
+        p.positions = .Scan
+        return
+    }
+    let first = ids[0]
+    let last = first
+    let ordered = true
+    for i in 0..ids.len() {
+        let id = ids[i]
+        if id != i + 1 { ordered = false }
+        first = std.num.min(first, id)
+        last = std.num.max(last, id)
+    }
+    if ordered { return }
+    let span = last - first + 1
+    if ids.len() <= 4294967295 && span <= 2 * ids.len() {
+        let slots = Vec.filled<u32>(span, 0)
+        for i in 0..ids.len() { slots[ids[i] - first] = (i + 1).to_u32() }
+        p.positions = .Dense { first, slots: move slots }
+    } else {
+        let positions = Map.with_capacity<u64, ()>(ids.len())
+        for cid in ids { positions.insert(cid, ()) }
+        p.positions = .Sparse(move positions)
+    }
+}
+
+/// The initial page has the same wrappers as the connected component render.
+/// The opaque session identifier is issued and verified by the application.
+/// Omit the token to render ordinary HTML without a connected root.
+pub fn Projection.document<S>(
+    p: Projection, session: pulse.Session<S>, token: str = "",
+) -> html.Html fails { Error, html.Error } {
+    container(p, session, token, "")?
+}
+
+priv fn root_attributes(mut tag: html.Tag, root: str, token: str, parent_id: str, sticky: bool) {
+    tag.attr("id", root)
+    if !token.is_empty() {
+        if sticky { tag.attr("data-phx-sticky", "true") }
+        else if parent_id.is_empty() { tag.attr("data-phx-main", "true") }
+        else { tag.attr("data-phx-parent-id", parent_id) }
+        tag.attr("data-phx-session", token)
+        tag.attr("data-phx-static", "")
+    }
+}
+
+priv fn container<S>(
+    p: Projection, session: pulse.Session<S>, token: str, parent_id: str,
+    move seeds: Map<str, html.Html> = Map.new(), sticky: bool = false,
+) -> html.Html fails { Error, html.Error } {
+    if session.version() != p.version { fail Error.OutOfSync }
+    let part = Fragment { root: p.root, frame: session.frame(), token, parent: parent_id, sticky, seeds }
+    part.html()?
+}
+
+/// Frame.bytes already includes each key once. The component id adds
+/// the root prefix and repeats the key. A seed replaces a placeholder.
+/// Additional capacity for its small placeholder is harmless. This is
+/// only a starting size, since escaping a ticket can require more space.
+priv fn wrapper_size(
+    root: str, frame: pulse.Frame, token: str, parent_id: str, seeds: Map<str, html.Html>,
+) -> u64 {
+    let size = frame.bytes() + root.len() + token.len() + parent_id.len() + 96
+    size += frame.len() * (root.len() + 36)
+    for key in frame.keys() { size += key.len() }
+    for seed in seeds.values_view() { size += seed.as_str().len() }
+    size
+}
+
+priv fn write_frame(mut out: html.Buffer, part: Fragment) {
+    let root = part.root.to_owned()
+    out.element_with("div", { tag =>
+        root_attributes(mut tag, root, part.token.to_owned(), part.parent.to_owned(), part.sticky)
+    }) { parent =>
+        if !part.levels.is_empty() {
+            write_tree(mut parent, part)
+            return
+        }
+        let id = ""
+        part.frame.for_each { key, body =>
+            wrapper_id(mut id, root, key)
+            parent.element_with("div", { tag =>
+                tag.attr("id", id)
+                tag.attr("data-live-key", key)
+            }) { child =>
+                if !part.seeds.is_empty() && part.seeds.get_view_str(key) is .Some(content) { child.html(content) }
+                else { child.html(body) }
+            }
+        }
+    }
+}
+
+priv fn put(mut out: std.json.ObjectBuilder, name: str, move value: std.json.Value) {
+    out.keys.push(name.clone())
+    out.values.push(move value)
+}
+
+priv fn member(name: str, move value: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    put(mut out, name, move value)
+    out.finish()
+}
+
+priv fn string(text: str) -> std.json.Value { .Str { value: text.clone() } }
+
+priv fn pair(first: str, move second: std.json.Value) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    items.push(string(first))
+    items.push(move second)
+    .List { items }
+}
+
+priv fn component(root: str, key: str, body: html.Html, full: bool) -> std.json.Value {
+    component_value(root, key, .Str { value: body.as_str().to_owned() }, full)
+}
+
+priv fn component_value(root: str, key: str, move value: std.json.Value, full: bool) -> std.json.Value {
+    let out = std.json.object()
+    if full {
+        // Root and key contain only validated ASCII identifier characters.
+        let start = "<div id=\"$root-$key\" data-live-key=\"$key\">"
+        put(mut out, "s", pair(start, string("</div>")))
+        put(mut out, "r", std.json.Value.from_u64(1))
+    }
+    put(mut out, "0", move value)
+    out.finish()
+}
+
+priv fn comprehension(move rows: std.json.ObjectBuilder, full: bool) -> std.json.Value {
+    let out = std.json.object()
+    if full { put(mut out, "s", pair("", string(""))) }
+    put(mut out, "k", rows.finish())
+    out.finish()
+}
+
+/// Return the response object for an accepted channels.Join. Component IDs
+/// are integers, never text. Keyed comprehension positions are zero-based.
+/// Supply fresh hook events per join. No previous effects are retained.
+pub fn Projection.join<S>(
+    p: Projection, session: pulse.Session<S>, title: str = "", replace_path: str = "",
+    events: [pulse.Command] = [],
+) -> std.json.Value fails { Error } {
+    join_projection(p, session, title, replace_path, [], Map.new(), events)?
+}
+
+priv fn join_projection<S>(
+    p: Projection, session: pulse.Session<S>, title: str, replace_path: str,
+    streams: [StreamBatch], regions: Map<str, u64>, events: [pulse.Command],
+) -> std.json.Value fails { Error } {
+    if p.version != session.version() { fail .OutOfSync }
+    let frame = session.frame()
+    if frame.len() != p.ids.len() { fail .OutOfSync }
+    let components = std.json.object()
+    let rows = std.json.object()
+    put(mut rows, "kc", std.json.Value.from_u64(frame.len()))
+    let keys = frame.keys()
+    let anchor = std.u64.MAX
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if key != p.ids.keys_view()[i] { fail .OutOfSync }
+        let cid = p.ids.values_view()[i]
+        let body = frame.body(key) ?? fail .OutOfSync
+        put(mut rows, "$i", member("0", std.json.Value.from_u64(cid)))
+        if regions.get_view(key) is .Some(index) {
+            put(mut components, "$cid", component_value(p.root, key, stream_body(streams[index]), true))
+        } else if !p.layouts.is_empty() && p.layouts.get_view_str(key) is .Some(layout) {
+            if layout.body != body.as_str() { fail .OutOfSync }
+            let current = fields(layout)
+            let source = shared_fields(current, p.layouts, keys, anchor)
+            let base = if !source.full { p.ids.values_view()[anchor] } else { 0u64 }
+            if source.full { anchor = i }
+            put(mut components, "$cid", field_component(p.root, key, current, source, true, base.to_i64()))
+        } else {
+            put(mut components, "$cid", component(p.root, key, body, true))
+        }
+    }
+    join_envelope(comprehension(move rows, true), move components, title, replace_path, events)?
+}
+
+priv fn join_envelope(
+    move rows: std.json.Value, move components: std.json.ObjectBuilder, title: str,
+    replace_path: str, events: [pulse.Command],
+) -> std.json.Value fails { Error } {
+    let rendered = std.json.object()
+    put(mut rendered, "s", pair("", string("")))
+    put(mut rendered, "0", move rows)
+    put(mut rendered, "c", components.finish())
+    if !title.is_empty() { put(mut rendered, "t", string(title)) }
+    if !events.is_empty() { put(mut rendered, "e", join_events(events)?) }
+    let response = std.json.object()
+    put(mut response, "rendered", rendered.finish())
+    put(mut response, "liveview_version", string("1.2.0"))
+    if !replace_path.is_empty() {
+        let replace = pulse.Command.navigate(replace_path, .Replace) ?? fail .InvalidRoute
+        put(mut response, "live_patch", navigation(replace)?)
+    }
+    response.finish()
+}

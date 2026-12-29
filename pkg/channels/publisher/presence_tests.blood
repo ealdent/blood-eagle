@@ -1,0 +1,77 @@
+namespace publisher
+
+priv layer Registered: channels.SocketHandler {
+    fn connect(req: channels.Connect) -> Option<str> { .Some(req.target.clone()) }
+    fn join(_peer: u64, identity: str, _m: channels.Message) -> channels.Join {
+        channels.Join { accept: true, presence: .Some(channels.Tracking { key: identity.clone() }) }
+    }
+    fn handle(_peer: u64, _identity: str, _message: channels.Message) -> channels.Action {
+        channels.Action {}
+    }
+    fn leave(_peer: u64, _identity: str, _topic: str) {}
+}
+
+test "presence and calls share admission order and independent one-shot replies" {
+    provide { std.tasks.PoolTasks, Registered, channels.Guard.Allow, channels.Inbox.Ignore, Questions } {
+        let p = Publisher.new()?
+        defer p.release()
+        let hub = channels.Hub.new(channels.Limits {})
+        let id = room(mut hub)
+        assert text(mut hub, id).contains("presence_state")
+        assert start(p, Owner { first: 1 }, false, .None)
+        let .Some(to) = p.target(id, call_target()) else { assert false; return }
+        assert p.presence("room", .None, 2) is .Timeout
+        scope {
+            let all = fork { p.presence("room", .None, 5000) }
+            wait_for(p, 2)
+            let another = fork { ask(p, to, "between") }
+            wait_for(p, 3)
+            let absent = fork { p.presence("room", .Some("missing"), 5000) }
+            wait_for(p, 4)
+            assert p.stats().bytes > 19
+            drain(p, mut hub)
+            let response = std.tasks.Task.join_ok<PresenceResult>(move all)
+            let reply = std.tasks.Task.join_ok<str>(move another)
+            let empty = std.tasks.Task.join_ok<PresenceResult>(move absent)
+            assert reply == "between"
+            let .State(state) = response else { assert false; return }
+            assert state == r#"{"reader":{"metas":[{"phx_ref":"1"}]}}"#
+            let .State(missing) = empty else { assert false; return }
+            assert missing == "{}"
+        }
+        assert text(mut hub, id).contains("between") && hub.pop(id).is_none()
+        assert p.stats().stale == 1 && p.stats().answered == 3 && p.stats().timeouts == 1
+        assert p.answers.len() == 0
+    }
+}
+
+test "bounded presence rejects empty inputs and exhausted admission before closing waiting producers" {
+    provide { std.tasks.PoolTasks, Registered, channels.Guard.Allow, channels.Inbox.Ignore, channels.Calls.Ignore } {
+        let p = Publisher.new(Config { messages: 1, response_bytes: 2 })?
+        defer p.release()
+        let hub = channels.Hub.new(channels.Limits {})
+        let id = room(mut hub)
+        let _ = hub.pop(id)
+        assert p.presence("room") is .Rejected(.Closed)
+        assert start(p, Owner { first: 2 }, false, .None)
+        assert p.presence("") is .Rejected(.Invalid)
+        assert p.presence("room", .Some("")) is .Rejected(.Invalid)
+        assert p.presence("room", .None, 0) is .Rejected(.Invalid)
+        scope {
+            let large = fork { p.presence("room", .Some("reader"), 5000) }
+            wait_for(p, 1)
+            assert p.stats().bytes == 10
+            assert p.presence("room") is .Rejected(.Full)
+            drain(p, mut hub)
+            assert std.tasks.Task.join_ok<PresenceResult>(move large) is .Failed(.TooLarge)
+        }
+        assert p.stats().failed == 1 && p.answers.len() == 0 && !hub.full(id)
+        scope {
+            let blocked = fork { p.presence("room", .None, 5000) }
+            wait_for(p, 1)
+            p.close()
+            assert std.tasks.Task.join_ok<PresenceResult>(move blocked) is .Closed
+        }
+        assert p.answers.len() == 0 && p.stats().discarded == 1
+    }
+}

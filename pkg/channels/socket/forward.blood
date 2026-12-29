@@ -1,0 +1,152 @@
+namespace socket
+
+priv struct Forwarded {
+    peer: PollPeer
+    token: u64
+    parked: bool
+    deadline: u64
+    failed: bool = false
+    answer: Option<Vec<u8>> = .None
+}
+
+priv struct Parked {
+    peer: PollPeer
+    ticket: u64
+    wait: StreamWait
+}
+
+@derive(Copy)
+priv struct LastRequest { epoch: u64, ticket: u64 }
+
+/// The listener remains the sole owner of sessions and pending streams.
+/// Allocate this state only when an authenticated attachment binds.
+priv struct Relay {
+    exchange: PollExchange
+    next: u64 = 0
+    callers: Map<u64, Forwarded> = Map.new()
+    answer_bytes: u64 = 0
+    parked: Vec<Parked> = []
+    last: Map<u64, LastRequest> = Map.new()
+}
+
+priv fn poll_owner(server: Server) -> u64 {
+    if server.relay.is_empty() { return 0 }
+    server.relay[0].exchange.owner
+}
+
+priv fn bind_polls(mut server: Server) needs { Attachment } fails { std.sys.IoError } {
+    let .Some(limits) = server.options.poll_relay else { return }
+    let exchange = PollExchange { limits }
+    if !Attachment.exchange(mut exchange) || !exchange.bound() {
+        fail std.sys.io(.Invalid, "poll relay requires configured authenticated peers")
+    }
+    server.relay.push(Relay { exchange })
+}
+
+/// A fully parked set of GETs still leaves room for the POSTs that wake them.
+priv fn can_send(relay: Relay, node: u64, parked: bool) -> bool {
+    let limits = relay.exchange.limits
+    if relay.next >= ATTACHMENT_TOKENS - 1 { return false }
+    let count = 0u64
+    let total = 0u64
+    for entry in relay.callers.values_view() {
+        if entry.parked != parked { continue }
+        total += 1
+        if entry.peer.node == node { count += 1 }
+    }
+    total < limits.pending && count < limits.per_peer
+}
+
+priv fn forward_call(mut relay: Relay, mut c: Client, info: channels.Connect, req: http.Request, peer: PollPeer,
+    now: http.Now, response_bytes: u64, poll_ms: u64) -> u16 {
+    let parked = req.method() == .Get
+    if !can_send(relay, peer.node, parked) { return 500 }
+    let limits = relay.exchange.limits
+    let ticket = relay.next + 1
+    let .Some(data) = encode_call(info, req, ticket, response_bytes, limits.frame_bytes) else { return 413 }
+    if !admit_frame(mut relay.exchange.outgoing, limits, peer, move data) { return 500 }
+    let wait = if parked { poll_ms } else { 0u64 }
+    let deadline = now.ms.saturating_add(wait + limits.grace_ms)
+    relay.next = ticket
+    relay.callers.insert(ticket, Forwarded { peer, token: c.token, parked, deadline })
+    c.mode = .Pending
+    c.forwarding = true
+    c.poll_peer = ticket
+    c.until_ms = deadline
+    0
+}
+
+/// Only a missing session can use the private lane. Never try another
+/// node if that exact owner is unavailable, full or has lost the token.
+priv fn forward_session(mut server: Server, mut c: Client, req: http.Request, route: PathMatch,
+    serializer: channels.Serializer, token: str, now: http.Now, response_bytes: u64) -> bool {
+    if server.relay.is_empty() { return false }
+    let .Some(node) = token_owner(token) else { return false }
+    let .Some(epoch) = server.relay[0].exchange.links.lookup(node) else { return false }
+    if server.stopping || epoch == 0 {
+        server.hub.refusal(.LongPoll, .Session, 0, true)
+        poll_reply(mut c, 500, now)
+        return true
+    }
+    let .Some(info) = connect_info(req, route, server.options, serializer, server.routes) else {
+        server.hub.refusal(.LongPoll, .Invalid)
+        reject(mut c, 400, now)
+        return true
+    }
+    let peer = PollPeer { node, epoch }
+    let status = forward_call(mut server.relay[0], mut c, info, req, peer, now, response_bytes, server.options.poll_ms)
+    if status != 0 {
+        server.hub.refusal(.LongPoll, if status == 413 { .MessageBytes } else { .Session }, 0, true)
+        poll_reply(mut c, status, now)
+    }
+    true
+}
+
+priv fn cancel_relay(mut relay: Relay, ticket: u64) {
+    let .Some(entry) = relay.callers.remove(ticket) else { return }
+    if entry.answer is .Some(response) {
+        relay.answer_bytes -= response.len()
+        return
+    }
+    if !live_route(relay.exchange, entry.peer) { return }
+    let _ = relay.exchange.cancelled.insert(ticket)
+    let _ = admit_frame(mut relay.exchange.outgoing, relay.exchange.limits, entry.peer, poll_cancel(ticket))
+}
+
+priv fn take_forward(mut relay: Relay, ticket: u64, token: u64, now: u64)
+    -> Option<Vec<u8>> {
+    let .Some(entry) = relay.callers.get_view(ticket) else { return .Some([]) }
+    if entry.token != token { return .Some([]) }
+    if entry.failed || now >= entry.deadline || !live_route(relay.exchange, entry.peer) {
+        cancel_relay(mut relay, ticket)
+        return .Some([])
+    }
+    if entry.answer.is_none() { return .None }
+    let .Some(done) = relay.callers.remove(ticket) else { return .Some([]) }
+    let .Some(answer) = move done.answer else { return .Some([]) }
+    relay.answer_bytes -= answer.len()
+    .Some(move answer)
+}
+
+priv fn flush_forward(mut server: Server, mut c: Client, now: http.Now, response_bytes: u64) {
+    if server.relay.is_empty() { poll_reply(mut c, 500, now); return }
+    let .Some(data) = take_forward(mut server.relay[0], c.poll_peer, c.token, now.ms) else { return }
+    c.forwarding = false
+    c.poll_peer = 0
+    if data.len() < ANSWER_HEAD { poll_reply(mut c, 500, now); return }
+    let status = std.bytes.load_u16_be(data, 9)
+    if status != 200 {
+        match status {
+            400 | 403 | 404 | 405 | 413 | 500 | 503 => reject(mut c, status, now),
+            _ => poll_reply(mut c, 500, now),
+        }
+        return
+    }
+    data.consume(ANSWER_HEAD)
+    if data.is_empty() || (response_bytes != std.u64.MAX &&
+        data.len() > stream_poll_budget(mut server.poll_heads, c.origin, now.date, response_bytes)) {
+        poll_reply(mut c, 500, now)
+        return
+    }
+    write_poll(mut c, move data, now)
+}

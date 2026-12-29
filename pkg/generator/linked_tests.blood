@@ -1,0 +1,131 @@
+namespace generator
+
+test "linked reads require bounded waits and start tracking with the first stored resource" {
+    let p = Project { name: "archive", linked_reads: .Some(true) }
+    assert (try project(p)).is_err()
+    p.database_wait_ms = .Some(3500)
+    let base = project(p)?
+    assert read(find_text(base, MANIFEST)?)? == p
+    assert find_text(base, "main.blood")?.contains("linked_reads: bool = true")
+    assert find_text(base, "app.blood")?.contains("Features.respond(route, req, tx.client)")
+    assert find_text(base, "app_tests.blood")?.contains("_client: Option<endpoint.Client>")
+    let registry = find_text(base, "registry.blood")?
+    assert registry.contains("_client: Option<endpoint.Client>") && !registry.contains("endpoint.Links.new()")
+    let sockets = extend(p, feature("socket", [])?)?
+    let empty = find_text(sockets, "registry.blood")?
+    assert empty.contains("channelhttp.serve_using_on(")
+    assert !empty.contains("endpoint.Links.new()") && find_text(sockets, "package.blood")?.contains("channelhttp")
+    let both = extend(saved(sockets)?, feature("json", ["Library", "Book", "books", "title"])?)?
+    let shared = find_text(both, "registry.blood")?
+    assert shared.contains("channelhttp.serve_linked_site_on(")
+    assert shared.contains("channels.Guard.Allow") && shared.contains("socket.Attachment.None")
+    assert shared.contains("endpoint.LinkedSite.new(move table)") && shared.contains("clients: endpoint.Links")
+    assert !shared.contains("SocketPages") && !shared.contains("channelwork.")
+    assert find_text(both, "package.blood")?.contains("pkg/endpoint/channelhttp")
+    let ordinary = Project { name: "archive", database_wait_ms: .Some(3500) }
+    let old = project(ordinary)?
+    assert !find_text(old, MANIFEST)?.contains("linked_reads")
+    assert !find_text(old, "app.blood")?.contains("tx.client")
+    let api = extend(ordinary, feature("json", ["Library", "Book", "books", "title"])?)?
+    assert !find_text(api, "registry.blood")?.contains("repo.call_while<")
+}
+
+test "linked single-package reads use one admission while writes keep the original deadline" {
+    let p = Project { name: "notes", linked_reads: .Some(true), database_wait_ms: .Some(3141) }
+    let plan = extend(p, feature("json", ["Library", "Book", "books", "title"])?)?
+    let registry = find_text(plan, "registry.blood")?
+    assert registry.contains("endpoint.serve_linked_on_signals(")
+    assert registry.contains("endpoint.Links.new()") && registry.contains("defer clients.release()")
+    assert registry.contains("Installed(move links, sender, clients)")
+    assert registry.contains("clients.watch(id)") && registry.contains("source.close()")
+    assert registry.contains("BookRepository(sender, watch)")
+    assert registry.contains("repo.call_while<Command, Result<Reply, Failure>>(sender, move cmd")
+    assert registry.contains("repo.call_for<Command, Result<Reply, Failure>>(sender, move cmd, 3141000000)")
+    assert registry.contains("3141000000u64 - (now - start)")
+    assert !registry.contains("sender.handle")
+    let data = find_text(plan, "library_books.blood")?
+    assert data.contains("let read = cmd is .List(_) || cmd is .Find(_)\n")
+    assert data.contains("submit(sender, watch, read, .Book(move cmd))")
+    assert data.contains("book_record(sender, watch, .Create(draft.clone()))?")
+    assert find_text(plan, "books_json_tests.blood")?.contains("BookRepository(sender, watch)")
+    let tests = find_text(plan, "library_books_tests.blood")?
+    assert tests.contains("BookRepository(sender, watch)") && tests.contains("queue.pending() == 0")
+}
+
+test "linked split resources borrow a watch after auth and retain explicit container and log providers" {
+    let p = Project { name: "shelf", layout: "split", database: "postgres",
+        database_workers: .Some(2), database_wait_ms: .Some(700), linked_reads: .Some(true) }
+    let auth = feature("auth", ["Accounts", "User", "users"])?
+    let author = feature("schema", ["Author", "authors", "name"])?
+    let store = feature("context", ["Library", "Book", "books", "title", "author_id:references:authors"])?
+    author.options.push("scope")
+    store.options.push("scope")
+    store.preload = ["author_id"]
+    let ui = feature("pulse", ["Library", "Book", "books"])?
+    ui.labels = parent_labels("author_id:name")?
+    ui.options.push("scope")
+    let features = [auth, author, store, ui, Feature { kind: "logger" }, Feature { kind: "release", options: ["docker"] }]
+    let items: Vec<Addition> = []
+    for item in move features { items.push(Addition { feature: move item }) }
+    let plan = batch(p, items, true)?.plan
+    let app = saved(plan)?
+    assert domain_project(app).linked_reads == .Some(true)
+    let data = find_text(plan, "pkg/shelf_data/library_books.blood")?
+    assert data.contains("|| cmd is .WithParents(_)")
+    assert data.contains("submit_book(sender, watch, principal.user.subject, .WithParents(after))?")
+    assert !data.contains("endpoint.") && !data.contains("http.")
+    let db = find_text(plan, "pkg/shelf_data/registry.blood")?
+    assert db.contains("repo.call_while<Command, Result<Reply, Failure>>(sender.handle, move cmd")
+    assert !db.contains("endpoint.") && !db.contains("http.")
+    let web = find_text(plan, "apps/shelf/registry.blood")?
+    assert web.contains("let access = match request_account(")
+    assert web.contains("shelf_data.BookRepository(sender, watch, access.actor)")
+    assert web.contains("endpoint.run_linked(move config, move table, limits, clients, signals, move owned)?")
+    assert web.contains("serve_observed(cfg, move table, signals, clients, address, records)")
+    assert web.contains("clients: endpoint.Links, address:")
+}
+
+test "linked data libraries keep their HTTP-free contract when a web package is installed" {
+    let p = Project { name: "archive", layout: "library_workspace", database_wait_ms: .Some(900), linked_reads: .Some(true) }
+    let guide = find_text(project(p)?, "README.md")?
+    assert guide.contains("archive.BookRepository(sender, watch)") && guide.contains("third argument")
+    let books = saved(extend(p, feature("context", ["Library", "Book", "books", "title"])?)?)?
+    let plan = new_web(books, WebApplication { name: "catalog" })?
+    assert find_text(plan, "apps/catalog/app.blood")?.contains("tx.client")
+    let web = saved(plan)?
+    assert domain_project(web) == books
+    let api = extend(web, feature("json", ["Library", "Book", "books"])?)?
+    let registry = find_text(api, "apps/catalog/registry.blood")?
+    assert registry.contains("archive.BookRepository(sender, watch)")
+    assert registry.contains("serve_linked_on_signals(")
+}
+
+test "scoped channel workers share linked resource reads without changing application guards" {
+    let p = Project { name: "club", layout: "split", linked_reads: .Some(true), database_wait_ms: .Some(750) }
+    let request = protected("presence", ["Room"])?
+    request.options.push("worker")
+    let plan = batch(p, [
+        Addition { feature: feature("auth", ["Accounts", "User", "users"])? },
+        Addition { feature: protected("json", ["Library", "Book", "books", "title"])? },
+        Addition { feature: Feature { kind: "logger" } },
+        Addition { feature: Feature { kind: "release", options: ["docker"] } },
+        Addition { feature: request },
+    ], true)?.plan
+    let registry = find_text(plan, "apps/club/registry.blood")?
+    assert registry.contains("SocketGuard(config, keys)") && !registry.contains("channels.Guard.Allow")
+    assert registry.contains("channelwork.Dispatch(pool), channelwork.Attached(pool)")
+    assert registry.contains("priv fn serve_socket_workers(pool: channelwork.Pool,")
+    assert registry.contains("pool.with_workers(") && registry.contains("channelhttp.serve_linked_site_on(")
+    assert registry.contains("http.listen_on(address, cfg.port)")
+    assert registry.contains("serve_observed(cfg, move table, signals, clients, address, records)")
+    assert registry.contains("clients.watch(id)")
+    assert find_text(plan, "apps/club/package.blood")?.contains("pkg/endpoint/channelhttp")
+    assert !find_text(plan, "pkg/club_data/package.blood")?.contains("channelhttp")
+}
+
+test "reserve the transport package name only if a project uses the shared adapter" {
+    let p = Project { name: "channelhttp", database_wait_ms: .Some(500), linked_reads: .Some(true) }
+    let plan = extend(p, feature("json", ["Library", "Book", "books", "title"])?)?
+    let saved = saved(plan)?
+    assert (try extend(saved, feature("socket", [])?)).is_err()
+}

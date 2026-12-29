@@ -1,0 +1,87 @@
+namespace controller
+
+/// Read one bounded UTF-8 header field. Missing and present-but-empty have
+/// distinct results. Callers decide which characters and values to accept.
+/// A list inside a single line is still a single field.
+pub fn single_header(req: http.Request, name: str, max_bytes: u64 = 4096)
+    -> Option<str> fails { Error } {
+    read_header(req, name, max_bytes, false)?
+}
+
+/// Only for fields defined as comma-separated lists. Combine lines in wire
+/// order, retaining empty members. Count each inserted comma against the cap.
+pub fn list_header(req: http.Request, name: str, max_bytes: u64 = 8192)
+    -> Option<str> fails { Error } {
+    read_header(req, name, max_bytes, true)?
+}
+
+// A single exact media type can be compared as borrowed wire bytes.
+// Keep the second occurrence so no caller can mistake the first line
+// of a list for the complete value.
+@derive(Copy)
+priv struct HeaderLines {
+    first: std.bytes.Span,
+    second: Option<std.bytes.Span>,
+}
+
+priv fn following_header(req: http.Request, name: str, value: std.bytes.Span) -> Option<std.bytes.Span> {
+    let bytes = req.rx.view_of()
+    let end = req.head.headers.off.to_u64() + req.head.headers.len.to_u64()
+    let at = value.off.to_u64() + value.len.to_u64()
+    // header_in excludes whitespace before the CRLF.
+    while at < end && bytes[at] != '\n' { at += 1 }
+    at += 1
+    if at >= end { return .None }
+    let lines = std.bytes.Span { off: at.to_u32(), len: (end - at).to_u32() }
+    let next = http.header_in(bytes, lines, name) ?? return .None
+    .Some(next)
+}
+
+priv fn header_lines(req: http.Request, name: str, max_bytes: u64) -> Option<HeaderLines> fails { Error } {
+    if name.is_empty() { fail Error.BadInput }
+    for i in 0..name.len() {
+        if !http.is_tchar(name.byte(i)) { fail Error.BadInput }
+    }
+    let bytes = req.rx.view_of()
+    let lines = req.head.headers
+    let end = lines.off.to_u64() + lines.len.to_u64()
+    if end > bytes.len || end > std.u32.MAX.to_u64() { fail Error.BadInput }
+    let first = http.header_in(bytes, lines, name) ?? return .None
+    if first.len.to_u64() > max_bytes { fail Error.TooLarge }
+    .Some(HeaderLines { first, second: following_header(req, name, first) })
+}
+
+// Read a validated line directly from the request. Keep the same UTF-8
+// check as header_text. Accept lists still need header_text when repeated
+// lines require a joining comma.
+priv fn header_bytes(req: http.Request, span: std.bytes.Span) -> [u8] from { req } fails { Error } {
+    let start = span.off.to_u64()
+    let data = req.rx.view_range(start, start + span.len.to_u64())
+    if !std.bytes.is_valid_utf8(data) { fail Error.BadInput }
+    data
+}
+
+priv fn header_text(lines: HeaderLines, req: http.Request, name: str, max_bytes: u64, combine: bool)
+    -> str fails { Error } {
+    let bytes = req.rx.view_of()
+    let start = lines.first.off.to_u64()
+    let text = http.text(bytes, start, start + lines.first.len.to_u64()) ?? fail Error.BadInput
+    let remaining = lines.second
+    loop {
+        let next = remaining ?? break
+        if !combine { fail Error.Duplicate }
+        if next.len.to_u64() >= max_bytes - text.len() { fail Error.TooLarge }
+        let from_at = next.off.to_u64()
+        let part = http.text(bytes, from_at, from_at + next.len.to_u64()) ?? fail Error.BadInput
+        text.push(",")
+        text.push(part)
+        remaining = following_header(req, name, next)
+    }
+    move text
+}
+
+priv fn read_header(req: http.Request, name: str, max_bytes: u64, combine: bool)
+    -> Option<str> fails { Error } {
+    let lines = header_lines(req, name, max_bytes)? ?? return .None
+    .Some(header_text(lines, req, name, max_bytes, combine)?)
+}

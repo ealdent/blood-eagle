@@ -1,0 +1,183 @@
+namespace generator
+
+/// Canonical array spellings keep old manifests readable. The database
+/// stores JSON text while generated data types expose native vectors.
+priv fn array_kind(name: str) -> str fails { Error } {
+    match name {
+        "string" | "text" | "str" => "str",
+        "integer" | "int" | "i64" => "i64",
+        "boolean" | "bool" => "bool",
+        "float" | "f64" => "f64",
+        _ => fail reject("expected array of string, integer, boolean or float"),
+    }
+}
+
+priv fn array_field(field: Field) -> bool {
+    field.kind.starts_with("array:") || field.kind.starts_with("redact:array:") ||
+        field.kind.starts_with("optional:array:") || field.kind.starts_with("redact:optional:array:")
+}
+
+priv fn needs_json_storage(f: Feature) -> bool {
+    for field in f.fields { if encoded_field(field) { return true } }
+    false
+}
+
+priv fn array_element(field: Field) -> str {
+    let kind = field_type(field)
+    kind[6..kind.len()].clone()
+}
+
+priv fn array_label(field: Field) -> str {
+    match array_element(field) {
+        "str" => "strings",
+        "f64" => "numbers",
+        "bool" => "booleans",
+        _ => "integers",
+    }
+}
+
+priv fn needs_copy(p: Project, field: Field) -> bool {
+    encoded_field(field) || value_type(p, field) == "str"
+}
+
+priv fn array_check(field: Field) -> str {
+    let code = r#"    let raw_@field@ = c.get("@field@") ?? ""
+    let v_@field@ = @draft@.parse_@field@(raw_@field@) ?? {
+        if !raw_@field@.is_empty() {
+            c.reject("@field@", "array", "Enter a JSON array of up to 64 @label@@limit@.")
+        }
+        []
+    }
+"#
+    let limit = if array_element(field) == "str" { " of 1 to 255 characters each" } else { "" }
+    code.replace("@field@", field.name).replace("@label@", array_label(field)).replace("@limit@", limit)
+}
+
+priv fn array_parser(field: Field) -> str {
+    let code = r#"
+priv fn @draft@.parse_@field@(text: str) -> Option<Vec<@element@>> {
+    if text.len() > 131072 { return .None }
+    let items = std.json.decode<Vec<@element@>>(text) ?? return .None
+    if items.len() > 64 { return .None }
+@limits@    .Some(move items)
+}
+"#
+    let limits = if array_element(field) == "str" {
+        r#"    for item in items {
+        if item.is_empty() || std.text.char_count(item) > 255 { return .None }
+    }
+"#
+    } else { "" }
+    code.replace("@field@", field.name).replace("@element@", array_element(field)).replace("@limits@", limits)
+}
+
+/// Keep column selection and custom key handling in Blood's sql.Row
+/// derive. Decoding stored JSON through the same parser as new writes
+/// also rejects out-of-bounds arrays from an external database.
+priv fn json_storage(p: Project, f: Feature, draft: str, move generated: str) -> str {
+    let fields = ""
+    let values = ""
+    let parsers = ""
+    let objects = false
+    for field in f.fields {
+        let name = field.name
+        let kind = if encoded_field(field) { "str" } else { value_type(p, field) }
+        let raw_type = if optional_field(field) { "Option<$kind>" } else { kind.clone() }
+        fields.push("    $name: $raw_type,\n")
+        let decode = ""
+        if map_field(field) {
+            if !objects { parsers.push(object_parser()); objects = true }
+            decode = "@draft@.eagle_object"
+        } else if array_field(field) {
+            parsers.push(array_parser(field))
+            decode = "@draft@.parse_$name"
+        }
+        if decode.is_empty() {
+            let copy = if kind == "str" { ".clone()" } else { "" }
+            values.push("            $name: raw.$name$copy,\n")
+        } else if optional_field(field) {
+            values.push("            $name: if raw.$name is .Some(part) { .Some($decode(part) ?? fail sql.Error.Decode) } else { .None },\n")
+        } else {
+            values.push("            $name: $decode(raw.$name) ?? fail sql.Error.Decode,\n")
+        }
+    }
+    if timestamps(f) {
+        fields.push("    inserted_at: str,\n    updated_at: str,\n")
+        values.push("            inserted_at: raw.inserted_at.clone(),\n            updated_at: raw.updated_at.clone(),\n")
+    }
+    let out = move generated
+    out.push(parsers)
+    if f.kind != "embedded" {
+        let column = if sql_primary(f) == "id" { "" }
+            else { "    @sql.Row(column: \"${sql_primary(f)}\")\n" }
+        if !column.is_empty() { out = out.replace(column, "") }
+        out = out.replace("@derive(std.Json, sql.Row, Eq, Show)", "@derive(std.Json, Eq, Show)")
+            .replace("@derive(sql.Row, Eq, Show)", "@derive(Eq, Show)")
+            .replace("@derive(sql.Row, Eq)", "@derive(Eq)")
+        let decoder = r#"
+@derive(sql.Row)
+priv struct @model@SqlRow {
+@column@    id: @id_type@,
+@fields@    version: i64,
+}
+
+impl sql.Row for @model@ {
+    fn columns() -> Vec<str> { @model@SqlRow.columns() }
+
+    fn from_indexed(record: sql.Record, positions: [u32]) -> @model@ fails { sql.Error } {
+        let raw = @model@SqlRow.from_indexed(record, positions)?
+        @model@ {
+            id: raw.id@copy_id@,
+@values@            version: raw.version,
+        }
+    }
+}
+"#
+        out.push(decoder.replace("@column@", column).replace("@fields@", fields).replace("@values@", values)
+            .replace("@id_type@", id_type(p)).replace("@copy_id@", if binary_ids(p) { ".clone()" } else { "" }))
+    }
+    out.replace("@draft@", draft)
+}
+
+/// Blood 0.0.24 rejects custom Show field attributes on generic types.
+/// Render the visible fields explicitly whenever a redacted record also
+/// contains JSON or optional fields. No hidden value reaches a formatter.
+priv fn json_displays(p: Project, f: Feature, generated: str) -> str {
+    let out = generated.replace("@derive(sql.Row, Eq, Show)", "@derive(sql.Row, Eq)")
+        .replace("@derive(Eq, Show)", "@derive(Eq)")
+    let names: Vec<str> = [f.model.clone()]
+    if f.kind != "embedded" {
+        names.push("${f.model}Draft")
+        if library(p) { names.push("${f.model}Fields") }
+    }
+    for name in names {
+        let record = f.kind != "embedded" && name == f.model
+        let parts: Vec<str> = []
+        let reads = record
+        if record { parts.push(r#"id: ${item.id}"#) }
+        for field in f.fields {
+            if redacted(field) {
+                parts.push("${field.name}: [REDACTED]")
+            } else {
+                reads = true
+                let shown = r#"@name@: ${std.text.show(item.@name@)}"#
+                parts.push(shown.replace("@name@", field.name))
+            }
+        }
+        if record && timestamps(f) {
+            parts.push(r#"inserted_at: ${item.inserted_at}"#)
+            parts.push(r#"updated_at: ${item.updated_at}"#)
+        }
+        if record { parts.push(r#"version: ${item.version}"#) }
+        let code = r#"
+impl std.Show for @type@ {
+    fn show(@item@: Self, mut out: str) {
+        out.push("@type@ { @fields@ }")
+    }
+}
+"#
+        out.push(code.replace("@type@", name).replace("@item@", if reads { "item" } else { "_item" })
+            .replace("@fields@", std.text.join(parts, ", ")))
+    }
+    out
+}

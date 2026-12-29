@@ -1,0 +1,85 @@
+namespace generator
+
+/// Use the same negotiated TLS listener for a bare application, linked
+/// database reads, and both modes of the channel dispatcher. Only the
+/// features requested by the application should be linked.
+priv fn https_startup(p: Project) -> str {
+    let linked = linked_web(p)
+    let body = r#"    let limits = endpoint.Limits { @http_limits@ }
+    let options = http2.Options { negotiate: true, response_ms: cfg.response_ms ?? SOCKET_RESPONSE_MS }
+    try {
+        let listener = @listen@?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { secure.Encrypted(encryption)@site@ } {
+            @call@
+        }
+        0
+    } catch {
+        std.sys.IoError { kind, path } => startup_failed("$path ${kind.message()}"),
+        http.WorkerLimitExceeded { .. } => startup_failed("too many workers"),
+        endpoint.InvalidLimits {} => startup_failed("invalid capacity"),
+        _ => @https_error@,
+    }
+"#
+    if linked {
+        let call = if explicit_lane(p) { route_transport(p) } else { "http2.serve_linked_using_on(listener, signals, true, options, limits, move table, clients)?" }
+        return linked_entry(p, body.replace("@site@", "").replace("@call@", call), "")
+    }
+    let call = if explicit_lane(p) { route_transport(p) } else { "http2.serve_using_on(listener, signals, true, options, limits)?" }
+    transport_entry(p, body.replace("@site@", ", endpoint.SharedSite(move table)").replace("@call@", call), "")
+}
+
+priv fn https_socket_call(linked: bool) -> str {
+    let call = if linked {
+        r#"provide { socket.Ingress.Buffered, http2.NoStreams, http.SseHub.None } {
+                http2.serve_channels_linked_incoming_on(listener, signals, protocols, options, limits, site, clients)?
+            }"#
+    } else {
+        "http2.serve_channels_using_on(listener, signals, protocols, options, limits)?"
+    }
+    "let protocols = http2.Options { negotiate: true, response_ms: options.response_ms }\n            $call"
+}
+
+priv fn add_https(mut plan: Plan, p: Project) {
+    let body = r#"namespace @app@
+
+/// Application-owned HTTPS policy. Keep test identities outside the
+/// public directory. A missing or invalid identity stops startup.
+priv fn https_origin(port: u16) -> str {
+    if port == 443 { "https://localhost" } else { "https://localhost:$port" }
+}
+
+priv fn https_host(origin: str) -> Option<str> {
+    let url = std.url.parse(origin) ?? return .None
+    if url.scheme != "https" || url.origin() != origin || url.host.is_empty() { return .None }
+    .Some(url.host.clone())
+}
+
+priv fn read_https_identity() -> Option<tls.TlsServer> needs { std.sys.Fs, std.sys.Env } {
+    let origin = std.sys.Env.var("BLOOD_PUBLIC_ORIGIN") ?? "https://localhost"
+    let name = https_host(origin) ?? return .None
+    let certificate = std.sys.Env.var("BLOOD_TLS_CERT") ?? return .None
+    let key = std.sys.Env.var("BLOOD_TLS_KEY") ?? return .None
+    if key.is_empty() || certificate.is_empty() { return .None }
+    let public = std.sys.Fs.resolve("priv/static") ?? return .None
+    let secret = std.sys.Fs.resolve(key) ?? return .None
+    if secret == public || std.path.is_under_in(std.path.host_flavor(), secret, public) { return .None }
+    let identity = https.load(name, certificate, key, .Negotiate) ?? return .None
+    .Some(move identity)
+}
+"#
+    plan.create(p.file("secure_transport.blood"), body.replace("@app@", p.name))
+    let tests = r#"namespace @app@
+
+test "HTTPS uses a canonical origin without paths, credentials or query parameters" {
+    assert https_host("https://test.example:7443") == .Some("test.example")
+    assert https_host(https_origin(443)) == .Some("localhost")
+    assert https_host(https_origin(4000)) == .Some("localhost")
+    for bad in ["", "http://localhost:4000", "https://localhost/x", "https://localhost?q",
+        "https://localhost#x", "https://user@localhost"] {
+        assert https_host(bad).is_none()
+    }
+}
+"#
+    plan.create(p.file("secure_transport_tests.blood"), tests.replace("@app@", p.name))
+}

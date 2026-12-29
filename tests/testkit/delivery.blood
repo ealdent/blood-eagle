@@ -1,0 +1,110 @@
+namespace postage
+
+priv const DELIVERY_PAGE: u32 = 52
+
+// Read the same tariffs as the API. Only the local collection option is free.
+// The browser's option attributes never set a price or authorize a service.
+priv struct Delivery {
+    code: str,
+    label: str,
+    cents: Option<u64>,
+    max_units: u64,
+}
+
+priv fn lookup(
+    settings: routes.Defaults<Option<Tariff>>, kind: DeliveryService, units: Option<u64>, insured: bool,
+) -> Delivery fails { std.NotFound } {
+    let code = http.format_param<DeliveryService>(kind)
+    let (route_id, label) = match kind {
+        .Ground => (GROUND, "Ground"),
+        .Express => (AIR, "Express"),
+        .Sample => (SAMPLE, "Sample"),
+        .Collect => {
+            let free = if units is .Some(n) { n > 0 && n <= 1000 } else { false }
+            return Delivery { code, label: "Collect locally", max_units: 1000, cents: if free { .Some(0) } else { .None } }
+        },
+    }
+    let extra = if insured { 50u64 } else { 0u64 }
+    let entry = settings.get(route_id) ?? fail std.NotFound {}
+    let .Some(rate) = entry else { fail std.NotFound {} }
+    let cents: Option<u64> = if units is .Some(n) && surcharge(rate, n) is .Some(fee) {
+        .Some(rate.initial.cents + fee + extra)
+    } else { .None }
+    Delivery { code, label, cents, max_units: rate.max_units }
+}
+
+priv fn service_option(service: Delivery) -> views.SelectOption fails { html.Error } {
+    let .Some(cents) = service.cents else { return views.option(service.code, service.label, true) }
+    views.option(service.code, service.label).with_attrs(views.Globals { attrs: [("data-cents", "$cents")] })?
+}
+
+@derive(views.Assigns)
+@views.Assigns(template: "<li>{{label}} <output>{{cents}} cents</output></li>")
+priv struct DeliveryLine { label: str, cents: str }
+
+priv fn delivery(prices: PricingTable, share: routes.Destination, action: str, req: http.Request)
+    -> http.Response fails { std.NotFound, views.Error, views.SlotError, views.TemplateError, routes.FormQueryError, html.Error } {
+    let raw = http.Cookie.get(req.header("Cookie") ?? "", "units") ?? "1"
+    let units = parcel_units(raw) ?? return http.Response.empty(422)
+    let query = try { controller.query(req, controller.Limits { bytes: 256, fields: 7 })? } catch {
+        err => return http.Response.empty(err.status()),
+    }
+    let insured = try { query.collapse_checkbox("insured")? } catch {
+        err => return http.Response.empty(err.status()),
+    }
+    let order = prices.comparison.options.selected(query.pairs) ?? return http.Response.empty(400)
+    for (name, _) in query.pairs {
+        if name != "service[]" && name != "insured" && name != "order" { return http.Response.empty(400) }
+    }
+    let covered = insured == .Some(true)
+    let services: Vec<DeliveryService> = [.Ground, .Express, .Sample, .Collect]
+    let offers: Vec<Delivery> = Vec.with_capacity(services.len())
+    let selected = query.all("service[]")
+    if selected.is_empty() { selected.push("ground") }
+    let lines: Vec<DeliveryLine> = []
+    let rows: Vec<views.Slot<Cost>> = []
+    for kind in services {
+        let choice = SharedChoice { service: kind, units, insured: covered }
+        let service = lookup(prices.rates_by_route, kind, .Some(units), covered)?
+        if selected.contains(service.code) && service.cents is .Some(cents) {
+            if order.is_some() {
+                let item = Cost { choice, code: service.code.clone(), label: service.label.clone(), cents }
+                rows.push(views.Slot<Cost> { key: "offer-${service.code}", props: move item })
+            } else {
+                lines.push(DeliveryLine { label: service.label.clone(), cents: "$cents" })
+            }
+        }
+        offers.push(move service)
+    }
+    if lines.len() + rows.len() != selected.len() { return http.Response.empty(422) }
+
+    let choices: Vec<views.SelectItem> = [
+        .Option(service_option(offers[0])?),
+        .Group(views.SelectGroup { label: "Air", options: [service_option(offers[1])?, service_option(offers[2])?] }),
+        .Separator, .Option(service_option(offers[3])?),
+    ]
+    let config = views.Form { id: "delivery", action: action.clone(), method: .Get }
+    let field = views.Field {
+        path: config.path("service")?, label: "Delivery services", required: true,
+        hint: "Sample shipments are limited to two units.",
+        rest: views.Globals { attrs: [("size", "6")] },
+    }
+    let menu = field.multiple_select_items(choices, selected)?
+    let cover = views.Field {
+        path: config.detached_path("insured")?, label: "Insure delivery",
+        value: if insured == .Some(true) { "true" } else { "false" },
+        hint: "Add 50 cents for delivery. Collecting locally stays free.",
+    }
+    let insurance = cover.checkbox("true", .Some("false"))?
+    let buttons = prices.comparison.options.controls()
+    let form = views.form(config, html.strict"$menu<button type=\"submit\">Compare services</button>$buttons"?)?
+    let results = if order is .Some(sorting) {
+        quote_table(prices.comparison, share, move rows, sorting, action)?
+    } else {
+        let items = prices.item.render_many(lines)?
+        html.strict"<ul>$items</ul>"?
+    }
+    let quantity = if units == 1 { "one unit" } else { "$units units" }
+    let page = html.strict"<main><h1>Delivery for $quantity</h1><aside>$insurance</aside>$form$results</main>"?
+    controller.browser_headers(http.Response.html(200, move page))
+}

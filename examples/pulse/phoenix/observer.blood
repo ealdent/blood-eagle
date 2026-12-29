@@ -1,0 +1,202 @@
+/// A script-free second tab reports conditions to the active survey.
+/// HTTP can queue an immediate report or arm a cancellable delayed one.
+/// Only the socket owner's private inbox can commit the channel update.
+namespace phxboard
+
+@derive(std.Json)
+priv struct Report {
+    cid: u64
+    generation: u64 = 0
+    revision: u64
+    sky: str
+}
+
+priv fn report_target(
+    board: Board, form: controller.Params,
+) -> (publisher.Target, Report, str) fails { pulse.Error } {
+    let .Some(station) = board.station else { fail .MissingKey }
+    let state = station.session.state()
+    if !equal_token(state.csrf, form.require("_csrf_token") ?? "") { fail .InvalidToken }
+    let revision = std.num.parse_u64(form.require("revision") ?? "") ?? fail .InvalidPatch
+    if revision != state.revision { fail .InvalidPatch }
+    let sky = form.require("sky") ?? fail .InvalidPatch
+    if !valid_weather(sky) { fail .InvalidPatch }
+    let .Some(target) = station.target else { fail .NotJoined }
+    let cid = station.projection.id("conditions") ?? fail pulse.Error.MissingKey
+    (target.clone(), Report { cid, revision, sky: sky.clone() }, state.root.clone())
+}
+
+/// Validate the application's markup contract once when loading its assets.
+priv fn observer_template(source: str) -> views.Template fails { views.TemplateError } {
+    let template = views.Template.compile_trusted(source)?
+    template.check([("heading", .Text), ("stylesheet", .Url), ("panel", .Attrs), ("controls", .Html)])?
+    template
+}
+
+@derive(Copy)
+priv enum ObserverNotice { Ready, Queued, Navigation, Scheduled(u64), Cancelled }
+
+priv fn observer_page(
+    template: views.Template, state: Weather, notice: ObserverNotice,
+    toolbar: Option<SurveyToolbar> = .None, scheduled: Option<pulse.Scheduled<DelayedReport>> = .None,
+) -> html.Html fails { html.Error, views.TemplateError } {
+    let action = html.Url.parse_local("/log/${state.root}/observer")?
+    let queued = !(notice is .Ready)
+    let controls = if queued {
+        let message = match notice {
+            .Navigation => "Navigation queued. The survey will check the active page before moving.",
+            .Scheduled(seconds) => "Report scheduled in $seconds seconds. Refresh to cancel it before delivery.",
+            .Cancelled => "Scheduled report cancelled.",
+            _ => "Report queued. The survey will check the revision before recording.",
+        }
+        html.strict"""
+            <p role="status">$message</p>
+            <a href="$action">Refresh conditions</a>
+            """?
+    } else {
+        let navigation = observer_navigation(state, toolbar)?
+        let pending = pending_form(state, action, scheduled)?
+        let sun = weather_button(state.sky, "Clear")?
+        let clouds = weather_button(state.sky, "Cloudy")?
+        let rain = weather_button(state.sky, "Rain")?
+        let summary = if state.sky.is_empty() { "Conditions unrecorded" } else { "Recorded ${state.sky}" }
+        html.strict"""
+            <form id="weather" action="$action" method="post">
+              <input type="hidden" name="_csrf_token" value="${state.csrf}">
+              <input type="hidden" name="revision" value="${state.revision}">
+              <fieldset>
+                <legend>Send conditions to the active survey</legend>
+                <label>Delivery
+                  <select name="delay">
+                    <option value="0">Now</option>
+                    <option value="5">In 5 seconds</option>
+                    <option value="60">In 1 minute</option>
+                  </select>
+                </label>
+                <div>$sun$clouds$rain</div>
+              </fieldset>
+              <span role="status">$summary</span>
+            </form>
+            $pending$navigation
+            """?
+    }
+    let state_name = match notice {
+        .Ready => "form", .Cancelled => "cancelled", _ => "queued",
+    }
+    let panel = html.Attrs.new().data("report", state_name)
+    let stylesheet = html.Url.parse_local("/log.css")?
+    template.render([
+        ("heading", .Text("Observer")), ("stylesheet", .Url(stylesheet)),
+        ("panel", .Attrs(panel)), ("controls", .Html(controls)),
+    ])?
+}
+
+priv fn observer_error(error: pulse.Error) -> http.Response {
+    match error {
+        .Gone => expired(),
+        .InvalidToken => http.Response.empty(403),
+        .MissingKey => http.Response.empty(404),
+        .NotJoined => http.Response.text(409, "Open a connected survey before reporting conditions."),
+        .InvalidPatch => http.Response.text(409, "Refresh conditions before sending a new report."),
+        _ => unavailable(),
+    }
+}
+
+priv fn observer(
+    store: view pulse.Owners<Board>, bus: publisher.Publisher, owner: str, req: http.Request,
+    template: views.Template,
+) -> http.Response needs { std.sys.Clock } {
+    let now = now_ms()
+    if req.route_id == 13 {
+        let data = try store.with(owner, now, { mut board =>
+            let .Some(station) = board.station else { fail pulse.Error.MissingKey }
+            if station.target.is_none() { fail pulse.Error.NotJoined }
+            let pending: Option<pulse.Scheduled<DelayedReport>> = if waiting_report(station) is .Some(item) {
+                .Some(item.to_owned())
+            } else { .None }
+            (station.session.state().to_owned(), survey_toolbar(board), move pending)
+        })
+        return match data {
+            .Ok((state, bar, pending)) => {
+                let page = observer_page(template, state, .Ready, bar, pending) ?? return unavailable()
+                http.Response.html(200, page)
+            },
+            .Err(reason) => observer_error(reason),
+        }
+    }
+    let form = controller.form(req, text_limits()) ?? return http.Response.text(400, "Invalid form")
+    let action = form.optional("show") ?? return observer_error(.InvalidPatch)
+    if action is .Some(show) {
+        if !form.all("delay").is_empty() || !form.all("cancel").is_empty() { return observer_error(.InvalidPatch) }
+        return request_control(store, bus, owner, now, form, show, template)
+    }
+    let delay = report_delay(form) ?? return observer_error(.InvalidPatch)
+    if delay != 0 || !form.all("cancel").is_empty() {
+        return change_schedule(store, bus, owner, now, form, delay, template)
+    }
+    let admission = try store.with(owner, now, { mut board => report_target(board, form)? })
+    let (address, report, root) = match admission {
+        .Ok(request) => move request,
+        .Err(reason) => return observer_error(reason),
+    }
+    let summary = observer_page(template, Weather { root, csrf: "" }, .Queued) ?? return unavailable()
+    let incoming = channels.Push { event: "weather-report", payload: channels.Payload.json(report) }
+    match bus.info(address, move incoming) {
+        .Queued(_) => http.Response.html(202, move summary),
+        _ => unavailable(),
+    }
+}
+
+priv fn private_update(
+    mut board: Board, peer: u64, message: channels.Message,
+) -> channels.Action fails { pulse.Error } {
+    let station = board.station.take() ?? fail .MissingKey
+    defer restore(mut board, move station)
+    if !station.gate.bound(peer) || message.topic != "lv:${station.projection.root()}" ||
+        message.event != "weather-report" || message.binary.is_some() { fail .InvalidToken }
+    let revision = message.payload.get_view("revision") ?? fail .InvalidPatch
+    let expected = revision.as_u64() ?? fail .InvalidPatch
+    let sky = message.payload.get_view("sky") ?? fail .InvalidPatch
+    let value = sky.as_str() ?? fail .InvalidPatch
+    let component = message.payload.get_view("cid") ?? fail .InvalidPatch
+    let cid = component.as_u64() ?? fail .InvalidPatch
+    let generation = message.payload.get_view("generation") ?? fail .InvalidPatch
+    let attempt = generation.as_u64() ?? fail .InvalidPatch
+    if attempt != 0 { take_report(mut station, attempt, expected, value)? }
+    let push = station.projection.send_update(mut station.session, cid, { key, current =>
+        if key != "conditions" { fail pulse.Error.InvalidPatch }
+        weather_cell(current, expected, value)?
+    }) ?? fail .InvalidPatch
+    channels.Action { pushes: [move push] }
+}
+
+priv layer Reports(
+    store: pulse.Owners<Board>, jobs: pulse.Jobs<SurveyWork, SurveyAnswer>, census: Census,
+    bus: publisher.Publisher,
+): channels.Inbox needs { std.sys.Clock } {
+    fn socket_id(_identity: str) -> Option<str> { .None }
+
+    fn handle_info(id: u64, identity: str, message: channels.Message) -> Option<channels.Action> {
+        let parts = identity.split("|")
+        if parts.len() != 3 { return .None }
+        // A private message addressed to the exact retired membership.
+        // There is no longer a board to check out.
+        if (message.event == "log-closed" || message.event == "log-expired") && message.topic == "lv:${parts[2]}" {
+            let path = if message.event == "log-closed" { "/closed" } else { "/expired" }
+            let redirect = phxview.push_redirect(path) ?? return .None
+            return .Some(channels.Action { pushes: [move redirect] })
+        }
+        let owner = "${parts[1]}-${parts[2]}"
+        let now = now_ms()
+        let update = store.handle(owner, id, now, { mut board =>
+            if message.event == "swifts-published" { return census_changed(mut board, census, id, message)? }
+            if message.event == "survey-navigation" { return navigate_survey(mut board, id, message)? }
+            if message.event == "guide-results" { return guide_ready(mut board, id, jobs, message, now)? }
+            if message.event == "species-counted" { return count_ready(mut board, jobs, message, now)? }
+            let outcome = private_update(mut board, id, message)?
+            retire_stale_report(mut board, bus)
+            move outcome
+        }) ?? return .None
+        .Some(move update)
+    }
+}

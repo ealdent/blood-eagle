@@ -1,0 +1,121 @@
+namespace channels
+
+priv fn profile_change(mut h: Hub, diff: presence.Diff) {
+    let body = std.bytes.of_str(std.json.encode(diff))
+    assert h.relay(2, 22, pubsub.Publication { topic: "room:1", event: "", body })
+}
+
+test "public key profiles keep one lookup through peer status edits and extra tabs" {
+    for local in [false, true] {
+        for follow in [false, true] {
+            let h = managed_room(ProfileLimits { follow_metadata: local, follow_public_keys: follow })
+            assert h.replicate(1, 11) && h.attach(2, 22)
+            let remote = presence.Tracker.new(presence.Limits {})
+            assert remote.set_origin(2, 22)
+            profile_change(mut h, remote.track("room:1", 1, "sam", Map.new())?)
+            assert observed(mut h).len() == 1
+            let work = h.profile_ticket("room:1")?
+            assert work.keys().len() == 1 && work.keys()[0] == "sam"
+            for round in 0..4 {
+                profile_change(mut h, remote.track("room:1", 2, "sam", Map.new())?)
+                let fields: Map<str, std.json.Value> = Map.new()
+                fields.insert("status", .Str { value: "step-$round" })
+                profile_change(mut h, remote.update("room:1", 1, move fields)?)
+                let .Some(tab) = remote.untrack("room:1", 2) else { assert false; return }
+                profile_change(mut h, tab)
+                assert (try h.profile_ticket("room:1")).err() == .Some(.Busy)
+                assert observed(mut h).len() == 3
+            }
+            let fresh = h.presence_json("room:1", 512) ?? ""
+            assert fresh.contains("step-3") && !fresh.contains("label")
+            let update = work.resolve(profile_rows("sam", "found"))?
+            if follow {
+                assert h.apply_profiles(move update)?.delivered == 0
+                let text = h.presence_json("room:1", 512) ?? ""
+                assert text.contains("step-3") && text.contains("found")
+                assert h.presence_by_key("room:1", "sam").metas.len() == 1
+            } else {
+                assert (try h.apply_profiles(move update)).err() == .Some(.Stale)
+                assert h.presence_json("room:1", 512) == .Some(fresh.clone())
+            }
+            assert !h.has_publications()
+        }
+    }
+}
+
+test "public key profiles reject equal-size name swaps and prune the old row" {
+    let h = managed_room(ProfileLimits { follow_public_keys: true })
+    assert h.replicate(1, 11) && h.attach(2, 22)
+    let remote = presence.Tracker.new(presence.Limits {})
+    assert remote.set_origin(2, 22)
+    profile_change(mut h, remote.track("room:1", 1, "sam", Map.new())?)
+    let _ = observed(mut h)
+    let first = h.profile_ticket("room:1")?
+    let _ = h.apply_profiles(first.resolve(profile_rows("sam", "cached"))?)?
+    assert h.metadata.profiles[0].used > 0
+    let old = h.profile_ticket("room:1")?
+    let .Some(departed) = remote.untrack("room:1", 1) else { assert false; return }
+    let arrived = remote.track("room:1", 2, "lee", Map.new())?
+    profile_change(mut h, presence.Diff { joins: move arrived.joins, leaves: move departed.leaves })
+    assert observed(mut h).len() == 1 && h.metadata.profiles[0].used == 0
+    assert (try h.apply_profiles(old.resolve(profile_rows("sam", "late"))?)).err() == .Some(.Stale)
+    let current = h.profile_ticket("room:1")?
+    assert current.keys().len() == 1 && current.keys()[0] == "lee"
+    let _ = h.apply_profiles(current.resolve(profile_rows("lee", "new"))?)?
+    assert (h.presence_json("room:1", 512) ?? "").contains("new")
+}
+
+test "public key profiles reject transient key loss and peer loss with a surviving local device" {
+    provide { Rooms } {
+        let h = managed_room(ProfileLimits { follow_public_keys: true })
+        assert h.replicate(1, 11) && h.attach(2, 22)
+        let sam = h.connect(Connect { target: "sam" })?
+        assert h.receive(sam, JOIN_ROOM, false) == .Accepted
+        let _ = observed(mut h)
+        let returning = h.profile_ticket("room:1")?
+        assert h.disconnect(sam)
+        let active = h.connect(Connect { target: "sam" })?
+        assert h.receive(active, JOIN_ROOM, false) == .Accepted
+        assert observed(mut h).len() == 2
+        assert (try h.apply_profiles(returning.resolve(Map.new())?)).err() == .Some(.Stale)
+        let retained = h.profile_ticket("room:1")?
+        let remote = presence.Tracker.new(presence.Limits {})
+        assert remote.set_origin(2, 22)
+        profile_change(mut h, remote.track("room:1", 1, "sam", Map.new())?)
+        assert observed(mut h).len() == 1
+        assert h.apply_profiles(retained.resolve(profile_rows("sam", "both"))?)?.delivered == 1
+        let interrupted = h.profile_ticket("room:1")?
+        assert h.detach(2, 22)
+        let recorded = observed(mut h)
+        assert recorded.len() == 1 && recorded[0].source == .Some(.OwnerLoss)
+        assert h.presence_by_key("room:1", "sam").metas.len() == 1
+        assert (try h.apply_profiles(interrupted.resolve(Map.new())?)).err() == .Some(.Stale)
+        assert (h.presence_json("room:1", 512) ?? "").contains("both")
+    }
+}
+
+test "public key profiles keep newer ticket, pending edit and gap fences" {
+    provide { Rooms } {
+        let h = managed_room(ProfileLimits { follow_public_keys: true }, 2048, 1)
+        let id = h.connect(Connect { target: "sam" })?
+        assert h.receive(id, JOIN_ROOM, false) == .Accepted
+        let _ = observed(mut h)
+        let pending = h.profile_ticket("room:1")?
+        assert h.receive(id, STATUS_EDIT, false) == .Accepted
+        assert (try h.apply_profiles(pending.resolve(Map.new())?)).err() == .Some(.Stale)
+        let _ = observed(mut h)
+        let earlier = h.profile_ticket("room:1")?
+        let latest = h.profile_ticket("room:1")?
+        assert h.receive(id, STATUS_EDIT, false) == .Accepted
+        let _ = observed(mut h)
+        assert (try h.apply_profiles(earlier.resolve(Map.new())?)).err() == .Some(.Stale)
+        assert h.apply_profiles(latest.resolve(profile_rows("sam", "latest"))?)?.delivered == 1
+        let before_gap = h.profile_ticket("room:1")?
+        assert h.receive(id, STATUS_EDIT, false) == .Accepted
+        assert h.receive(id, STATUS_EDIT, false) == .Accepted
+        let events = observed(mut h)
+        assert events.len() == 1 && events[0].source.is_none()
+        assert (try h.apply_profiles(before_gap.resolve(Map.new())?)).err() == .Some(.Stale)
+        assert (h.presence_json("room:1", 512) ?? "").contains("latest")
+    }
+}

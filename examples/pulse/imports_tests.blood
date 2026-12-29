@@ -1,0 +1,64 @@
+namespace reading
+
+priv fn upload_event(kind: str, data: str) -> channels.Message fails { std.json.Bad } {
+    channels.Message {
+        topic: "pulse:shelf", event: "upload:$kind", payload: std.json.decode<std.json.Value>(data)?,
+    }
+}
+
+test "an import validates all titles and available room before inserting anything" {
+    let session = mount(initial("sample", .Finished)?)?
+    let text = validate_titles("  A winter's day \r\n\nSunday\n")
+    assert text.items == ["A winter's day", "Sunday"] && text.issue.is_empty()
+    let changed = import_titles(mut session, 0, text)?
+    assert session.state().filter == .All && session.state().books.len() == 5
+    assert changed.commands[0] == pulse.Command.navigate("/", .Replace)?
+    let invalid = validate_titles("Valid\nInvalid\x00title")
+    assert !invalid.issue.is_empty()
+    let _ = import_titles(mut session, 1, invalid)?
+    assert session.state().books.len() == 5
+    let many = Titles {}
+    for _ in 0..36 { many.items.push("Another") }
+    let _ = import_titles(mut session, 2, many)?
+    assert session.state().books.len() == 5
+    assert session.state().note.contains("enough room")
+}
+
+test "import tickets stay on their submitting connection and the worker does not render the page" {
+    let session = mount(initial("sample", .All)?)?
+    let imports = new_imports()?
+    defer release_imports(move imports)
+    let start = upload_event("start", r#"{"version":0,"name":"titles.txt","size":13}"#)?
+    let chunk = upload_event("chunk", r#"{"version":0,"offset":0,"data":"U3ByaW5nCkF1dHVtbg=="}"#)?
+    let poll = upload_event("status", r#"{"version":0}"#)?
+    assert file_event(imports, mut session, 1, start, 0).status == "receiving"
+    assert file_event(imports, mut session, 2, chunk, 1).status == "error"
+    assert file_event(imports, mut session, 1, chunk, 2).status == "working"
+    assert file_event(imports, mut session, 1, poll, 3).status == "working"
+    assert imports.jobs.step({ _, bytes => validate_titles(bytes) })
+    assert session.version() == 0 && session.state().books.len() == 3
+    assert file_event(imports, mut session, 2, poll, 4).status == "error"
+    let answer = file_event(imports, mut session, 1, poll, 5)
+    assert answer.status == "done" && answer.patch.is_some()
+    assert session.version() == 1 && session.state().books.len() == 5
+    assert session.root("shelf")?.as_str().contains("Spring")
+    assert session.root("shelf")?.as_str().contains("Autumn")
+    assert imports.jobs.len() == 0
+}
+
+test "a stale file upload cannot overwrite a later revision" {
+    let session = mount(initial("sample", .All)?)?
+    let imports = new_imports()?
+    defer release_imports(move imports)
+    let start = upload_event("start", r#"{"version":0,"name":"titles.txt","size":13}"#)?
+    let chunk = upload_event("chunk", r#"{"version":0,"offset":0,"data":"U3ByaW5nCkF1dHVtbg=="}"#)?
+    let poll = upload_event("status", r#"{"version":0}"#)?
+    let _ = file_event(imports, mut session, 1, start, 0)
+    let _ = file_event(imports, mut session, 1, chunk, 1)
+    let _ = dispatch(mut session, Event { version: 0, name: "add", value: "Another tab" })?
+    let reply = file_event(imports, mut session, 1, poll, 2)
+    let .Some(patch) = reply.patch else { fail Problem.Missing }
+    assert patch.reset && patch.version == 1
+    assert imports.jobs.len() == 0
+    assert session.state().books.len() == 4
+}

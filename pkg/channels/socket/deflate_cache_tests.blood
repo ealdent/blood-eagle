@@ -1,0 +1,71 @@
+namespace socket
+
+priv fn negotiated_client(mut server: Server, deflate: bool = true) -> Client
+    needs { channels.SocketHandler } fails { channels.Access } {
+    let peer = server.hub.connect(channels.Connect { target: "/", transport: .WebSocket })?
+    assert server.hub.receive(peer, r#"["1","1","room","phx_join",{}]"#, false) == .Accepted
+    let _ = server.hub.pop(peer)
+    Client {
+        fd: 1, token: peer, timer: peer, until_ms: 100, peer, mode: .WebSocket,
+        fragments: Fragments { deflate },
+    }
+}
+
+priv fn bulk(byte: u8) -> channels.Push {
+    channels.Push { event: "example", payload: channels.Payload.binary(Vec.filled<u8>(1024, byte)) }
+}
+
+test "shared frames stay distinct from private, subsequent and plain output" {
+    provide { Accepted } {
+        let server = start(Options { deflate: .Some(Deflate {}) })
+        let a = negotiated_client(mut server)?
+        let b = negotiated_client(mut server)?
+        let plain = negotiated_client(mut server, false)?
+        assert server.hub.broadcast("room", .None, bulk(41))?.delivered == 3
+        assert server.hub.push(b.peer, "room", bulk(42))?
+        assert server.hub.broadcast("room", .None, bulk(43))?.delivered == 3
+        assert server.hub.shared_packet_key(a.peer) == server.hub.shared_packet_key(b.peer)
+        prepare_websocket(mut server, mut a, tick(1))
+        assert server.compressed.frames.len() == 2 && server.compressed.bytes == a.tx.len()
+        assert a.tx.byte(0) == 194 && server.hub.queued_bytes(a.peer) == 0
+        prepare_websocket(mut server, mut plain, tick(1))
+        assert plain.tx.byte(0) == 130 && plain.tx.len() > 2048
+        prepare_websocket(mut server, mut b, tick(1))
+        assert b.tx.len() > a.tx.len() && server.compressed.bytes == a.tx.len()
+        assert server.hub.mailbox_usage().packets == 0
+        discard_compressed(mut server.compressed)
+        assert server.compressed.frames.is_empty() && server.compressed.bytes == 0
+        let offset = 0u64
+        for expected in [41u8, 42u8, 43u8] {
+            assert b.tx.byte(offset) == 194
+            b.tx.set(offset, 130)
+            let .Frame { frame, consumed } = http.ws_decode_frame(b.tx.view_range(offset, b.tx.len()), 2048)
+                else { assert false; return }
+            let bytes = inflate_message(move frame.payload, 2048, Deflate {})?
+            assert bytes[bytes.len() - 1] == expected
+            offset += consumed
+        }
+        assert offset == b.tx.len()
+    }
+}
+
+test "frame reuse is limited by both encoded bytes and packet count" {
+    provide { Accepted } {
+        for budget in [0u64, 1u64, 65536u64] {
+            let server = start(Options { deflate: .Some(Deflate { shared_bytes: budget }) })
+            let a = negotiated_client(mut server)?
+            let b = negotiated_client(mut server)?
+            for byte in 0..20 {
+                assert server.hub.broadcast("room", .None, bulk(byte.to_u8()))?.delivered == 2
+                prepare_websocket(mut server, mut a, tick(1))
+                prepare_websocket(mut server, mut b, tick(1))
+                assert a.tx.byte(0) == 194 && a.tx.view_of() == b.tx.view_of()
+                assert server.compressed.bytes <= budget && server.compressed.frames.len() <= 16
+                a.tx.clear()
+                b.tx.clear()
+            }
+            if budget <= 1 { assert server.compressed.frames.is_empty() }
+            else { assert server.compressed.frames.len() == 16 && server.compressed.bytes > 0 }
+        }
+    }
+}

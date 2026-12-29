@@ -1,0 +1,222 @@
+namespace routes
+
+/// Compile the native matcher and retain the declarations for local
+/// recognition. Use this outside http.App.handle, which already has a match.
+pub struct Matcher {
+    priv table: Vec<Route>,
+    priv router: http.Router,
+    priv slots: Index,
+}
+
+pub fn matcher(move table: Vec<Route>) -> Matcher fails { http.RouteConflict } {
+    let router = compile(table)?
+    let slots = index(table)
+    Matcher { table, router, slots }
+}
+
+/// Share these immutable views with a standalone transport or a registration
+/// callback. The declaration order stays tied to this matcher's ID index.
+@budget(max_heap_allocs: 0)
+pub fn Matcher.declarations(compiled: Matcher) -> [Route] from { compiled } {
+    compiled.table[0..compiled.table.len()]
+}
+
+/// Native table for local matching and in-memory dispatch. For a listener
+/// pass declarations() to register_bounded to apply the worker plans.
+@budget(max_heap_allocs: 0)
+pub fn Matcher.router(compiled: Matcher) -> view http.Router { compiled.router }
+
+/// Inside a handler, look up the already-selected ID without matching the
+/// target again. Use IDs supplied by this same table.
+@budget(max_heap_allocs: 0)
+pub fn Matcher.declaration(compiled: Matcher, id: u32) -> Option<view Route> from { compiled } {
+    let index = compiled.slots.find(id) ?? return .None
+    .Some(compiled.table[index])
+}
+
+pub fn Matcher.inventory(compiled: Matcher) -> str {
+    checked_inventory(compiled.table)
+}
+
+/// Reuse a compiled table for repeated declaration-only diagnostics.
+pub fn Matcher.inspect(compiled: Matcher, method: http.Method, target: str) -> str {
+    describe(compiled.table, compiled.router, method, target, "", .Some(compiled.slots))
+}
+
+/// A matched declaration borrows the compiled table and the encoded path.
+/// The query is not a path capture. Use inspect for a public diagnostic.
+pub struct RouteInfo {
+    pub route: view Route,
+    pub method: http.Method,
+    pub host_pattern: view str,
+    priv count: u8,
+    priv path: view str,
+    priv spans: [http.ParamSpan; 16],
+}
+
+/// The result of routing a raw HTTP request target, before any handler or
+/// pipeline runs. Asterisk OPTIONS is a server response, not a matched route.
+pub enum RouteLookup {
+    Matched(RouteInfo),
+    Options { allow: view str },
+    WrongMethod { allow: view str },
+    Missing,
+    BadTarget,
+}
+
+@budget(max_heap_allocs: 0)
+priv fn recognize(
+    router: http.Router, table: [Route], slots: Index, method: http.Method, target: str, host: view str,
+) -> RouteLookup from { router, table, target, host } {
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0, len: 0 }; 16]
+    match router.match_target_bytes(method, target, mut spans) {
+        .Found { index, param_count, query, has_query, .. } => {
+            let slot = slots.find(index.to_u32()) ?? return .Missing
+            let end = if has_query { query.off.to_u64() - 1 } else { target.len() }
+            .Matched(RouteInfo {
+                route: table[slot], method, host_pattern: host, count: param_count,
+                path: target[0..end], spans,
+            })
+        },
+        .OptionsStar { allow } => .Options { allow },
+        .WrongMethod { allow } => .WrongMethod { allow },
+        .NotFound => .Missing,
+        .BadTarget => .BadTarget,
+    }
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Matcher.route_info(
+    compiled: Matcher, method: http.Method, target: str,
+) -> RouteLookup from { compiled, target } {
+    recognize(compiled.router, compiled.table, compiled.slots, method, target, "")
+}
+
+/// Check Host and optional TLS server name before looking up a route ID.
+/// A result contains only the configured host pattern.
+@budget(max_heap_allocs: 0)
+pub fn Hosts.route_info(
+    sites: Hosts, host: str, method: http.Method, target: str, sni: Option<[u8]> = .None,
+) -> RouteLookup from { sites, target } fails { HostError } {
+    let selected = sites.matched_host(host, sni)?
+    let router = sites.router.router(selected.site) ?? fail HostError { status: 404 }
+    let site = sites.sites[selected.site.to_u64()]
+    recognize(router, site.table, sites.slots, method, target, selected.pattern)
+}
+
+/// A declared parameter and its encoded bytes. Read segments before
+/// decoding a wildcard and avoid treating '+' as a form-space.
+@derive(Copy)
+pub struct Capture {
+    pub name: view str,
+    pub encoded: view str,
+    pub wildcard: bool,
+}
+
+@derive(Copy)
+priv struct FieldName {
+    name: view str,
+    start: u64,
+    end: u64,
+    wildcard: bool,
+}
+
+/// The native compiler has already validated brace and wildcard grammar.
+/// Share this scanner with reverse-link templates.
+@budget(max_heap_allocs: 0)
+priv fn next_field(pattern: str, at: u64) -> Option<FieldName> from { pattern } {
+    let bytes: [u8] = pattern
+    let n = pattern.len()
+    if at >= n { return .None }
+    let start = std.bytes.find_byte2(bytes, at, n, '{', '*')
+    if start == n { return .None }
+    let wildcard = bytes[start] == '*'
+    let stop = if wildcard { n } else { std.bytes.find_byte(bytes, start + 1, n, '}') }
+    let end = if wildcard { stop } else { stop + 1 }
+    .Some(FieldName { name: pattern[start + 1..stop], start, end, wildcard })
+}
+
+@budget(max_heap_allocs: 0)
+priv fn select_capture(info: RouteInfo, index: u64, name: str) -> Option<Capture> from { info } {
+    let at = 0u64
+    for i in 0..info.count.to_u64() {
+        let field = next_field(info.route.pattern, at) ?? return .None
+        if index == i || (!name.is_empty() && name == field.name) {
+            let span = info.spans[i]
+            let start = span.off.to_u64()
+            return .Some(Capture {
+                name: field.name, wildcard: field.wildcard,
+                encoded: info.path[start..start + span.len.to_u64()],
+            })
+        }
+        at = field.end
+    }
+    .None
+}
+
+pub fn RouteInfo.len(info: RouteInfo) -> u64 { info.count.to_u64() }
+
+/// Return one field in declaration order. Path parameters never include
+/// fields from the query, even when names coincide.
+@budget(max_heap_allocs: 0)
+pub fn RouteInfo.param(info: RouteInfo, index: u64) -> Option<Capture> {
+    select_capture(info, index, "")
+}
+
+@budget(max_heap_allocs: 0)
+pub fn RouteInfo.field(info: RouteInfo, name: str) -> Option<Capture> from { info } {
+    select_capture(info, std.u64.MAX, name)
+}
+
+priv fn decoded_field(id: u32, name: str, encoded: view str) -> str fails { LinkError } {
+    if !encoded.contains("%") { return encoded.to_owned() }
+    let text = ""
+    std.url.decode_segment(encoded, mut text) ?? fail .InvalidParam { id, name: name.clone() }
+    text
+}
+
+priv fn decode_capture<T: http.ParamValue>(id: u32, name: str, encoded: view str) -> T from {} fails { LinkError } {
+    let text = decoded_field(id, name, encoded)?
+    http.ParamValue.from_param<T>(text) ?? fail .InvalidParam { id, name: name.clone() }
+}
+
+pub fn RouteInfo.capture<T: http.ParamValue>(info: RouteInfo, name: str) -> T from {} fails { LinkError } {
+    let id = info.route.id
+    let field = info.field(name) ?? fail .ExtraParam { id }
+    decode_capture<T>(id, name, field.encoded)?
+}
+
+// Count literal separators before decoding. An empty wildcard has zero
+// parts. A trailing slash after a nonempty tail adds one empty component.
+priv fn wildcard_count(encoded: view str) -> u64 {
+    if encoded.is_empty() { return 0 }
+    let bytes: [u8] = encoded
+    std.bytes.count_byte(bytes, '/') + 1
+}
+
+priv fn wildcard_part(id: u32, name: str, encoded: view str, mut at: u64) -> str fails { LinkError } {
+    let bytes: [u8] = encoded
+    let end = std.bytes.find_byte(bytes, at, bytes.len(), '/')
+    let part = decoded_field(id, name, encoded[at..end])?
+    if end < bytes.len() { at = end + 1 }
+    part
+}
+
+priv fn wildcard_segments(id: u32, name: str, encoded: view str) -> Vec<str> from {} fails { LinkError } {
+    let count = wildcard_count(encoded)
+    let parts: Vec<str> = Vec.with_capacity(count)
+    let at = 0u64
+    for _ in 0..count {
+        parts.push(wildcard_part(id, name, encoded, mut at)?)
+    }
+    parts
+}
+
+/// Empty wildcard tails produce no segments. A final slash after a
+/// nonempty tail is preserved by a final empty segment.
+pub fn RouteInfo.segments(info: RouteInfo, name: str) -> Vec<str> from {} fails { LinkError } {
+    let id = info.route.id
+    let field = info.field(name) ?? fail .ExtraParam { id }
+    if !field.wildcard { fail .InvalidParam { id, name: name.clone() } }
+    wildcard_segments(id, name, field.encoded)?
+}

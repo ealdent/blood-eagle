@@ -1,0 +1,167 @@
+namespace generator
+
+/// Project v2 keeps component construction off the request path and puts
+/// the contract alongside each user-owned JSON presentation.
+priv fn typed_docs(p: Project) -> bool { p.format == 2 }
+
+priv fn project_docs(p: Project) -> str {
+    if !typed_docs(p) { return "" }
+    let body = ""
+    for f in p.features {
+        if f.kind == "json" { body.push("    docs.append_move(${snake(f.model)}_json_schemas())\n") }
+    }
+    let template = r#"priv fn project_schemas() -> Vec<routes.ObjectSchema> {
+    let docs: Vec<routes.ObjectSchema> = []
+@body@    docs
+}
+
+"#
+    let out = template.replace("@body@", body)
+    if contains_kind(p, "replies") { out.push(reply_policies(p)) }
+    out
+}
+
+priv fn property_source(p: Project, field: Field, scoped: bool) -> str {
+    let kind = field_type(field)
+    let details = ""
+    let value = if reference(field).is_some() {
+        details.push("ID of an accessible parent record.")
+        if binary_ids(p) { ".Uuid" } else { ".Integer, minimum: .Some(1)" }
+    } else if map_field(field) {
+        details.push("A JSON object with distinct keys, up to 32 KiB and 16 levels.")
+        ".AnyObject"
+    } else if array_field(field) {
+        details.push("At most 64 items.")
+        let atom = match array_element(field) {
+            "i64" => ".Integer", "f64" => ".Number", "bool" => ".Boolean",
+            _ => ".Text, min_length: .Some(1), max_length: .Some(255)",
+        }
+        "$atom, array: true, max_items: .Some(64)"
+    } else if extended_scalar(kind) {
+        details.push(scalar_description(kind))
+        details.push(".")
+        match kind {
+            "utc_datetime_usec" => ".DateTime",
+            "binary" => ".Base64, min_length: .Some(4), max_length: .Some(16384)",
+            "decimal" => ".Text, min_length: .Some(1), max_length: .Some(40)",
+            _ => ".Text, min_length: .Some(5), max_length: .Some(26)",
+        }
+    } else if kind.starts_with("enum:") {
+        let terms: Vec<str> = []
+        for term in enum_choices(field) { terms.push("\"$term\"") }
+        let values = std.text.join(terms, ", ")
+        ".Enum([$values])"
+    } else {
+        match kind {
+            "i64" => ".Integer",
+            "f64" => ".Number",
+            "bool" => ".Boolean",
+            "uuid" => ".Uuid",
+            "date" => ".Date",
+            "utc_datetime" => ".DateTime",
+            _ => ".Text, min_length: .Some(1), max_length: .Some(255)",
+        }
+    }
+    if redacted(field) {
+        if !details.is_empty() { details.push(" ") }
+        details.push("Accepted on writes only.")
+    }
+    if unique_field(field) {
+        if !details.is_empty() { details.push(" ") }
+        details.push(if scoped { "Unique within this account." } else { "Unique." })
+    }
+    let description = if details.is_empty() { "" } else { ", description: \"$details\"" }
+    "        routes.Property { name: \"${field.name}\", value: $value$description },\n"
+}
+
+priv fn resource_docs(p: Project, f: Feature, schema: Feature) -> str {
+    if !typed_docs(p) { return "" }
+    let properties = ""
+    let visible = ""
+    for field in schema.fields {
+        let property = property_source(p, field, requested_scope(schema))
+        if optional_field(field) {
+            properties.push(property.replace("routes.Property { ", "routes.Property { nullable: true, required: false, "))
+            if !redacted(field) { visible.push(property.replace("routes.Property { ", "routes.Property { nullable: true, ")) }
+        } else {
+            properties.push(property)
+            if !redacted(field) { visible.push(property) }
+        }
+    }
+    let source = r#"/// Used only by openapi. Keep this public contract in step with custom fields.
+priv fn @key@_json_schemas() -> Vec<routes.ObjectSchema> {
+"#
+    if f.actions == ["delete"] {
+        source.push("    []\n}\n\n")
+        return template(source, p, f)
+    }
+    if writes_body(f) {
+        source.push(r#"    let input: Vec<routes.Property> = [
+@properties@    ]
+"#)
+    }
+    source.push(r#"    let read: Vec<routes.Property> = [
+        routes.Property { name: "id", value: @id_value@ },
+"#)
+    if has_redacted(schema) || has_optional(schema) || !writes_body(f) {
+        source.push(visible)
+        source.push("    ]\n")
+    } else {
+        source.push(r#"    ]
+    read.append_move(input.clone())
+"#)
+    }
+    source.push(r#"    read.push(routes.Property { name: "version", value: .Integer, minimum: .Some(1) })
+"#)
+    if timestamps(schema) {
+        source.push(r#"    read.push(routes.Property { name: "inserted_at", value: .DateTime })
+    read.push(routes.Property { name: "updated_at", value: .DateTime })
+"#)
+    }
+    if exposes(f, "update") {
+        source.push(r#"    let patch = input.clone()
+    for i in 0..patch.len() { patch[i].required = false }
+"#)
+    }
+    source.push(r#"    [
+        routes.ObjectSchema { name: "@model@", properties: read },
+"#)
+    if writes_body(f) {
+        source.push(r#"        routes.ObjectSchema { name: "@model@Input", properties: input },
+"#)
+    }
+    if exposes(f, "update") {
+        source.push(r#"        routes.ObjectSchema { name: "@model@Input.Patch", properties: patch },
+"#)
+    }
+    if exposes(f, "index") {
+        source.push(r#"        routes.ObjectSchema {
+            name: "@model@Page",
+            properties: [
+                routes.Property { name: "entries", value: .Object("@model@"), array: true },
+                routes.Property { name: "next", value: @id_value@, nullable: true },
+            ],
+        },
+"#)
+    }
+    source.push("    ]\n}\n\n")
+    let id = if binary_ids(p) { ".Uuid" } else { ".Integer, minimum: .Some(1)" }
+    template(source.replace("@properties@", properties).replace("@id_value@", id), p, f)
+}
+
+priv fn scoped_parameters(p: Project, f: Feature) -> str {
+    if !owned(p, f) { return "" }
+    let out = r#"        operation.params.push(http.ParamContract {
+            name: "login", wire_name: "_@app@", location: .Cookie, type_name: "str", required: true,
+        })
+"#
+    if f.kind == "json" {
+        out.push(r#"        if item.method != .Get {
+            operation.params.push(http.ParamContract {
+                name: "csrf_token", wire_name: "X-CSRF-Token", location: .Header, type_name: "str", required: true,
+            })
+        }
+"#)
+    }
+    out
+}

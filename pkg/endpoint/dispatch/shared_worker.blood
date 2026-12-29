@@ -1,0 +1,55 @@
+namespace dispatch
+
+priv fn finish(group: Group, move job: Scheduled) needs { endpoint.Application, std.sys.Clock } {
+    let Scheduled { request, target } = move job
+    defer drop_target(move target)
+    let late: bool = target.with_mutex { mut p =>
+        if p.closed || group.stopping.load(.Acquire) {
+            p.used -= 1
+            return true
+        }
+        false
+    }
+    if late {
+        request.req.rx.zeroize()
+        let _ = group.used.fetch_sub(1, .Relaxed)
+        return
+    }
+    let reply = endpoint.checked_dispatch(group.limits, request.req, request.received_ns)
+    request.req.rx.zeroize()
+    let result = http.OffloadResult<http.Outcome> { conn: request.conn, value: .Reply(move reply) }
+    let (dropped, wake): (Option<http.OffloadResult<http.Outcome>>, http.OffloadWake) = target.with_mutex { mut p =>
+        if p.closed {
+            p.used -= 1
+            return (.Some(move result), http.OffloadWake.none())
+        }
+        p.pending.push(move result)
+        let notify = if p.pending.len() == 1 { p.wake.share() } else { http.OffloadWake.none() }
+        (.None, move notify)
+    }
+    // Signal outside the tracked mutex. A late wake after a drain is safe.
+    wake.signal()
+    wake.release()
+    if dropped is .Some(value) {
+        discard(move value)
+        let _ = group.used.fetch_sub(1, .Relaxed)
+    }
+}
+
+priv fn shared_worker(group: Group) needs { endpoint.Application, std.sys.Clock } {
+    while !std.tasks.scope_cancelled() {
+        let job = group.jobs.recv() ?? break
+        finish(group, move job)
+    }
+}
+
+priv fn run_workers(group: Group) needs { endpoint.Application, std.tasks.Tasks, std.sys.Clock } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..group.limits.workers {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { shared_worker(group) }
+            tasks.push_linear(move task)
+        }
+        for task in move tasks { std.tasks.Task.join_ok<()>(move task) }
+    }
+}

@@ -1,0 +1,120 @@
+namespace channels
+
+/// Pending joins belong to the owner, outside the delivery and presence
+/// indexes. A socket's admitted and pending topics share the same limit.
+priv struct PendingJoins {
+    requests: Map<u64, Map<str, Message>> = Map.new()
+    count: u64 = 0
+    cancelled: u64 = 0
+}
+
+pub fn Hub.pending_joins(h: Hub) -> u64 { h.preparing.count }
+
+/// Pending work is observable without exposing its private ticket or
+/// original request. Only the executor should keep a completion address.
+pub fn Hub.joining(h: Hub, id: u64, topic: str) -> bool {
+    let .Some(held) = h.preparing.requests.get_view(id) else { return false }
+    held.contains(topic)
+}
+
+/// A cheap invalidation counter for adapters with work tied to either a
+/// pending or an admitted generation. Each can be invalidated at most once.
+pub fn Hub.work_changes(h: Hub) -> u64 { h.departed + h.preparing.cancelled }
+
+// Count the same owner indexes used for cancellation and departure.
+// A replacement retires its previous generation first. A completing
+// lookup consumes its own reservation before this check.
+priv fn join_refusal(h: Hub, id: u64, peer: Peer, topic: str) -> Option<str> {
+    let count = peer.joins.len()
+    if h.preparing.count != 0 && h.preparing.requests.get_view(id) is .Some(held) {
+        count = count.saturating_add(held.len())
+    }
+    if count >= peer.channel_limit { return .Some("too many channels joined") }
+    if count >= h.limits.membership.per_subscriber || h.bus.check(topic, id) != .Added {
+        return .Some("channel capacity reached")
+    }
+    .None
+}
+
+priv fn hold_join(mut pending: PendingJoins, id: u64, mut request: Message, ticket: u64) {
+    let index = pending.requests.ensure(id, Map.new())
+    pending.requests.with_value_mut(index, { mut requests =>
+        let marker = Message { topic: "", event: "" }
+        let original = std.mem.replace<Message>(mut request, move marker)
+        original.generation = ticket
+        let topic = original.topic.clone()
+        requests.insert(move topic, move original)
+    })
+    pending.count += 1
+}
+
+priv fn take_join(mut pending: PendingJoins, id: u64, topic: str) -> Option<Message> {
+    let .Some(index) = pending.requests.index_of_opt(id) else { return .None }
+    let groups = pending.requests.values_view_mut()
+    let .Some(held) = groups[index].remove(topic) else { return .None }
+    if groups[index].is_empty() { let _ = pending.requests.remove(id) }
+    pending.count -= 1
+    .Some(move held)
+}
+
+priv fn drop_joins(mut pending: PendingJoins, id: u64) needs { SocketHandler } {
+    let .Some(held) = pending.requests.remove(id) else { return }
+    pending.count -= held.len()
+    pending.cancelled += held.len()
+    for original in held.values_view() {
+        SocketHandler.cancel_join(id, original.topic, original.generation)
+    }
+}
+
+/// Invalidate admission tickets before harvesting worker results. Select
+/// a closing peer or omit the peer when the whole owner is stopping.
+/// Stop reading new joins first. Established channels and their queued
+/// messages remain available during a staged transport drain.
+pub fn Hub.cancel_pending_joins(mut h: Hub, peer: Option<u64> = .None) -> u64 needs { SocketHandler } {
+    let cancelled = h.preparing.count
+    if cancelled == 0 { return 0 }
+    if peer is .Some(id) {
+        drop_joins(mut h.preparing, id)
+        return cancelled - h.preparing.count
+    }
+    while !h.preparing.requests.is_empty() {
+        let id = h.preparing.requests.keys_view()[0]
+        drop_joins(mut h.preparing, id)
+    }
+    cancelled
+}
+
+priv fn cancel_join(mut pending: PendingJoins, id: u64, topic: str) needs { SocketHandler } {
+    let .Some(held) = take_join(mut pending, id, topic) else { return }
+    pending.cancelled += 1
+    SocketHandler.cancel_join(id, topic, held.generation)
+}
+
+priv fn pending_leave(pending: PendingJoins, id: u64, m: Message) -> Option<bool> {
+    let .Some(held) = pending.requests.get_view(id) else { return .None }
+    let .Some(original) = held.get_view(m.topic) else { return .None }
+    .Some(m.join_ref.is_none() || m.join_ref == original.join_ref)
+}
+
+/// The correlation fields and the owner-issued ticket must all match.
+/// Reusing a client reference cannot revive cancelled or completed work.
+pub fn Hub.waiting_for_join(h: Hub, id: u64, reference: Message) -> bool {
+    let .Some(held) = h.preparing.requests.get_view(id) else { return false }
+    let .Some(m) = held.get_view(reference.topic) else { return false }
+    reference.event == "phx_join" && reference.generation == m.generation
+        && reference.join_ref == m.join_ref && reference.reply_ref == m.reply_ref
+}
+
+/// A preliminary lookup can reject the request or supply private data
+/// to the normal owner-side join policy. Only that policy grants access.
+pub enum JoinDecision {
+    Continue(Map<str, std.json.Value>),
+    Reject(Payload),
+}
+
+pub fn JoinDecision.fits(decision: JoinDecision, bytes: u64) -> bool {
+    match decision {
+        .Continue(values) => fits_state(values, bytes),
+        .Reject(response) => response.size() <= bytes,
+    }
+}

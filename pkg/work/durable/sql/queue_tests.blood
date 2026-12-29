@@ -1,0 +1,85 @@
+namespace outbox
+
+priv fn example(name: str) -> durable.Request {
+    durable.Request { key: name.clone(), payload: "a\\b \n → done", available: 10, retry_ms: 5, max_retry_ms: 12 }
+}
+
+priv fn setup() needs { sql.Db } fails { sql.Error, durable.Error } {
+    let plan = migrations(sql.Db.dialect(), 1)?
+    assert sql.migrate(plan)? == 3 && sql.migrate(plan)? == 0
+    sql.exec_script("CREATE TABLE reports(id INTEGER PRIMARY KEY)")?
+}
+
+priv fn stage(q: Queue, id: i64, key: str, abort: bool) -> u64 needs { sql.Db }
+    fails { durable.Error, sql.Error } {
+    sql.tx_write<u64>({ mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            let _ = sql"INSERT INTO reports(id) VALUES($id)".exec()?
+            let job = q.submit(example(key))?
+            if abort { fail durable.Error.Invalid }
+            job
+        }
+    })?
+}
+
+test "an application write and its durable event commit or roll back together" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        setup()?
+        let q = Queue.open("reports.v1", 1)?
+        let rolled_back = try {
+            let _ = stage(q, 1, "report-1", true)?
+            false
+        } catch { durable.Error.Invalid => true, _ => ? }
+        assert rolled_back && q.len()? == 0 && q.lookup("report-1")?.is_none()
+        assert sql"SELECT COUNT(*) FROM reports".scalar<i64>()? == 0
+        let id = stage(q, 1, "report-1", false)?
+        assert id > 0 && q.len()? == 1 && q.submit(example("report-1"))? == id
+        let full = try {
+            let _ = stage(q, 2, "report-2", false)?
+            false
+        } catch { durable.Error.Full => true, _ => ? }
+        assert full && sql"SELECT COUNT(*) FROM reports".scalar<i64>()? == 1
+        let reloaded = Queue.open("reports.v1", 1)?
+        let saved = reloaded.lookup("report-1")? ?? fail durable.Error.Missing
+        assert saved.id == id && saved.request == example("report-1")
+        let other = Queue.open("independent", 1)?
+        assert other.submit(example("report-1"))? != id
+    }
+}
+
+test "a sweep advances a bounded group of expired jobs and pruning leaves busy slots intact" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        setup()?
+        let q = Queue.open("mail", 17)?
+        for i in 0..16 {
+            let job = example("expired-$i")
+            job.deadline = 11
+            let _ = q.submit(job)?
+        }
+        let next = q.submit(example("ready"))?
+        assert q.poll(11, 5)? is .Continue
+        let .Ready(item) = q.poll(11, 5)? else { fail durable.Error.Missing }
+        assert item.lease.id == next
+        assert q.prune(12, 3)? == 3 && q.len()? == 14
+        assert q.prune(12, 64)? == 13 && q.len()? == 1
+        assert q.next_due()? == .Some(16)
+        assert q.finish(item.lease, .Complete, 12)? == .Completed
+        assert q.prune(12, 1)? == 0 && q.prune(13, 1)? == 1
+        assert q.len()? == 0
+    }
+}
+
+test "retention rolls back a batch if the stored capacity counter disagrees" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        setup()?
+        let q = Queue.open("audit", 2)?
+        let first = q.submit(example("first"))?
+        let second = q.submit(example("second"))?
+        assert q.cancel(first, 5)? && q.cancel(second, 5)?
+        let _ = sql"UPDATE eagle_outbox_limits SET retained=1".exec()?
+        let caught = try { let _ = q.prune(6, 2)?; false }
+            catch { durable.Error.Storage => true, _ => ? }
+        assert caught && q.lookup("first")?.is_some() && q.lookup("second")?.is_some()
+        assert sql"SELECT COUNT(*) FROM eagle_outbox_jobs".scalar<i64>()? == 2
+    }
+}

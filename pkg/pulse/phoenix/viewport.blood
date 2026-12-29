@@ -1,0 +1,154 @@
+/// The stock InfiniteScroll hook binds to a stream container. Send
+/// events to its own region so independently paged lists cannot collide.
+namespace phxview
+
+pub struct Viewport {
+    pub top: str = "load-earlier"
+    pub bottom: str = "load-later"
+    pub overrun_target: str = ""
+}
+
+priv fn stream_attributes(
+    mut tag: html.Tag, root: str, key: str, id: str, viewport: Option<Viewport>,
+) {
+    tag.attr("id", id)
+    tag.attr("phx-update", "stream")
+    if viewport is .Some(events) {
+        tag.attr("phx-target", "#$root-$key")
+        tag.attr("phx-viewport-top", events.top)
+        tag.attr("phx-viewport-bottom", events.bottom)
+        if !events.overrun_target.is_empty() { tag.attr("phx-viewport-overrun-target", events.overrun_target) }
+    }
+}
+
+/// Native HTML, optimized joins and editable updates all use the same
+/// validated attributes. Strip the closing tag from the empty shell.
+priv fn stream_open(stream: Stream) -> view str {
+    let text = stream.shell.as_str()
+    text[0..(text.len() - stream_tag(stream.options.kind).len() - 3)]
+}
+
+@derive(Copy, Eq, Show)
+pub enum Scroll { Earlier, Later, First }
+
+/// A zero-based half-open range into an ordered application snapshot.
+/// It retains no item keys, HTML or row records.
+@derive(Copy, Eq, Show)
+pub struct Window {
+    priv total: u64
+    priv size: u64
+    priv capacity: u64
+    priv start: u64
+    priv end: u64
+}
+
+pub struct WindowRow {
+    pub key: str
+    pub body: html.Html
+}
+
+pub fn Window.new(total: u64, size: u64 = 20, pages: u64 = 3, start: u64 = 0) -> Window fails { Error } {
+    // Keep at least one old page as an anchor while inserting another.
+    if size == 0 || pages < 2 || size > 9007199254740991 / pages ||
+        (start != 0 && start >= total) { fail .InvalidStream }
+    let end = start + std.num.min(total - start, size)
+    Window { total, size, capacity: size * pages, start, end }
+}
+
+pub fn Window.start(window: Window) -> u64 { window.start }
+pub fn Window.end(window: Window) -> u64 { window.end }
+pub fn Window.len(window: Window) -> u64 { window.end - window.start }
+pub fn Window.total(window: Window) -> u64 { window.total }
+pub fn Window.earlier(window: Window) -> bool { window.start > 0 }
+pub fn Window.later(window: Window) -> bool { window.end < window.total }
+
+/// A conventional Previous/Next form can replace the entire window with
+/// this adjacent page. Clamped arithmetic also handles a partial last page.
+pub fn Window.page(window: Window, scroll: Scroll) -> Window {
+    let next = window
+    match scroll {
+        .First => {
+            next.start = 0
+            next.end = std.num.min(window.size, window.total)
+        },
+        .Earlier => if window.earlier() {
+            next.end = window.start
+            next.start = window.start - std.num.min(window.start, window.size)
+        },
+        .Later => if window.later() {
+            next.start = window.end
+            next.end = window.end + std.num.min(window.total - window.end, window.size)
+        },
+    }
+    next
+}
+
+priv fn check_window(window: Window, stream: Stream) fails { Error } {
+    if std.num.min(window.capacity, window.total) > stream.options.rows { fail .StreamCapacity }
+}
+
+/// Send all currently visible rows, also used for initial HTML and rejoin.
+pub fn Window.seed(
+    window: Window, stream: Stream, draw: u64 -> WindowRow from {} fails E, reset: bool = false,
+) -> StreamBatch fails { Error, E } {
+    check_window(window, stream)?
+    let batch = stream.batch(reset)
+    for i in window.start..window.end {
+        let row = draw(i)?
+        batch.insert(row.key, move row.body)?
+    }
+    batch
+}
+
+/// Only render new items. Returning a new range makes a failed draw or
+/// encoder recoverable without mutating the previous server-side cursor.
+pub fn Window.slide(
+    window: Window, stream: Stream, scroll: Scroll, draw: u64 -> WindowRow from {} fails E,
+) -> (Window, StreamBatch) fails { Error, E } {
+    check_window(window, stream)?
+    let page = window.page(scroll)
+    if page == window { return (window, stream.batch()) }
+    if scroll == .First { return (page, page.seed(stream, draw, true)?) }
+    let batch = stream.batch()
+    let next = window
+    if scroll == .Earlier {
+        for i in 0..page.len() {
+            let row = draw(page.end - i - 1)?
+            batch.insert(row.key, move row.body, .Some(0), .First(window.capacity))?
+        }
+        next.start = page.start
+        next.end = next.start + std.num.min(window.end - next.start, window.capacity)
+    } else {
+        for i in page.start..page.end {
+            let row = draw(i)?
+            batch.insert(row.key, move row.body, .None, .Last(window.capacity))?
+        }
+        next.end = page.end
+        next.start = next.end - std.num.min(next.end - window.start, window.capacity)
+    }
+    (next, move batch)
+}
+
+/// Decode the stock hook's edge ID against the current application
+/// snapshot. A delayed event, a duplicate or a reached boundary is a no-op.
+pub fn Window.request(
+    window: Window, stream: Stream, event: Event, key_at: u64 -> str from {} fails E,
+) -> Option<Scroll> fails { Error, E } {
+    let .Some(viewport) = stream.viewport else { fail .InvalidStream }
+    let .Some(target) = event.target else { fail .UnknownTarget }
+    if target != stream.region_key { fail .UnknownTarget }
+    let top = event.name == viewport.top
+    if event.kind != "js" || (!top && event.name != viewport.bottom) { fail .InvalidMessage }
+    let field = event.value.get_view("id") ?? fail .InvalidMessage
+    let id = field.as_str() ?? fail .InvalidMessage
+    let overran = if event.value.get_view("_overran") is .Some(flag) {
+        if !top { fail .InvalidMessage }
+        flag.as_bool() ?? fail .InvalidMessage
+    } else { false }
+    if window.len() == 0 || (top && !window.earlier()) || (!top && !window.later()) { return .None }
+    let key = key_at(if top { window.start } else { window.end - 1 })?
+    if !stream_key(key) { fail .InvalidStream }
+    if id != "${stream.id}-$key" { return .None }
+    if overran { return .Some(.First) }
+    if top { .Some(.Earlier) } else { .Some(.Later) }
+}

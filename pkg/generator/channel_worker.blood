@@ -1,0 +1,191 @@
+namespace generator
+
+priv fn channel_workers(p: Project) -> bool {
+    for item in p.features {
+        if socket_feature(item.kind) && item.options.contains("worker") { return true }
+    }
+    false
+}
+
+/// Preserve the original worker inventory when reconstructing an older
+/// registry for the generator's exact-content check.
+priv fn worker_limits(p: Project) -> bool {
+    for item in p.features {
+        if socket_feature(item.kind) && item.options.contains("limits") { return true }
+    }
+    false
+}
+
+priv fn socket_worker_needs(p: Project) -> str {
+    if !scoped_socket(p) { return "" }
+    if socket_session_reads(p) { ", SocketSessions, std.tasks.Tasks" } else { ", auth.Accounts" }
+}
+
+priv fn worker_check(p: Project, actor: str, token: str) -> str {
+    if !scoped_socket(p) { return "" }
+    let check = if socket_session_reads(p) {
+        r#"        let @actor@ = match socket_worker_grant(ctx, @token@) {
+            .Ok(grant) => move grant,
+            .Err(action) => return move action,
+        }
+"#
+    } else {
+        r#"        let time = std.sys.Clock.wall().ns
+        if time < 0 { return channels.Action { close: true } }
+        let @actor@ = auth.Accounts.resume(@token@, time.to_u64() / 1000000000) ?? return channels.Action { close: true }
+"#
+    }
+    check.replace("@actor@", actor).replace("@token@", token)
+}
+
+priv fn worker_grant_source() -> str {
+    r#"/// Only the worker waits. Retry the lookup outside both locks and
+/// recheck expiry on each attempt. Never replay the application event.
+priv fn socket_worker_grant(ctx: channelwork.Context, token: str) -> Result<auth.Scope, channels.Action>
+    needs { SocketSessions, std.sys.Clock, std.tasks.Tasks } {
+    let delay = 1i64
+    while !ctx.cancelled() {
+        let time = std.sys.Clock.wall().ns
+        if time < 0 { return .Err(channels.Action { close: true }) }
+        match SocketSessions.resume(token, time.to_u64() / 1000000000) {
+            .Active(actor) => return .Ok(move actor),
+            .Denied => return .Err(channels.Action { close: true }),
+            .Busy => {
+                std.tasks.sleep(std.time.millis(delay)) ?? break
+                if delay < 8 { delay *= 2 }
+            },
+        }
+    }
+    // The pool owns cancellation and the correlated timeout reply.
+    .Err(channels.Action {})
+}
+
+"#
+}
+
+priv fn add_workers(mut plan: Plan, p: Project) {
+    let source = r#"namespace @app@
+
+/// Shared by all topics on this socket. Keep joins, echo and status on
+/// the owner. Waiting messages count against both admission limits.
+priv fn socket_worker_config() -> channelwork.Config {
+    channelwork.Config {
+        events: ["message"], workers: 2, max_in_flight: 16, per_channel: 4, timeout_ms: 3000,
+    }
+}
+
+@grant@/// Recheck authorization where an operation commits external effects.
+/// The transport verifies membership and authorization again on delivery.
+priv layer SocketWorker: channelwork.Handler needs { std.sys.Clock@auth@ } {
+    fn perform(ctx: channelwork.Context, @token@: str, message: channels.Message) -> channels.Action {
+        if ctx.cancelled() { return channels.Action {} }
+@verify@        socket_event(ctx.peer, identity, message)
+    }
+}
+"#
+    let scoped = scoped_socket(p)
+    let verify = worker_check(p, "principal", "token")
+    if scoped {
+        verify.push(r#"        if ctx.cancelled() { return channels.Action {} }
+        let identity = principal.user.subject.clone()
+"#)
+    }
+    let worker = source.replace("@app@", p.name).replace("@verify@", verify)
+        .replace("@token@", if scoped { "token" } else { "identity" })
+        .replace("@auth@", socket_worker_needs(p))
+        .replace("@grant@", if socket_session_reads(p) { worker_grant_source() } else { "" })
+    let test_source = r#"namespace @app@
+
+test "the channel worker policy accepts a bounded event queue" {
+    let config = socket_worker_config()
+    config.validate()?
+    let pool = channelwork.Pool.new(config)?
+    defer pool.release()
+    assert pool.stats().pending == 0
+}
+"#
+    if socket_session_reads(p) { test_source.push(worker_contention_test(p)) }
+    plan.create(p.file("socket_worker.blood"), worker)
+    plan.create(p.file("socket_worker_tests.blood"), test_source.replace("@app@", p.name))
+}
+
+priv fn worker_contention_test(p: Project) -> str {
+    let example = r#"
+// Observe the real lookup and worker action without changing the application handlers.
+priv layer ObserveSocketReads(busy: std.sync.Channel<bool>): SocketSessions needs { SocketSessions } {
+    fn resume(token: str, now: u64) -> SocketGrant {
+        let result = SocketSessions.resume(token, now)
+        if result is .Busy { let _ = busy.try_send(true) }
+        move result
+    }
+}
+
+priv layer ObserveSocketActions(result: std.sync.Channel<(bool, bool)>): channelwork.Handler needs { channelwork.Handler } {
+    fn perform(ctx: channelwork.Context, token: str, message: channels.Message) -> channels.Action {
+        let action = channelwork.Handler.perform(ctx, token, message)
+        let _ = result.try_send((action.close, action.reply is .Error(_)))
+        move action
+    }
+}
+
+priv fn check_busy_worker(pool: channelwork.Pool) needs { std.sys.Random, std.sys.Clock, std.tasks.Tasks@storage@ }
+    fails { auth.Error, session.Error, std.sys.IoError } {
+    let accounts = std.sync.Shared.new_mutex(@directory@?)
+    defer std.sync.Shared.release_mutex(move accounts)
+    let reads = std.sync.Shared.new_mutex(@grants@)
+    defer std.sync.Shared.release_mutex(move reads)
+    let busy = std.sync.Channel.new<bool>(1)
+    defer busy.release()
+    let result = std.sync.Channel.new<(bool, bool)>(1)
+    defer result.release()
+    let keys = session.Keys.fresh()?
+    provide { auth.@provider@(accounts), SocketLookup(accounts, reads), ObserveSocketReads(busy),
+        SocketRegistry(session.Config { secure: false }, keys), SocketWorker, ObserveSocketActions(result) } {
+        let now = std.sys.Clock.wall().ns.to_u64() / 1000000000
+        let delivery = auth.Accounts.request("reader@example.test", now, true)? ?? fail auth.Error.InvalidCredentials
+        let grant = auth.Accounts.consume(delivery.token, now)?
+        pool.with_workers(|| -> () {
+            provide { channelwork.Dispatch(pool) } {
+                let event = channels.Message { generation: 1, topic: "test", event: "message" }
+                // Hold the store until the worker has actually seen contention.
+                accounts.with_mutex { _ =>
+                    let _ = channels.SocketHandler.handle(1, grant.token, event)
+                    assert busy.recv_timeout(2_000_000_000) is .Ok(true)
+                }
+                // The unregistered topic gets the normal error reply and stays open.
+                assert result.recv_timeout(2_000_000_000) is .Ok((false, true))
+                assert auth.Accounts.logout(grant.token)?
+                event.generation = 2
+                let _ = channels.SocketHandler.handle(1, grant.token, event)
+                assert result.recv_timeout(2_000_000_000) is .Ok((true, false))
+            }
+        })?
+    }
+}
+
+test "a busy store preserves the worker channel but a revoked grant still closes it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let pool = channelwork.Pool.new(channelwork.Config { workers: 1, events: ["message"] })?
+        defer pool.release()
+@check@    }
+}
+"#
+    let grants = if socket_session_grants(p) { "SocketGrants {}" } else { "()" }
+    socket_test_store(p, example.replace("@grants@", grants), "check_busy_worker(pool)")
+}
+
+priv fn worker_dispatch(events: str) -> str {
+    let source = r#"priv fn socket_event(@args@) -> channels.Action {
+@events@        channels.Action { reply: .Error(channels.Payload.empty()) }
+}
+
+"#
+    let active = !events.is_empty()
+    source.replace("@events@", events).replace("@args@", socket_parameters(active, active, active, false))
+}
+
+priv fn socket_pool_startup() -> str {
+    r#"    let pool = channelwork.Pool.new(socket_worker_config()) ?? return startup_failed("invalid channel worker policy")
+    defer pool.release()
+"#
+}

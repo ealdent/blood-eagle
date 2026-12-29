@@ -1,0 +1,225 @@
+/// Inspect one owner's complete handler response without implementing a
+/// Channels hub. Preserve the order of events in the reply and private
+/// pushes. Stage a whole action before changing the native client.
+namespace phxview
+
+pub enum TestReply { None, Ok(std.json.Value), Error(std.json.Value) }
+
+pub struct TestEvent {
+    pub name: str
+    pub value: std.json.Value
+    pub phase: pulse.EventPhase = .After
+}
+
+pub struct TestEffects {
+    pub reply: TestReply = .None
+    pub hook: Option<std.json.Value> = .None
+    pub events: Vec<TestEvent> = []
+    pub visit: Option<TestVisit> = .None
+    pub link_redirect: bool = false
+    pub page_fallback: bool = false
+    pub closed: bool = false
+    /// Also closed. The stock client normally retries this membership.
+    pub channel_error: bool = false
+}
+
+/// ViewHook sends payload || {}. Rendered.extract returns reply || null.
+/// An empty array or object is truthy in JavaScript.
+priv fn hook_truthy(input: std.json.Value) -> bool {
+    match input {
+        .Null => false,
+        .Bool { value } => value,
+        .Str { value } => !value.is_empty(),
+        .Number { value } => (std.num.parse_f64(value.text) ?? 0.0).abs() > 0.0,
+        .List { .. } | .Object { .. } => true,
+    }
+}
+
+/// After an Ok response, None represents JavaScript null. Check the reply
+/// status separately. An error rejects the promise. The original hook field
+/// retains every value supplied on the wire.
+pub fn TestEffects.hook_result(effects: TestEffects) -> Option<view std.json.Value> {
+    let .Some(answer) = effects.hook else { return .None }
+    if !hook_truthy(answer) { return .None }
+    .Some(answer)
+}
+
+/// The first matching event in wire order, optionally in one dispatch phase.
+pub fn TestEffects.event(
+    effects: TestEffects, name: str, phase: Option<pulse.EventPhase> = .None,
+) -> Option<view std.json.Value> {
+    for i in 0..effects.events.len() {
+        if effects.events[i].name != name { continue }
+        if phase is .Some(expected) && effects.events[i].phase != expected { continue }
+        return .Some(effects.events[i].value)
+    }
+    .None
+}
+
+priv fn read_events(mut effects: TestEffects, diff: std.json.Value, key: str = "e") fails { Error } {
+    let list = diff.get_view(key) ?? return
+    if !list.is_array() { fail .InvalidMessage }
+    for i in 0..list.len() {
+        let pair = list.at_view(i) ?? fail .InvalidMessage
+        if !pair.is_array() || (pair.len() != 2 && pair.len() != 3) { fail .InvalidMessage }
+        let phase = pulse.EventPhase.After
+        if pair.len() == 3 {
+            let marker = pair.at_view(2) ?? fail .InvalidMessage
+            if marker.as_bool() != .Some(true) { fail .InvalidMessage }
+            phase = .Before
+        }
+        let event = pair.at_view(0) ?? fail .InvalidMessage
+        let name = event.as_str() ?? fail .InvalidMessage
+        let value = pair.at_view(1) ?? fail .InvalidMessage
+        effects.events.push(TestEvent { name: name.clone(), value: value.to_owned(), phase })
+    }
+}
+
+priv fn response_visit(mut effects: TestEffects, response: std.json.Value) fails { Error } {
+    if response.get_view("link_redirect") is .Some(flag) {
+        if flag.as_bool() != .Some(true) { fail .InvalidMessage }
+        effects.link_redirect = true
+    }
+    for key in ["live_patch", "live_redirect", "redirect"] {
+        if response.get_view(key) is .Some(message) {
+            if effects.visit.is_some() || effects.link_redirect { fail .InvalidMessage }
+            effects.visit = .Some(read_visit(key, message)?)
+        }
+    }
+}
+
+priv fn read_metadata(mut effects: TestEffects, response: std.json.Value, join: bool) fails { Error } {
+    response_visit(mut effects, response)?
+    if join {
+        if departing(effects) { fail .InvalidMessage }
+        let rendered = response.get_view("rendered") ?? fail .InvalidMessage
+        read_events(mut effects, rendered)?
+    } else if response.get_view("diff") is .Some(diff) {
+        read_events(mut effects, diff)?
+        if diff.get_view("r") is .Some(reply) { effects.hook = .Some(reply.to_owned()) }
+    }
+}
+
+priv fn departing(effects: TestEffects) -> bool {
+    if effects.link_redirect { return true }
+    let .Some(visit) = effects.visit else { return false }
+    !(visit.kind is .Patch(_))
+}
+
+priv fn private_effects(
+    mut client: TestClient, mut effects: TestEffects, packets: [channels.Push],
+) fails { Error } {
+    for packet in packets {
+        if departing(effects) { fail .InvalidMessage }
+        if packet.event == "diff" {
+            let diff = client.push(packet)?
+            if diff.get_view("r").is_some() { fail .InvalidMessage }
+            read_events(mut effects, diff)?
+        } else {
+            if effects.visit.is_some() { fail .InvalidMessage }
+            effects.visit = .Some(test_visit_push(client, packet)?)
+        }
+    }
+    finish_test_effects(mut client, effects)
+}
+
+priv fn finish_test_effects(mut client: TestClient, effects: TestEffects) {
+    if effects.closed { client.disconnect() }
+    else if departing(effects) { client.mounted = false }
+}
+
+/// Accept a join and its initial private pushes. A denied or malformed
+/// join leaves the previous client untouched.
+pub fn TestClient.joined(mut client: TestClient, join: channels.Join) -> TestEffects fails { Error } {
+    if join.presence.is_some() || join.presence_snapshot || join.intercept.is_some() { fail .Unsupported }
+    let next = TestClient.new(client.root)?
+    next.generation = client.generation
+    let effects = TestEffects {}
+    let response = next.accept(join)?
+    read_metadata(mut effects, response, true)?
+    effects.reply = .Ok(move response)
+    private_effects(mut next, mut effects, join.pushes.view_of())?
+    client = move next
+    effects
+}
+
+/// Inspect a denied join separately. An unauthorized or stale rejoin
+/// requests an ordinary page. A redirect can specify a fresh destination.
+pub fn TestClient.denied(client: TestClient, join: channels.Join) -> TestEffects fails { Error } {
+    if join.accept { fail .InvalidMessage }
+    denied_effects(test_response(client, join.response, false)?)?
+}
+
+priv fn denied_effects(move response: std.json.Value) -> TestEffects fails { Error } {
+    let effects = TestEffects {}
+    response_visit(mut effects, response)?
+    read_events(mut effects, response, "events")?
+    if effects.link_redirect { fail .InvalidMessage }
+    if effects.visit is .Some(visit) && visit.kind is .Patch(_) { fail .InvalidMessage }
+    if response.get_view("reason") is .Some(reason) {
+        let value = reason.as_str() ?? ""
+        effects.page_fallback = value == "unauthorized" || value == "stale"
+        if effects.page_fallback && effects.visit.is_some() { fail .InvalidMessage }
+    }
+    effects.reply = .Error(move response)
+    effects
+}
+
+/// Validate the effect metadata before accepting any part of the render.
+priv fn apply_test_reply(
+    mut client: TestClient, mut effects: TestEffects, response: std.json.Value,
+) fails { Error } {
+    if response.get_view("rendered").is_some() { fail .InvalidMessage }
+    read_metadata(mut effects, response, false)?
+    if response.get_view("diff") is .Some(diff) { client.apply(diff)? }
+}
+
+priv fn callback_reply(mut client: TestClient, mut effects: TestEffects, reply: channels.Reply) fails { Error } {
+    match reply {
+        .None => (),
+        .Ok(body) => {
+            let response = test_response(client, body)?
+            apply_test_reply(mut client, mut effects, response)?
+            effects.reply = .Ok(move response)
+        },
+        .Error(body) => { effects.reply = .Error(test_response(client, body, false)?) },
+    }
+}
+
+/// Apply a channel reply, private pushes and a possible close in wire
+/// order. Use a hub test for broadcasts, tracking and membership updates.
+pub fn TestClient.action(mut client: TestClient, action: channels.Action) -> TestEffects fails { Error } {
+    if !client.mounted { fail .NotJoined }
+    if action.close && action.channel_error { fail .InvalidMessage }
+    if !action.broadcasts.is_empty() || !action.broadcast_from.is_empty() ||
+        action.update_presence.is_some() || action.update_assigns.is_some() ||
+        !(action.tracking is .Keep) || action.presence_snapshot ||
+        action.update_subscriptions.is_some() || action.update_info_groups.is_some() ||
+        action.update_state.is_some() { fail .Unsupported }
+    let effects = TestEffects { closed: action.close || action.channel_error, channel_error: action.channel_error }
+    if action.pushes.is_empty() {
+        callback_reply(mut client, mut effects, action.reply)?
+        finish_test_effects(mut client, effects)
+        return move effects
+    }
+    // The whole action is atomic even if one of several pushes fails.
+    let next = client.clone()
+    callback_reply(mut next, mut effects, action.reply)?
+    private_effects(mut next, mut effects, action.pushes.view_of())?
+    client = move next
+    effects
+}
+
+/// Build a live navigation request. The application still
+/// needs to accept the target and call its join handler for this peer.
+pub fn TestClient.follow(
+    client: TestClient, visit: TestVisit, token: str, origin: str, params: std.json.Value = .Null,
+) -> channels.Message fails { Error } {
+    if !(visit.kind is .Navigate(_)) || visit.kind == .Navigate(.Traverse) { fail .Unsupported }
+    if origin.is_empty() || origin.ends_with("/") { fail .InvalidRoute }
+    let path = html.Url.parse_local(visit.path) ?? fail .InvalidRoute
+    if visit.flash is .Some(value) && !valid_flash(value) { fail .InvalidTicket }
+    let local = path.into_str()
+    let ticket = if visit.flash is .Some(value) { value.clone() } else { "" }
+    client.join(token, "$origin$local", params, true, ticket)?
+}

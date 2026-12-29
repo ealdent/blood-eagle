@@ -1,0 +1,464 @@
+namespace socket
+
+priv const LISTENER: u64 = 0
+priv const SIGNALS: u64 = 1
+
+priv struct Loop {
+    poll: std.sys.Poller
+    codec_owner: Option<u64> = .None
+    inlet: bool = false
+    clients: Map<u64, Client> = Map.new()
+    serial: u64 = SIGNALS
+    // Timers need dense reusable slots. Poll events carry monotone tokens
+    // so an event queued before close cannot target a later accepted socket.
+    timers: std.sys.TimerHeap = std.sys.TimerHeap.new()
+    slots: Vec<u64> = []
+    free: Vec<u64> = []
+    awake: Set<u64> = Set.new()
+    deferred: Vec<u64> = []
+    stop_at: Option<u64> = .None
+}
+
+priv fn accept(mut loop_state: Loop, listener: std.os.Fd, options: Options, now: http.Now)
+    needs { Wire, std.sys.Net, std.sys.Poll }
+{
+    // Both the listener and accepted descriptors are nonblocking. A burst
+    // of accepts must leave a turn for already connected clients.
+    for _ in 0..64 {
+        let stream = std.sys.Net.accept_nonblocking(listener) ?? break
+        let fd = stream.borrow().raw_fd()
+        if loop_state.clients.len() >= options.connections || loop_state.serial >= ATTACHMENT_TOKENS - 1 {
+            std.sys.Net.close_quiet(move stream)
+            continue
+        }
+        loop_state.serial += 1
+        let token = loop_state.serial
+        let timer = loop_state.free.pop() ?? loop_state.slots.len()
+        if timer == loop_state.slots.len() { loop_state.slots.push(token) }
+        else { loop_state.slots[timer] = token }
+        let until_ms = now.ms + options.handshake_ms
+        let stage = Wire.open(timer, move stream)
+        if stage == .Closed { loop_state.free.push(timer); continue }
+        let client = Client { fd, token, timer, until_ms, write_ms: options.http_write_ms }
+        watch_stage(mut client, mut loop_state.poll, stage) ?? {
+            Wire.close(timer, fd)
+            loop_state.free.push(timer)
+            continue
+        }
+        if stage == .Open && Wire.protocol(timer) == .Http2 {
+            client.streams = true
+            client.buffered = true
+            let _ = loop_state.awake.insert(token)
+        }
+        loop_state.timers.set(timer, .Some(until_ms))
+        loop_state.clients.insert(token, move client)
+    }
+}
+
+priv fn write_ready(mut c: Client) needs { Wire } {
+    if c.pending {
+        match Wire.flush(c.timer) {
+            .Waiting => return,
+            .Failed => { c.mode = .Dead; return },
+            .Sent => c.pending = false,
+        }
+    }
+    if c.sent >= c.tx.len() { return }
+    let result = Wire.write(c.timer, c.fd, c.tx, c.sent)
+    c.pending = result.pending
+    match result.flow {
+        .Blocked => (),
+        .Moved { n } => c.sent += n,
+        _ => c.mode = .Dead,
+    }
+}
+
+priv fn read_ready(
+    mut server: Server, mut c: Client, router: http.Router, now: http.Now,
+) needs { Wire, channels.SocketHandler, channels.Guard, http.App, http.WorkerLane, Multiplex, Ingress, std.sys.Random } {
+    if c.again || !wants_read(c) || deadline(c) <= now.ms { return }
+    if c.idle {
+        c.idle = false
+        c.until_ms = now.ms + server.options.handshake_ms
+    }
+    if c.mode == .WebSocket && c.rx.len() >= REUSE_PREFIX { reuse_buffer(mut c.rx, mut server.spare_rx) }
+    let result = if c.reader.input.active {
+        Wire.read_body(c.timer, c.fd, mut c.rx, server.options.http_input_bytes) ?? Wire.read(c.timer, c.fd, mut c.rx)
+    } else { Wire.read(c.timer, c.fd, mut c.rx) }
+    c.pending = result.pending
+    c.buffered = result.buffered
+    match result.flow {
+        .Blocked => (),
+        .Moved { .. } => match c.mode {
+            .Http => parse_http(mut server, mut c, router, now),
+            .WebSocket => websocket_frames(mut server, mut c, now),
+            // Park at most one read of pipelined bytes until the current
+            // response is on the wire. Kernel flow control handles more.
+            _ => (),
+        },
+        .Ended => {
+            if (c.mode == .Working && !c.watching) || (c.mode == .Writing && !c.streaming) {
+                c.eof = true
+                c.keep = false
+            } else { c.mode = .Dead }
+        },
+        .Failed => c.mode = .Dead,
+    }
+}
+
+priv fn ready(
+    mut server: Server, mut state: Loop, event: std.sys.PollEvent, router: http.Router, now: http.Now,
+) needs { Wire, std.sys.Poll, channels.SocketHandler, channels.Guard, http.App, http.WorkerLane, Multiplex, Ingress, std.sys.Random } {
+    let .Some(i) = state.clients.index_of_opt(event.token.raw) else { return }
+    let _ = state.awake.insert(event.token.raw)
+    let clients = state.clients.values_view_mut()
+    if event.error { clients[i].mode = .Dead; return }
+    let handshake = clients[i].mode == .Negotiating
+    if handshake && !negotiate(mut clients[i], mut state.poll, now, server.options) { return }
+    if clients[i].streams {
+        if handshake || event.readable || event.hangup { clients[i].buffered = true }
+        return
+    }
+    if event.writable { clients[i].can_write = true }
+    if handshake || event.readable || event.hangup { read_ready(mut server, mut clients[i], router, now) }
+}
+
+priv fn release(mut server: Server, mut state: Loop, token: u64)
+    needs { Wire, std.sys.Poll, channels.SocketHandler, Multiplex, Ingress }
+{
+    let .Some(c) = state.clients.remove(token) else { return }
+    if c.watching { Multiplex.abandoned(token, c.requests) }
+    if c.reader.input.active { Ingress.cancel(token) }
+    if c.streams || c.streaming { Multiplex.closed(mut server, token) }
+    if c.ticket != 0 { drop_handshake(mut server, c.ticket) }
+    if c.readable || c.writable { std.sys.Poll.deregister(mut state.poll, c.fd) ?? () }
+    if c.fd >= 0 { Wire.close(c.timer, c.fd) }
+    state.timers.set(c.timer, .None)
+    state.free.push(c.timer)
+    if c.peer != 0 {
+        let _ = server.destinations.remove(c.peer)
+        let reason: channels.Disconnection = if c.revoked { .Revoked } else if server.hub.full(c.peer) { .Overload }
+            else if state.stop_at.is_some() { .Shutdown } else { .Transport }
+        if state.stop_at.is_some() { let _ = server.hub.retire(c.peer, reason) }
+        else { let _ = server.hub.disconnect(c.peer, reason) }
+    }
+    if !c.session.is_empty() || c.forwarding { end_wait(mut server, c) }
+}
+
+/// Flush new responses immediately. Register writable interest only while a
+/// nonblocking send would stall or has more packets waiting behind it.
+priv fn flush(mut server: Server, mut c: Client,
+    mut poll: std.sys.Poller, router: http.Router, now: http.Now, stopping: bool)
+    needs { Wire, std.sys.Poll, channels.SocketHandler, channels.Guard, http.App, http.WorkerLane, Multiplex, Ingress, std.sys.Random }
+{
+    if c.mode == .Dead { return }
+    if c.streams {
+        let progress = Multiplex.step(mut server, c.token, c.timer, c.fd, c.buffered, mut poll,
+            router, now, stopping) ?? { c.mode = .Dead; return }
+        c.buffered = false
+        c.again = progress.again
+        c.until_ms = progress.until_ms
+        c.readable = progress.readable
+        c.writable = progress.writable
+        return
+    }
+    if c.mode == .Negotiating {
+        if stopping || c.until_ms <= now.ms { c.mode = .Dead }
+        return
+    }
+    if stopping && c.mode == .Http && !c.reader.input.finished { c.mode = .Dead; return }
+    if c.buffered && !c.again { read_ready(mut server, mut c, router, now) }
+    if c.mode == .Dead { return }
+    if c.mode == .Http && c.again { parse_http(mut server, mut c, router, now) }
+    if c.reader.input.active { receive_input(mut c, server.options, now) }
+    if c.mode == .Authorizing {
+        if stopping { c.mode = .Dead; return }
+        finish_handshake(mut server, mut c, now)
+    }
+    if c.guard_peer != 0 && !server.hub.active(c.guard_peer) {
+        revoke_output(mut server, mut c, now)
+        if c.mode == .Dead { return }
+    }
+    if c.mode == .Pending { flush_waiter(mut server, mut c, now) }
+    if c.mode == .WebSocket {
+        if c.write_until <= now.ms {
+            server.hub.refusal(.WebSocket, .Timeout, c.peer)
+            c.mode = .Dead
+            return
+        }
+        if c.until_ms <= now.ms || (stopping && server.options.websocket_drain.is_none()) {
+            if !stopping && c.probe.waiting { server.hub.refusal(.WebSocket, .Timeout, c.peer) }
+            close_ws(mut c, 1001, now)
+        }
+        else if c.fragment_until <= now.ms {
+            server.hub.refusal(.WebSocket, .Fragment, c.peer)
+            close_ws(mut c, 1008, now)
+        }
+        else {
+            if c.again { websocket_frames(mut server, mut c, now) }
+            if c.mode == .WebSocket { prepare_websocket(mut server, mut c, now) }
+        }
+    }
+    if c.streaming {
+        if c.write_until <= now.ms { c.mode = .Dead; return }
+        let blocked = c.pending || c.sent < c.tx.len()
+        let next = Multiplex.pump(c.token, mut c.tx, now, stopping, blocked)
+        apply_chunks(mut c, next, now)
+        if c.mode == .Dead { return }
+    }
+    if c.mode == .Working && c.until_ms <= now.ms {
+        if c.watching { Multiplex.abandoned(c.token, c.requests); c.watching = false }
+        reject(mut c, 504, now)
+    }
+    if c.mode == .Http && c.until_ms <= now.ms && !c.rx.is_empty() { reject(mut c, 408, now) }
+    if c.until_ms <= now.ms { c.mode = .Dead; return }
+    if (!c.writable || c.can_write) && (c.pending || c.tx.len() > c.sent) { write_ready(mut c) }
+    c.can_write = false
+    if c.mode == .Dead { return }
+    if !c.pending && c.sent == c.tx.len() {
+        if c.sent > 0 {
+            c.tx.clear()
+            c.sent = 0
+            if c.mode == .WebSocket { recover_buffer(mut c.tx, mut server.spare_tx) }
+        }
+        if c.streaming {
+            c.write_until = std.u64.MAX
+        } else if c.mode == .Writing {
+            if stopping || c.eof { c.mode = .Closing }
+            else { next_http(mut c, server.options, now) }
+        }
+        if c.mode == .Finishing { c.mode = .Dead; return }
+        if c.mode == .Closing {
+            if Wire.shutdown(c.timer, c.fd) != .Waiting { c.mode = .Dead; return }
+            c.pending = true
+            c.mode = .Finishing
+        }
+    }
+    if c.mode == .WebSocket {
+        if c.tx.is_empty() && !c.pending { c.write_until = std.u64.MAX }
+        else if c.write_until == std.u64.MAX { c.write_until = now.ms + server.options.websocket_write_ms }
+    }
+    if c.streaming && (c.pending || c.tx.len() > c.sent) { c.again = false }
+    let write = c.pending || c.tx.len() > c.sent || (c.mode == .WebSocket && server.hub.queued_bytes(c.peer) > 0)
+    interests(mut c, mut poll, write) ?? { c.mode = .Dead }
+}
+
+priv fn disconnect_all(mut server: Server, mut state: Loop)
+    needs { Wire, std.sys.Poll, channels.SocketHandler, Multiplex, Ingress }
+{
+    while !state.clients.is_empty() {
+        let token = state.clients.keys_view()[0]
+        release(mut server, mut state, token)
+    }
+    let reason: channels.Disconnection = if state.stop_at.is_some() { .Shutdown } else { .Transport }
+    for s in server.sessions.values_view() { let _ = server.hub.retire(s.peer, reason) }
+    server.sessions.clear()
+    server.poll_slots.clear()
+    server.posts.clear()
+    server.post_bytes = 0
+    server.post_packets = 0
+    server.post_values = 0
+    server.poll_deadlines = std.sys.TimerHeap.new()
+    server.hub.close_leases()
+}
+
+priv fn cleanup(mut server: Server, mut state: Loop)
+    needs { Wire, std.sys.Poll, channels.SocketHandler, Multiplex, Ingress }
+{
+    disconnect_all(mut server, mut state)
+    if state.inlet { Ingress.detach() }
+    if state.codec_owner is .Some(owner) { Multiplex.detach(owner) }
+    std.sys.Poll.close(mut state.poll) ?? ()
+}
+
+// Deadlines and transport loss beat an admission finishing on the same
+// poll turn. The only clients that can have changed state are already in
+// awake or have a due timer. Preserve read-side idle extensions.
+priv fn before_results(mut server: Server, mut state: Loop, now: http.Now)
+    needs { channels.SocketHandler } {
+    if session_deadline(server) <= now.ms || (server.stopping && !server.sessions.is_empty()) {
+        expire_due(mut server, mut state.awake, now, server.stopping)
+    }
+    while state.timers.pop_due(now.ms) is .Some(slot) {
+        let _ = state.awake.insert(state.slots[slot])
+    }
+    if server.hub.pending_joins() == 0 { return }
+    for token in state.awake.items_view() {
+        let .Some(c) = state.clients.get_view(token) else { continue }
+        if c.peer != 0 && (c.mode != .WebSocket || deadline(c) <= now.ms) {
+            let _ = server.hub.cancel_pending_joins(.Some(c.peer))
+        }
+    }
+}
+
+priv fn sweep(mut server: Server, mut state: Loop, router: http.Router, now: http.Now) -> u64
+    needs { Wire, std.sys.Poll, channels.SocketHandler, channels.Guard, http.App, http.WorkerLane, Multiplex, Ingress, std.sys.Random }
+{
+    let stopping = state.stop_at.is_some()
+    schedule_changes(mut server, mut state.awake)
+    for token in state.deferred { let _ = state.awake.insert(token) }
+    state.deferred.clear()
+    while !state.awake.is_empty() {
+        let token = state.awake.items_view()[state.awake.len() - 1]
+        let _ = state.awake.remove(token)
+        let .Some(index) = state.clients.index_of_opt(token) else { continue }
+        let clients = state.clients.values_view_mut()
+        flush(mut server, mut clients[index], mut state.poll, router, now, stopping)
+        if clients[index].mode == .Dead {
+            release(mut server, mut state, token)
+        } else {
+            // A buffered close or a blocked TLS shutdown can leave an
+            // unwritable socket alive until a later turn.
+            if clients[index].peer != 0 && clients[index].mode != .WebSocket {
+                let _ = server.hub.cancel_pending_joins(.Some(clients[index].peer))
+            }
+            let timer = clients[index].timer
+            let due = wake_at(clients[index], server.options)
+            state.timers.set(timer, .Some(due))
+            if clients[index].posting || clients[index].again || (clients[index].buffered && wants_read(clients[index])) {
+                state.deferred.push(token)
+            }
+        }
+    }
+
+    // Cached broadcast frames belong only to this sweep. Slow sockets
+    // still retain their own pending output until flush or deadline.
+    if !server.compressed.frames.is_empty() { discard_compressed(mut server.compressed) }
+    if server.poll_cache.used != 0 { discard_poll_cache(mut server.poll_cache) }
+
+    // A departure or buffered frame processed during the sweep can create
+    // more deliveries. Re-enter through poll to give other descriptors a turn.
+    if server.hub.changed().len() > 0 || !state.deferred.is_empty() { return 0 }
+    let wake = std.num.min(now.ms + 1000, session_deadline(server))
+    if state.stop_at is .Some(stop) { wake = std.num.min(wake, stop) }
+    if state.timers.next() is .Some(deadline) { wake = std.num.min(wake, deadline) }
+    if wake <= now.ms { 0 } else { (wake - now.ms) * 1_000_000 }
+}
+
+/// Serve an already bound listener. The caller retains ownership of the
+/// listener and signal watcher. All accepted connections are released on exit.
+pub fn serve_on(listener: std.os.Fd, signals: std.sys.SignalWatcher, options: Options) needs {
+    channels.SocketHandler, http.App, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.Signals,
+} fails { Configuration, std.sys.IoError, http.RouteConflict } {
+    provide { Attachment.None } { serve_linked_on(listener, signals, options)? }
+}
+
+pub fn serve_linked_on(
+    listener: std.os.Fd, signals: std.sys.SignalWatcher, options: Options,
+) needs {
+    Attachment, channels.SocketHandler, http.App, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.Signals,
+} fails { Configuration, std.sys.IoError, http.RouteConflict } {
+    let transport = http.SocketTransport { listener: listener.borrow().raw_fd() }
+    provide { Wire.Tcp(transport) } { serve_using_on(listener, signals, options)? }
+}
+
+pub fn serve_using_on(
+    listener: std.os.Fd, signals: std.sys.SignalWatcher, options: Options,
+) needs {
+    Wire, Attachment, channels.SocketHandler, http.App, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.Signals,
+} fails { Configuration, std.sys.IoError, http.RouteConflict } {
+    options.validate()?
+    let router = http.compile_app()?
+    provide { channels.Guard.Allow, http.WorkerLane.None, Multiplex.None, Ingress.Buffered } { run_server(listener, signals, options, router, false)? }
+}
+
+priv fn run_server(
+    listener: std.os.Fd, signals: std.sys.SignalWatcher, options: Options, router: http.Router, guarded: bool,
+) needs {
+    Attachment, Wire, channels.SocketHandler, channels.Guard, http.App, http.WorkerLane, Multiplex, Ingress, std.sys.Net, std.sys.Poll,
+    std.sys.Clock, std.sys.Random, std.sys.Signals,
+} fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let server = start(options)
+    server.guarded = guarded
+    let state = Loop { poll: std.sys.Poll.open()? }
+    defer cleanup(mut server, mut state)
+    Attachment.register(mut server.hub, mut state.poll)?
+    defer Attachment.deregister(mut state.poll)
+    bind_polls(mut server)?
+    state.codec_owner = Multiplex.attach(mut state.poll)?
+    if Ingress.enabled() {
+        Ingress.attach(mut state.poll)?
+        state.inlet = true
+    }
+    bind_workers(mut state.poll)?
+    defer http.WorkerLane.release_reactor(OWNER)
+    let read = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register_fd(mut state.poll, listener.borrow(), std.sys.Token { raw: LISTENER }, read)?
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut state.poll, fd, std.sys.Token { raw: SIGNALS }, read)?
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let dates = http.DateCache.new()
+    let timeout: u64 = 0
+    let drain = Draining {}
+    let interrupted = false
+    loop {
+        let _ = std.sys.Poll.wait(mut state.poll, mut events, .Some(timeout))?
+        let now = dates.now()
+        if std.sys.Signals.try_recv(signals)?.is_some() {
+            if state.stop_at.is_some() { interrupted = true; break }
+            state.stop_at = .Some(now.ms + options.drain_ms)
+            server.stopping = true
+            // A worker completing during a later close batch must not
+            // publish a fresh membership after the first stop signal.
+            let _ = server.hub.cancel_pending_joins()
+            drain = stage_drain(mut state.clients, options, now.ms)
+            for token in state.clients.keys_view() { let _ = state.awake.insert(token) }
+            std.sys.Poll.deregister_fd(mut state.poll, listener.borrow())?
+            if drain.report.total != 0 { Attachment.draining(drain.report) }
+        }
+        for event in events {
+            if event.token.raw == LISTENER {
+                if state.stop_at.is_none() { accept(mut state, listener, options, now) }
+            } else if event.token.raw == std.sys.WAKE_TOKEN.raw {
+                complete_http(mut state, now)
+                if state.inlet { Ingress.wake(mut state.awake) }
+                if state.codec_owner.is_some() { Multiplex.wake(mut state.awake, now) }
+            } else if event.token.raw != SIGNALS && event.token.raw < ATTACHMENT_TOKENS {
+                ready(mut server, mut state, event, router, now)
+            }
+        }
+        before_results(mut server, mut state, now)
+        let wake = Attachment.turn(mut server.hub, mut state.poll, events, now.ms)
+        if !server.relay.is_empty() { wake = std.num.min(wake, turn_polls(mut server, mut state.awake, now)) }
+        timeout = std.num.min(wake, sweep(mut server, mut state, router, now))
+        if Attachment.pending(server.hub) || relay_pending(server) { timeout = 0 }
+        if state.stop_at is .Some(stop) {
+            if state.clients.is_empty() || now.ms >= stop { break }
+            if drain_progress(mut drain, server.destinations.len(), now.ms) is .Some(status) {
+                Attachment.draining(status)
+            }
+        }
+    }
+    // Include departures generated during the final sweep or forced drain.
+    let remaining = server.destinations.len()
+    disconnect_all(mut server, mut state)
+    let notify = server.hub.has_observations() || server.hub.has_presence_events() ||
+        server.hub.has_broadcasts() || server.hub.has_publications()
+    if notify && Attachment.pending(server.hub) {
+        // The final attachment turn cannot reschedule leftover task posts.
+        server.hub.clear_broadcast_batch_limit()
+        events.clear()
+        let _ = Attachment.turn(mut server.hub, mut state.poll, events, dates.now().ms)
+    }
+    if drain.report.total != 0 {
+        Attachment.draining(drain_finished(drain, remaining, interrupted, dates.now().ms))
+    }
+}
+
+/// A loopback listener for both socket transports and regular http.App routes.
+pub fn serve(port: u16, options: Options) needs {
+    channels.SocketHandler, http.App, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.Signals,
+} fails { Configuration, std.sys.IoError, http.RouteConflict } {
+    options.validate()?
+    let listener = http.listen(port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    serve_on(listener, signals, options)?
+}

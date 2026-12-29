@@ -1,0 +1,98 @@
+namespace library
+
+/// The two presentations pass the same owned inputs to validation. The
+/// identifier belongs to the row. Reordering the form never renumbers it.
+priv struct EditRow {
+    version: i64
+    title: str
+    author: str
+    year: str
+}
+
+priv fn edit_values(book: Book) -> EditRow {
+    EditRow { version: book.version, title: book.title.clone(), author: book.author.clone(), year: "${book.year}" }
+}
+
+priv struct Revision {
+    id: i64
+    expected: i64
+    draft: Draft
+}
+
+priv fn revisions(rows: [(u64, EditRow)]) -> Result<Vec<Revision>, Vec<changes.Issue>> {
+    changes.validate_many<(u64, EditRow), Revision>("books", rows, 50,
+        { row => row.0 },
+        { row =>
+            let edit = row.1
+            let draft = validate([("title", edit.title.clone()), ("author", edit.author.clone()), ("year", edit.year.clone())])
+            match move draft {
+                .Ok(valid) => .Ok(Revision { id: row.0.to_i64(), expected: edit.version, draft: move valid }),
+                .Err(errors) => .Err(move errors),
+            }
+        },
+    )
+}
+
+@derive(std.Json)
+priv struct Submission { books: Vec<Book> }
+
+@derive(Copy, std.Json)
+priv struct Saved { updated: u64 }
+
+priv fn revise_json(req: http.Request) -> http.Response needs { Books } fails { controller.Error, Failure } {
+    let data = controller.json_body<Submission>(req, 262144)?
+    if data.books.is_empty() { fail controller.Error.BadInput }
+    if data.books.len() > 50 { fail controller.Error.TooLarge }
+    let rows: Vec<(u64, EditRow)> = Vec.with_capacity(data.books.len())
+    for book in data.books {
+        if book.id < 1 || book.version < 1 { fail controller.Error.BadInput }
+        rows.push((book.id.to_u64(), edit_values(book)))
+    }
+    let edits = match revisions(rows) {
+        .Err(errors) => return http.Response.json(422, Problems { errors }),
+        .Ok(ok) => ok,
+    }
+    // Each row carries its own version in the submitted representation.
+    let updated = Books.revise(edits) catch {
+        Failure.Stale => return render_error(.Json, .Stale),
+        err => fail err,
+    }
+    http.Response.json(200, Saved { updated })
+}
+
+priv fn revise_one(tx: transactions.Context, edit: Revision, done: u64) -> u64
+    needs { sql.Db } fails { Failure } {
+    provide { sql.InTx(tx.id()) } {
+        let draft = edit.draft
+        let count = sql"UPDATE books SET title=${draft.title}, author=${draft.author}, year=${draft.year}, version=version+1 WHERE id=${edit.id} AND version=${edit.expected}".exec() ?? fail Failure.Unavailable
+        if count == 0 { fail conflict(edit.id)? }
+    }
+    done + 1
+}
+
+/// Build the whole plan before taking a lock. Commit once and report a
+/// domain error only after a successful rollback.
+priv fn apply_revisions(edits: [Revision]) -> u64 needs { sql.Db } fails { Failure } {
+    if edits.is_empty() || edits.len() > 50 { fail Failure.Unavailable }
+    // Two listeners can share the database. Acquire row locks in the same
+    // order even if their users submitted opposite display orders.
+    let order: Vec<u64> = Vec.with_capacity(edits.len())
+    for i in 0..edits.len() { order.push(i) }
+    order.sort_by({ a, b => edits[a].id.cmp(edits[b].id) })
+    let plan = transactions.Multi.new<Revision>(50)
+    for i in 0..order.len() {
+        let current = edits[order[i]]
+        if current.id < 1 || current.expected < 1 || (i > 0 && edits[order[i - 1]].id == current.id) {
+            fail Failure.Unavailable
+        }
+        plan.add("edit-$i", current.clone()) ?? fail Failure.Unavailable
+    }
+    let result = plan.write<Revision, u64, Failure>(0, { tx, edit, count =>
+        try revise_one(tx, edit, count)
+    })
+    match move result {
+        .Ok(count) => count,
+        .Err(.Step { cause, rollback_error: .None, .. }) => fail cause,
+        .Err(_) => fail Failure.Unavailable,
+    }
+}

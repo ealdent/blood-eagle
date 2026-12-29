@@ -1,0 +1,127 @@
+namespace publisher
+
+priv fn waiting(b: pubsub.Broker, id: u64) -> bool {
+    let flag = std.sync.WaitFlag.new()
+    for _ in 0..2000 {
+        if b.stats(id) is .Some(s) && s.reading { return true }
+        let _ = flag.wait_timeout(1_000_000)
+    }
+    false
+}
+
+priv fn producer(b: pubsub.Broker, source: u8) -> u64 {
+    let n = 0u64
+    for sequence in 0..64 {
+        let packet = pubsub.Publication {
+            topic: "orders", event: "accepted", body: [source, sequence.to_u8()], binary: true,
+        }
+        n += b.publish(packet).delivered
+    }
+    n
+}
+
+test "shutdown wakes a waiting task and receiving never holds up membership changes" {
+    provide { std.tasks.PoolTasks } {
+        let b = pubsub.Broker.new(pubsub.Selection { topics: ["orders"] })?
+        defer b.release()
+        scope {
+            let first = fork { b.receive(0, 5000) is .Message(_) }
+            assert waiting(b, 0)
+            assert b.receive(0) is .Busy
+            assert b.subscribe(0, "orders") == .Added
+            let packet = pubsub.Publication { topic: "orders", event: "accepted", body: [] }
+            assert b.publish(packet).delivered == 1
+            assert std.tasks.Task.join_ok<bool>(move first)
+            let second = fork { b.receive(0, 5000) is .Closed }
+            assert waiting(b, 0)
+            assert b.unsubscribe(0, "orders")
+            b.close()
+            assert std.tasks.Task.join_ok<bool>(move second)
+        }
+    }
+}
+
+test "concurrent producers preserve source order and both consumers see the same admitted prefix" {
+    provide { std.tasks.PoolTasks } {
+        let b = pubsub.Broker.new(pubsub.Selection { topics: ["orders"] }, 2, pubsub.BufferLimits { messages: 100 })?
+        defer b.release()
+        assert b.subscribe(0, "orders") == .Added
+        assert b.subscribe(1, "orders") == .Added
+        scope {
+            let a = fork { producer(b, 0) }
+            let c = fork { producer(b, 1) }
+            let n = std.tasks.Task.join_ok<u64>(move a) + std.tasks.Task.join_ok<u64>(move c)
+            assert n == 200
+        }
+        let next: [u8; 2] = [0u8; 2]
+        for _ in 0..100 {
+            let .Message(first) = b.receive(0) else { assert false; return }
+            let .Message(second) = b.receive(1) else { assert false; return }
+            assert first.publication.body == second.publication.body
+            let source = first.publication.body[0].to_u64()
+            assert first.publication.body[1] == next[source]
+            next[source] += 1
+        }
+        assert b.receive(0) is .Gap(28)
+        assert b.receive(1) is .Gap(28)
+    }
+}
+
+priv fn large_producer(b: pubsub.Broker, source: u8) -> u64 {
+    let packet = pubsub.Publication {
+        topic: "orders", event: "pages", body: Vec.filled<u8>(512, source), binary: true,
+    }
+    let delivered = 0u64
+    for seq in 0..64 {
+        packet.body[0] = seq.to_u8()
+        delivered += b.publish(packet).delivered
+    }
+    delivered
+}
+
+priv fn sequence(delivery: pubsub.Delivery) -> u64 {
+    let .Message(message) = delivery else { return 0 }
+    let bytes = message.publication.body
+    if bytes.len() != 512 || bytes[1] != bytes[511] { return 0 }
+    1 + bytes[0].to_u64() + 64 * bytes[1].to_u64()
+}
+
+priv fn concurrent_inbox(b: pubsub.Broker, id: u64) -> Vec<u64> {
+    let result: Vec<u64> = []
+    for _ in 0..128 {
+        let item = if id == 0 { sequence(b.receive(id, 5000)) }
+            else { b.with_delivery<u64>(id, sequence, 5000) }
+        if item == 0 { return [] }
+        result.push(item)
+    }
+    result
+}
+
+test "concurrent borrowed and owned inboxes agree on order and content as producers reuse storage" {
+    provide { std.tasks.PoolTasks } {
+        let limits = pubsub.BufferLimits { messages: 128, bytes: 128 * (512 + 6 + 5) }
+        let b = pubsub.Broker.new(pubsub.Selection { topics: ["orders"] }, 2, limits)?
+        defer b.release()
+        for id in 0..2 { assert b.subscribe(id, "orders") == .Added }
+        scope {
+            let a = fork { large_producer(b, 0) }
+            let direct = fork { concurrent_inbox(b, 0) }
+            let c = fork { large_producer(b, 1) }
+            let borrowed = fork { concurrent_inbox(b, 1) }
+            assert std.tasks.Task.join_ok<u64>(move a) == 128
+            assert std.tasks.Task.join_ok<u64>(move c) == 128
+            let ordered = std.tasks.Task.join_ok<Vec<u64>>(move direct)
+            let read = std.tasks.Task.join_ok<Vec<u64>>(move borrowed)
+            assert ordered.len() == 128 && read == ordered
+            let next: [u64; 2] = [1, 65]
+            for item in ordered {
+                let source = (item - 1) / 64
+                assert source < 2 && next[source] == item
+                next[source] += 1
+            }
+        }
+        for id in 0..2 {
+            assert b.stats(id) is .Some(s) && s.accepted == 128 && s.dropped == 0 && s.pending == 0 && s.bytes == 0
+        }
+    }
+}

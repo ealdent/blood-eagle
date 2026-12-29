@@ -1,0 +1,226 @@
+namespace publisher
+
+/// The producer receives its response on a private, single-use channel.
+/// This path never produces a Phoenix reply to the client.
+pub enum CallResult {
+    Answer(std.json.Value),
+    Rejected(Admission),
+    Failed(channels.CallError),
+    Timeout,
+    Closed,
+}
+
+/// The state is complete, bounded JSON ready for an HTTP response. A
+/// selected but absent key has the same empty object as an empty topic.
+pub enum PresenceResult {
+    State(str),
+    Rejected(Admission),
+    Failed(channels.CallError),
+    Timeout,
+    Closed,
+}
+
+priv enum Response {
+    Regular(CallResult), State(str), Peers(Vec<pubsub.Origin>), Lease(LeaseResult), Ticket(channels.ProfileTicket),
+    Published(pubsub.Receipt),
+}
+
+priv linear struct Port {
+    sender: std.sync.Sink<Response>
+    cancelled: std.sync.Shared<std.sync.WaitFlag>
+}
+
+// Queries and local channel calls share the same ordered reservation
+// queue. Only an admitted channel call may transfer its reply port.
+priv enum CommandPort { Query(Port), Call(channels.CallSender) }
+
+priv fn discard_port(move port: CommandPort) {
+    match move port {
+        .Query(query) => release_port(move query),
+        .Call(call) => call.release(),
+    }
+}
+
+priv fn close_port(move port: CommandPort) {
+    match move port {
+        .Query(query) => finish(move query, .Closed),
+        .Call(call) => call.close(),
+    }
+}
+
+priv linear struct Envelope {
+    command: Command
+    port: Option<CommandPort>
+    held: u64
+}
+
+priv fn release_port(move port: Port) {
+    let Port { sender, cancelled } = move port
+    sender.release()
+    std.sync.Shared.release<std.sync.WaitFlag>(move cancelled)
+}
+
+priv fn finish(move port: Port, move result: CallResult) {
+    let _ = port.sender.try_send(.Regular(move result))
+    release_port(move port)
+}
+
+/// The ordinary command FIFO determines ordering. A parallel bounded channel
+/// owns the linear reply handles. Always reserve and take both under the
+/// mailbox lock so cancellation cannot shift one reply onto another call.
+priv fn reserve(p: Publisher, move port: Option<CommandPort>, status: Admission) -> Admission {
+    let .Some(next) = move port else { return status }
+    if !(status is .Queued(_)) { discard_port(move next); return status }
+    match p.answers.try_send(move next) {
+        .Ok(()) => status,
+        .Err(.Full { item }) => { discard_port(move item); .Full },
+        .Err(.Closed { item }) => { discard_port(move item); .Closed },
+    }
+}
+
+priv fn invoke(mut hub: channels.Hub, move command: Command, move port: CommandPort, limit: u64, now_ms: u64)
+    -> Outcome needs { channels.SocketHandler, channels.Guard, channels.Calls, channels.Inbox } {
+    match move port {
+        .Query(query) => invoke_query(mut hub, move command, move query, limit, now_ms),
+        .Call(sender) => {
+            let .Call { to, event } = move command else { sender.close(); return .Failed }
+            match hub.request_call(to.peer, to.message, event, move sender) {
+                .Answered => .Answered,
+                .Deferred => .Deferred,
+                .Failed(.Stale) => .Stale,
+                .Failed(_) => .Failed,
+            }
+        },
+    }
+}
+
+priv fn invoke_query(mut hub: channels.Hub, move command: Command, move port: Port, limit: u64, now_ms: u64)
+    -> Outcome needs { channels.SocketHandler, channels.Guard, channels.Inbox } {
+    if port.cancelled.with({ flag => flag.is_set() }) {
+        release_port(move port)
+        return .Stale
+    }
+    if command is .Publish { .. } || command is .PublishFrom { .. } {
+        return apply_publication(mut hub, move command, move port, limit)
+    }
+    if command is .Lease(_) { return apply_lease(mut hub, move command, move port, now_ms) }
+    if command is .Destinations(topic) {
+        let .Some(peers) = hub.destinations_at_most(limit / 16, topic) else {
+            finish(move port, .Failed(.TooLarge))
+            return .Failed
+        }
+        let _ = port.sender.try_send(.Peers(move peers))
+        release_port(move port)
+        return .Answered
+    }
+    if command is .ProfileKeys(topic) {
+        let work = try { hub.profile_ticket(topic, limit)? } catch {
+            failure => {
+                finish(move port, .Failed(failure))
+                return .Failed
+            },
+        }
+        let _ = port.sender.try_send(.Ticket(move work))
+        release_port(move port)
+        return .Answered
+    }
+    if command is .Presence { topic, key } {
+        let .Some(text) = hub.presence_json(topic, limit, key) else {
+            finish(move port, .Failed(.TooLarge))
+            return .Failed
+        }
+        let _ = port.sender.try_send(.State(move text))
+        release_port(move port)
+        return .Answered
+    }
+    finish(move port, .Closed)
+    .Failed
+}
+
+priv fn timed_out(p: Publisher) {
+    std.sync.Mutex.with<Mailbox, ()>(p.queue, { mut box =>
+        box.stats.timeouts = box.stats.timeouts.saturating_add(1)
+    })
+}
+
+/// Call from a worker or independent task, never from the owner. The
+/// caller waits for at most 30 seconds. A timeout cancels queued work,
+/// but cannot roll back a callback that has already started.
+pub fn Publisher.call(p: Publisher, to: Target, move event: channels.Push, timeout_ms: u64 = 1000) -> CallResult {
+    let bytes = size(to).saturating_add(event.size())
+    let reply = std.sync.Channel.new<channels.CallResponse>(1)
+    defer reply.release()
+    let cancelled = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer { std.sync.Shared.release<std.sync.WaitFlag>(move cancelled) }
+    let sender = channels.CallSender.new(reply.sink(), cancelled.share(), p.config.response_bytes)
+    let allowed = event.application() && timeout_ms != 0 && timeout_ms <= 30_000
+    let command = Command.Call { to: to.clone(), event }
+    let status = offer(p, .Local, allowed, bytes, move command, false, .Some(.Call(move sender)))
+    if !(status is .Queued(_)) { return .Rejected(status) }
+    match reply.recv_timeout(timeout_ms * 1_000_000) {
+        .Ok(answer) => match move answer {
+            .Answer(value) => .Answer(move value),
+            .Failed(reason) => .Failed(reason),
+            .Timeout => { timed_out(p); .Timeout },
+            .Closed => .Closed,
+        },
+        .Err(reason) => {
+            cancelled.with({ flag => flag.notify_all() })
+            if reason == .Closed { return .Closed }
+            timed_out(p)
+            .Timeout
+        },
+    }
+}
+
+/// Read this owner's current projection, including locally attached replicas.
+/// Only a trusted independent producer may wait for this result.
+pub fn Publisher.presence(p: Publisher, topic: str, key: Option<str> = .None, timeout_ms: u64 = 1000)
+    -> PresenceResult {
+    let valid = !topic.is_empty() && topic.len() <= 255
+    let bytes = topic.len()
+    if key is .Some(name) {
+        valid = valid && !name.is_empty() && name.len() <= 255
+        bytes = bytes.saturating_add(name.len())
+    }
+    let command = Command.Presence {
+        topic: if valid { topic.clone() } else { "" },
+        key: if valid { key.clone() } else { .None },
+    }
+    let reply = request(p, move command, bytes, valid, timeout_ms)
+    match move reply {
+        .State(text) => .State(move text),
+        .Published(_) => .Failed(.Invalid),
+        .Peers(_) => .Failed(.Invalid),
+        .Lease(_) => .Failed(.Invalid),
+        .Ticket(_) => .Failed(.Invalid),
+        .Regular(outcome) => match outcome {
+            .Rejected(reason) => .Rejected(reason),
+            .Failed(reason) => .Failed(reason),
+            .Timeout => .Timeout,
+            .Closed => .Closed,
+            .Answer(_) => .Failed(.Invalid),
+        },
+    }
+}
+
+priv fn request(p: Publisher, move command: Command, bytes: u64, valid: bool, timeout_ms: u64,
+    scope: Scope = .Local) -> Response {
+    let reply = std.sync.Channel.new<Response>(1)
+    defer reply.release()
+    let cancelled = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer { std.sync.Shared.release<std.sync.WaitFlag>(move cancelled) }
+    let port = Port { sender: reply.sink(), cancelled: cancelled.share() }
+    let allowed = valid && timeout_ms != 0 && timeout_ms <= 30_000
+    let status = offer(p, scope, allowed, bytes, move command, false, .Some(.Query(move port)))
+    if !(status is .Queued(_)) { return .Regular(.Rejected(status)) }
+    match reply.recv_timeout(timeout_ms * 1_000_000) {
+        .Ok(answer) => move answer,
+        .Err(reason) => {
+            cancelled.with({ flag => flag.notify_all() })
+            if reason == .Closed { return .Regular(.Closed) }
+            timed_out(p)
+            .Regular(.Timeout)
+        },
+    }
+}

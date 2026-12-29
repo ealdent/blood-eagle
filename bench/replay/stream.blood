@@ -1,0 +1,85 @@
+/// Two edits of one displayed row per iteration. The server has
+/// already rendered both responses and decoded JSON stays outside
+/// the timed loop. Only the native test client applies the diffs.
+namespace replay
+
+priv struct Replay {
+    client: phxview.TestClient
+    clear: std.json.Value
+    sunny: std.json.Value
+}
+
+// One long edited key is enough to expose avoidable copies in the
+// stream ID reader without changing all other rows in the fixture.
+priv const LONG_READING: str = "field-observation-north-2026-042"
+
+priv fn edits(n: u64, key: str = "id-2") -> Replay fails { phxview.Error, pulse.Error, html.Error, std.NotFound } {
+    let stream = phxview.Stream.new("weather", "readings", "records",
+        phxview.StreamOptions { rows: 100 }, .Some(phxview.Viewport {}))?
+    let page = pulse.Session.mount<u64>(0, { _ =>
+        let frame = pulse.Frame.new()
+        frame.add("readings", stream.placeholder())?
+        frame
+    })?
+    let wire = phxview.Projection.mount("weather", page)?
+    let client = phxview.TestClient.new("weather")?
+    let initial = stream.batch()
+    for i in 0..n {
+        let reading = html.strict"<p>Light snow in the north, station $i</p>"?
+        if i == 2 { initial.insert(key, move reading)? }
+        else { initial.insert("id-$i", move reading)? }
+    }
+    client.mount(wire.join_with_streams(page, [initial])?.get("rendered")?)?
+    let first = stream.batch()
+    let second = stream.batch()
+    first.update(key, html.strict"<p>Clear</p>"?)?
+    second.update(key, html.strict"<p>Sunny</p>"?)?
+    let clear = wire.stream_reply(page, [first])?.get("diff")?
+    let sunny = wire.stream_reply(page, [second])?.get("diff")?
+    Replay { client, clear, sunny }
+}
+
+priv fn measure(mut b: std.perf.Bencher, n: u64, key: str = "id-2") -> u64 {
+    let run = edits(n, key) ?? return 0
+    let total = 0u64
+    while b.step() {
+        run.client.apply(run.clear) ?? return 0
+        run.client.apply(run.sunny) ?? return 0
+        let id = run.client.id("readings") ?? return 0
+        total = total.wrapping_add(id.black_box())
+    }
+    let rows = run.client.stream("readings") ?? return 0
+    if rows.len() != n || rows.get(key) != .Some("<p>Sunny</p>") { return 0 }
+    total
+}
+
+pub fn bench_client_stream_six(mut b: std.perf.Bencher) -> u64 { measure(mut b, 6) }
+pub fn bench_client_stream_forty(mut b: std.perf.Bencher) -> u64 { measure(mut b, 40) }
+
+pub fn bench_client_stream_long_six(mut b: std.perf.Bencher) -> u64 { measure(mut b, 6, LONG_READING) }
+pub fn bench_client_stream_long_forty(mut b: std.perf.Bencher) -> u64 { measure(mut b, 40, LONG_READING) }
+
+test "edit a row with a non-inline key using only its rendered name" {
+    let run = edits(40, LONG_READING)?
+    run.client.apply(run.clear)?
+    assert run.client.row("readings", LONG_READING) == .Some("<p>Clear</p>")
+    run.client.apply(run.sunny)?
+    assert run.client.row("readings", LONG_READING) == .Some("<p>Sunny</p>")
+    assert run.client.row("readings", "id-2").is_none()
+}
+
+test "stream replay updates the same row twice without disturbing its neighbors" {
+    for n in [6u64, 40u64] {
+        let run = edits(n)?
+        run.client.apply(run.clear)?
+        let first = run.client.stream("readings") ?? fail phxview.Error.InvalidStream
+        assert first.get("id-2") == .Some("<p>Clear</p>")
+        run.client.apply(run.sunny)?
+        let second = run.client.stream("readings") ?? fail phxview.Error.InvalidStream
+        assert second.len() == n && second.get("id-2") == .Some("<p>Sunny</p>")
+        for i in 0..n {
+            assert second.keys()[i] == "id-$i"
+            if i != 2 { assert second.get("id-$i") == first.get("id-$i") }
+        }
+    }
+}

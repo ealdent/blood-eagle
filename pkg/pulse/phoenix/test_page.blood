@@ -1,0 +1,128 @@
+/// Build the first LiveSocket join from the document served over HTTP.
+/// Observe rendered data only. No script runs or network requests are made.
+namespace phxview
+
+priv struct TestDocument {
+    root: str = ""
+    ticket: str = ""
+    base: Option<str> = .None
+    assets: Vec<str> = []
+}
+
+priv fn track_asset(mut page: TestDocument, tag: FormTag) {
+    // LiveSocket reads reflected src and href properties. A similarly
+    // named attribute on a div does not identify a resource.
+    let key = match tag.name {
+        "audio" | "embed" | "iframe" | "img" | "input" | "script" | "source" |
+        "track" | "video" => "src",
+        "a" | "area" | "base" | "link" => "href",
+        _ => return,
+    }
+    if has_attr(tag, key) { page.assets.push(form_attr(tag, key).to_owned()) }
+}
+
+// The HTTP page and a reconstructed connected render share the same
+// ID space rules. Template contents are inert until inserted into a DOM.
+priv fn walk_page_ids(
+    text: view str, visit: FormTag -> () from {} fails E,
+) -> Option<str> from {} fails { Error, E } {
+    let ids = Set.new<str>()
+    let at = 0u64
+    let inert = 0u64
+    loop {
+        let found = form_tag(text, mut at) ?? fail Error.InvalidMessage
+        let .Some(tag) = found else { break }
+        if tag.close {
+            if tag.name == "template" && inert > 0 { inert -= 1 }
+            continue
+        }
+        match tag.name {
+            "script" | "style" | "title" | "textarea" | "noscript" | "iframe" | "noembed" | "xmp" => {
+                let _ = form_text(text, mut at, tag.name) ?? fail Error.InvalidMessage
+            },
+            _ => {},
+        }
+        let hidden = inert > 0
+        if tag.name == "template" { inert += 1 }
+        if hidden { continue }
+
+        let id = form_attr(tag, "id")
+        if !id.is_empty() && !ids.insert_str_view(id) { return .Some(id.to_owned()) }
+        visit(tag)?
+    }
+    if inert > 0 { fail Error.InvalidMessage }
+    .None
+}
+
+priv fn page_shell(text: view str) -> TestDocument fails { Error } {
+    let page = TestDocument {}
+    let repeated = walk_page_ids(text, { tag =>
+        if tag.name == "base" && page.base.is_none() && has_attr(tag, "href") {
+            page.base = .Some(form_attr(tag, "href").to_owned())
+        }
+        if has_attr(tag, "phx-track-static") { track_asset(mut page, tag) }
+        if !has_attr(tag, "data-phx-main") { return }
+        let id = form_attr(tag, "id")
+        if !page.root.is_empty() || !valid_root(id) || has_attr(tag, "data-phx-sticky") ||
+            has_attr(tag, "data-phx-parent-id") { fail Error.InvalidRoot }
+        if !form_attr(tag, "data-phx-static").is_empty() { fail Error.Unsupported }
+        page.root = id.to_owned()
+        page.ticket = form_attr(tag, "data-phx-session").to_owned()
+        if page.ticket.is_empty() { fail Error.InvalidTicket }
+    })?
+    if repeated.is_some() { fail .DuplicateItem }
+    if page.root.is_empty() { fail .InvalidRoot }
+    move page
+}
+
+priv fn check_location(url: std.url.Url) fails { Error } {
+    if (url.scheme != "http" && url.scheme != "https") || !url.userinfo.is_empty() { fail .InvalidRoute }
+}
+
+priv fn initial_parameters(
+    page: TestDocument, location: std.url.Url, params: std.json.Value,
+) -> std.json.Value fails { Error } {
+    let data = Map.new<str, std.json.Value>()
+    overlay(mut data, params)?
+    if !page.assets.is_empty() {
+        let base = if page.base is .Some(href) {
+            let resolved = location.resolve(href) ?? fail Error.InvalidRoute
+            check_location(resolved)?
+            move resolved
+        } else { location.clone() }
+        let items = std.buf.new<std.json.Value>()
+        for entry in page.assets {
+            let asset = base.resolve(entry) ?? fail Error.InvalidRoute
+            check_location(asset)?
+            items.push(string(asset.text))
+        }
+        data.insert("_track_static", .List { items })
+    }
+    data.insert("_mounts", std.json.Value.from_u64(0))
+    data.insert("_mount_attempts", std.json.Value.from_u64(0))
+    let _ = data.remove("_live_referer")
+    let out = std.json.object()
+    let values = data.into_entries()
+    for (key, value) in move values { put(mut out, key, move value) }
+    out.finish()
+}
+
+/// Read a well-formed document body or html.Html.as_str(). Supply the final
+/// absolute URL and any application connect parameters. Pass the resulting
+/// message through the normal authorization path before mounting the client.
+pub fn open_page(
+    text: view str, url: str, params: std.json.Value = .Null,
+) -> (TestClient, channels.Message) fails { Error } {
+    let page = page_shell(text)?
+    let location = std.url.parse(url) ?? fail Error.InvalidRoute
+    check_location(location)?
+    let client = TestClient.new(page.root)?
+    let payload = std.json.object()
+    put(mut payload, "session", string(page.ticket))
+    put(mut payload, "url", string(location.text))
+    put(mut payload, "params", initial_parameters(page, location, params)?)
+    put(mut payload, "static", .Null)
+    put(mut payload, "sticky", .Bool { value: false })
+    let request = test_message(client, "phx_join", payload.finish())
+    (move client, move request)
+}

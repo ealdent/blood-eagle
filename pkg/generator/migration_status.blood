@@ -1,0 +1,103 @@
+namespace generator
+
+pub fn has_migration_status(p: Project) -> bool { contains_kind(p, "migration_status") }
+
+/// Status and migrate use the same compiled, dialect-specific scripts.
+/// A split application runs this code in its existing data package.
+priv fn migration_status_source(p: Project) -> str {
+    if split_layout(p) || !contains_kind(p, "migration_status") { return "" }
+    let source = r#"priv fn eagle_migration_plan() -> Vec<sql.Migration> needs { sql.Db } {
+    [
+@entries@    ]
+}
+
+@derive(sql.Row)
+priv struct EagleAppliedMigration {
+    version: i64, name: str, checksum: str,
+}
+
+@derive(std.Json, Eq)
+@visibility@struct EagleMigrationState {
+    @field@version: i64,
+    @field@name: str,
+    @field@status: str,
+}
+
+/// Read only the migration ledger. Unknown rows never expose arbitrary
+/// database names, script text or checksums to the command's output.
+@visibility@fn migration_status() -> Vec<EagleMigrationState> needs { sql.Db } fails { sql.Error } {
+    provide { sql.ReadOnly } {
+        let exists = if sql.Db.dialect() is .Postgres {
+            sql"SELECT CASE WHEN pg_catalog.to_regclass('schema_migrations') IS NULL THEN 0 ELSE 1 END".scalar<i64>()?
+        } else {
+            sql"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_migrations'".scalar<i64>()?
+        }
+        let rows: Vec<EagleAppliedMigration> = if exists == 0 { [] } else {
+            sql"SELECT version, substr(name, 1, 256) AS name, substr(checksum, 1, 65) AS checksum FROM schema_migrations ORDER BY version LIMIT 4097".query_as<EagleAppliedMigration>()?
+        }
+        // A valid project contains at most 4096 declarations. Bound
+        // inspection independently of the size of an external ledger.
+        if rows.len() > 4096 { fail sql.Error.Usage }
+        for i in 1..rows.len() {
+            if rows[i - 1].version == rows[i].version { fail sql.Error.Decode }
+        }
+        let planned = eagle_migration_plan()
+        let report: Vec<EagleMigrationState> = []
+        let i: u64 = 0
+        let j: u64 = 0
+        while i < planned.len() || j < rows.len() {
+            if j < rows.len() && (i == planned.len() || rows[j].version < planned[i].version) {
+                report.push(EagleMigrationState { version: rows[j].version, name: "", status: "unknown" })
+                j += 1
+                continue
+            }
+            let item = planned[i]
+            let status = "pending"
+            if j < rows.len() {
+                if rows[j].version == item.version {
+                    status = if rows[j].checksum != sql.Migration.checksum(item.up) { "changed" }
+                        else if rows[j].name != item.name { "renamed" }
+                        else { "applied" }
+                    j += 1
+                } else { status = "out_of_order" }
+            }
+            report.push(EagleMigrationState { version: item.version, name: item.name.clone(), status })
+            i += 1
+        }
+        report
+    }
+}
+
+"#
+    source.replace("@entries@", migration_entries(p))
+        .replace("@visibility@", if library(p) { "pub " } else { "priv " })
+        .replace("@field@", if library(p) { "pub " } else { "" })
+}
+
+priv fn migration_commands(p: Project, source: str) -> str {
+    let setup = r#"    let reporting = mode == "migrations.status" || mode == "migrations.check"
+    if mode != "migrate" && !reporting { return usage() }"#
+    let check = r#"            if reporting {
+                let rows = @domain@migration_status()?
+                let body = std.json.encode_pretty(rows)
+                body.push("\n")
+                std.sys.Stdio.write_out(body)?
+                if mode == "migrations.check" {
+                    for row in rows {
+                        if row.status != "applied" { return 1 }
+                    }
+                }
+                return 0
+            }
+"#.replace("@domain@", domain_prefix(p))
+    let modified = source.replace("@checks@", "@checks@${migration_status_source(p)}")
+        .replace(r#"    if mode != "migrate" { return usage() }"#, setup)
+        .replace("@preflight@", "${prefix_preflight(p)}$check${external_preflight(p)}")
+    if postgres(p) { return modified }
+    let file = r#"        if reporting && (!std.sys.Fs.exists(path)? || path == ":memory:") {
+            return startup_failed("no existing SQLite database for migration status")
+        }
+"#
+    let open = "        provide { sql.sqlite.Open(path, busy_ms: 2000) } {"
+    modified.replace(open, "$file$open")
+}

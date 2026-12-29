@@ -1,0 +1,106 @@
+namespace orders
+
+/// Keep the original Date and Message-ID across explicit retries. Neither
+/// field promises that a relay or recipient deduplicates the message.
+priv fn receipt(work: durable.Delivery) -> mailer.Prepared needs { sql.Db }
+    fails { sql.Error, durable.Error } {
+    let order = std.json.decode<Order>(work.payload) ?? fail durable.Error.Storage
+    if work.key != "order-${order.id}" { fail durable.Error.Storage }
+    let ns = sql"""
+        SELECT m.created_ns FROM order_mail m JOIN orders o ON m.order_id=o.id
+        WHERE m.job_id=${work.lease.id.to_i64()} AND o.id=${order.id} AND o.cents=${order.cents}
+        """.scalar<i64>()?
+    let message = mailer.Message {
+        sender: mailer.Mailbox { address: "orders@example.test" },
+        to: [mailer.Mailbox { address: "buyer@example.test" }],
+        subject: "Receipt for order ${order.id}",
+        body: .Text("Order ${order.id} totals ${order.cents} cents.\n"),
+    }
+    message.prepare(work.key, std.time.Timestamp { ns }) ?? fail durable.Error.Storage
+}
+
+priv fn transfer(move message: mailer.Prepared) -> durable.Outcome needs { mailer.Adapter } {
+    let _ = try { mailer.Adapter.deliver(move message)? } catch {
+        e => return match e {
+            .Unavailable | .Full => .Retry,
+            .Unconfirmed => .Unconfirmed,
+            .Rejected | .Conflict => .Discard,
+        },
+    }
+    .Complete
+}
+
+priv fn report(state: durable.State) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let status = match state {
+        .Completed => "completed", .Pending => "pending", .Review => "review",
+        .Exhausted => "exhausted", .Expired => "expired", .Cancelled => "cancelled",
+        .Running => "running", .Delivering => "delivering",
+    }
+    std.sys.Stdio.write_out("$status\n")?
+    0
+}
+
+priv fn send(lease: u64, hold: bool) -> u8
+    needs { durable.Consumer, sql.Db, std.sys.Clock, mailer.Adapter, std.sys.Stdio }
+    fails { sql.Error, durable.Error, std.sys.IoError } {
+    let work = match durable.Consumer.poll(lease)? {
+        .Idle => { std.sys.Stdio.write_out("idle\n")?; return 0 },
+        .Continue => { std.sys.Stdio.write_out("rescan\n")?; return 0 },
+        .Ready(item) => move item,
+    }
+    let message = receipt(work)?
+    // Each call commits independently. Losing the worker before the marker
+    // is safe to retry. Losing it during or after the transfer is ambiguous.
+    durable.Consumer.begin_effect(work.lease)?
+    if std.sys.Clock.wall().ns.to_u64() / 1000000 >= work.lease.until { fail durable.Error.Stale }
+    let outcome = transfer(move message)
+    if hold && outcome == .Complete {
+        std.sys.Stdio.write_out("accepted ${work.key} ${work.lease.attempt}\n")?
+        let _ = std.sys.Stdio.read_all_bytes(1)?
+    }
+    report(durable.Consumer.finish(work.lease, outcome)?)?
+}
+
+priv fn mail_command(q: outbox.Queue, args: Vec<str>, lease: u64) -> u8
+    needs { sql.Db, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Poll }
+    fails { sql.Error, durable.Error, std.sys.IoError } {
+    if args[0] == "reviews" && args.len() <= 2 {
+        let after = if args.len() == 2 { std.num.parse_u64(args[1]) ?? return usage() } else { 0 }
+        let page = q.reviews(after)?
+        std.sys.Stdio.write_out("${std.json.encode(page)}\n")?
+        return 0
+    }
+    if args[0] == "prune-mail" && args.len() == 2 {
+        let before = std.num.parse_u64(args[1]) ?? return usage()
+        let removed = q.prune(before, 64)?
+        std.sys.Stdio.write_out("pruned $removed\n")?
+        return 0
+    }
+    try {
+        if args[0] == "resolve" && args.len() == 4 {
+            let id = std.num.parse_u64(args[1]) ?? return usage()
+            let attempt = std.num.parse_u64(args[2]) ?? return usage()
+            let decision: durable.Resolution = match args[3] {
+                "delivered" => .Delivered, "retry" => .Retry, "discard" => .Discard,
+                _ => return usage(),
+            }
+            let now = std.sys.Clock.wall().ns.to_u64() / 1000000
+            return report(q.resolve(durable.Review { id, attempt }, decision, now)?)?
+        }
+        if args[0] == "send" && (args.len() == 1 || (args.len() == 2 && args[1] == "--hold")) {
+            let port = std.num.parse_u64(std.sys.Env.var("BLOOD_MAIL_PORT") ?? "") ?? 0
+            let wait = std.num.parse_u64(std.sys.Env.var("BLOOD_MAIL_TIMEOUT_MS") ?? "2000") ?? 0
+            if port == 0 || port > 65535 || wait == 0 || wait >= lease {
+                std.sys.Stdio.eprintln("Set a local BLOOD_MAIL_PORT and a positive mail timeout shorter than the lease.")
+                return 2
+            }
+            provide { smtp.Loopback(port.to_u16(), wait), outbox.Consumer(q) } {
+                return send(lease, args.len() == 2)?
+            }
+        }
+        usage()
+    } catch {
+        durable.Error.Stale => { std.sys.Stdio.write_out("stale\n")?; 3 },
+        _ => ?,
+    }
+}

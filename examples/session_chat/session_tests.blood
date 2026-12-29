@@ -1,0 +1,64 @@
+namespace session_chat
+
+priv fn browser_request(app: Settings, time: u64, grant: str) -> channels.Connect
+    needs { std.sys.Random } fails { session.Error } {
+    let state = session.open(app.browser, app.keys, "", time)?
+    state.put("account_token", grant.clone())
+    let line = state.header(app.browser, app.keys, time)? ?? fail session.Error.Unavailable
+    let to = line.find(";") ?? line.len()
+    let req = channels.Connect {
+        target: "/socket/longpoll?vsn=2.0.0", transport: .LongPoll, auth_token: .Some(state.csrf()),
+    }
+    req.headers.insert("host", "app.example.test")
+    req.headers.insert("cookie", line[0..to].clone())
+    req.headers.insert("sec-fetch-site", "same-origin")
+    move req
+}
+
+test "polling remains bound to the original browser and its live account grant" {
+    provide { std.sys.Host } {
+        let db = std.sync.Shared.new_mutex(auth.Directory.new()?)
+        defer std.sync.Shared.release_mutex(move db)
+        let browser = session.Config { origin: .Some("https://app.example.test") }
+        let app = Settings { browser, keys: session.Keys.fresh()?, proof: .AuthToken }
+        defer app.keys.wipe()
+        provide { auth.Memory(db), Rooms(app, db), Live(app, db) } {
+            let .Some(time) = now() else { assert false; return }
+            let guest = create_guest(time)?
+            let other = create_guest(time)?
+            let owner = guest.scope.user.subject
+            let foreign = other.scope.user.subject
+            let request = browser_request(app, time, guest.token)?
+            let alternate = browser_request(app, time, guest.token)?
+            let other_request = browser_request(app, time, other.token)?
+            let hub = channels.Hub.new(channels.Limits { identity_bytes: 256 })
+            assert hub.instrument(32)
+            let id = hub.connect(request)?
+            let second = hub.connect(other_request)?
+            assert hub.active(id) && hub.active(second)
+            assert !hub.resume(id, alternate) && !hub.resume(id, other_request)
+            let .Some(binding) = request.auth_token.clone() else { assert false; return }
+            request.auth_token = .None
+            assert hub.resume(id, request)
+            let bad = "[\"1\",\"1\",\"account:$foreign\",\"phx_join\",{}]"
+            let allowed = "[\"2\",\"2\",\"account:$owner\",\"phx_join\",{}]"
+            assert hub.receive(id, bad, false) == .Accepted && !hub.joined(id, "account:$foreign")
+            let .Some(rejection) = hub.pop(id) else { assert false; return }
+            assert std.bytes.to_str(rejection.bytes)?.contains("error")
+            assert hub.receive(id, allowed, false) == .Accepted && hub.joined(id, "account:$owner")
+            let .Some(join) = hub.pop(id) else { assert false; return }
+            let output = std.bytes.to_str(join.bytes)?
+            assert output.contains(owner)
+            let snapshot = std.json.encode(hub.inventory())
+            let events = std.json.encode(hub.observations().events)
+            for text in [output, snapshot, events] {
+                assert !text.contains(guest.token) && !text.contains(binding) && !text.contains(other.token)
+            }
+            assert auth.Accounts.logout(guest.token)?
+            assert !hub.active(id) && !hub.resume(id, request)
+            assert (try hub.connect(alternate)).is_err()
+            assert hub.active(second) && hub.resume(second, other_request)
+            assert hub.disconnect(id) && hub.disconnect(second)
+        }
+    }
+}

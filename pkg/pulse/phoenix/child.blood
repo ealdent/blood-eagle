@@ -1,0 +1,130 @@
+/// A nested LiveView has its own channel, session, component IDs and
+/// revision. Keep this gate in the same authorized owner as the parent.
+/// A sticky view can survive replacement of the main channel under the
+/// same authenticated root. Its own channel still needs explicit cleanup.
+namespace phxview
+
+@derive(Copy, Eq, Show)
+pub enum ChildMode { Nested, Sticky }
+
+pub struct Child {
+    priv parent: str
+    priv root: str
+    priv ticket: str
+    priv mode: ChildMode
+    priv member: Option<u64> = .None
+}
+
+pub fn Child.new(parent: str, root: str, ticket: str, mode: ChildMode = .Nested) -> Child fails { Error } {
+    if !valid_root(parent) || !valid_root(root) || parent == root { fail .InvalidRoot }
+    if ticket.is_empty() || ticket.len() > 1024 { fail .InvalidTicket }
+    Child { parent: parent.clone(), root: root.clone(), ticket: ticket.clone(), mode }
+}
+
+pub fn Child.sticky(child: Child) -> bool { child.mode == .Sticky }
+
+/// Place the result inside a stable region of the named parent. The same
+/// markup supplies a usable native form before the nested channel joins.
+pub fn Child.document<S>(
+    child: Child, projection: Projection, session: pulse.Session<S>, connected: bool,
+    streams: [StreamBatch] = [],
+) -> html.Html fails { Error, html.Error } {
+    if child.root != projection.root { fail Error.InvalidRoot }
+    if !connected { return projection.document_with_streams(session, streams)? }
+    let seeds = if streams.is_empty() { Map.new<str, html.Html>() } else {
+        if projection.version() != session.version() { fail .OutOfSync }
+        static_streams(projection, session.frame(), streams, 0)?
+    }
+    container(projection, session, child.ticket, child.parent, move seeds, child.sticky())?
+}
+
+pub fn Child.bound(child: Child, id: u64) -> bool { child.member == .Some(id) }
+
+/// Stock child joins have no independently navigable URL. The server
+/// supplies the active parent's ID. The browser must still present the
+/// exact child ticket and pass the application's connect-parameter policy.
+priv fn authorize_child(
+    child: Child, id: u64, parent: str, message: channels.Message,
+    projection: Projection, authorize: std.json.Value -> bool,
+) fails { Error } {
+    if child.parent != parent || projection.root != child.root ||
+        message.topic != "lv:${child.root}" { fail .InvalidRoot }
+    if child.member.is_some() && !child.bound(id) { fail .Occupied }
+    if message.event != "phx_join" || message.binary.is_some() { fail .InvalidMessage }
+    let payload = message.payload
+    if payload.get_view("url").is_some() || payload.get_view("redirect").is_some() { fail .InvalidRoute }
+    if payload.get_view("sticky") is .Some(sticky) {
+        if sticky.as_bool() != .Some(child.sticky()) { fail .Unsupported }
+    } else if child.sticky() { fail .Unsupported }
+    let token = field(payload, "session")?
+    if token.len() != child.ticket.len() || !std.crypto.ct_eq(child.ticket, token) { fail .InvalidTicket }
+    let params = payload.get_view("params") ?? fail .InvalidMessage
+    if !params.is_object() || !authorize(params) { fail .InvalidTicket }
+}
+
+pub fn Child.join<S>(
+    mut child: Child, id: u64, parent: str, message: channels.Message,
+    projection: Projection, session: pulse.Session<S>, authorize: std.json.Value -> bool,
+    events: [pulse.Command] = [],
+) -> std.json.Value fails { Error } {
+    child.join_with_streams(id, parent, message, projection, session, [], authorize, events)?
+}
+
+/// Seed child-owned streams independently on every successful join.
+pub fn Child.join_with_streams<S>(
+    mut child: Child, id: u64, parent: str, message: channels.Message,
+    projection: Projection, session: pulse.Session<S>, streams: [StreamBatch], authorize: std.json.Value -> bool,
+    events: [pulse.Command] = [],
+) -> std.json.Value fails { Error } {
+    authorize_child(child, id, parent, message, projection, authorize)?
+    let reply = if streams.is_empty() { projection.join(session, "", "", events)? }
+        else { projection.join_with_streams(session, streams, "", "", events)? }
+    child.member = .Some(id)
+    reply
+}
+
+/// Send the same child join directly to a channel JSON payload.
+pub fn Child.join_payload<S>(
+    mut child: Child, id: u64, parent: str, message: channels.Message,
+    projection: Projection, session: pulse.Session<S>, authorize: std.json.Value -> bool,
+    events: [pulse.Command] = [],
+) -> channels.Payload fails { Error } {
+    child.join_stream_payload(id, parent, message, projection, session, [], authorize, events)?
+}
+
+/// Membership changes only after both authorization and seed validation.
+pub fn Child.join_stream_payload<S>(
+    mut child: Child, id: u64, parent: str, message: channels.Message,
+    projection: Projection, session: pulse.Session<S>, streams: [StreamBatch], authorize: std.json.Value -> bool,
+    events: [pulse.Command] = [],
+) -> channels.Payload fails { Error } {
+    authorize_child(child, id, parent, message, projection, authorize)?
+    let reply = if streams.is_empty() { projection.join_payload(session, "", "", events)? }
+        else { projection.join_stream_payload(session, streams, "", "", events)? }
+    child.member = .Some(id)
+    reply
+}
+
+pub fn Child.read(
+    child: Child, id: u64, parent: str, message: channels.Message, projection: Projection,
+    files: bool = false,
+) -> Request fails { Error } {
+    if !child.bound(id) || child.parent != parent { fail .NotJoined }
+    if projection.root != child.root { fail .InvalidRoot }
+    if message.event == "live_patch" { fail .InvalidRoute }
+    projection.read(message, "", files)?
+}
+
+/// Nested children end on parent leave. Sticky views can outlive that
+/// channel and release only on their own leave or reset. A late leave from a
+/// different peer must not invalidate a reconnected child.
+pub fn Child.leave(mut child: Child, id: u64, topic: str) -> bool {
+    if !child.bound(id) || (topic != "lv:${child.parent}" && topic != "lv:${child.root}") { return false }
+    if child.sticky() && topic == "lv:${child.parent}" { return false }
+    child.member = .None
+    true
+}
+
+/// A successful single-peer parent reconnect can discard a stale binding
+/// left behind if the old leave raced an in-flight owner callback.
+pub fn Child.reset(mut child: Child) { child.member = .None }

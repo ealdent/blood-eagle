@@ -1,0 +1,136 @@
+namespace library
+
+priv fn migrate() -> u64 needs { sql.Db } fails { sql.Error } {
+    sql.migrate([
+        sql.Migration {
+            version: 1, name: "create_books",
+            up: if sql.Db.dialect() is .Postgres {
+                "CREATE TABLE books (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, title TEXT NOT NULL, author TEXT NOT NULL, year BIGINT NOT NULL, version BIGINT NOT NULL DEFAULT 1)"
+            } else {
+                "CREATE TABLE books (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, author TEXT NOT NULL, year INTEGER NOT NULL, version INTEGER NOT NULL DEFAULT 1)"
+            },
+        },
+        sql.Migration { version: 2, name: "create_receipts", up: transactions.RECEIPTS },
+        sql.Migration { version: 3, name: "index_receipt_expiry", up: transactions.RECEIPT_EXPIRY },
+    ])?
+}
+
+priv fn find_book(id: i64) -> Option<Book> needs { sql.Db } fails { Failure } {
+    sql"SELECT id, title, author, year, version FROM books WHERE id = $id".query_opt<Book>() ?? fail Failure.Unavailable
+}
+
+priv fn conflict(id: i64) -> Failure needs { sql.Db } fails { Failure } {
+    if find_book(id)?.is_some() { .Stale } else { .Missing }
+}
+
+priv enum Command {
+    List(Search), Authors(AuthorQuery), Find(i64), Create(Draft),
+    CreateOnce { draft: Draft, key: transactions.ReceiptKey },
+    Revise(Vec<Revision>),
+    Update { id: i64, expected: i64, draft: Draft },
+    Delete { id: i64, expected: i64 },
+}
+
+priv enum Reply { Created(Creation), Page(Page), Authors(AuthorReport), Record(Book), Revised(u64), Deleted }
+
+/// The owner performs each command as a unit. Only owned command and result
+/// data cross the mailbox. No transaction handle or request escapes its scope.
+priv fn execute(cmd: Command, source: queries.Source) -> Reply needs { sql.Db, std.sys.Clock } fails { Failure } {
+    match cmd {
+        .Authors(query) => .Authors(author_report(source, query) ?? fail Failure.Unavailable),
+        .List(search) => .Page(find_page(source, search) ?? fail Failure.Unavailable),
+        .Find(id) => .Record(find_book(id)? ?? fail Failure.Missing),
+        .Create(draft) => .Record(insert_book(draft)?),
+        .CreateOnce { draft, key } => .Created(create_with_receipt(draft, key)?),
+        .Revise(edits) => .Revised(apply_revisions(edits)?),
+        .Update { id, expected, draft } => {
+            let row = sql"UPDATE books SET title=${draft.title}, author=${draft.author}, year=${draft.year}, version=version+1 WHERE id=$id AND version=$expected RETURNING id, title, author, year, version".returning_opt<Book>() ?? fail Failure.Unavailable
+            .Record(row ?? fail conflict(id)?)
+        },
+        .Delete { id, expected } => {
+            let changed = sql"DELETE FROM books WHERE id=$id AND version=$expected".exec() ?? fail Failure.Unavailable
+            if changed == 0 { fail conflict(id)? }
+            .Deleted
+        },
+    }
+}
+
+priv fn run(queue: repo.Queue<Command, Result<Reply, Failure>>, source: queries.Source) needs { sql.Db, std.sys.Clock } {
+    repo.run<Command, Result<Reply, Failure>>(queue, { cmd => try execute(cmd, source) })
+}
+
+priv const READ_TIMEOUT_NS: u64 = 2500000000
+
+/// Keep the original deadline across all checks. The HTTP worker
+/// owns this wait. The database owner never receives a client handle.
+priv fn read_window(clients: endpoint.Links, client: endpoint.Client, start: u64) -> u64
+    needs { std.sys.Clock } {
+    if !clients.connected(client) { return 0 }
+    let now = std.sys.Clock.now()
+    if now < start || now - start >= READ_TIMEOUT_NS { return 0 }
+    std.num.min(10000000u64, READ_TIMEOUT_NS - (now - start))
+}
+
+priv fn read(sender: repo.Sender<Command, Result<Reply, Failure>>, move cmd: Command,
+    clients: endpoint.Links, client: Option<endpoint.Client>) -> Reply needs { std.sys.Clock } fails { Failure } {
+    let reply = if client is .Some(id) {
+        let start = std.sys.Clock.now()
+        repo.call_while<Command, Result<Reply, Failure>>(sender, move cmd, { => read_window(clients, id, start) })
+            ?? fail Failure.Unavailable
+    } else {
+        repo.call_for<Command, Result<Reply, Failure>>(sender, move cmd, READ_TIMEOUT_NS) ?? fail Failure.Unavailable
+    }
+    match move reply {
+        .Ok(result) => move result,
+        .Err(err) => fail err,
+    }
+}
+
+priv fn submit(sender: repo.Sender<Command, Result<Reply, Failure>>, move cmd: Command) -> Reply fails { Failure } {
+    // Let writes return their final results. A retryable 503 after
+    // an unconfirmed commit could duplicate a write.
+    let reply = repo.call<Command, Result<Reply, Failure>>(sender, move cmd) ?? fail Failure.Unavailable
+    match move reply {
+        .Ok(result) => move result,
+        .Err(err) => fail err,
+    }
+}
+
+priv fn record(sender: repo.Sender<Command, Result<Reply, Failure>>, move cmd: Command) -> Book fails { Failure } {
+    let .Record(book) = submit(sender, move cmd)? else { fail Failure.Unavailable }
+    book
+}
+
+priv layer Repository(
+    sender: repo.Sender<Command, Result<Reply, Failure>>,
+    reads: repo.Sender<Command, Result<Reply, Failure>>,
+    clients: endpoint.Links,
+    client: Option<endpoint.Client>,
+): Books needs { std.sys.Clock } {
+    fn authors(query: AuthorQuery) -> AuthorReport fails { Failure } {
+        let .Authors(summary) = read(reads, .Authors(query.clone()), clients, client)? else { fail Failure.Unavailable }
+        summary
+    }
+    fn list(search: Search) -> Page fails { Failure } {
+        let .Page(entries) = read(reads, .List(search.clone()), clients, client)? else { fail Failure.Unavailable }
+        entries
+    }
+    fn get(id: i64) -> Book fails { Failure } {
+        let .Record(book) = read(reads, .Find(id), clients, client)? else { fail Failure.Unavailable }
+        book
+    }
+    fn create(draft: Draft) -> Book fails { Failure } { record(sender, .Create(draft.clone()))? }
+    fn create_once(draft: Draft, key: transactions.ReceiptKey) -> Creation fails { Failure } {
+        request_creation(sender, draft, key)?
+    }
+    fn update(id: i64, expected: i64, draft: Draft) -> Book fails { Failure } {
+        record(sender, .Update { id, expected, draft: draft.clone() })?
+    }
+    fn revise(edits: [Revision]) -> u64 fails { Failure } {
+        let .Revised(count) = submit(sender, .Revise(edits.to_vec()))? else { fail Failure.Unavailable }
+        count
+    }
+    fn delete(id: i64, expected: i64) fails { Failure } {
+        let _ = submit(sender, .Delete { id, expected })?
+    }
+}

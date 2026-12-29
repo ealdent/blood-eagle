@@ -1,0 +1,56 @@
+namespace jobstore
+
+priv fn reserve(path: str, r: durable.Request) -> durable.Lease needs { std.sys.Fs } fails { durable.Error } {
+    let store = Store.open(path)?
+    defer store.release()
+    provide { Disk(store) } {
+        let q = durable.Queue.open(2)?
+        let id = q.submit(r.clone())?
+        let .Ready(work) = q.poll(10, 200)? else { fail durable.Error.Missing }
+        assert work.lease.id == id && work.payload == r.payload
+        work.lease
+    }
+}
+
+test "a running delivery survives reopening with the original lease and key" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("eagle_jobs")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.r#test.TempDir.path(td)
+        let r = durable.Request { key: "test", payload: "한글\n✎", retry_ms: 20, max_attempts: 2 }
+        let old = reserve(path, r)?
+        for round in 0..3 {
+            let store = Store.open(path)?
+            defer store.release()
+            provide { Disk(store) } {
+                let q = durable.Queue.open(2)?
+                if round == 0 {
+                    assert q.submit(r.clone())? == old.id
+                    assert q.poll(209, 100)? is .Idle
+                    assert q.poll(210, 100)? is .Idle
+                    assert q.next_due()? == .Some(230)
+                    let .Ready(delivery) = q.poll(230, 100)? else { fail durable.Error.Missing }
+                    assert delivery.lease.attempt == 2 && delivery.payload == r.payload
+                    assert (try q.finish(old, .Complete, 231)).err() == .Some(.Stale)
+                    assert q.finish(delivery.lease, .Complete, 231)? == .Completed
+                } else if round == 1 {
+                    assert q.submit(r.clone())? == old.id
+                    assert q.poll(500, 100)? is .Idle
+                    assert q.prune(500, 1)? == 1
+                } else {
+                    assert q.len()? == 0
+                    assert q.submit(r.clone())? == old.id + 1
+                }
+            }
+        }
+    }
+}
+
+test "refuse unknown journal records and noncanonical encodings" {
+    let value = durable.Job { id: 9, request: durable.Request { key: "k", payload: "" }, at: 0 }
+    let valid = encode(value)
+    assert decode("v1/9", valid)? == value
+    assert (try decode("v1/8", valid)).err() == .Some(.Storage)
+    assert (try decode("v1/9", valid.replace("pending", "unknown"))).err() == .Some(.Storage)
+    assert (try decode("v1/9", " $valid")).err() == .Some(.Storage)
+}

@@ -1,0 +1,111 @@
+namespace routes
+
+test "a verified child link round trips through its forwarded mount without double encoding" {
+    let scope = Scope { prefix: "/org/{tenant}" }
+    let table = scope.forward(Forward { first_id: 20, path: "/admin", handler: "admin", methods: [.Get, .Post] })?
+    let parent = links(table)?
+    let child = links(child_table())?
+    let root = child.destination(44)?
+    let prefix = parent.forward(20, [("tenant", "Main")], move root)?
+    assert prefix.path([("page", "1")]) == "/org/Main/admin?page=1"
+
+    let value = child.destination(45, [("code", "€ %20")])?
+    let target = parent.forward(20, [("tenant", "A+B")], move value)?
+    let path = target.path([("q", "a+b"), ("q", "c d")])
+    assert path == "/org/A%2BB/admin/logs/%E2%82%AC%20%2520?q=a%2Bb&q=c%20d"
+    provide { Parent(move table, compile(child_table())?) } {
+        let result = http.call(.Post, path, "X-Marker: passed", "body")
+        assert result.status == 200 && result.header("X-Tenant") == .Some("A%2BB")
+        assert std.bytes.to_str(result.body.as_bytes())? ==
+            "45|/logs/%E2%82%AC%20%2520|q=a%2Bb&q=c%20d|passed|%E2%82%AC%20%2520|body"
+    }
+}
+
+test "forwarded links check exposed methods and literal siblings in every router" {
+    let table = Scope {}.forward(Forward { first_id: 20, path: "/admin", handler: "admin", methods: [.Get] })?
+    table.push(Route { id: 88, method: .Get, pattern: "/admin/books/7", handler: "override" })
+    let parent = links(table)?
+    let catalog = link_table()
+    catalog.push(Route { id: 65, method: .Head, pattern: "/meta", handler: "head" })
+    let book = links(catalog)?
+    let ok = book.destination(90, [("id", "6")])?
+    assert parent.forward(20, [], move ok)?.path() == "/admin/books/6"
+    let head = book.destination(65)?
+    assert parent.forward(20, [], move head)?.path() == "/admin/meta"
+    let shadow = book.destination(90, [("id", "7")])?
+    assert (try parent.forward(20, [], move shadow)) is .Err(.Shadowed { id: 21, by: 88 })
+    assert (try book.destination(90, [("id", "featured")])) is .Err(.Shadowed { id: 90, by: 7 })
+    let post = links(child_table())?.destination(45, [("code", "abc")])?
+    assert (try parent.forward(20, [], move post)) is .Err(.UnknownRoute { id: 20 })
+    let fake = book.destination(7)?
+    assert (try parent.forward(88, [], move fake)).is_err()
+    let extra = book.destination(7)?
+    assert (try parent.forward(std.u32.MAX, [], move extra)).is_err()
+}
+
+test "nested forwarding can end at a named public origin" {
+    let outer = Scope { prefix: "/{region}" }.forward(Forward {
+        first_id: 40, path: "/store", handler: "store", methods: [.Get],
+    })?
+    let sites = hosts([Host { pattern: "*.store.test", table: outer }])?
+    let exposed = sites.links([SiteOrigin {
+        name: "main", origin: Origin.parse("https://main.store.test")?, host_pattern: "*.store.test",
+    }])?
+    let nested = links(Scope {}.forward(Forward {
+        first_id: 100, path: "/{lang}", handler: "catalog", methods: [.Get],
+    })?)?
+    let root = links(Scope {}.forward(Forward {
+        first_id: 10, path: "/", handler: "root", methods: [.Get],
+    })?)?
+    let item = links(link_table())?.destination(90, [("id", "a&b")])?
+    let leaf = root.forward(10, [], move item)?
+    let store = nested.forward(100, [("lang", "fr")], move leaf)?
+    let url = exposed.forward_url("main", 40, [("region", "Québec")], move store,
+        [("q", "a&b")], "page #1")?
+    assert url == "https://main.store.test/Qu%C3%A9bec/store/fr/books/a%26b?q=a%26b#page%20%231"
+}
+
+test "typed queries survive delegation and a malformed forwarding pair is rejected" {
+    let parent = Scope { prefix: "/{team}" }.forward(Forward {
+        first_id: 4, path: "/shop", handler: "shop", methods: [.Get],
+    })?
+    let child = links(fixtures())?
+    let origins = hosts([Host { pattern: "dev.example", table: parent.clone() }])?.links([
+        SiteOrigin { name: "dev", origin: Origin.parse("https://dev.example")?, host_pattern: "dev.example" },
+    ])?
+    let filters = Filters { q: "books & maps", limit: 10, tag: ["old", "new"] }
+    let path = origins.forward_url_with<Filters>("dev", 4, [("team", "history")], child.destination(7)?, filters)?
+    assert path.starts_with("https://dev.example/history/shop/books/featured?")
+    let at = path.find("?")?
+    assert http.parse_query<Filters>(path[at + 1..path.len()].clone())? == filters
+    let plain = links(parent)?
+    let missing = child.destination(7)?
+    assert (try plain.forward(4, [], move missing)) is .Err(.MissingParam { id: 4, .. })
+    parent[1].handler = "other"
+    let malformed = links(parent)?
+    let leaf = child.destination(7)?
+    assert (try malformed.forward(4, [("team", "history")], move leaf)).is_err()
+}
+
+test "a public root mount appends the encoded child once and validates the parent path" {
+    let table = Scope {}.forward(Forward { first_id: 20, path: "/", handler: "catalog", methods: [.Get] })?
+    table.push(Route { id: 50, method: .Get, pattern: "/books/42", handler: "taken" })
+    let sites = hosts([Host { pattern: "example.org", table }])?
+    let links = sites.links([SiteOrigin {
+        name: "site", origin: Origin.parse("https://example.org:8443/")?, host_pattern: "example.org",
+    }])?
+    let child = routes.links(link_table())?
+    let landing = routes.links(child_table())?.destination(44)?
+    assert links.forward_url("site", 20, [], move landing)? == "https://example.org:8443/"
+    let plain = child.destination(7)?
+    assert links.forward_url("site", 20, [], move plain)? == "https://example.org:8443/books/featured"
+    let leaf = child.destination(90, [("id", "not yet")])?
+    let expected = "https://example.org:8443/books/not%20yet?query=multi%20word%20query%20%26%20more#part%201"
+    assert links.forward_url("site", 20, [], move leaf, [("query", "multi word query & more")], "part 1")? == expected
+    let conflict = child.destination(90, [("id", "42")])?
+    let shadowed: Option<str> = try links.forward_url("site", 20, [], move conflict)
+    assert shadowed.is_none()
+    let extra = child.destination(7)?
+    let wrong: Option<str> = try links.forward_url("site", 20, [("unexpected", "key")], move extra)
+    assert wrong.is_none()
+}

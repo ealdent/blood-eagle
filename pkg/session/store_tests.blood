@@ -1,0 +1,134 @@
+namespace session
+
+priv fn reference(move s: Session, cfg: Config, keys: Keys, now: u64) -> str
+    needs { Store, std.sys.Random } fails { Error, StoreError } {
+    let line = s.stored_header(cfg, keys, now)? ?? fail Error.Unavailable
+    let end = line.find(";") ?? line.len()
+    line[0..end].clone()
+}
+
+test "large values live in the store while flash, private headers and CSRF retain cookie semantics" {
+    provide { std.sys.Random.Live } {
+        let table = std.sync.Shared.new_mutex(Table.new()?)
+        defer std.sync.Shared.release_mutex(move table)
+        provide { Memory(table) } {
+            let cfg = Config { max_cookie_bytes: 512, max_age_secs: 120 }
+            let keys = Keys.new(fixture(5))?
+            let start = open_stored(cfg, keys, "", 100)?
+            start.put("notes", std.text.repeat("record", 1000))
+            start.put_flash("notice", "saved")
+            let csrf = start.csrf()
+            assert (try start.header(cfg, keys, 100)) is .Err(.Configuration)
+            let r = start.commit_stored(cfg, keys, 100, http.Response.no_content())?
+            assert r.header("Cache-Control") == .Some("private, no-store")
+            let line = r.header("Set-Cookie") ?? fail Error.Unavailable
+            assert line.len() < 512 && !line.contains("record") && line.contains("HttpOnly")
+            let next = open_stored(cfg, keys, line, 101)?
+            next.check(.Post, .Some(csrf))?
+            assert next.flash("notice") == .Some("saved")
+            assert (next.get("notes") ?? "").len() == 6000
+            let raw = reference(move next, cfg, keys, 101)?
+            let last = open_stored(cfg, keys, raw, 102)?
+            assert last.flash("notice").is_none()
+            assert last.stored_header(cfg, keys, 102)?.is_none()
+            assert open_stored(cfg, keys, raw, 221)?.get("notes").is_none()
+        }
+    }
+}
+
+priv fn conflict(move s: Session, cfg: Config, keys: Keys, now: u64) -> bool needs { Store, std.sys.Random } {
+    try {
+        let _ = s.stored_header(cfg, keys, now)?
+        false
+    } catch {
+        StoreError.Conflict => true,
+        StoreError.Capacity => false,
+        StoreError.Unavailable => false,
+        Error.Configuration => false,
+        Error.Unavailable => false,
+        Error.TooLarge => false,
+        Error.Forbidden => false,
+    }
+}
+
+test "stale changes cannot replace a later save or restore a discarded ID" {
+    provide { std.sys.Random.Live } {
+        let table = std.sync.Shared.new_mutex(Table.new()?)
+        defer std.sync.Shared.release_mutex(move table)
+        provide { Memory(table) } {
+            let cfg = Config {}
+            let keys = Keys.new(fixture(8))?
+            let initial = reference(open_stored(cfg, keys, "", 10)?, cfg, keys, 10)?
+            let first = open_stored(cfg, keys, initial, 12)?
+            let second = open_stored(cfg, keys, initial, 12)?
+            first.put("selection", "one")
+            second.put("selection", "two")
+            let raw = reference(move first, cfg, keys, 12)?
+            assert conflict(move second, cfg, keys, 12)
+            let current = open_stored(cfg, keys, raw, 13)?
+            assert current.get("selection") == .Some("one")
+            let late = open_stored(cfg, keys, raw, 13)?
+            late.put("selection", "three")
+            current.discard()
+            assert (current.stored_header(cfg, keys, 14)? ?? "").contains("Max-Age=0")
+            assert conflict(move late, cfg, keys, 15)
+            assert open_stored(cfg, keys, raw, 15)?.get("selection").is_none()
+        }
+    }
+}
+
+test "renewal, reset and key replacement rotate IDs without consuming an extra slot" {
+    provide { std.sys.Random.Live } {
+        let table = std.sync.Shared.new_mutex(Table.new(Limits { sessions: 1 })?)
+        defer std.sync.Shared.release_mutex(move table)
+        provide { Memory(table) } {
+            let cfg = Config {}
+            let before = Keys.new(fixture(6))?
+            let rolling = Keys.new(fixture(9), [fixture(6)])?
+            let after = Keys.new(fixture(9))?
+            let initial = open_stored(cfg, before, "", 10)?
+            initial.put("user", "reader")
+            let old = reference(move initial, cfg, before, 10)?
+            let state = open_stored(cfg, rolling, old, 11)?
+            assert state.get("user") == .Some("reader")
+            let raw = reference(move state, cfg, rolling, 11)?
+            assert open_stored(cfg, rolling, old, 11)?.get("user").is_none()
+            let renewed = open_stored(cfg, after, raw, 12)?
+            assert renewed.get("user") == .Some("reader")
+            let csrf = renewed.csrf()
+            renewed.renew()?
+            assert csrf != renewed.csrf()
+            let recent = reference(move renewed, cfg, after, 12)?
+            assert open_stored(cfg, after, raw, 12)?.get("user").is_none()
+            let reset = open_stored(cfg, after, recent, 13)?
+            reset.reset()?
+            assert reset.get("user").is_none()
+            let _ = reference(move reset, cfg, after, 13)?
+            assert open_stored(cfg, after, recent, 13)?.get("user").is_none()
+        }
+    }
+}
+
+priv fn item(id: str, revision: u64, expires_at: u64, size: u64) -> Record {
+    Record { version: Version { id: id.clone(), revision }, expires_at, value: std.text.repeat("v", size) }
+}
+
+test "bounded storage retains the old row on conflict, key collision and byte pressure" {
+    let db = Table.new(Limits { sessions: 3, record_bytes: 6, total_bytes: 10 })?
+    save_row(mut db, .None, item("a", 1, 20, 4), 1)?
+    save_row(mut db, .None, item("b", 1, 30, 6), 2)?
+    let expected = Version { id: "a", revision: 1 }
+    assert (try save_row(mut db, .Some(expected.clone()), item("a", 2, 30, 5), 2)) is .Err(.Capacity)
+    assert (try save_row(mut db, .Some(expected.clone()), item("b", 2, 30, 2), 2)) is .Err(.Conflict)
+    assert fetch_row(db, "a", 19).is_some() && db.bytes == 10
+    save_row(mut db, .Some(expected.clone()), item("a", 2, 99, 3), 3)?
+    assert (try save_row(mut db, .Some(expected.clone()), item("a", 2, 60, 3), 4)) is .Err(.Conflict)
+    assert db.ids.len() == 2 && db.bytes == 9
+    save_row(mut db, .None, item("c", 1, 31, 6), 30)?
+    assert fetch_row(db, "a", 30).is_some() && fetch_row(db, "b", 30).is_none()
+    assert db.ids.len() == 2 && db.bytes == 9
+    for now in 32..256 {
+        save_row(mut db, .None, item("$now", 1, now + 1, 6), now)?
+    }
+    assert db.ids.len() == 2 && db.bytes == 6
+}

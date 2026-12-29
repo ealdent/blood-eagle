@@ -1,0 +1,54 @@
+namespace publisher
+
+priv fn format_size(label: str) -> u64 { label.len() }
+
+/// The owner can re-enter the same broker during dispatch. No registration
+/// callback holds a broker lock or runs on one of the publishing tasks.
+test "concurrent broker publishers reach duplicate sender registrations in order and finalize each message once" {
+    provide { std.tasks.PoolTasks } {
+        let topics = pubsub.Selection { topics: ["orders", "sent"] }
+        let b = pubsub.Broker.new(topics, 2, pubsub.BufferLimits { messages: 128 })?
+        defer b.release()
+        assert b.subscribe(0, "orders") == .Added
+        assert b.subscribe(1, "sent") == .Added
+        let s = pubsub.Senders.new<str>(format_size)
+        assert s.subscribe("orders", 7, "index") == .Added
+        assert s.subscribe("orders", 7, "audit") == .Added
+        assert s.subscribe("orders", 8, "audit") == .Added
+        let next: [u8; 2] = [0u8; 2]
+        scope {
+            let a = fork { producer(b, 0) }
+            let c = fork { producer(b, 1) }
+            for _ in 0..128 {
+                let .Message(item) = b.receive(0, 5000) else { assert false; break }
+                let source = item.publication.body[0].to_u64()
+                assert source <= 1 && item.publication.body[1] == next[source]
+                next[source] += 1
+                let result = s.broadcast<str, pubsub.Broadcast, Vec<u8>>(
+                    item.publication.topic, .Some(8), item, [],
+                    { mut cache, id, label, current =>
+                        assert id == 7 && current.publication.binary
+                        if label == "index" {
+                            assert cache.is_empty()
+                            cache.push_bytes(current.publication.body)
+                        } else {
+                            assert label == "audit" && cache == current.publication.body
+                        }
+                        .Delivered
+                    },
+                    { mut cache =>
+                        let sent = pubsub.Publication {
+                            topic: "sent", event: "indexed", body: cache.clone(), binary: true,
+                        }
+                        assert b.publish(sent) == pubsub.Receipt { delivered: 1 }
+                    })
+                assert result == pubsub.Receipt { delivered: 2 }
+                assert b.receive(1) is .Message(receipt) && receipt.publication.body == item.publication.body
+            }
+            assert std.tasks.Task.join_ok<u64>(move a) == 64
+            assert std.tasks.Task.join_ok<u64>(move c) == 64
+        }
+        assert next[0] == 64 && next[1] == 64
+        assert b.receive(1) is .Empty
+    }
+}

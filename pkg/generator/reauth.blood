@@ -1,0 +1,156 @@
+namespace generator
+
+priv fn verification_source(p: Project, f: Feature) -> str {
+    let source = r#"namespace @app@
+
+/// Reauthentication uses the existing sign-in proof and requires the same
+/// signed-in account. No hidden email or subject chooses the recipient.
+priv fn @key@_verify_page(csrf: str, who: auth.Scope, status: u16 = 200)
+    -> http.Response fails { views.Error, html.Error } {
+    let email = who.user.email
+    let by_link = @key@_post(csrf, "reauthenticate", html.strict"""
+      <input type="hidden" name="method" value="email">
+      <button type="submit">Email me a verification link</button>
+      """?)?
+    let by_password = @key@_post(csrf, "reauthenticate", html.strict"""
+      <input type="hidden" name="method" value="password">
+      <label>Email<input type="email" value="$email" autocomplete="username" readonly></label>
+      <label>Password<input type="password" name="password" autocomplete="current-password" required></label>
+      <button type="submit">Verify password</button>
+      """?)?
+    let body = html.strict"""
+      <p>Verify $email again before changing account settings.</p>
+      <p>After verification, submit your change again.</p>
+      $by_link
+      <h2>Have a password?</h2>$by_password
+      <p><a href="@mount_prefix@/@table@/settings">Back to settings</a></p>
+      """?
+    @key@_auth_page("Verify your identity", body, status)?
+}
+
+/// These are ordinary one-use sign-in links. The verification form also
+/// checks the digest recorded in the browser session that requested it.
+priv fn @key@_check_link(state: session.Session, proof: str) fails { auth.Error } {
+    let expected = state.get("pending_verification") ?? fail auth.Error.InvalidCredentials
+    if proof.is_empty() || proof.len() > 128 ||
+        !std.crypto.ct_eq(expected, std.enc.base64_str(std.crypto.sha256(proof), .UrlNoPad)) {
+        fail auth.Error.InvalidCredentials
+    }
+}
+
+priv fn @key@_verify_form(state: session.Session, query: controller.Params, who: auth.Scope)
+    -> http.Response fails { controller.Error, auth.Error, views.Error, html.Error } {
+    let .Some(proof) = query.optional("token")? else {
+        return @key@_verify_page(state.csrf(), who)?
+    }
+    @key@_check_link(state, proof)?
+    let email = who.user.email
+    let check = @key@_post(state.csrf(), "reauthenticate", html.strict"""
+      <input type="hidden" name="method" value="confirm">
+      <input type="hidden" name="token" value="$proof">
+      <p>Confirm this browser belongs to $email.</p>
+      <button type="submit">Confirm identity</button>
+      """?)?
+    @key@_auth_page("Confirm your identity", check)?
+}
+
+priv fn @key@_reauthenticate(mut state: session.Session, form: controller.Params, origin: str,
+    links: routes.Links, now: u64) -> http.Response needs { auth.Accounts, @notice@Notifier, std.sys.Random }
+    fails { auth.Error, @notice@Delivery, controller.Error, routes.LinkError, session.Error, html.Error } {
+    let who = current_@key@(state, now)?
+    let method = form.require("method")?
+    if method == "email" {
+        let request = auth.Accounts.request(who.user.email, now, false)?
+        if request is .Some(delivery) {
+            @key@_send(origin, links, delivery, false, true)?
+            state.put("pending_verification", std.enc.base64_str(std.crypto.sha256(delivery.token), .UrlNoPad))
+        }
+        return @key@_auth_page("Check your email", html.strict"""
+          <p>Open the newest verification link in this browser. If you just requested a link, wait one minute before requesting another.</p>
+          <p><a href="@mount_prefix@/@table@/reauthenticate">Try again</a></p>
+          """?)?
+    }
+    let grant = if method == "password" {
+        auth.Accounts.sign_in(who.user.email, form.require("password")?, now)?
+    } else if method == "confirm" {
+        let proof = form.require("token")?
+        @key@_check_link(state, proof)?
+        auth.Accounts.consume(proof, now)?
+    } else { fail controller.Error.BadInput }
+    if grant.scope.user.subject != who.user.subject {
+        let _ = auth.Accounts.logout(grant.token)?
+        fail auth.Error.InvalidCredentials
+    }
+    save_@key@_grant(mut state, move grant)?
+}
+
+priv fn @key@_verification_required(state: session.Session, now: u64) -> http.Response needs { auth.Accounts } {
+    let who = current_@key@(state, now) catch {
+        err => return controller.problem(.Html, if err is .Expired || err is .InvalidCredentials { 401 } else { 503 }),
+    }
+    @key@_verify_page(state.csrf(), who, 403) ?? controller.problem(.Html, 500)
+}
+"#
+    notifier_source(p, f, source)
+}
+
+priv fn verification_tests(p: Project, f: Feature) -> str {
+    let source = r#"namespace @app@
+
+test "@table@ verification rejects an unrelated link before consuming it" {
+    provide { std.sys.Host } {
+        let directory = std.sync.Shared.new_mutex(auth.Directory.new(auth.Config { recent_secs: 30 })?)
+        defer std.sync.Shared.release_mutex(move directory)
+        provide { std.sys.MemFs, auth.Memory(directory), @notice@Outbox("/mail") } {
+            let keys = session.Keys.fresh()?
+            let state = session.open(session.Config { secure: false }, keys, "", 100)?
+            let .Some(login) = auth.Accounts.request("owner@example.test", 100, true)? else {
+                fail auth.Error.InvalidCredentials
+            }
+            let _ = save_@key@_grant(mut state, auth.Accounts.consume(login.token, 101)?)?
+            let before = current_@key@(state, 102)?
+            let session_id = state.get("account_token") ?? fail auth.Error.InvalidCredentials
+            let rejected = try auth.Accounts.change_email(session_id, "new@example.test", 131)
+            let .Err(reason) = rejected else { fail auth.Error.InvalidCredentials }
+            assert reason == auth.Error.RecentRequired
+            assert @key@_verification_required(state, 131).status == 403
+            let links = routes.links(declarations()?)?
+            let params = controller.Params { pairs: [("method", "email"), ("email", "unrelated@example.test")] }
+            let result = @key@_reauthenticate(mut state, params, "http://localhost", links, 132)?
+            assert result.status == 200
+            let files = std.sys.Fs.list("/mail")?
+            assert files.len() == 1
+            let mail = std.json.decode<@notice@Message>(std.sys.Fs.read_text(std.path.join("/mail", files[0].name))?)?
+            let prefix = "http://localhost@mount_prefix@/@table@/reauthenticate?token="
+            assert mail.address == before.user.email && mail.body.starts_with(prefix)
+            let proof = mail.body[prefix.len()..mail.body.len()].clone()
+            @key@_check_link(state, proof)?
+            let .Some(other) = auth.Accounts.request("other@example.test", 133, true)? else {
+                fail auth.Error.InvalidCredentials
+            }
+            let wrong = controller.Params { pairs: [("method", "confirm"), ("token", other.token.clone())] }
+            let unrelated = @key@_reauthenticate(mut state, wrong, "http://localhost", links, 134) catch {
+                auth.Error.InvalidCredentials => http.Response.status(401),
+                err => fail err,
+            }
+            assert unrelated.status == 401
+            let _ = auth.Accounts.consume(other.token, 134)?
+            let form = controller.Params { pairs: [("method", "confirm"), ("token", proof.clone())] }
+            assert @key@_reauthenticate(mut state, form, "http://localhost", links, 135)?.status == 303
+            let after = current_@key@(state, 136)?
+            assert after.user.subject == before.user.subject && after.recent(136, 30)
+            assert state.get("pending_verification").is_none()
+            assert (try auth.Accounts.resume(session_id, 136)).is_err()
+            assert (try auth.Accounts.consume(proof, 136)).is_err()
+            let latest = state.get("account_token")
+            assert @key@_unpublished(state, latest, 500).status == 500
+            assert current_@key@(state, 137)?.user.subject == before.user.subject
+            let timeout = @key@_unpublished(state, .Some(session_id.clone()), 504)
+            assert timeout.status == 504 && timeout.header("Set-Cookie").is_none()
+            assert (try current_@key@(state, 137)).is_err()
+        }
+    }
+}
+"#
+    notifier_source(p, f, source)
+}

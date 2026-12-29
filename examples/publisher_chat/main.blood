@@ -1,0 +1,118 @@
+namespace publisher_chat
+
+priv fn clustered(p: publisher.Publisher, book: Address, key: str, listener: std.os.Fd, signals: std.sys.SignalWatcher,
+    options: socket.Options, workers: http.WorkerConfig, owner: meshtls.Owner, links: cluster.Cluster) needs {
+    channels.SocketHandler, channels.Inbox, channels.Calls, channels.Guard, socket.Requests,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { socket.Configuration, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    let transport = http.SocketTransport { listener: listener.borrow().raw_fd() }
+    provide { socket.Wire.Tcp(transport), meshtls.Encrypted(owner), cluster.AttachedUsing(links) } {
+        listen(p, book, key, listener, signals, options, workers)?
+    }
+}
+
+priv fn serve(p: publisher.Publisher, book: Address, key: str, endpoint: u16) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks, std.sys.Env, std.sys.Fs,
+} fails {
+    socket.Configuration, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, mesh.Error, meshtls.Error,
+} {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let listener = http.listen(endpoint)?
+    defer std.sys.Net.close_quiet(move listener)
+    let order: channels.NotificationOrder = match std.sys.Env.var("BLOOD_NOTIFY_ORDER") ?? "membership" {
+        "membership" => .Membership,
+        "rotating" => .Rotating,
+        _ => fail std.sys.io(.Invalid, "invalid notification order"),
+    }
+    let options = socket.Options { poll_ms: 1000, channels: channels.Limits { notification_order: order } }
+    if book.feed_readers != 0 { options.drain_ms = 1 }
+    let workers = http.WorkerConfig { workers: 4 }
+    provide { Pages(p, book, key), Rooms(p, book), Notices(book.inbox_delay), Queries(book.inbox_delay), channels.Guard.Allow } {
+        if std.sys.Env.var("BLOOD_MESH_TLS") is .Some(directory) {
+            let node = std.num.parse_u64(std.sys.Env.var("BLOOD_NODE") ?? "1") ?? fail mesh.Error.Node
+            let topology = mesh.Config {
+                node, ip: cluster_chat.peer_ip()?, port: cluster_chat.port(std.sys.Env.var("BLOOD_PEER_PORT") ?? "4241")?,
+                peers: cluster_chat.members(std.sys.Env.var("BLOOD_PEERS") ?? "")?,
+                routes: cluster_chat.peer_routes(std.sys.Env.var("BLOOD_MESH_ROUTES"))?,
+                security: .Authenticated, heartbeat_ms: 200, timeout_ms: 2000, handshake_ms: 5000, retry_ms: 100,
+                backoff: cluster_chat.backoff()?,
+            }
+            cluster_chat.share_polls(mut topology, mut options)?
+            let owner = cluster_chat.credentials(directory, topology)?
+            defer owner.close()
+            let links = cluster.Cluster.open(move topology, channels.Replication { allow_disconnect: true })?
+            defer links.close()
+            clustered(p, book, key, listener, signals, options, workers, owner, links)?
+        } else {
+            if std.sys.Env.var("BLOOD_PEER_IP").is_some() || !(std.sys.Env.var("BLOOD_PEERS") ?? "").is_empty() ||
+                std.sys.Env.var("BLOOD_MESH_ROUTES").is_some() || std.sys.Env.var("BLOOD_POLL_PEERS").is_some() {
+                fail mesh.Error.Security
+            }
+            let transport = http.SocketTransport { listener: listener.borrow().raw_fd() }
+            provide { socket.Wire.Tcp(transport), socket.Attachment.None } {
+                listen(p, book, key, listener, signals, options, workers)?
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 fails {
+    publisher.Invalid, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, socket.Configuration,
+    mesh.Error, meshtls.Error,
+} {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if std.sys.Env.var("BLOOD_HANDOFF_PROFILE") == .Some("1") { return handoff_profile()? }
+        let endpoint = cluster_chat.port(std.sys.Env.var("BLOOD_PORT") ?? "4160")?
+        let key = std.sys.Env.var("BLOOD_PUBLISH_KEY") ?? ""
+        if key.len() < 24 { return 2 }
+        let capacity = std.num.parse_u64(std.sys.Env.var("BLOOD_PUBLISH_LIMIT") ?? "256") ?? 0
+        let timers = std.num.parse_u64(std.sys.Env.var("BLOOD_TIMER_LIMIT") ?? "0") ?? return 2
+        let leases = std.num.parse_u64(std.sys.Env.var("BLOOD_LEASE_LIMIT") ?? "0") ?? return 2
+        let notify_batch = std.num.parse_u64(std.sys.Env.var("BLOOD_NOTIFY_BATCH") ?? "0") ?? return 2
+        let config = publisher.Config { messages: capacity, bytes: 65_536, timers, notify_batch }
+        let p = publisher.Publisher.new(config, channels.LeaseLimits { entries: leases })?
+        defer p.release()
+        let watch = std.num.parse_u64(std.sys.Env.var("BLOOD_WATCH_MESSAGES") ?? "0") ?? return 2
+        let inbox = std.num.parse_u64(std.sys.Env.var("BLOOD_PRESENCE_INBOX") ?? "0") ?? return 2
+        let profile_delay = std.num.parse_u64(std.sys.Env.var("BLOOD_PROFILE_DELAY_MS") ?? "0") ?? return 2
+        let follow_metadata = match std.sys.Env.var("BLOOD_PROFILE_FOLLOW_METADATA") ?? "0" {
+            "0" => false,
+            "1" => true,
+            _ => return 2,
+        }
+        let follow_public_keys = match std.sys.Env.var("BLOOD_PROFILE_FOLLOW_KEYS") ?? "0" {
+            "0" => false,
+            "1" => true,
+            _ => return 2,
+        }
+        if profile_delay > 2500 || ((follow_metadata || follow_public_keys) && profile_delay == 0) { return 2 }
+        if profile_delay != 0 && inbox == 0 { inbox = 8 }
+        if inbox != 0 && watch == 0 { watch = 64 }
+        let inbox_workers = std.num.parse_u64(std.sys.Env.var("BLOOD_INBOX_WORKERS") ?? "0") ?? return 2
+        let inbox_delay = std.num.parse_u64(std.sys.Env.var("BLOOD_INBOX_DELAY_MS") ?? "0") ?? return 2
+        if inbox_workers > 4 || inbox_delay > 2000 { return 2 }
+        let limit = std.num.parse_u64(std.sys.Env.var("BLOOD_SUBSCRIBER_LIMIT") ?? "0") ?? return 2
+        let feed_readers = std.num.parse_u64(std.sys.Env.var("BLOOD_FEED_PROFILE_READERS") ?? "0") ?? return 2
+        if feed_readers > 64 || (feed_readers != 0 && (limit == 0 || limit > 1024 || inbox_workers != 0)) { return 2 }
+        let feed_batch = std.num.parse_u64(std.sys.Env.var("BLOOD_FEED_BATCH") ?? "0") ?? return 2
+        if feed_batch > 1024 { return 2 }
+        let lease_epoch = if leases == 0 { "" } else {
+            let bytes = std.sys.Random.bytes(16) ?? fail std.sys.io(.Invalid, "missing lease epoch")
+            "${std.bytes.load_u64_be(bytes, 0)}.${std.bytes.load_u64_be(bytes, 8)}."
+        }
+        let book = Address {
+            groups: std.sys.Env.var("BLOOD_SOCKET_GROUPS") == .Some("1"),
+            slot: std.sync.Mutex.new<Saved>(Saved {}), watch, inbox, timers,
+            profile_delay, follow_metadata, follow_public_keys,
+            subscribers: limit, feed_readers, feed_batch, leases, lease_epoch, inbox_workers, inbox_delay,
+        }
+        defer { let _ = std.sync.Mutex.into_inner<Saved>(move book.slot) }
+        serve(p, book, key, endpoint)?
+        let output = if book.watch == 0 && book.timers == 0 { std.json.encode(p.stats()) } else {
+            std.json.encode(Report { publisher: p.stats(), activity: activity(book), timers: p.timer_stats() })
+        }
+        std.sys.Stdio.write_out(std.bytes.of_str(output))?
+        0
+    }
+}

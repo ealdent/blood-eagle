@@ -1,0 +1,206 @@
+/// Both ordinary multipart and connected uploads validate complete UTF-8
+/// text before a single state transition adds any of the sightings.
+namespace phxboard
+
+priv const IMPORT_FILES: u64 = 3
+
+@derive(Eq)
+priv struct ImportBox {
+    state: phxview.FileSetState = phxview.FileSetState { reference: "sightings" }
+    notice: str = ""
+    issue: str = ""
+    checks: Vec<str> = []
+}
+
+priv fn import_limits(streaming: bool = false, external: bool = false) -> pulse.UploadLimits {
+    pulse.UploadLimits {
+        storage: if external { .External } else if streaming { .Writer } else { .Memory },
+        files: IMPORT_FILES, total_bytes: 8192, file_bytes: 8192, chunk_bytes: 1024,
+        idle_ms: 30000,
+        file_types: [pulse.UploadType { media: "text/plain", extensions: [".txt"] }],
+    }
+}
+
+priv fn import_help() -> str { "Choose up to three plain text files, 8 KiB total, with one species per line." }
+
+priv fn import_form(log: Log) -> pulse.Rendered fails { html.Error, pulse.Error } {
+    if log.photos { return photo_form(log)? }
+    let action = html.Url.parse_local("/log/${log.root}/import")?
+    let details = log.import_box
+    // During a connected selection the stock client tracks a private
+    // File after clearing the native value. Native validation of that
+    // empty control would block the preflight request.
+    let limits = import_limits(log.automatic, log.external)
+    let picker = details.state.attrs_for(limits, log.automatic) ?? fail html.Error.InvalidAttr { name: "accept" }
+    let field = picker.flag("required", details.state.entries.is_empty())
+    let zone = details.state.drop_target()
+    let destination = "#${log.root}-upload"
+    let help = if log.automatic {
+        "${import_help()} Selection starts the upload when connected. Choose Import to save."
+    } else { import_help() }
+    let summary = if details.issue.is_empty() { details.notice.clone() } else { details.issue.clone() }
+    let progress = pulse.KeyedRows.new(details.state.entries.len())
+    for item in details.state.entries {
+        let .Some(file) = item.file else { continue }
+        let count = item.received
+        let name = if details.state.entries.len() == 1 { "Cancel upload" } else { "Cancel ${file.name}" }
+        progress.add(item.entry, pulse.rendered"""
+            <div class="transfer" id="transfer-${item.entry}">
+              <span>${file.name} · $count of ${file.size} bytes</span>
+              <progress value="$count" max="${file.size}" aria-label="Transfer of ${file.name}"></progress>
+              <button type="button" aria-label="$name" phx-click="cancel-upload"
+                phx-target="$destination" phx-value-entry="${item.entry}">Cancel upload</button>
+            </div>
+            """?)?
+    }
+    let invalid = if details.issue.is_empty() { "false" } else { "true" }
+    let panel = pulse.rendered"""
+        <form id="import" method="post" action="$action" enctype="multipart/form-data"
+            phx-change="select" phx-submit="import" phx-target="$destination" phx-auto-recover="ignore">
+          <input type="hidden" name="_csrf_token" value="${log.csrf}">
+          <input type="hidden" name="next" value="${log.next}">
+          <label for="sightings">Import a list</label>
+          <div id="sightings-drop" $zone>
+            <p id="file-help">$help<span class="drop-note"> You can also drop files here.</span></p>
+            <div class="pick">
+              <input type="file" name="sightings" $field
+                  aria-describedby="file-help import-note" aria-invalid="$invalid">
+              <button type="submit" phx-disable-with="Importing…">Import</button>
+            </div>
+          </div>
+          $progress
+          <p id="import-note" role="status">$summary</p>
+        </form>
+        """?
+    // Preserve the ordinary form when no transfer needs updates. The
+    // numeric selection reference stays stable when another row leaves.
+    if progress.len() == 0 || !log.track_fields { return pulse.Rendered.split(panel.into_html(), "", []) }
+    let _ = panel.take_rows(move progress)
+    panel
+}
+
+@derive(Copy, Eq)
+priv enum ImportError { Invalid, Full }
+
+priv fn decode_list(bytes: [u8], room: u64) -> Vec<str> fails { ImportError } {
+    if bytes.len() == 0 || bytes.len() > 8192 { fail .Invalid }
+    let text = std.bytes.to_str(bytes) ?? fail .Invalid
+    let names: Vec<str> = []
+    let start = 0u64
+    for i in 0..(bytes.len() + 1) {
+        if i != bytes.len() && bytes[i] != '\n' { continue }
+        let name = text[start..i].trim()
+        start = i + 1
+        if name.is_empty() { continue }
+        if !valid_species(name) { fail .Invalid }
+        if names.len() >= room { fail .Full }
+        names.push(name.clone())
+    }
+    if names.is_empty() { fail .Invalid }
+    names
+}
+
+priv fn problem_text(issue: ImportError) -> str {
+    match issue {
+        .Invalid => import_help(),
+        .Full => "Too many sightings. The log has room for 40 entries.",
+    }
+}
+
+priv fn import_authorized(log: Log, fields: controller.Params) -> bool {
+    let sequence = std.num.parse_u64(fields.require("next") ?? "") ?? return false
+    sequence == log.next && equal_token(log.csrf, fields.require("_csrf_token") ?? "")
+}
+
+priv fn append_list(mut names: Vec<str>, bytes: [u8], room: u64) fails { ImportError } {
+    let batch = decode_list(bytes, room - names.len())?
+    for name in move batch { names.push(move name) }
+}
+
+/// Every valid list contains at least one sighting. Reject a group
+/// that cannot possibly fit, then check the exact row count after upload.
+priv fn admit_list(mut planned: u64, room: u64) fails { ImportError } {
+    if planned >= room { fail .Full }
+    planned += 1
+}
+
+priv fn validate_lists(move offered: Vec<(str, pulse.File)>, room: u64) fails { ImportError } {
+    let validation = pulse.Uploads.new(import_limits()) ?? fail .Invalid
+    let planned = 0u64
+    try {
+        validation.begin_many_with(move offered, 0, { _, _ => admit_list(mut planned, room)? })?
+    } catch {
+        ImportError.Full => fail .Full,
+        _ => fail .Invalid,
+    }
+}
+
+priv fn native_import(files: [controller.Upload], room: u64) -> Intent {
+    let invalid = Intent.Selection(ImportBox { issue: import_help() })
+    if files.is_empty() { return invalid }
+    let offered: Vec<(str, pulse.File)> = []
+    for i in 0..files.len() {
+        let file = files[i]
+        if file.field != "sightings" { return invalid }
+        let meta = pulse.File { name: file.filename.clone(), media: file.content_type.clone(), size: file.data.len() }
+        offered.push(("sightings-$i", move meta))
+    }
+    let admitted = try validate_lists(move offered, room)
+    if admitted is .Err(issue) { return .Selection(ImportBox { issue: problem_text(issue) }) }
+    let names: Vec<str> = []
+    for file in files {
+        let parsed = try append_list(mut names, file.data.view_of(), room)
+        if parsed is .Err(issue) { return .Selection(ImportBox { issue: problem_text(issue) }) }
+    }
+    .Import(move names)
+}
+
+priv fn import_request(
+    store: view pulse.Owners<Board>, req: http.Request, key: str, mode: Mode,
+) -> http.Response needs { std.sys.Clock } {
+    let limits = controller.Limits { bytes: 16384, fields: 4, files: IMPORT_FILES, name_bytes: 32 }
+    let multipart = controller.multipart(req, limits) ?? return http.Response.text(400, "Invalid file submission")
+    if multipart.files.is_empty() { return http.Response.text(400, "Choose a file") }
+    let now = now_ms()
+    try {
+        store.with_peers(key, now, { mut board, peers =>
+            if !import_authorized(board.log.state().model, multipart.fields) { return http.Response.empty(403) }
+            if peers > 0 { return connected_log() }
+            if board.transfer.prune(now) { board.writer.files.clear() }
+            if board.transfer.reserved() != 0 { return http.Response.text(409, "Finish the active upload first.") }
+            let intent = if board.log.state().model.photos {
+                let model = board.log.state().model
+                Intent.Selection(native_photos(multipart.files.view_of(), model.automatic, model.import_box.checks.view_of()))
+            } else { native_import(multipart.files.view_of(), 40 - board.log.state().items.len()) }
+            apply_detached(mut board, intent) ?? return unavailable()
+            if board.log.state().model.import_box.issue.is_empty() {
+                return http.Response.empty(303).with_header("Location", path(board.log.state().model.root, false))
+            }
+            http.Response.html(422, page(board, mode) ?? return unavailable())
+        })?
+    } catch {
+        reason => if reason == pulse.Error.Gone { expired() } else { unavailable() },
+    }
+}
+
+/// Native disclosure works everywhere. The optional local command closes
+/// it with Escape or a button and restores focus without sending an event.
+priv fn format_guide() -> html.Html fails { html.Error, phxview.Error } {
+    let actions = phxview.Actions.new()
+    actions.attr("", "open", .Remove, .Source)?
+    actions.focus("guide-toggle", false, .Inside)?
+    let dismiss = actions.named("close")?
+    let trigger = phxview.Actions.new()
+    trigger.exec("guide", "close", .Closest)?
+    let close = trigger.encode()
+    html.strict"""
+        <details id="format-guide" class="guide" $dismiss>
+          <summary id="format-toggle" class="guide-toggle" phx-keydown="$close" phx-key="escape">Example file</summary>
+          <p>Save a plain text file with one name on each line. Leave out headings and numbering.</p>
+          <pre>Snowy egret
+        House sparrow
+        Wood duck</pre>
+          <button type="button" phx-click="$close" phx-keydown="$close" phx-key="escape">Close example</button>
+        </details>
+        """?
+}

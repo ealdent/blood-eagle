@@ -1,0 +1,212 @@
+namespace presence
+
+@derive(Copy)
+pub struct Limits {
+    pub membership: pubsub.Limits = pubsub.Limits {}
+    pub key_bytes: u64 = 255
+    pub metadata_bytes: u64 = 2048
+}
+
+@derive(Copy, Eq, Show)
+pub enum Rejection { InvalidKey, ReservedField, MetadataTooLarge, AlreadyTracked, Untracked, StaleReference, Capacity }
+
+/// Metadata for all devices currently representing one public key.
+@derive(std.Json)
+pub struct Group {
+    pub metas: Vec<Map<str, std.json.Value>> = []
+}
+
+@derive(std.Json)
+pub struct Diff {
+    pub joins: Map<str, Group> = Map.new()
+    pub leaves: Map<str, Group> = Map.new()
+}
+
+priv struct Entry {
+    key: str
+    meta: DeviceFields
+}
+
+pub struct Tracker {
+    priv limits: Limits
+    priv membership: pubsub.Bus
+    priv rooms: Map<str, Room<u64>>
+    priv serial: u64
+    priv prefix: str = ""
+}
+
+pub fn Tracker.new(limits: Limits) -> Tracker {
+    Tracker { limits, membership: pubsub.Bus.new(limits.membership), rooms: Map.new(), serial: 0 }
+}
+
+priv fn include(mut groups: Map<str, Group>, entry: Entry) {
+    let slot = groups.ensure_str(entry.key, Group {})
+    groups.with_value_mut(slot, { mut group => group.metas.push(copy_device_fields(entry.meta)) })
+}
+
+pub fn Tracker.list(t: Tracker, topic: str) -> Map<str, Group> {
+    let groups: Map<str, Group> = Map.new()
+    if t.rooms.get_view(topic) is .Some(room) {
+        for entry in room.entries.values_view() { include(mut groups, entry) }
+    }
+    groups
+}
+
+pub fn Tracker.get_by_key(t: Tracker, topic: str, key: str) -> Group {
+    let group = Group {}
+    if t.rooms.get_view(topic) is .Some(room) {
+        append_matches(room.entries.values_view(), room.tags, key, mut group)
+    }
+    group
+}
+
+/// Count using the same JSON encoder as delivery. Oversized metadata
+/// should fail without allocating a complete copy for the check.
+pub fn metadata_size(meta: Map<str, std.json.Value>) -> u64 {
+    let scratch: [u8; 1] = [0u8; 1]
+    let count = 0u64
+    std.Json.to_json(meta, mut scratch, mut count)
+    count
+}
+
+priv fn validate(t: Tracker, meta: Map<str, std.json.Value>) fails { Rejection } {
+    if meta.contains("phx_ref") || meta.contains("phx_ref_prev") { fail .ReservedField }
+    if metadata_size(meta) > t.limits.metadata_bytes { fail .MetadataTooLarge }
+    if t.serial == std.u64.MAX { fail .Capacity }
+}
+
+/// Move metadata once into the selected room. The callback borrows its
+/// captures, so take the owned entry from a slot inside the callback.
+priv fn put_entry(mut t: Tracker, slot: u64, id: u64, move entry: Entry) {
+    let pending: Option<Entry> = .Some(move entry)
+    t.rooms.with_value_mut(slot, { mut room =>
+        let next = std.mem.replace<Option<Entry>>(mut pending, .None)
+        match move next { .Some(item) => add_device(mut room, id, move item), .None => () }
+    })
+}
+
+/// Each subscriber ID represents one device or connection. Several devices
+/// may track the same public key. A device has at most one key on each topic.
+pub fn Tracker.track(
+    mut t: Tracker, topic: str, id: u64, key: str, move meta: Map<str, std.json.Value>,
+) -> Diff fails { Rejection } {
+    if key.is_empty() || key.len() > t.limits.key_bytes { fail .InvalidKey }
+    validate(t, meta)?
+    match t.membership.subscribe(topic, id) {
+        .Added => (),
+        .AlreadyJoined => fail .AlreadyTracked,
+        _ => fail .Capacity,
+    }
+    t.serial += 1
+    let reference = "${t.prefix}${t.serial}"
+    let record: DeviceFields = if meta.is_empty() {
+        .Only(DeviceRef { phx_ref: move reference })
+    } else {
+        meta.insert("phx_ref", .Str { value: move reference })
+        .Full(move meta)
+    }
+    let entry = Entry { key: key.clone(), meta: move record }
+    let diff = Diff {}
+    include(mut diff.joins, entry)
+    let slot = t.rooms.ensure_str(topic, Room<u64> { entries: Map.new() })
+    put_entry(mut t, slot, id, move entry)
+    diff
+}
+
+/// An owned copy of the application's fields on one local device. The
+/// protocol references belong to the tracker. A caller can fence an edit
+/// against a reference obtained from a prior snapshot or join diff.
+pub fn Tracker.metadata(
+    t: Tracker, topic: str, id: u64, expected_ref: Option<str> = .None,
+) -> Map<str, std.json.Value> fails { Rejection } {
+    let .Some(room) = t.rooms.get_view(topic) else { fail .Untracked }
+    let .Some(entry) = room.entries.get_view(id) else { fail .Untracked }
+    if expected_ref is .Some(expected) && !has_reference(entry.meta, expected) { fail .StaleReference }
+    let .Full(fields) = entry.meta else { return Map.new() }
+    let meta = fields.clone()
+    let _ = meta.remove("phx_ref")
+    let _ = meta.remove("phx_ref_prev")
+    meta
+}
+
+/// Run a synchronous transformation on the owner, then validate and
+/// publish one atomic change. A failed validation leaves the record intact.
+pub fn Tracker.update_with(
+    mut t: Tracker, topic: str, id: u64, change: (mut Map<str, std.json.Value>) -> (),
+    expected_ref: Option<str> = .None,
+) -> Diff fails { Rejection } {
+    let meta = t.metadata(topic, id, expected_ref)?
+    change(mut meta)
+    t.update(topic, id, move meta)?
+}
+
+// The tracker no longer needs the removed fields. Keep their exact
+// values and reference in the leave without cloning a metadata map.
+priv fn leave_record(move key: str, move fields: Map<str, std.json.Value>) -> Diff {
+    let diff = Diff {}
+    diff.leaves.insert(move key, Group { metas: [move fields] })
+    diff
+}
+
+/// A metadata change leaves the old reference and joins a new one atomically.
+pub fn Tracker.update(
+    mut t: Tracker, topic: str, id: u64, move meta: Map<str, std.json.Value>,
+) -> Diff fails { Rejection } {
+    validate(t, meta)?
+    let .Some(slot) = t.rooms.index_of_opt(topic) else { fail .Untracked }
+    let previous: Option<Entry> = .None
+    t.rooms.with_value_mut(slot, { mut room => previous = remove_device(mut room, id) })
+    let .Some(old) = move previous else { fail .Untracked }
+    t.serial += 1
+    let reference = "${t.prefix}${t.serial}"
+    // Every locally stored record carries the reference added by track
+    // or update. A replacement needs it in both the join and the leave.
+    let prior = device_reference(old.meta)
+    let diff = leave_record(old.key.clone(), take_device_fields(move old.meta))
+    let record: DeviceFields = if meta.is_empty() {
+        .Replaced(DeviceChange { phx_ref: move reference, phx_ref_prev: move prior })
+    } else {
+        meta.insert("phx_ref", .Str { value: move reference })
+        meta.insert("phx_ref_prev", .Str { value: move prior })
+        .Full(move meta)
+    }
+    let entry = Entry { key: old.key, meta: move record }
+    include(mut diff.joins, entry)
+    put_entry(mut t, slot, id, move entry)
+    diff
+}
+
+priv fn take_entry(mut t: Tracker, topic: str, id: u64) -> Option<Entry> {
+    if !t.membership.unsubscribe(topic, id) { return .None }
+    let .Some(slot) = t.rooms.index_of_opt(topic) else { return .None }
+    let rooms = t.rooms.values_view_mut()
+    let .Some(entry) = remove_device(mut rooms[slot], id) else { return .None }
+    let next = rooms[slot].entries.len()
+    if next == 0 { let _ = t.rooms.remove(topic) }
+    else { compact_room(mut rooms[slot], next) }
+    .Some(move entry)
+}
+
+/// Remove the device when no consumer needs a leave diff. This releases
+/// both membership indexes and its metadata without constructing a group.
+pub fn Tracker.forget(mut t: Tracker, topic: str, id: u64) -> bool {
+    take_entry(mut t, topic, id).is_some()
+}
+
+pub fn Tracker.untrack(mut t: Tracker, topic: str, id: u64) -> Option<Diff> {
+    let .Some(entry) = take_entry(mut t, topic, id) else { return .None }
+    .Some(leave_record(move entry.key, take_device_fields(move entry.meta)))
+}
+
+/// Release one subscriber on all topics, returning the corresponding diffs.
+pub fn Tracker.disconnect(mut t: Tracker, id: u64) -> Map<str, Diff> {
+    let diffs: Map<str, Diff> = Map.new()
+    loop {
+        let names = t.membership.topics(id)
+        if names.len() == 0 { break }
+        let topic = names[0].clone()
+        let .Some(diff) = t.untrack(topic, id) else { break }
+        diffs.insert(move topic, move diff)
+    }
+    diffs
+}

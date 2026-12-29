@@ -1,0 +1,91 @@
+namespace mesh
+
+@derive(Copy, Eq, Show)
+pub struct Peer {
+    pub node: u64
+    pub port: u16
+    /// Destination for outgoing links. The peer ID remains the identity.
+    pub ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.LOCALHOST
+    /// Explicitly trust this authenticated peer to relay private poll requests.
+    pub poll_frames: bool = false
+}
+
+/// Double the retry window after an unsuccessful dial or handshake.
+/// Spread is a percentage of the current window. The delay is never
+/// shorter than retry_ms or longer than maximum_ms.
+@derive(Copy, Eq, Show)
+pub struct Backoff {
+    pub maximum_ms: u64 = 10_000
+    pub spread_percent: u64 = 25
+}
+
+/// A small full mesh. The lower node ID dials each pair.
+pub struct Config {
+    pub node: u64
+    pub port: u16
+    pub peers: Vec<Peer>
+    /// Bind only this address. Other IPs require authenticated links.
+    pub ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.LOCALHOST
+    pub security: Security = .TrustedLoopback
+    pub routes: pubsub.PeerRoutes = pubsub.PeerRoutes.unrestricted()
+    pub max_pending: u64 = 8
+    pub handshake_ms: u64 = 2000
+    pub retry_ms: u64 = 250
+    pub backoff: Option<Backoff> = .None
+    pub heartbeat_ms: u64 = 1000
+    pub timeout_ms: u64 = 5000
+    pub max_publication_bytes: u64 = 262_144
+    pub queue: pubsub.BufferLimits = pubsub.BufferLimits {}
+    /// Independent per-link admission, including wire headers, for poll frames.
+    pub poll_queue: pubsub.BufferLimits = pubsub.BufferLimits { messages: 64, bytes: 262_144 }
+    /// One prefix per admitted link. Logical bytes exclude frame headers.
+    pub snapshot: pubsub.BufferLimits = pubsub.BufferLimits { messages: 4096, bytes: 4_194_304 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error { Node, Port, Duplicate, Capacity, Timeout, Random, Security, Routing, Address }
+
+/// Keep the original single-host trust boundary. A private network address
+/// selects where to bind or dial and never stands in for authentication.
+priv fn check_address(ip: std.sys.Ipv4Addr, security: Security) fails { Error } {
+    if ip == std.sys.Ipv4Addr.LOCALHOST { return }
+    let a = ip.octets()
+    let local = a[0] == 127 || a[0] == 10 || (a[0] == 172 && a[1] >= 16 && a[1] <= 31)
+        || (a[0] == 192 && a[1] == 168)
+    if !local { fail .Address }
+    if security != .Authenticated { fail .Security }
+}
+
+pub fn Config.validate(c: Config) fails { Error } {
+    if c.node == 0 { fail .Node }
+    if c.port == 0 { fail .Port }
+    check_address(c.ip, c.security)?
+    if c.peers.len() > 32 || c.max_pending == 0 || c.max_pending > 32 ||
+        c.queue.messages == 0 || c.queue.messages > 65_536 ||
+        c.snapshot.messages > 65_536 || c.snapshot.bytes > 8_388_608 ||
+        c.max_publication_bytes == 0 || c.max_publication_bytes > 1_048_576 ||
+        c.queue.bytes < c.max_publication_bytes + HEADER_BYTES || c.queue.bytes > 8_388_608 { fail .Capacity }
+    if c.handshake_ms < 10 || c.handshake_ms > 60_000 || c.retry_ms < 10 || c.retry_ms > 60_000 ||
+        c.heartbeat_ms < 10 || c.timeout_ms <= c.heartbeat_ms || c.timeout_ms > 600_000 { fail .Timeout }
+    if c.backoff is .Some(policy) && (policy.maximum_ms < c.retry_ms || policy.maximum_ms > 600_000
+        || policy.spread_percent > 50) { fail .Timeout }
+    if c.routes.restricted() {
+        if c.security != .Authenticated { fail .Security }
+        if c.routes.len() != c.peers.len() { fail .Routing }
+    }
+    let nodes: Set<u64> = Set.new()
+    let endpoints: Set<std.sys.SocketAddr> = Set.new()
+    for p in c.peers {
+        if p.node == 0 || p.node == c.node { fail .Node }
+        check_address(p.ip, c.security)?
+        if p.poll_frames {
+            if c.security != .Authenticated { fail .Security }
+            if c.poll_queue.bytes <= HEADER_BYTES || c.poll_queue.bytes > 8_388_608 ||
+                c.poll_queue.messages == 0 || c.poll_queue.messages > 1024 { fail .Capacity }
+        }
+        if p.port == 0 || (p.port == c.port && p.ip == c.ip) { fail .Port }
+        if !c.routes.includes(p.node) { fail .Routing }
+        let endpoint = std.sys.SocketAddr.v4(p.ip, p.port)
+        if !nodes.insert(p.node) || !endpoints.insert(endpoint) { fail .Duplicate }
+    }
+}

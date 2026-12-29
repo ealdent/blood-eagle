@@ -1,0 +1,118 @@
+namespace controller
+
+/// Precondition for the selected representation, after authorization. Apply
+/// only to a request that could otherwise succeed. HTTP method dispatch,
+/// emitting the response and atomic version checks remain with the caller.
+@derive(Copy, Eq, Show)
+pub enum Precondition {
+    Proceed,
+    NotModified,
+    PreconditionFailed,
+    VersionRequired,
+    InvalidCondition,
+    InvalidValidator,
+}
+
+@derive(Copy)
+priv struct EntityTag {
+    start: u64,
+    end: u64,
+    weak: bool,
+}
+
+/// RFC 9110 section 8.8.3. Commas and backslashes inside a tag are literal
+/// octets. Do not split a field at a quoted comma or unescape the tag.
+priv fn entity_tag(bytes: [u8], from_at: u64) -> Option<EntityTag> {
+    let at = from_at
+    let weak = at + 1 < bytes.len && bytes[at] == 'W' && bytes[at + 1] == '/'
+    if weak { at += 2 }
+    if at == bytes.len || bytes[at] != '"' { return .None }
+    let start = at
+    at += 1
+    while at < bytes.len {
+        let byte = bytes[at]
+        if byte == '"' { return .Some(EntityTag { start, end: at + 1, weak }) }
+        if byte < 0x21 || byte == 0x7f { return .None }
+        at += 1
+    }
+    .None
+}
+
+@derive(Copy)
+priv struct TagSet {
+    seen: bool = false,
+    wildcard: bool = false,
+    matched: bool = false,
+}
+
+priv fn include_tags(mut set: TagSet, line: [u8], current: [u8], weak: bool, strong: bool) -> bool {
+    // header_in trims surrounding SP / HTAB. The star alternative stands
+    // alone even when a client sends multiple lines with the same name.
+    if set.wildcard { return false }
+    if line.len == 1 && line[0] == '*' {
+        if set.seen { return false }
+        set.wildcard = true
+        set.seen = true
+        set.matched = current.len > 0
+        return true
+    }
+    set.seen = true
+    let at: u64 = 0
+    while at < line.len {
+        if line[at] == ' ' || line[at] == '\t' || line[at] == ',' { at += 1; continue }
+        let .Some(tag) = entity_tag(line, at) else { return false }
+        if (!strong || (!tag.weak && !weak)) && std.bytes.eq(line[tag.start..tag.end], current) {
+            set.matched = true
+        }
+        at = tag.end
+        while at < line.len && (line[at] == ' ' || line[at] == '\t') { at += 1 }
+        if at < line.len && line[at] != ',' { return false }
+    }
+    true
+}
+
+priv fn collect_tags(req: http.Request, name: str, current: [u8], weak: bool,
+    strong: bool) -> Option<TagSet> {
+    let source = req.rx.view_of()
+    let lines = req.head.headers
+    let end = lines.off.to_u64() + lines.len.to_u64()
+    if end > source.len || end > std.u32.MAX.to_u64() { return .None }
+    let set = TagSet {}
+    loop {
+        let value = http.header_in(source, lines, name) ?? break
+        let start = value.off.to_u64()
+        let at = start + value.len.to_u64()
+        if !include_tags(mut set, source[start..at], current, weak, strong) { return .None }
+        // Advance past trailing whitespace and the current field's CRLF.
+        while at < end && source[at] != '\n' { at += 1 }
+        at += 1
+        if at >= end { break }
+        lines = std.bytes.Span { off: at.to_u32(), len: (end - at).to_u32() }
+    }
+    .Some(set)
+}
+
+priv fn evaluate_tags(req: http.Request, current: [u8], weak: bool, require_version: bool) -> Precondition {
+    let .Some(positive) = collect_tags(req, "if-match", current, weak, true) else { return .InvalidCondition }
+    if positive.seen && !positive.matched { return .PreconditionFailed }
+    if require_version && (!positive.seen || positive.wildcard) { return .VersionRequired }
+    let .Some(negative) = collect_tags(req, "if-none-match", current, weak, false) else { return .InvalidCondition }
+    if !negative.matched { return .Proceed }
+    if req.method() == .Get || req.method() == .Head { .NotModified } else { .PreconditionFailed }
+}
+
+/// Evaluate If-Match before If-None-Match. Supply the current quoted ETag
+/// (including W/ for weak tags), or None when the representation is absent.
+/// To require a specific version for writes, set require_version. This also
+/// declines If-Match: *, which checks only existence. Date conditions and
+/// request ranges are outside this helper.
+@budget(max_heap_allocs: 0)
+pub fn preconditions(req: http.Request, current: Option<str>, require_version: bool = false) -> Precondition {
+    if current is .Some(value) {
+        let bytes: [u8] = value
+        let .Some(tag) = entity_tag(bytes, 0) else { return .InvalidValidator }
+        if tag.end != bytes.len { return .InvalidValidator }
+        return evaluate_tags(req, bytes[tag.start..tag.end], tag.weak, require_version)
+    }
+    evaluate_tags(req, b"", false, require_version)
+}

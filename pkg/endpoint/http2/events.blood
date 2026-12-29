@@ -1,0 +1,56 @@
+namespace http2
+
+priv fn valid_line(value: str) -> bool {
+    !value.contains("\r") && !value.contains("\n") && !value.contains("\x00")
+}
+
+priv fn append_event(mut sources: Sources, stream: u32, move frame: http.SseFrame,
+    now: u64, options: Options) -> bool {
+    let .Some(i) = sources.open.index_of_opt(stream) else { return false }
+    let bodies = sources.open.values_view_mut()
+    let .Events(config) = bodies[i].producer else { return false }
+    let limit = if config.max_queue_bytes > 0 { config.max_queue_bytes } else { 262144u64 }
+    let cap = std.num.min(limit, options.buffered_bytes)
+    if !valid_line(frame.event) || !valid_line(frame.id) ||
+        frame.event.len() + frame.id.len() + frame.data.len() > cap { return false }
+    let scratch = std.bytes.Bytes.new()
+    let event: Option<str> = if frame.event.is_empty() { .None } else { .Some(move frame.event) }
+    let id: Option<str> = if frame.id.is_empty() { .None } else { .Some(move frame.id) }
+    http.write_sse_event(mut scratch, event, id, frame.data, .None)
+    if bodies[i].offset != 0 {
+        let n = bodies[i].offset
+        bodies[i].data.consume(n)
+        sources.held -= n
+        bodies[i].offset = 0
+    }
+    if scratch.len() > cap.saturating_sub(bodies[i].data.len()) ||
+       scratch.len() > options.buffered_bytes.saturating_sub(sources.held) { return false }
+    if bodies[i].data.is_empty() {
+        bodies[i].until = now.saturating_add(write_limit(config, options))
+    }
+    sources.held += scratch.len()
+    bodies[i].data.push_bytes(scratch.view_of())
+    sources.ready = true
+    true
+}
+
+priv fn deliver(mut tasks: Tickets, mut clients: Map<u64, Peer>, mut awake: Set<u64>, now: http.Now,
+    options: Options) needs { http.Exchange, http.SseHub } {
+    let events = http.SseHub.drain_pending()
+    for item in move events {
+        let key = item.conn.raw()
+        let target = tasks.feeds.get_cloned(key) ?? continue
+        deliver_peer(mut tasks, mut clients, mut awake, target, move item.frame, now, options)
+    }
+}
+
+priv fn deliver_peer(mut tasks: Tickets, mut clients: Map<u64, Peer>, mut awake: Set<u64>, target: Target,
+    move frame: http.SseFrame, now: http.Now, options: Options) needs { http.Exchange, http.SseHub } {
+    let i = clients.index_of_opt(target.peer) ?? return
+    let peers = clients.values_view_mut()
+    if peers[i].dead || peers[i].closing { return }
+    if !append_event(mut peers[i].sources, target.stream, move frame, now.ms, options) {
+        cancel_stream(mut peers[i], mut tasks, target.stream, .Overflow)
+    }
+    let _ = awake.insert(target.peer)
+}

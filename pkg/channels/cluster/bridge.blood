@@ -1,0 +1,158 @@
+namespace cluster
+
+/// A single event loop owns the hub and all peer links. Swap the owner out
+/// of the layer's cell before I/O. Never hold a mutex across a poll operation.
+pub struct Cluster {
+    priv owner: std.sync.Mutex<Option<mesh.Mesh>>
+    priv replication: channels.Replication
+}
+
+pub fn Cluster.open(move topology: mesh.Config, limits: channels.Replication = channels.Replication {})
+    -> Cluster needs { std.sys.Net, std.sys.Random } fails { mesh.Error, std.sys.IoError } {
+    if topology.peers.len() > limits.nodes || limits.max_publication_bytes == 0 { fail mesh.Error.Capacity }
+    if limits.allow_disconnect && topology.security != .Authenticated { fail mesh.Error.Security }
+    let replication = limits.clone()
+    let network = mesh.Mesh.open(move topology)?
+    Cluster { owner: std.sync.Mutex.new<Option<mesh.Mesh>>(.Some(move network)), replication }
+}
+
+priv fn swap(cluster: Cluster, move replacement: Option<mesh.Mesh>) -> Option<mesh.Mesh> {
+    std.sync.Mutex.with<Option<mesh.Mesh>, Option<mesh.Mesh>>(cluster.owner, { mut state =>
+        std.mem.replace<Option<mesh.Mesh>>(mut state, move replacement)
+    })
+}
+
+priv fn restore(cluster: Cluster, move network: mesh.Mesh) needs { std.sys.Net } {
+    if swap(cluster, .Some(move network)) is .Some(old) { old.close() }
+}
+
+pub fn Cluster.close(move cluster: Cluster) needs { std.sys.Net } {
+    let Cluster { owner, .. } = move cluster
+    if std.sync.Mutex.into_inner<Option<mesh.Mesh>>(move owner) is .Some(network) { network.close() }
+}
+
+pub fn Cluster.stats(cluster: Cluster) -> mesh.Stats {
+    std.sync.Mutex.with<Option<mesh.Mesh>, mesh.Stats>(cluster.owner, { mut state =>
+        if state is .Some(network) { network.stats() } else { mesh.Stats {} }
+    })
+}
+
+priv fn install(cluster: Cluster, mut hub: channels.Hub, mut poll: std.sys.Poller)
+    needs { std.sys.Net, std.sys.Poll, mesh.Protection } fails { std.sys.IoError } {
+    let .Some(network) = swap(cluster, .None) else {
+        fail std.sys.io(.Invalid, "cluster owner unavailable")
+    }
+    defer restore(cluster, move network)
+    let profile = pubsub.Backend.profile(network)
+    let installed = if profile.routed {
+        channels.Hub.use_routed_backend<mesh.Mesh>(mut hub, network, cluster.replication)
+    } else if profile.authenticated {
+        channels.Hub.use_direct_backend<mesh.Mesh>(mut hub, network, cluster.replication)
+    } else {
+        channels.Hub.use_backend<mesh.Mesh>(mut hub, network, cluster.replication)
+    }
+    if !installed {
+        fail std.sys.io(.Invalid, "cluster must start before local clients")
+    }
+    network.register_using(mut poll)?
+}
+
+priv fn poll_changes(mut network: mesh.Mesh, mut hub: channels.Hub, mut poll: std.sys.Poller,
+    events: [std.sys.PollEvent], now_ms: u64) -> Vec<mesh.Notice> needs { std.sys.Net, std.sys.Poll, mesh.Protection } {
+    if hub.has_publications() { let _ = channels.Hub.flush_direct_backend<mesh.Mesh>(mut hub, mut network) }
+    network.turn_using(mut poll, events, now_ms)
+}
+
+priv fn drive(cluster: Cluster, mut hub: channels.Hub, mut poll: std.sys.Poller,
+        events: [std.sys.PollEvent], now_ms: u64) -> u64 needs { std.sys.Net, std.sys.Poll, mesh.Protection } {
+    let .Some(network) = swap(cluster, .None) else { return 0 }
+    defer restore(cluster, move network)
+    let notices = poll_changes(mut network, mut hub, mut poll, events, now_ms)
+    if !channels.Hub.apply_changes<mesh.Mesh, mesh.Notice>(mut hub, mut network, move notices) {
+        network.reset()
+    }
+    network.wait_ns(now_ms)
+}
+
+priv fn uninstall(cluster: Cluster, mut poll: std.sys.Poller)
+    needs { std.sys.Net, std.sys.Poll, mesh.Protection } {
+    if swap(cluster, .None) is .Some(network) {
+        network.finish_using()
+        network.deregister(mut poll)
+        restore(cluster, move network)
+    }
+}
+
+pub layer Attached(cluster: Cluster): socket.Attachment needs { std.sys.Net, std.sys.Poll } {
+    fn register(mut hub: channels.Hub, mut poll: std.sys.Poller) fails { std.sys.IoError } {
+        provide { mesh.Protection.Plain } { install(cluster, mut hub, mut poll)? }
+    }
+    fn turn(mut hub: channels.Hub, mut poll: std.sys.Poller, events: [std.sys.PollEvent], now_ms: u64) -> u64 {
+        provide { mesh.Protection.Plain } { drive(cluster, mut hub, mut poll, events, now_ms) }
+    }
+    fn pending(hub: channels.Hub) -> bool { hub.has_publications() }
+    fn deregister(mut poll: std.sys.Poller) {
+        provide { mesh.Protection.Plain } { uninstall(cluster, mut poll) }
+    }
+}
+
+priv fn exchange_polls(cluster: Cluster, mut polls: socket.PollExchange) -> bool needs { std.sys.Net } {
+    let .Some(network) = swap(cluster, .None) else { return false }
+    defer restore(cluster, move network)
+    if !polls.bound() {
+        return polls.bind(network.origin().node, network.poll_peers(), network.poll_bytes())
+    }
+    let first = polls.first()
+    let count = polls.peers().len()
+    for i in 0..count {
+        let node = polls.peers()[(first + i) % count]
+        let epoch = network.poll_link(node) ?? 0
+        if !polls.link(node, epoch) { return false }
+        if epoch == 0 { continue }
+        let peer = socket.PollPeer { node, epoch }
+        while network.next_poll(node, epoch) is .Some(size) {
+            if !polls.ready(size) { break }
+            let .Some(data) = network.take_poll(node, epoch) else { break }
+            let _ = polls.accept(peer, move data)
+        }
+    }
+    while polls.take() is .Some(frame) {
+        if !network.send_poll(frame.peer.node, frame.peer.epoch, frame.bytes) {
+            polls.refuse(frame)
+        }
+    }
+    true
+}
+
+pub layer AttachedUsing(cluster: Cluster): socket.Attachment needs { std.sys.Net, std.sys.Poll, mesh.Protection } {
+    fn exchange(mut polls: socket.PollExchange) -> bool { exchange_polls(cluster, mut polls) }
+    fn register(mut hub: channels.Hub, mut poll: std.sys.Poller) fails { std.sys.IoError } {
+        install(cluster, mut hub, mut poll)?
+    }
+    fn turn(mut hub: channels.Hub, mut poll: std.sys.Poller, events: [std.sys.PollEvent], now_ms: u64) -> u64 {
+        drive(cluster, mut hub, mut poll, events, now_ms)
+    }
+    fn pending(hub: channels.Hub) -> bool { hub.has_publications() }
+    fn deregister(mut poll: std.sys.Poller) { uninstall(cluster, mut poll) }
+}
+
+/// Run the receiver's opt-in broadcast recovery under its own channel
+/// handler. Peers never supply callback state, wire versions or join IDs.
+pub layer AttachedChannels(cluster: Cluster): socket.Attachment
+    needs { std.sys.Net, std.sys.Poll, mesh.Protection, channels.SocketHandler } {
+    fn exchange(mut polls: socket.PollExchange) -> bool { exchange_polls(cluster, mut polls) }
+    fn register(mut hub: channels.Hub, mut poll: std.sys.Poller) fails { std.sys.IoError } {
+        install(cluster, mut hub, mut poll)?
+    }
+    fn turn(mut hub: channels.Hub, mut poll: std.sys.Poller, events: [std.sys.PollEvent], now_ms: u64) -> u64 {
+        let .Some(network) = swap(cluster, .None) else { return 0 }
+        defer restore(cluster, move network)
+        let notices = poll_changes(mut network, mut hub, mut poll, events, now_ms)
+        if !channels.Hub.apply_channel_changes<mesh.Mesh, mesh.Notice>(mut hub, mut network, move notices) {
+            network.reset()
+        }
+        network.wait_ns(now_ms)
+    }
+    fn pending(hub: channels.Hub) -> bool { hub.has_publications() }
+    fn deregister(mut poll: std.sys.Poller) { uninstall(cluster, mut poll) }
+}

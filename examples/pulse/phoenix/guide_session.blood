@@ -1,0 +1,119 @@
+/// Prepare the owner state and its payload off to the side. A failed
+/// row render must leave the completed job available for another attempt.
+namespace phxboard
+
+priv struct GuideChange {
+    pending: pulse.PreparedRegion<Weather, channels.Payload>
+    wire: phxview.Projection
+}
+
+priv fn guide_start(
+    guide: Guide, form: controller.Params, version: u64,
+) -> Guide fails { pulse.Error } {
+    if guide.attempt == std.u64.MAX { fail .InvalidPatch }
+    let term = form.require("find") ?? fail .InvalidPatch
+    let order = form.require("order") ?? fail .InvalidPatch
+    if term.len() > 240 || (order != "log" && order != "reverse") { fail .InvalidPatch }
+    for i in 0..term.len() {
+        if term.byte(i) < 32 || term.byte(i) == 127 { fail .InvalidPatch }
+    }
+    let next = Guide {
+        attempt: guide.attempt + 1, source: version, matches: guide.matches.clone(),
+        query: Query { term: term.clone(), reverse: order == "reverse" },
+    }
+    let _ = next.matches.start(next.attempt)
+    next
+}
+
+priv fn guide_finish(
+    guide: Guide, result: Result<pulse.Rows<GuideRow>, GuideIssue>,
+) -> Guide fails { pulse.Error } {
+    let selected = guide.matches.stage(guide.attempt, result)?
+    let rows = move selected ?? fail .InvalidPatch
+    Guide { attempt: guide.attempt, source: guide.source, query: guide.query.clone(), matches: move rows }
+}
+
+/// Copy the other fields and move the candidate window directly into
+/// the replacement model. Cloning Weather would also copy the old rows.
+priv fn guide_cell(current: Weather, move guide: Guide) -> pulse.Component<Weather> fails { pulse.Error } {
+    let next = Weather {
+        root: current.root.clone(), csrf: current.csrf.clone(), revision: current.revision, sky: current.sky.clone(),
+        observer: current.observer, notes: current.notes.clone(), guide: .Some(move guide),
+        team: current.team.clone(),
+    }
+    pulse.Component.rendered<Weather>(move next, { state => guide_form(state)? }) ?? fail .InvalidPatch
+}
+
+priv fn guide_change(mut station: Station, move next: Guide, push: bool) -> GuideChange fails { pulse.Error } {
+    let weather = station.session.state()
+    let .Some(before) = weather.guide else { fail .MissingKey }
+    let groups: Vec<phxview.StreamBatch> = []
+    if next.matches.status().loading().is_none() && next.matches.status().failure().is_none() {
+        let list = guide_list(weather.root) ?? fail .InvalidPatch
+        let batch = list.reconcile(before.matches.stream(), next.matches.stream(),
+            { _, row => guide_row(row)? }) ?? fail .InvalidPatch
+        if batch.len() > 0 { groups.push(move batch) }
+    }
+    let cell = guide_cell(weather, move next)?
+    let version = station.session.version()
+    let wire = station.projection.clone()
+    let pending = station.session.prepare_region(version, "guide", move cell, { session, patch =>
+        if push {
+            let event = wire.push_with_streams(session, patch, groups.view_of()) ?? fail pulse.Error.InvalidPatch
+            move event.payload
+        } else {
+            wire.reply_stream_payload(session, patch, groups.view_of()) ?? fail pulse.Error.InvalidPatch
+        }
+    })?
+    GuideChange { pending, wire }
+}
+
+priv fn install_guide(mut station: Station, move change: GuideChange, push: bool) -> channels.Action fails { pulse.Error } {
+    let GuideChange { pending, wire } = move change
+    let payload = station.session.commit_region(move pending)?
+    station.projection = move wire
+    if push { channels.Action { pushes: [channels.Push { event: "diff", payload: move payload }] } }
+    else { channels.Action { reply: .Ok(move payload) } }
+}
+
+priv fn guide_detached(mut station: Station, move guide: Guide) fails { pulse.Error } {
+    let cell = guide_cell(station.session.state(), move guide)?
+    let version = station.session.version()
+    let wire = station.projection.clone()
+    let pending = station.session.prepare_region(version, "guide", move cell, { session, patch =>
+        wire.advance_detached(session, patch) ?? fail pulse.Error.InvalidPatch
+    })?
+    station.session.commit_region(move pending)?
+    station.projection = move wire
+}
+
+priv fn guide_native(board: Board, mut station: Station, form: controller.Params) fails { pulse.Error } {
+    let .Some(current) = station.session.state().guide else { fail .MissingKey }
+    if current.task.is_some() { fail .InvalidPatch }
+    let next = guide_start(current, form, board.items_version)?
+    let rows = find_saved(search_input(board, next))
+    let saved = guide_finish(next, .Ok(move rows))?
+    guide_detached(mut station, move saved)?
+}
+
+/// Keep the last successful rows on leave. Pending responses belong to
+/// the departing child membership, even if another tab rejoins promptly.
+priv fn stop_unbound_guide(mut board: Board, id: u64, jobs: pulse.Jobs<SurveyWork, SurveyAnswer>) {
+    let station = board.station.take() ?? return
+    defer restore(mut board, move station)
+    if station.gate.bound(id) { return }
+    let .Some(active) = station.session.state().guide else { return }
+    let ticket = active.task ?? return
+    let cancelled = guide_finish(active, .Err(.Cancelled)) ?? return
+    guide_detached(mut station, move cancelled) ?? return
+    let _ = jobs.cancel(ticket)
+}
+
+priv fn leave_survey(
+    mut board: Board, id: u64, topic: str, jobs: pulse.Jobs<SurveyWork, SurveyAnswer>,
+) {
+    let .Some(station) = board.station else { return }
+    if !station.gate.bound(id) { return }
+    leave_weather(mut board, id, topic)
+    stop_unbound_guide(mut board, id, jobs)
+}

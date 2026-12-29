@@ -1,0 +1,113 @@
+namespace phxview
+
+test "hook values survive a root push and a push to a component across the channel codec" {
+    let page = mounted()?
+    let wire = Projection.mount("shelf", page)?
+    let client = TestClient.new("shelf")?
+    let _ = client.accept(channels.Join { accept: true, response: wire.join_payload(page)? })?
+    for json in [r#"[null,false,0,["α"]]"#, "[]", "{}", "true", "2", "-3.5", r#""0""#, r#""ready""#, r#"{"n":0}"#] {
+        let data = std.json.Value.parse(json)?
+        for target in ["", "first"] {
+            let request = client.event("hook", "inspect", target, data)?
+            let body = request.payload.encode()
+            let frame = "[\"1\",\"2\",\"lv:shelf\",\"event\",$body]"
+            let message = channels.decode(frame, false, frame.len()) ?? fail Error.InvalidMessage
+            let .Event(input) = wire.read(message, "")? else { fail Error.InvalidMessage }
+            assert input.kind == "hook" && input.name == "inspect" && input.value == data
+            if target.is_empty() { assert input.target.is_none() }
+            else { assert input.target == .Some("first") }
+            let payload = wire.reply_payload(page, page.sync(0), .Some(input.value.clone()))?
+            let delivered = client.action(channels.Action { reply: .Ok(move payload) })?
+            assert delivered.reply is .Ok(_)
+            let answer = delivered.hook_result() ?? fail Error.InvalidMessage
+            assert answer == data && delivered.hook == .Some(data.clone())
+        }
+    }
+    assert wire.version() == 0 && page.version() == 0
+}
+
+test "hook defaults model JavaScript truthiness without dropping raw wire values" {
+    let page = mounted()?
+    let wire = Projection.mount("shelf", page)?
+    let client = TestClient.new("shelf")?
+    let _ = client.accept(channels.Join { accept: true, response: wire.join_payload(page)? })?
+    let omitted = client.event("hook", "inspect")?
+    assert omitted.payload.get("value")?.encode() == "{}"
+    for json in ["null", "false", "0", "-0.0", "0e10", r#""""#] {
+        let data = std.json.Value.parse(json)?
+        let request = client.event("hook", "inspect", "", data)?
+        assert request.payload.get("value")?.encode() == "{}"
+        let raw = packet("event", "{\"type\":\"hook\",\"event\":\"inspect\",\"value\":$json}")?
+        let .Event(input) = wire.read(raw, "")? else { fail Error.InvalidMessage }
+        assert input.value == data
+        let payload = wire.reply_payload(page, page.sync(0), .Some(data.clone()))?
+        let delivered = client.action(channels.Action { reply: .Ok(move payload) })?
+        assert delivered.hook == .Some(data.clone()) && delivered.hook_result().is_none()
+    }
+    let empty = wire.reply_payload(page, page.sync(0))?
+    let missing = client.action(channels.Action { reply: .Ok(move empty) })?
+    assert missing.reply is .Ok(_) && missing.hook.is_none() && missing.hook_result().is_none()
+    let error = wire.reply_payload(page, page.sync(0), .Some(string("ignored")))?
+    let denied = client.action(channels.Action { reply: .Error(move error) })?
+    assert denied.reply is .Error(_) && denied.hook.is_none() && denied.hook_result().is_none()
+}
+
+test "hook values cannot change ordinary input rules or revive retired targets" {
+    let page = mounted()?
+    let wire = Projection.mount("shelf", page)?
+    let client = TestClient.new("shelf")?
+    let _ = client.accept(channels.Join { accept: true, response: wire.join_payload(page)? })?
+    let data = std.json.Value.parse(r#"["first"]"#)?
+    let earlier = client.event("hook", "inspect", "first", data)?
+    for kind in ["click", "keydown", "keyup", "focus", "blur", "js"] {
+        assert (try client.event(kind, "inspect", "", data)) is .Err(.InvalidMessage)
+    }
+    for raw in [
+        r#"{"type":"hook","event":"inspect"}"#,
+        r#"{"type":"hook","event":"inspect","value":[],"meta":false}"#,
+        r#"{"type":"form","event":"inspect","value":[]}"#,
+        r#"{"type":"click","event":"inspect","value":"ready"}"#,
+        r#"{"type":"js","event":"inspect","value":42}"#,
+    ] {
+        let bad = packet("event", raw)?
+        assert (try wire.read(bad, "")) is .Err(.InvalidMessage)
+    }
+    let files = packet("event", r#"{"type":"hook","event":"inspect","value":[],"uploads":{"a":[{}]}}"#)?
+    assert (try wire.read(files, "", true)) is .Err(.Unsupported)
+    for _ in 0..3 {
+        let patch = step_forward(mut page)?
+        let _ = client.reply(wire.reply_payload(page, patch)?)?
+    }
+    assert client.id("first") == .Some(4)
+    assert (try wire.read(earlier, "")) is .Err(.UnknownTarget)
+    let fresh = client.event("hook", "inspect", "first", data)?
+    let .Event(input) = wire.read(fresh, "")? else { fail Error.InvalidMessage }
+    assert input.value == data && input.target == .Some("first")
+}
+
+test "an array hook reaches one nested leaf and its reply accompanies the update" {
+    let model = pulse.ComponentTree.new<str, u64>(5)?
+    let plan = model.plan([
+        pulse.Assign<str> { key: "stations", value: "Side" },
+        pulse.Assign<str> { key: "second", value: "South" },
+    ], tree_items, tree_rows)?
+    let page = pulse.Session.mount<pulse.ComponentTree<str, u64>>(move plan.next, draw_tree)?
+    let tree = TreeProjection.mount("page", page)?
+    let client = TestClient.new("page")?
+    let _ = client.accept(channels.Join { accept: true, response: tree.join_payload(page)? })?
+    let data = std.json.Value.parse(r#"["north","second"]"#)?
+    let request = client.event("hook", "select", "north", data)?
+    let reply = tree.handle_leaf(mut page, request, "", { input, label, count =>
+        assert input.target == "north" && input.name == "select" && input.payload.kind == "hook"
+        let rows = input.payload.value
+        if !rows.is_array() || rows.len() != 2 { fail Error.InvalidMessage }
+        let first = rows.at_view(0) ?? fail Error.InvalidMessage
+        if first.as_str() != .Some("north") { fail Error.InvalidMessage }
+        component_reply(tree_item(label, count + rows.len())?, .Some(rows.clone()))
+    })?
+    let effects = client.action(channels.Action { reply: .Ok(move reply) })?
+    let returned = effects.hook_result() ?? fail Error.InvalidMessage
+    assert returned == data && client.markup("north") == .Some("<p>North Side 2</p>")
+    assert client.parent("north") == .Some("stations") && client.markup("second") == .Some("<p>South 0</p>")
+    assert page.version() == 1 && tree.version() == 1
+}

@@ -1,0 +1,113 @@
+namespace http2
+
+// Content-Length, one space, twenty decimal digits and two CRLFs.
+priv const LENGTH_ROOM: u64 = 40
+
+/// Bytes before prefix belong to the checked request head. Only the bytes
+/// after it count against the connection's buffered entity budget. A sink
+/// keeps no head here. Its writer already owns the matched request.
+priv struct InputBuffer {
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    prefix: u64 = 0
+    declared: u64 = 0
+    needs_length: bool = false
+}
+
+priv fn open_buffer(move rx: std.bytes.Bytes, length_at: u64, length: u64,
+    method: http.Method) -> InputBuffer {
+    // Never reserve storage on the strength of a length declaration.
+    // Replace every supplied spelling with one canonical length. If no
+    // positive length is known yet, defer this line until END_STREAM.
+    rx.truncate(length_at)
+    let needs_length = method == .Post || method == .Put || method == .Patch
+    if length > 0 { end_headers(mut rx, length, needs_length) }
+    let prefix = rx.len()
+    InputBuffer { bytes: move rx, prefix, declared: length, needs_length }
+}
+
+priv fn held_bytes(data: InputBuffer) -> u64 {
+    data.bytes.len() - data.prefix
+}
+
+// Grow by the entity size, excluding the head. Otherwise a 100-byte
+// prefix could double the buffer needed by a 128 KiB entity. Bound the
+// last entity growth by the declaration and only grow for received bytes.
+@cold
+priv fn grow_buffer(mut data: InputBuffer, extra: u64, reserve: u64) {
+    let used = held_bytes(data)
+    let required = used + extra
+    // Reserve the missing line separately. Doubling it with the
+    // entity at every growth would erase the benefit for small DATA.
+    let available = (data.bytes.cap() - data.prefix).saturating_sub(reserve)
+    let capacity = std.num.max(required, available * 2)
+    // Only unfinished streams reach this function. At the declared
+    // length a final HEADERS block can still follow. Keep a small
+    // trailer field from doubling the whole request buffer.
+    if data.declared > 0 && capacity >= data.declared {
+        capacity = data.declared + 64
+    }
+    let next = std.bytes.Bytes.with_capacity(data.prefix + capacity + reserve)
+    next.push_bytes(data.bytes.view_of())
+    data.bytes = move next
+}
+
+@inline
+priv fn append_bytes(mut data: InputBuffer, block: [u8]) {
+    if block.len() == 0 { return }
+    let reserve = if data.declared == 0 { LENGTH_ROOM } else { 0 }
+    if data.prefix != 0 && data.bytes.len() + block.len() + reserve > data.bytes.cap() {
+        grow_buffer(mut data, block.len(), reserve)
+    }
+    data.bytes.push_bytes(block)
+}
+
+@inline
+priv fn accept_block(mut data: InputBuffer, move block: Block, rx: std.bytes.Bytes) {
+    match move block {
+        .Owned(bytes) => {
+            if data.bytes.is_empty() { data.bytes = std.bytes.Bytes.from_vec(move bytes) }
+            else { append_bytes(mut data, bytes.view_of()) }
+        },
+        .Received { start, stop } => append_bytes(mut data, rx.view_range(start, stop)),
+    }
+}
+
+priv fn finish_buffer(move data: InputBuffer, tail: [u8],
+    trailers: [http.H2Field]) -> http.Request fails { Refusal } {
+    let size = held_bytes(data) + tail.len()
+    let InputBuffer { bytes, prefix, declared, needs_length } = move data
+    let total = prefix + size
+    for field in trailers { total += field.name.len() + field.value.len() + 4 }
+    if declared != 0 {
+        if declared != size { fail Refusal { code: 400 } }
+        if total > bytes.cap() {
+            let next = std.bytes.Bytes.with_capacity(total)
+            next.push_bytes(bytes.view_of())
+            bytes = move next
+        }
+    } else if bytes.cap() >= total + LENGTH_ROOM {
+        if bytes.len() == prefix {
+            end_headers(mut bytes, size, needs_length)
+        } else {
+            // Make room inside the existing allocation. 40 bytes covers
+            // the field name, 20 decimal digits and both line endings.
+            let line = std.bytes.Bytes.with_capacity(LENGTH_ROOM)
+            end_headers(mut line, size, needs_length)
+            let used = bytes.len() - prefix
+            bytes.resize(bytes.len() + line.len(), 0)
+            bytes.copy_within(prefix + line.len(), prefix, used)
+            bytes.copy_from_slice(prefix, line.view_of(), 0, line.len())
+        }
+    } else {
+        // An unknown length needs space for the missing field and CRLF.
+        // Copy just the prefix and staged bytes. The final DATA block is
+        // still available directly from the decoder or the peer.
+        let next = std.bytes.Bytes.with_capacity(total + LENGTH_ROOM)
+        next.push_bytes(bytes.view_range(0, prefix))
+        end_headers(mut next, size, needs_length)
+        next.push_bytes(bytes.view_range(prefix, bytes.len()))
+        bytes = move next
+    }
+    bytes.push_bytes(tail)
+    complete_request(move bytes, size, trailers)?
+}

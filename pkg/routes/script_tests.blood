@@ -1,0 +1,129 @@
+namespace routes
+
+// Each request crosses a different router. Retain only the checked mount,
+// then let the request itself go out of scope before generating any links.
+priv fn script_mount(urls: Links, target: str, first: u32 = 20, method: str = "GET") -> Mount
+    from { urls } fails { std.NotFound, LinkError } {
+    let request = current_request(urls, target, method)?
+    urls.mount(first, request)?
+}
+
+test "scripts retain each router's captured parameters and opaque child targets" {
+    let outer = links(Scope {}.forward(Forward {
+        first_id: 20, path: "/org/{id}", handler: "workspace", methods: [.Get, .Post],
+    })?)?
+    let group = links(Scope {}.forward(Forward {
+        first_id: 20, path: "/stores/{id}", handler: "store", methods: [.Get, .Post],
+    })?)?
+    let pages = links(child_table())?
+    // Equal IDs and parameter names in separate routers are independent.
+    let org = script_mount(outer, "/org/A+B/stores/%C3%A9/logs/2?one=private", 20, "POST")?
+    let store = script_mount(group, "/stores/%C3%A9/logs/2?one=private", 20, "POST")?
+    let root = Script.root()
+    let workspace = root.enter(org)
+    let script = workspace.enter(store)
+    assert root.prefix() == "/" && root.parent().is_none()
+    assert script.prefix() == "/org/A%2BB/stores/%C3%A9"
+    let ancestor = script.parent() ?? fail std.NotFound {}
+    let original = ancestor.parent() ?? fail std.NotFound {}
+    assert ancestor.prefix() == "/org/A%2BB"
+    assert original.prefix() == "/"
+    let public = Base.parse("https://books.example:8443/reader/")?
+    let directory = Directory.parse("/v%201/")?
+    let text = "/logs/a%2bb?tag=a&tag=b+c&part=%23%26%2f"
+    let entry = script.forward(pages.from_target(45, text.clone())?)?
+    assert entry.path([("next", "A+B")], "row 4", .Url(public)) ==
+        "https://books.example:8443/reader/org/A%2BB/stores/%C3%A9/logs/a%2bb?tag=a&tag=b+c&part=%23%26%2f&next=A%2BB#row%204"
+    let home = script.forward(pages.from_target(44, "/?")?)?
+    assert home.path([], "", .Directory(directory)) == "/v%201/org/A%2BB/stores/%C3%A9?"
+    // The same application can run directly and link to the same leaf.
+    assert root.forward(pages.from_target(45, text.clone())?)?.path() == text
+    // A sibling store is a destination of the middle router. It never
+    // acquires the current store's prefix, and the current context stays intact.
+    let sibling = group.forward(20, [("id", "NYC")], pages.destination(44)?)?
+    assert ancestor.forward(move sibling)?.path() == "/org/A%2BB/stores/NYC"
+    assert script.forward(pages.destination(44)?)?.path() == "/org/A%2BB/stores/%C3%A9"
+}
+
+test "transparent root mounts check their own tables including bare roots and HEAD fallback" {
+    let table = Scope {}.forward(Forward {
+        first_id: 20, path: "/", handler: "passthrough", methods: [.Get],
+    })?
+    table.push(Route { id: 100, method: .Get, pattern: "/books/9", handler: "taken" })
+    let passthrough = links(table)?
+    let shop = links(Scope {}.forward(Forward {
+        first_id: 20, path: "/shop", handler: "shop", methods: [.Get, .Post],
+    })?)?
+    let catalog = fixtures()
+    catalog.append_move(child_table())
+    let pages = links(catalog)?
+    let empty = script_mount(passthrough, "/?private", 20, "HEAD")?
+    let nonempty = script_mount(shop, "/shop/books/8", 20, "HEAD")?
+    let root = Script.root()
+    let direct = root.enter(empty)
+    let outside = direct.enter(nonempty)
+    let inside = outside.enter(empty)
+    let duplicate = inside.enter(empty)
+    assert direct.prefix() == "/"
+    assert outside.prefix() == "/shop" && duplicate.prefix() == "/shop"
+    for path in ["/", "/?", "/?x=%2F&x=b+"] {
+        assert direct.forward(pages.from_target(44, path.clone())?)?.path() == path
+        let leaf = pages.from_target(44, path.clone())?
+        let nested = empty.forward(empty.forward(move leaf)?)?
+        let expected = empty.forward(nonempty.forward(move nested)?)?
+        assert duplicate.forward(pages.from_target(44, path.clone())?)?.path() == expected.path()
+    }
+    let head = current_request(pages, "/books/8?keep=%2B", "HEAD")?
+    assert duplicate.forward(pages.current(head)?)?.path() == "/shop/books/8?keep=%2B"
+    let taken = pages.from_target(90, "/books/9")?
+    assert (try inside.forward(move taken)) is .Err(.Shadowed { id: 21, by: 100 })
+    let blocked = pages.from_target(45, "/logs/abc")?
+    assert (try direct.forward(move blocked)) is .Err(.UnknownRoute { id: 20 })
+}
+
+test "an outer literal, an inner literal and a method hole each reject the completed link" {
+    let tenants = Scope {}.forward(Forward {
+        first_id: 20, path: "/{org}", handler: "org", methods: [.Get],
+    })?
+    tenants.push(Route { id: 12, method: .Get, pattern: "/{org}/fr/books/8", handler: "outer" })
+    let langs = Scope {}.forward(Forward {
+        first_id: 40, path: "/{lang}", handler: "lang", methods: [.Get, .Post],
+    })?
+    langs.push(Route { id: 13, method: .Get, pattern: "/{lang}/books/9", handler: "inner" })
+    let outer = links(tenants)?
+    let middle = links(langs)?
+    let pages = fixtures()
+    pages.append_move(child_table())
+    let leaf = links(pages)?
+    let org = script_mount(outer, "/alice/fr/books/5")?
+    let lang = script_mount(middle, "/fr/books/5", 40)?
+    let root = Script.root()
+    let nested = root.enter(org)
+    let script = nested.enter(lang)
+    assert script.forward(leaf.from_target(90, "/books/5")?)?.path() == "/alice/fr/books/5"
+    let blocked = leaf.from_target(45, "/logs/ok")?
+    assert (try script.forward(move blocked)) is .Err(.UnknownRoute { id: 20 })
+    let eight = leaf.from_target(90, "/books/8")?
+    assert (try script.forward(move eight)) is .Err(.Shadowed { id: 21, by: 12 })
+    let nine = leaf.from_target(90, "/books/9")?
+    assert (try script.forward(move nine)) is .Err(.Shadowed { id: 41, by: 13 })
+}
+
+test "a neighboring method slot cannot redirect a script to a different mount" {
+    let scope = Scope {}
+    let table = scope.forward(Forward {
+        first_id: 20, path: "/public", handler: "home", methods: [.Get],
+    })?
+    table.append_move(scope.forward(Forward {
+        first_id: 20, path: "/admin", handler: "write", methods: [.Post],
+    })?)
+    let parent = links(table)?
+    let child = links(child_table())?
+    let mount = script_mount(parent, "/public")?
+    let root = Script.root()
+    let script = root.enter(mount)
+    let write = child.from_target(45, "/logs/1")?
+    assert (try script.forward(move write)) is .Err(.UnknownRoute { id: 20 })
+    let single = child.from_target(45, "/logs/1")?
+    assert (try mount.forward(move single)) is .Err(.UnknownRoute { id: 20 })
+}

@@ -1,0 +1,140 @@
+namespace channels
+
+priv layer Observers: SocketHandler {
+    fn connect(req: Connect) -> Option<str> { .Some(req.target.clone()) }
+    fn join(_id: u64, _identity: str, _m: Message) -> Join {
+        Join { accept: true, presence_snapshot: true }
+    }
+    fn handle(_id: u64, identity: str, m: Message) -> Action {
+        let action = Action { reply: .Ok(Payload.empty()) }
+        match m.event {
+            "track" => { action.tracking = .Track(Tracking { key: identity.clone() }) },
+            "hide" => { action.tracking = .Untrack },
+            "sync" => { action.presence_snapshot = true },
+            "away" => {
+                let fields: Map<str, std.json.Value> = Map.new()
+                fields.insert("away", .Bool { value: true })
+                action.update_presence = .Some(move fields)
+            },
+            "patch" => { action.tracking = .Patch(put_status("reading")) },
+            "erase" => { action.tracking = .Patch(PresencePatch { remove: ["away"] }) },
+            "stale_patch" => {
+                action.tracking = .Patch(put_status("forbidden", .Some("1")))
+                action.broadcasts = [Push { event: "forbidden" }]
+            },
+            "conflict" => {
+                action.tracking = .Untrack
+                action.update_presence = .Some(Map.new())
+                action.broadcasts = [Push { event: "hidden" }]
+            },
+            _ => (),
+        }
+        move action
+    }
+    fn leave(_id: u64, _identity: str, _topic: str) {}
+}
+
+priv fn observer(mut h: Hub, key: str) -> u64 needs { SocketHandler } fails { Access } {
+    let id = h.connect(Connect { target: key.clone() })?
+    assert h.receive(id, r#"["1","1","room","phx_join",{}]"#, false) == .Accepted
+    assert next_text(mut h, id).contains("ok")
+    assert next_text(mut h, id).contains("presence_state")
+    id
+}
+
+priv fn change(mut h: Hub, id: u64, event: str, ok: bool = true) needs { SocketHandler } {
+    let input = "[\"1\",\"2\",\"room\",\"$event\",{}]"
+    assert h.receive(id, input, false) == .Accepted
+    let reply = next_text(mut h, id)
+    assert reply.contains(if ok { "\"ok\"" } else { "\"error\"" })
+}
+
+test "visibility can change independently of a membership without duplicate self diffs" {
+    provide { Observers } {
+        let h = Hub.new(Limits {})
+        let watcher = observer(mut h, "watcher")?
+        let reader = observer(mut h, "reader")?
+        assert h.presence_state("room").is_empty()
+        change(mut h, reader, "track")
+        assert next_text(mut h, reader).contains("presence_state") && h.pop(reader).is_none()
+        assert next_text(mut h, watcher).contains("presence_diff")
+        assert h.presence_by_key("room", "reader").metas.len() == 1
+        change(mut h, reader, "track", false)
+        change(mut h, reader, "conflict", false)
+        assert h.pop(watcher).is_none() && h.presence_by_key("room", "reader").metas.len() == 1
+        change(mut h, reader, "away")
+        for peer in [watcher, reader] { assert next_text(mut h, peer).contains("phx_ref_prev") }
+        change(mut h, watcher, "sync")
+        assert next_text(mut h, watcher).contains("away") && h.pop(reader).is_none()
+        change(mut h, reader, "hide")
+        for peer in [watcher, reader] { assert next_text(mut h, peer).contains("leaves") }
+        change(mut h, reader, "hide")
+        change(mut h, reader, "away", false)
+        assert h.pop(watcher).is_none() && h.pop(reader).is_none()
+        assert h.joined(reader, "room") && h.presence_state("room").is_empty()
+        let sent = h.broadcast_local("room", .None, Push { event: "notice" })?
+        assert sent.delivered == 2 && next_text(mut h, reader).contains("notice")
+        let track = Action { tracking: .Track(Tracking { key: "reader" }) }
+        assert track.fits(8, 1) && !track.fits(7, 1)
+    }
+}
+
+test "by-key reads merge only visible devices and a new snapshot does not replicate" {
+    provide { Observers } {
+        let a = Hub.new(Limits {})
+        let b = Hub.new(Limits {})
+        assert a.replicate(1, 11) && b.replicate(2, 22)
+        assert a.attach(2, 22) && b.attach(1, 11)
+        let here = observer(mut a, "sam")?
+        let there = observer(mut b, "sam")?
+        let other = observer(mut b, "pat")?
+        change(mut a, here, "track")
+        let _ = a.pop(here)
+        transfer(mut b, 1, 11, a.publications() ?? [])
+        let _ = b.pop(there)
+        let _ = b.pop(other)
+        change(mut b, there, "track")
+        let _ = b.pop(there)
+        let _ = b.pop(other)
+        change(mut b, other, "track")
+        let _ = b.pop(there)
+        let _ = b.pop(other)
+        transfer(mut a, 2, 22, b.publications() ?? [])
+        assert a.presence_by_key("room", "sam").metas.len() == 2
+        assert b.presence_by_key("room", "sam").metas.len() == 2
+        assert a.presence_by_key("room", "pat").metas.len() == 1
+        assert b.presence_by_key("room", "missing").metas.is_empty()
+        change(mut b, there, "sync")
+        assert next_text(mut b, there).contains("pat") && !b.has_publications()
+        change(mut b, there, "hide")
+        transfer(mut a, 2, 22, b.publications() ?? [])
+        assert a.presence_by_key("room", "sam").metas.len() == 1
+        assert a.detach(2, 22)
+        assert a.presence_by_key("room", "pat").metas.is_empty()
+        assert a.presence_by_key("room", "sam").metas.len() == 1
+    }
+}
+
+test "an oversized replicated snapshot exhausts only the requesting mailbox without a partial state" {
+    provide { Observers } {
+        let h = Hub.new(Limits { queue_bytes: 150 })
+        assert h.replicate(1, 11) && h.attach(2, 22)
+        let remote = presence.Tracker.new(presence.Limits {})
+        assert remote.set_origin(2, 22)
+        let meta: Map<str, std.json.Value> = Map.new()
+        meta.insert("note", .Str { value: std.text.join(Vec.filled<str>(128, "α"), "") })
+        let joined = remote.track("room", 1, "reader", move meta)?
+        assert h.relay(2, 22, pubsub.Publication {
+            topic: "room", event: "", body: std.bytes.of_str(std.json.encode(joined)),
+        })
+        let expected = std.json.encode(h.presence_state("room"))
+        assert h.presence_json("room", expected.len()) == .Some(expected.clone())
+        assert h.presence_json("room", expected.len() - 1).is_none()
+        let id = h.connect(Connect { target: "watcher" })?
+        assert h.receive(id, r#"["1","1","room","phx_join",{}]"#, false) == .Full
+        assert h.full(id) && h.changed().len() == 1 && h.queued_bytes(id) <= 150
+        assert next_text(mut h, id).contains("phx_reply") && h.pop(id).is_none()
+        assert h.disconnect(id) && h.remote_count() == 1
+        assert h.presence_by_key("room", "reader").metas.len() == 1
+    }
+}

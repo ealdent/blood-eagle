@@ -1,0 +1,91 @@
+namespace channelwork
+
+/// Bind the corresponding completion queue to the listener's owner.
+pub layer Attached(pool: Pool): socket.Attachment
+    needs { socket.Attachment, channels.SocketHandler, channels.Guard, std.sys.Clock } {
+    fn register(mut hub: channels.Hub, mut poll: std.sys.Poller) fails { std.sys.IoError } {
+        let available = pool.state.with_mutex { mut state =>
+            let first = state.running && !state.closed && !state.attached
+            if first { state.attached = true }
+            first
+        }
+        if !available { fail std.sys.io(.Invalid, "channel worker pool requires one active owner") }
+        // The HTTP pool and channel pool share this wake token. Both
+        // completion queues are inspected after the coalesced wake.
+        let waker = poll.waker(std.sys.WAKE_TOKEN)?
+        try { socket.Attachment.register(mut hub, mut poll)? } catch {
+            error => { waker.release(); fail error },
+        }
+        bind(pool, .Some(move waker))
+    }
+    fn turn(mut hub: channels.Hub, mut poll: std.sys.Poller, events: [std.sys.PollEvent], now_ms: u64) -> u64 {
+        // Reads and application callbacks may have elapsed since the poll timestamp.
+        let at = std.num.max(now_ms, std.sys.Clock.now() / 1_000_000)
+        let until = harvest(pool, mut hub, at)
+        let previous = hub.work_changes()
+        let inner = socket.Attachment.turn(mut hub, mut poll, events, now_ms)
+        if hub.work_changes() != previous { reconcile(pool, hub) }
+        std.num.min(until, inner)
+    }
+    fn exchange(mut polls: socket.PollExchange) -> bool { socket.Attachment.exchange(mut polls) }
+    fn pending(hub: channels.Hub) -> bool {
+        if pool.done.len() != 0 { return true }
+        if pool.config.max_connects != 0 {
+            let changed = pool.state.with_mutex { state => state.abort_seen != hub.connect_aborts() }
+            if changed { return true }
+        }
+        socket.Attachment.pending(hub)
+    }
+    fn draining(status: socket.DrainProgress) { socket.Attachment.draining(status) }
+    fn deregister(mut poll: std.sys.Poller) {
+        bind(pool, .None)
+        socket.Attachment.deregister(mut poll)
+    }
+}
+
+/// Run and join this pool's worker group around one application-owned
+/// listener. Provide Dispatch(pool) and Attached(pool) inside the callback
+/// because Blood service layers are lexical.
+@inline
+pub fn Pool.with_workers(pool: Pool, body: || -> () from { body } fails E)
+    needs { Handler, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, E } {
+    let available = pool.state.with_mutex { mut state =>
+        let first = !state.closed && !state.running
+        state.running = true
+        first
+    }
+    if !available { fail std.sys.io(.Invalid, "channel worker pool is already in use") }
+    scope {
+        let group = fork { run(pool) }
+        defer {
+            close(pool)
+            std.tasks.Task.join_ok<()>(move group)
+        }
+        body()?
+    }
+}
+
+/// The caller owns the listener, watcher, wire and optional inner attachment.
+/// One pool is used for one listener lifetime.
+pub fn Pool.serve_using_on(pool: Pool, listener: std.os.Fd, signals: std.sys.SignalWatcher,
+    options: socket.Options, workers: http.WorkerConfig) needs {
+    Handler, channels.SocketHandler, channels.Guard, socket.Requests, socket.Wire, socket.Attachment,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { socket.Configuration, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    pool.with_workers(|| -> () {
+        provide { Dispatch(pool), Attached(pool) } {
+            socket.serve_bounded_guarded_using_on(listener, signals, options, workers)?
+        }
+    })?
+}
+
+pub fn Pool.serve_on(pool: Pool, listener: std.os.Fd, signals: std.sys.SignalWatcher,
+    options: socket.Options = socket.Options {}, workers: http.WorkerConfig = http.WorkerConfig {}) needs {
+    Handler, channels.SocketHandler, channels.Guard, socket.Requests,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { socket.Configuration, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    let transport = http.SocketTransport { listener: listener.borrow().raw_fd() }
+    provide { socket.Wire.Tcp(transport), socket.Attachment.None } {
+        pool.serve_using_on(listener, signals, options, workers)?
+    }
+}

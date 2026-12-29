@@ -1,0 +1,53 @@
+namespace intake_demo
+
+// The same route table and regular worker handler serve both protocols.
+priv layer Pages: endpoint.Application needs { socket.Requests } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { socket.Requests.routes(mut b)? }
+    fn reply(req: http.Request) -> http.Response { socket.Requests.reply(req) }
+}
+
+// A receiver may share a connection with an independently paced producer.
+priv layer Download: streams.App {
+    let block: str = std.text.repeat("0123456789abcdef", 2048)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_stream(.Get, "/download", 7)?
+    }
+    fn handle(_meta: http.RequestMeta, mut _req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        streams.stream("application/octet-stream", 8)
+    }
+    fn chunk(_meta: http.RequestMeta, cursor: streams.Cursor, mut out: std.bytes.Bytes) -> http.PullStep {
+        out.push_str(block)
+        if cursor.chunks + 1 == cursor.key { .Done } else { .More }
+    }
+}
+
+priv fn incoming(pool: intake.Pool, listener: std.os.Fd, signals: std.sys.SignalWatcher,
+    options: socket.Options, both: bool) needs {
+    intake.Handler, socket.Requests, socket.Wire, channels.SocketHandler, channels.Guard, socket.Attachment,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Fs, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, endpoint.InvalidLimits, socket.Configuration } {
+    let limits = endpoint.Limits { workers: 2, max_in_flight: 2 }
+    let h2 = http2.Options {
+        body_bytes: options.http_body_bytes, http2_body_ms: options.http_body_ms,
+        http1_body_ms: options.http_body_ms, response_ms: options.response_ms, negotiate: both,
+    }
+    provide {
+        Pages, Download, streams.Inline(streams.Limits { concurrent: 4 }), http.SseHub.None, intake.Sink(pool),
+    } {
+        scope {
+            let writers = fork { pool.run() }
+            defer { pool.close(); std.tasks.Task.join_ok<()>(move writers) }
+            if both { http2.serve_channels_incoming_using_on(listener, signals, h2, options, limits)? }
+            else { http2.serve_incoming_using_on(listener, signals, false, h2, limits)? }
+        }
+    }
+}
+
+priv fn encrypted(owner: secure.Owner, pool: intake.Pool, listener: std.os.Fd, signals: std.sys.SignalWatcher,
+    options: socket.Options) needs {
+    intake.Handler, socket.Requests, channels.SocketHandler, channels.Guard, socket.Attachment,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Fs, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, endpoint.InvalidLimits, socket.Configuration } {
+    provide { secure.Encrypted(owner) } { incoming(pool, listener, signals, options, true)? }
+}

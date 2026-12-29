@@ -1,0 +1,203 @@
+namespace presence
+
+/// Adjacent devices share an output buffer, including their key and
+/// opening array. A one-based tail slot stores later devices separated
+/// by other keys. Offsets survive buffer growth.
+@derive(Copy)
+priv struct GroupBytes { start: u64, end: u64, tail: u64 = 0 }
+
+/// Assemble a single Phoenix presence_state object across attached owners.
+/// A failed contribution invalidates the whole object. The caller never
+/// sees a truncated snapshot that could remove unrelated devices.
+pub struct StateWriter {
+    priv limit: u64
+    priv used: u64 = 2
+    priv failed: bool = false
+    priv groups: Map<str, GroupBytes> = Map.new()
+    priv staged: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv tails: Vec<std.bytes.Bytes> = []
+}
+
+pub fn StateWriter.new(limit: u64) -> StateWriter {
+    StateWriter { limit, failed: limit < 2 }
+}
+
+priv const GROUP_START: str = r#":{"metas":["#
+priv const GROUP_END: str = "]}"
+
+priv fn append_meta<T: std.Json>(mut target: std.bytes.Bytes, scratch: [u8], bytes: u64, meta: T) -> bool {
+    if bytes <= scratch.len() {
+        target.push_bytes(scratch[0..bytes])
+        return true
+    }
+    let from = target.len()
+    target.resize(from + bytes, 0u8)
+    let out = target.slice_mut(from, from + bytes)
+    let at = 0u64
+    std.Json.to_json(meta, mut out, mut at)
+    at == bytes
+}
+
+/// Count and encode small metadata objects once on the stack. A larger
+/// object is written directly into its group after checking the budget.
+priv fn append_if_fits<T: std.Json>(mut state: StateWriter, key: str, meta: T, hint: u64 = 0) -> bool {
+    if state.failed { return false }
+    let scratch: [u8; 256] = [0u8; 256]
+    let bytes = 0u64
+    std.Json.to_json(meta, mut scratch, mut bytes)
+    let known = state.groups.index_of_opt(key)
+    let extra = if known.is_some() { 1u64 } else {
+        let comma = if state.groups.is_empty() { 0u64 } else { 1u64 }
+        comma + std.json.str_encoded_len(key) + GROUP_START.len() + GROUP_END.len()
+    }
+    let room = state.limit - state.used
+    // Overflow has no side effects. A paged caller can retry this
+    // device in the next part. Whole-state callers reject the snapshot.
+    if extra > room || bytes > room - extra { return false }
+    state.used += extra + bytes
+    let .Some(index) = known else {
+        if state.groups.is_empty() {
+            // Reserve only after an entry fits. A small initial window
+            // avoids sizing a sparse projection like an entire room.
+            if hint != 0 {
+                if hint <= 16 { state.groups.reserve(hint) }
+                state.staged.reserve(std.num.min(64 * std.num.min(hint, 16u64), state.limit))
+            }
+            state.staged.push_byte('{')
+        } else {
+            state.staged.push_str(GROUP_END)
+            state.staged.push_byte(',')
+        }
+        let start = state.staged.len()
+        std.json.push_str(mut state.staged, key)
+        state.staged.push_str(GROUP_START)
+        if !append_meta(mut state.staged, scratch, bytes, meta) { state.failed = true; return false }
+        state.groups.insert(key.clone(), GroupBytes { start, end: state.staged.len() })
+        return true
+    }
+    let groups = state.groups.values_view_mut()
+    let group = groups[index]
+    if group.end == state.staged.len() {
+        state.staged.push_byte(',')
+        if !append_meta(mut state.staged, scratch, bytes, meta) { state.failed = true; return false }
+        groups[index].end = state.staged.len()
+        return true
+    }
+    if group.tail == 0 {
+        state.tails.push(std.bytes.Bytes.with_capacity(std.num.max(1 + bytes, 96u64)))
+        groups[index].tail = state.tails.len()
+    }
+    let slot = groups[index].tail - 1
+    state.tails[slot].push_byte(',')
+    if !append_meta(mut state.tails[slot], scratch, bytes, meta) { state.failed = true; return false }
+    true
+}
+
+priv fn append_record(mut state: StateWriter, key: str, record: DeviceFields, hint: u64 = 0) -> bool {
+    match record {
+        .Only(id) => append_if_fits(mut state, key, id, hint),
+        .Replaced(id) => append_if_fits(mut state, key, id, hint),
+        .Full(fields) => append_if_fits(mut state, key, fields, hint),
+    }
+}
+
+/// Bound the initial reservation even when a caller passes a very large
+/// room or byte ceiling. Once a prefix shows that devices have distinct
+/// keys, reserve more of the index in one operation. Interleaved devices
+/// and repeated keys often need only a few slots for the whole room.
+priv fn write_entries(mut state: StateWriter, devices: [Entry], tags: [u8], key: Option<str>) -> bool {
+    if state.failed { return false }
+    if key is .Some(name) {
+        let tag = if tags.is_empty() { 0u8 } else { key_tag(name) }
+        let at = 0u64
+        loop {
+            let i = matching(devices, tags, name, tag, at)
+            if i == devices.len() { return true }
+            if !append_record(mut state, name, devices[i].meta, 1) {
+                state.failed = true
+                return false
+            }
+            at = i + 1
+        }
+    }
+    let first = state.groups.is_empty()
+    let hint = devices.len()
+    for i in 0..devices.len() {
+        let device = devices[i]
+        // A lone large first record should not size every device. Wait
+        // for eight records averaging at least 512 bytes and cap the hint.
+        if first && i == 8 && state.staged.len() >= 4096 {
+            let width = std.num.min(state.staged.len() / i + 16, 1024u64)
+            let extra = width * std.num.min(devices.len() - i, 64u64)
+            state.staged.reserve(std.num.min(extra, state.limit - state.used))
+        }
+        if first && i == 24 && state.groups.len() == i {
+            let count = std.num.min(devices.len() - i, 512u64)
+            state.groups.reserve(std.num.min(count, (state.limit - state.used) / 32))
+        }
+        if !append_record(mut state, device.key, device.meta, hint) {
+            state.failed = true
+            return false
+        }
+    }
+    true
+}
+
+pub fn Tracker.write_state(t: Tracker, topic: str, mut state: StateWriter, key: Option<str> = .None) -> bool {
+    if t.rooms.get_view(topic) is .Some(room) {
+        return write_entries(mut state, room.entries.values_view(), room.tags, key)
+    }
+    !state.failed
+}
+
+pub fn Replica.write_state(r: Replica, topic: str, mut state: StateWriter, key: Option<str> = .None) -> bool {
+    if r.rooms.get_view(topic) is .Some(room) {
+        return write_entries(mut state, room.entries.values_view(), room.tags, key)
+    }
+    !state.failed
+}
+
+pub fn StateWriter.finish(move state: StateWriter) -> Option<str> {
+    if state.failed { return .None }
+    if state.groups.is_empty() { return .Some("{}") }
+    if !state.tails.is_empty() { return grouped(state, "", "") }
+    state.staged.push_str(GROUP_END)
+    state.staged.push_byte('}')
+    if state.staged.len() != state.used { return .None }
+    .Some(state.staged.into_str() ?? return .None)
+}
+
+priv fn grouped(state: StateWriter, prefix: str, suffix: str,
+    profiles: Map<str, Profile> = Map.new(), profile_bytes: u64 = 0) -> Option<str> {
+    if state.failed { return .None }
+    let size = state.used + prefix.len() + suffix.len()
+    let out = std.bytes.Bytes.with_capacity(size)
+    out.push_str(prefix)
+    out.push_byte('{')
+    let remaining = state.limit - state.used
+    let groups = state.groups.values_view()
+    let keys = state.groups.keys_view()
+    for i in 0..groups.len() {
+        if i != 0 { out.push_byte(',') }
+        let group = groups[i]
+        out.push_bytes(state.staged.view_range(group.start, group.end))
+        if group.tail != 0 { out.push_bytes(state.tails[group.tail - 1].view_of()) }
+        if profile_bytes != 0 && profiles.get_view(keys[i]) is .Some(profile) {
+            if checked_bytes(profile, profile_bytes) is .Some(bytes) {
+                // The comma replaces the opening brace. The group budget
+                // already accounts for its final closing brace.
+                if bytes - 1 > remaining { return .None }
+                remaining -= bytes - 1
+                size += bytes - 1
+                out.push_byte(']')
+                if !append_profile(mut out, profile, bytes) { return .None }
+                continue
+            }
+        }
+        out.push_str(GROUP_END)
+    }
+    out.push_byte('}')
+    out.push_str(suffix)
+    if out.len() != size { return .None }
+    .Some(out.into_str() ?? return .None)
+}

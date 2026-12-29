@@ -1,0 +1,116 @@
+namespace phxview
+
+priv fn measurement(place: str, reading: str) -> pulse.Rendered fails { html.Error } {
+    let source = "Shared \"instrument\" & controls"
+    pulse.rendered"""
+        <article class="observation" data-source="$source">
+          <h3>$place</h3><p>Recorded pressure</p><span aria-live="polite">$reading</span>
+          <button type="button" aria-label="Inspect reading">Inspect</button>
+        </article>
+        """?
+}
+
+test "one stream template hoists common fields, replays all rows and never retains a prior template" {
+    let stream = Stream.new("weather", "observations", "records")?
+    let session = stream_fixture(stream)?
+    let wire = Projection.mount("weather", session)?
+    let seed = stream.batch()
+    let plain = stream.batch()
+    let first = measurement("雨 & <wind>", "\"10\"")?
+    let second = measurement("Snow", "12")?
+    let third = measurement("Sun", "13")?
+    seed.insert_rendered("north", first.clone())?
+    seed.insert_rendered("east", second.clone())?
+    seed.insert_rendered("south", third.clone())?
+    plain.insert("north", first.html().to_owned())?
+    plain.insert("east", second.html().to_owned())?
+    plain.insert("south", third.html().to_owned())?
+    assert seed.bytes() == plain.bytes()
+    assert wire.document_with_streams(session, [seed.clone()])? == wire.document_with_streams(session, [plain.clone()])?
+    stream_parity(wire, session, [seed.clone()], true)?
+    let before = wire.encode_stream_join(session, [plain])?
+    let join = wire.join_with_streams(session, [seed.clone()])?
+    let list = join.get("rendered")?.get("c")?.get("2")?.get("0")?.get("0")?
+    let statics = list.get("p")?.get("0")?
+    let head = statics.at(0)?.as_str() ?? fail Error.InvalidStream
+    assert statics.len() == 3 && head.contains("Shared")
+    assert list.get("k")?.get("0")?.get("1")?.get("0")?.as_str() == .Some("雨 &amp; &lt;wind&gt;")
+    assert join.encode().len() < before.len() && wire.layout_slots() == 0
+    let client = TestClient.new("weather")?
+    let _ = client.accept(channels.Join { accept: true, response: wire.join_stream_payload(session, [seed])? })?
+    let rows = client.stream("observations") ?? fail Error.InvalidStream
+    assert rows.get("north") == .Some(first.html().as_str().to_owned())
+    assert rows.get("south") == .Some(third.html().as_str().to_owned())
+    let patch = stream.batch()
+    patch.delete("east")?
+    patch.update_rendered("north", measurement("雨", "11")?)?
+    patch.move_rendered("south", measurement("Sun", "11")?, .Some(0))?
+    patch.insert_rendered("west", measurement("Clouds", "11")?)?
+    stream_parity(wire, session, [patch.clone()])?
+    let _ = client.push(wire.stream_push(session, [patch])?)?
+    let latest = client.stream("observations") ?? fail Error.InvalidStream
+    assert latest.len() == 3 && latest.keys()[0] == "south" && latest.keys()[2] == "west"
+    assert latest.get("east").is_none()
+    assert latest.get("north") == .Some(measurement("雨", "11")?.html().as_str().to_owned())
+    let ordinary = stream.batch()
+    ordinary.update("west", html.strict"<p>Cold</p>"?)?
+    let _ = client.reply(wire.stream_payload(session, [ordinary])?)?
+    let final_rows = client.stream("observations") ?? fail Error.InvalidStream
+    assert final_rows.get("west") == .Some("<p>Cold</p>")
+    assert wire.layout_slots() == 0
+}
+
+test "sharing requires multiple matching rendered rows and a guaranteed reduction" {
+    let stream = Stream.new("weather", "observations", "records")?
+    let seed = stream.batch()
+    seed.insert_rendered("x", measurement("Here", "1")?)?
+    assert row_plan(seed.edits.values_view()).is_none()
+    seed.delete("old")?
+    assert row_plan(seed.edits.values_view()).is_none()
+    seed.insert_rendered("y", measurement("Here", "1")?)?
+    let plan = row_plan(seed.edits.values_view()) ?? fail Error.InvalidStream
+    assert plan.mask == 0
+    seed.insert("z", html.strict"<p>Different</p>"?)?
+    assert row_plan(seed.edits.values_view()).is_none()
+    seed.reset()
+    let a = "A"
+    let b = "B"
+    seed.insert_rendered("x", pulse.rendered"<p>$a</p>"?)?
+    seed.insert_rendered("y", pulse.rendered"<p>$b</p>"?)?
+    assert row_plan(seed.edits.values_view()).is_none()
+    seed.reset()
+    seed.insert_rendered("x", measurement("Here", "1")?)?
+    seed.insert_rendered("y", pulse.rendered"<p>$a</p>"?)?
+    assert row_plan(seed.edits.values_view()).is_none()
+}
+
+test "native stream replay rejects references with missing or incomplete templates" {
+    let row = std.json.Value.parse(r#"{"1":{"s":0,"0":"item"}}"#)?
+    let wrong = std.json.Value.parse(r#"{"p":{"0":["<p>","","</p>"]}}"#)?
+    let valid = std.json.Value.parse(r#"{"p":{"0":["<p>","</p>"]}}"#)?
+    assert (try test_row_body(row, .Null)) is .Err(.InvalidStream)
+    assert (try test_row_body(row, wrong)) is .Err(.InvalidStream)
+    assert test_row_body(row, valid)? == "<p>item</p>"
+}
+
+test "all 64 fields can be shared or the final field can vary on its own" {
+    let stream = Stream.new("weather", "observations", "records")?
+    let session = stream_fixture(stream)?
+    let wire = Projection.mount("weather", session)?
+    for text in ["same", "<different>"] {
+        let rows = stream.batch()
+        let first = sixty_four("same")?
+        let last = sixty_four(text)?
+        rows.insert_rendered("a", first.clone())?
+        rows.insert_rendered("b", last.clone())?
+        let plan = row_plan(rows.edits.values_view()) ?? fail Error.InvalidStream
+        if text == "same" { assert plan.mask == 0 }
+        else { assert plan.mask == (1u64 << 63) }
+        stream_parity(wire, session, [rows.clone()], true)?
+        let client = TestClient.new("weather")?
+        let _ = client.accept(channels.Join { accept: true, response: wire.join_stream_payload(session, [rows])? })?
+        let out = client.stream("observations") ?? fail Error.InvalidStream
+        assert out.get("a") == .Some(first.html().as_str().to_owned())
+        assert out.get("b") == .Some(last.html().as_str().to_owned())
+    }
+}

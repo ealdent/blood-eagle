@@ -1,0 +1,188 @@
+namespace streaming
+
+// The two parent declarations serve the same child application. Their
+// public origins may differ. Neither one changes the shared stylesheet.
+@derive(routes.Path)
+@routes.Path(pattern: "/guide/{lang}/org/{branch}")
+priv struct Guide { lang: str, branch: str }
+
+priv fn catalogue() -> Vec<routes.Route> fails { routes.DeclarationError } {
+    let scope = routes.Scope { max_body: .Some(0) }
+    let table = scope.forward(routes.Forward {
+        first_id: 20, path: routes.pattern<Guide>(), handler: "current", methods: [.Get],
+    })?
+    table.append_move(scope.forward(routes.Forward {
+        first_id: 40, path: "/archive/{lang}/org/{branch}", handler: "archive", methods: [.Get],
+    })?)
+    table.push(scope.route(routes.Route { id: 1, method: .Get, pattern: "/", handler: "catalogue" })?)
+    table.push(scope.route(routes.Route { id: 2, method: .Get, pattern: "/*file", handler: "static" })?)
+    table
+}
+
+priv fn chapters() -> Vec<routes.Route> {
+    [
+        routes.Route { id: 1, method: .Get, pattern: "/", handler: "contents" },
+        routes.Route { id: 2, method: .Get, pattern: "/chapters/{number}", handler: "chapter" },
+    ]
+}
+
+// Prepare a sibling from trusted choices. The guide uses a typed path,
+// the archive uses pairs, and neither needs a synthetic HTTP request.
+priv fn edition(site: routes.BoundSite, archived: bool, lang: str, branch: str) -> routes.Mount
+    from { site } fails { routes.LinkError } {
+    if archived {
+        return site.links.bind_mount(40, [("lang", lang.clone()), ("branch", branch.clone())])?
+    }
+    site.links.typed_mount<Guide>(20, Guide { lang: lang.clone(), branch: branch.clone() })?
+}
+
+priv fn catalogue_page(urls: routes.HostedLinks, pages: routes.Links, style: html.Html) -> html.Html
+    fails { routes.OriginError, routes.LinkError, html.Error } {
+    let current = urls.bind("current")?
+    let previous = urls.bind("archive")?
+    let english = edition(current, false, "en", "Canal + Lake")?
+    let french = edition(current, false, "fr", "Café")?
+    let archive = edition(previous, true, "en", "Canal + Lake")?
+    let first = english.forward(pages.destination(1)?)?.path([], "", .Url(current.base))
+    let second = french.forward(pages.destination(1)?)?.path([], "", .Url(current.base))
+    let older = archive.forward(pages.destination(2, [("number", "1")])?)?.path([], "", .Url(previous.base))
+    html.strict"""
+        <!doctype html>
+        <html lang="en"><head>
+        <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>Field guides · Blood Eagle</title>$style
+        </head><body><header>Blood Eagle</header>
+        <main><h1>Field guides</h1>
+          <p><a href="$first">Canal + Lake</a></p>
+          <p><a href="$second" lang="fr">Café</a></p>
+          <p><a href="$older">Canal + Lake · previous edition</a></p>
+        </main></body></html>
+        """?
+}
+
+// The child receives navigation choices for this request, without any
+// knowledge of the parent IDs, path fields, host names or proxy settings.
+priv struct Navigation {
+    here: view routes.Mount,
+    translated: view routes.Mount,
+    other: view routes.Mount,
+    base: view routes.Base,
+    other_base: view routes.Base,
+    lang: str,
+    branch: str,
+    archived: bool,
+}
+
+priv fn chapter(nav: Navigation, pages: routes.Links, style: html.Html, req: http.Request) -> http.Response
+    fails { routes.LinkError, html.Error } {
+    let number = if req.route_id == 1 { 0u64 } else {
+        let n = pages.capture<u64>(req, "number") ?? return http.Response.status(404)
+        if n == 0 || n > 2 { return http.Response.status(404) }
+        n
+    }
+    let local = pages.current(req, .Clear)?
+    let canonical = nav.here.forward(local.clone())?.path([], "", .Url(nav.base))
+    let translation = nav.translated.forward(local.clone())?.path([], "", .Path(nav.base))
+    let revision = nav.other.forward(move local)?.path([], "", .Url(nav.other_base))
+    let target = if number == 2 { pages.destination(1)? }
+        else { pages.destination(2, [routes.param<u64>("number", number + 1)])? }
+    let next = nav.here.forward(move target)?.path([], "", .Path(nav.base))
+    let french = nav.lang == "fr"
+    let heading = if french { "Guide de terrain" } else { "Field guide" }
+    let title = match number {
+        0 => if french { "Sommaire" } else { "Contents" },
+        1 => if french { "Les rives" } else { "Shorelines" },
+        _ => if french { "Les oiseaux" } else { "Birds" },
+    }
+    let more = if french { "Continuer" } else { "Continue" }
+    let language = if french { "English" } else { "Français" }
+    let switch_edition = if nav.archived {
+        if french { "Édition actuelle" } else { "Current edition" }
+    } else {
+        if french { "Ancienne édition" } else { "Previous edition" }
+    }
+    let page = html.strict"""
+        <!doctype html>
+        <html lang="${nav.lang}"><head>
+        <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>$title · ${nav.branch}</title><link rel="canonical" href="$canonical">$style
+        </head><body><header>Blood Eagle</header>
+        <main><p>$heading · ${nav.branch}</p><h1>$title</h1>
+          <p><a href="$next">$more</a></p>
+          <nav><a href="$translation">$language</a> · <a href="$revision">$switch_edition</a></nav>
+        </main></body></html>
+        """?
+    http.Response.html(200, move page)
+}
+
+priv layer Reader(nav: Navigation, pages: routes.Links, style: html.Html): http.App {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        routes.register(mut builder, chapters())?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(reply) { return reply }
+        chapter(nav, pages, style, req) ?? http.Response.status(500)
+    }
+}
+
+priv struct Guides {
+    sites: routes.HostedLinks,
+    pages: routes.Links,
+    child: http.Router,
+    style: html.Html,
+    home: html.Html,
+}
+
+priv fn read(book: Guides, route: routes.Route, req: http.Request) -> http.Response
+    fails { routes.OriginError, routes.LinkError } {
+    let archived = route.handler == "archive"
+    let site = book.sites.bind(route.handler)?
+    let other_site = book.sites.bind(if archived { "current" } else { "archive" })?
+    let lang = site.links.capture<str>(req, "lang")?
+    let branch = site.links.capture<str>(req, "branch")?
+    if (lang != "en" && lang != "fr") || (branch != "Canal + Lake" && branch != "Café") {
+        return http.Response.status(404)
+    }
+    let here = site.links.mount(if archived { 40 } else { 20 }, req)?
+    let translated = edition(site, archived, if lang == "en" { "fr" } else { "en" }, branch)?
+    let other = edition(other_site, !archived, lang, branch)?
+    let nav = Navigation { here, translated, other, base: site.base, other_base: other_site.base, lang, branch, archived }
+    provide { Reader(nav, book.pages, book.style) } { route.forward_to(req, book.child) }
+}
+
+priv layer Bookshop(move files: staticfiles.Site, move book: Guides): endpoint.Site needs { std.sys.Fs } {
+    fn handle(route: routes.Route, req: http.Request, mut tx: endpoint.Exchange) {
+        tx.response = match route.handler {
+            "catalogue" => http.Response.html(200, book.home.clone()),
+            "static" => files.reply(req),
+            "current" | "archive" => read(book, route, req) ?? http.Response.status(400),
+            _ => http.Response.status(500),
+        }
+    }
+}
+
+priv fn guides(port: u16, move files: staticfiles.Site, move config: Locations, archive: Option<routes.Base>)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, endpoint.InvalidLimits,
+        routes.DeclarationError, routes.LinkError, routes.InvalidOrigin, routes.InvalidPath,
+        http.HostConflict, routes.OriginError, html.Error } {
+    if config.urls.pages.is_none() {
+        config.urls.pages = .Some(routes.Base.parse("http://127.0.0.1:$port")?)
+    }
+    let style = stylesheet(config)?
+    let base = config.urls.pages ?? fail routes.InvalidOrigin {}
+    let current = base.site("current", "")
+    let previous = if archive is .Some(past) { past.site("archive", "") }
+        else { base.site("archive", "") }
+    let table = catalogue()?
+    // The same deployment accepts both names through a trusted proxy.
+    // Only the configured public addresses are available for publishing.
+    let hosts = routes.hosts([routes.Host { pattern: "", table: table.clone() }])?
+    let sites = hosts.links([current, previous])?
+    let pages = routes.links(chapters())?
+    let home = catalogue_page(sites, pages, style)?
+    let book = Guides { sites, pages, child: routes.compile(chapters())?, style, home }
+    provide { Bookshop(move files, move book), endpoint.Silent } {
+        endpoint.serve_bounded(port, move table, endpoint.defaults())?
+    }
+}

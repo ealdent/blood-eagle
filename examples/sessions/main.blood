@@ -1,0 +1,134 @@
+/// A session-only API. The only mutation is committing a browser preference,
+/// so a conflict never needs an application write to be undone.
+namespace preferences
+
+@derive(std.Json)
+priv struct View { preference: str, notice: Option<str>, csrf: str }
+
+priv fn table() -> Vec<routes.Route> {
+    [
+        routes.Route { id: 1, method: .Get, pattern: "/health", handler: "health", inline_handler: true },
+        routes.Route { id: 2, method: .Get, pattern: "/preferences", handler: "read" },
+        routes.Route { id: 3, method: .Post, pattern: "/preferences", handler: "set", max_body: .Some(6144) },
+        routes.Route { id: 4, method: .Post, pattern: "/renew", handler: "renew" },
+        routes.Route { id: 5, method: .Post, pattern: "/reset", handler: "reset" },
+        routes.Route { id: 6, method: .Post, pattern: "/discard", handler: "discard" },
+        routes.Route { id: 7, method: .Get, pattern: "/settings", handler: "moved" },
+    ]
+}
+
+priv fn now() -> u64 needs { std.sys.Clock } fails { session.Error } {
+    let raw = std.sys.Clock.wall().ns
+    if raw < 0 { fail session.Error.Unavailable }
+    raw.to_u64() / 1000000000
+}
+
+priv fn perform(handler: str, req: http.Request, config: session.Config, keys: session.Keys, delay: u64)
+    -> http.Response needs { session.Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { session.Error, session.StoreError } {
+    let state = session.load_stored(req, config, keys, now()?)?
+    state.protect(config, req)?
+    if handler == "moved" {
+        let redirect = http.Response.status(302).with_header("Location", "/preferences")
+        return state.commit_stored(config, keys, now()?, move redirect, .Redirects)?
+    }
+    if handler == "set" {
+        let text = std.bytes.to_str(req.body_bytes()) ?? return http.Response.status(400)
+        if delay != 0 {
+            std.tasks.sleep(std.time.millis(delay.to_i64())) ?? return http.Response.status(503)
+        }
+        state.put("preference", text.clone())
+        state.put_flash("notice", "saved")
+    } else if handler == "renew" { state.renew()? }
+    else if handler == "reset" { state.reset()? }
+    else if handler == "discard" { state.discard() }
+    let response = if handler == "read" {
+        http.Response.json(200, View {
+            preference: state.get("preference") ?? "", notice: state.flash("notice"), csrf: state.csrf(),
+        })
+    } else { http.Response.no_content() }
+    state.commit_stored(config, keys, now()?, move response)?
+}
+
+priv layer Site(move config: session.Config, move keys: session.Keys, delay: u64): endpoint.Site
+    needs { session.Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    fn handle(route: routes.Route, req: http.Request, mut tx: endpoint.Exchange) {
+        if route.handler == "health" { tx.response = http.Response.ok("ok"); return }
+        tx.response = try {
+            perform(route.handler, req, config, keys, delay)?
+        } catch {
+            session.Error.Forbidden => http.Response.status(403),
+            session.StoreError.Conflict => http.Response.status(409),
+            session.Error.TooLarge => http.Response.status(413),
+            session.Error.Configuration => http.Response.status(500),
+            session.Error.Unavailable => http.Response.status(503),
+            session.StoreError.Unavailable => http.Response.status(503),
+            session.StoreError.Capacity => http.Response.status(503),
+        }
+    }
+}
+
+priv fn database(port: u16, move config: session.Config, move keys: session.Keys, delay: u64) needs {
+    std.sys.Random, sql.Db, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Signals, std.tasks.Tasks,
+} fails { sql.Error, session.Error, repo.Error, std.sys.IoError, http.RouteConflict,
+    http.WorkerLimitExceeded, endpoint.InvalidLimits } {
+    // Open the watcher before forking the database owner so the worker
+    // threads inherit the signal mask during graceful shutdown.
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    sessiondb.install()?
+    let server = sessiondb.Server.new()?
+    defer server.release()
+    let client = server.client()
+    defer client.release()
+    scope {
+        let owner = fork { server.run() }
+        defer { server.close(); std.tasks.Task.join_ok<()>(move owner) }
+        provide { sessiondb.Shared(client), Site(move config, move keys, delay), endpoint.Silent } {
+            endpoint.serve_on_signals(port, table(), endpoint.Limits { workers: 4 }, signals)?
+        }
+    }
+}
+
+pub fn main() -> u8 fails { sql.Error, session.Error, repo.Error, std.sys.IoError, http.RouteConflict,
+    http.WorkerLimitExceeded, endpoint.InvalidLimits } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let port = std.num.parse_u64(std.sys.Env.var("BLOOD_PORT") ?? "4162") ?? return 2
+        let delay = std.num.parse_u64(std.sys.Env.var("BLOOD_PREFERENCE_DELAY_MS") ?? "0") ?? return 2
+        if port < 1 || port > 65535 || delay > 2000 { return 2 }
+        let mode = std.sys.Env.var("BLOOD_SESSION_STORE") ?? "memory"
+        let key = std.sys.Env.var("BLOOD_SESSION_KEY")
+        if mode != "memory" && key.is_none() { return 2 }
+        let keys = if key is .Some(encoded) {
+            let raw = std.enc.base64_decode_vec(encoded, .UrlNoPad) ?? return 2
+            session.Keys.new(move raw) ?? return 2
+        } else { session.Keys.fresh()? }
+        let config = session.Config {
+            name: "_preferences", origin: .Some("http://127.0.0.1:$port"), secure: false,
+        }
+        session.validate(config)?
+        if mode == "memory" {
+            let store = std.sync.Shared.new_mutex(session.Table.new()?)
+            defer std.sync.Shared.release_mutex(move store)
+            provide { session.Memory(store), Site(move config, move keys, delay), endpoint.Silent } {
+                endpoint.serve_bounded(port.to_u16(), table(), endpoint.Limits { workers: 4 })?
+            }
+        } else if mode == "sqlite" {
+            let path = std.sys.Env.var("BLOOD_SESSION_PATH") ?? return 2
+            provide { sql.sqlite.Open(path, busy_ms: 2000) } {
+                database(port.to_u16(), move config, move keys, delay)?
+            }
+        } else if mode == "postgres" {
+            let url = std.sys.Env.var("BLOOD_SESSION_POSTGRES") ?? return 2
+            let db = pg.Config.from_url(url) ?? return 2
+            if db.options.is_empty() { db.options = "-c lock_timeout=2000 -c statement_timeout=5000" }
+            let pool = sql.pg.PoolConfig.from_pg(db)
+            pool.max_size = 1
+            pool.acquire_timeout_ms = 2000
+            provide { sql.pg.Open(pool) } {
+                database(port.to_u16(), move config, move keys, delay)?
+            }
+        } else { return 2 }
+        0
+    }
+}

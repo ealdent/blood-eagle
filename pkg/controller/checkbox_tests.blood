@@ -1,0 +1,95 @@
+namespace controller
+
+test "checkbox fallback folds only the named control after a complete validation" {
+    let blank = parse("item[title]=Hello&item[gifts]=a")?
+    assert blank.collapse_checkbox("item[gift]")?.is_none()
+    let unchecked = parse("item[gift]=false")?
+    assert unchecked.collapse_checkbox("item[gift]")? == .Some(false)
+    assert unchecked.require("item[gift]")? == "false"
+    let selected = parse("a=1&item%5Bgift%5D=false&a=2&item[gift]=true&item[title]=Hello")?
+    assert (try selected.require("item[gift]")) is .Err(.Duplicate)
+    assert (try selected.group("item")) is .Err(.Duplicate)
+    assert selected.collapse_checkbox("item[gift]")? == .Some(true)
+    assert selected.pairs == [("a", "1"), ("a", "2"), ("item[gift]", "true"), ("item[title]", "Hello")]
+    assert (try selected.require("a")) is .Err(.Duplicate)
+    assert selected.require("item[gift]")? == "true"
+    assert std.json.encode(selected.scrub_group("item")?) == "{\"gift\":\"true\",\"title\":\"Hello\"}"
+    // Longer than inline storage, including the removed value.
+    let long = parse("shipment[covered_by_standard_transport]=not_covered_by_standard_transport&shipment[covered_by_standard_transport]=covered_by_standard_transport")?
+    let field = "shipment[covered_by_standard_transport]"
+    assert long.collapse_checkbox(field, "covered_by_standard_transport", "not_covered_by_standard_transport")? == .Some(true)
+    assert long.require(field)? == "covered_by_standard_transport"
+}
+
+test "invalid checkbox submissions preserve all fields and the caller's duplicate policy" {
+    for raw in [
+        "ok=true", "ok=off", "ok=true&ok=false", "ok=false&ok=false",
+        "ok=false&ok=on", "ok=false&ok=true&ok=true", "ok[]=true",
+        "ok=false&ok=true&ok[extra]=1", "ok=false&ok=true&%6Fk=false",
+    ] {
+        let data = parse(raw)?
+        let original = data.pairs.clone()
+        assert (try data.collapse_checkbox("ok")).is_err()
+        assert data.pairs == original
+    }
+    let data = parse("box=1&box[ok]=false&box[ok]=true")?
+    assert (try data.collapse_checkbox("box[ok]")) is .Err(.BadInput)
+    for key in ["", "box[]", "_method", "_csrf_token", "_format", "_method[value]"] {
+        assert (try data.collapse_checkbox(key)) is .Err(.BadInput)
+    }
+    assert (try data.collapse_checkbox("box[ok]", "yes", "yes")) is .Err(.BadInput)
+    let bounded = Limits { fields: 1 }
+    assert (try parse("ok=false&ok=true", bounded)) is .Err(.TooLarge)
+}
+
+priv fn submitted_box(req: http.Request) -> u16 fails { Error } {
+    let inputs = ActionParams.new(req, Params { pairs: [("gift", "path")] })?
+    let checked = inputs.collapse_checkbox("gift", "yes", "no")?
+    let raw = form_data(req)?
+    if raw.collapse_checkbox("gift", "yes", "no")? != checked { return 500 }
+    if inputs.query.require("gift")? != "yes" || inputs.path.require("gift")? != "path" { return 500 }
+    if checked.is_none() { return 422 }
+    let value = if checked == .Some(true) { "yes" } else { "no" }
+    if inputs.form.require("gift")? != value || raw.fields.require("gift")? != value { return 500 }
+    if checked == .Some(true) { 201 } else { 200 }
+}
+
+priv layer CheckedBox: http.App {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        builder.add(.Post, "/", 1)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let code = submitted_box(req) catch { err => err.status() }
+        http.Response.empty(code)
+    }
+}
+
+test "only the form body participates in checked and unchecked action values" {
+    let path = "/?gift=yes"
+    let plain = "Content-Type: application/x-www-form-urlencoded"
+    let mime = "Content-Type: multipart/form-data; boundary=b"
+    let start = "--b\r\nContent-Disposition: form-data; name="
+    let off = "$start\"gift\"\r\n\r\nno\r\n"
+    let on = "$start\"gift\"\r\n\r\nyes\r\n"
+    let file = "$start\"photo\"; filename=\"x\"\r\n\r\ncontent\r\n"
+    let end = "--b--\r\n"
+    provide { CheckedBox } {
+        assert http.call(.Post, path, plain, "name=item").status == 422
+        assert http.call(.Post, path, plain, "gift=no").status == 200
+        assert http.call(.Post, path, plain, "gift=no&gift=yes").status == 201
+        assert http.call(.Post, path, plain, "gift=yes").status == 400
+        assert http.call(.Post, path, "Content-Type: application/json", "{\"gift\":true}").status == 415
+        assert http.call(.Post, path, mime, "$off$end").status == 200
+        assert http.call(.Post, path, mime, "$off$file$on$end").status == 201
+        for key in ["gift", "gift[]", "gift[id]"] {
+            let upload = "$start\"$key\"; filename=\"x\"\r\n\r\ncontent\r\n"
+            let wire = "$off$on$upload$end"
+            assert http.call(.Post, path, mime, wire).status == 400
+            let indexed = index_multipart("multipart/form-data; boundary=b", wire)?
+            let owned = parse_multipart("multipart/form-data; boundary=b", wire)?
+            assert (try indexed.collapse_checkbox("gift", "yes", "no")) is .Err(.BadInput)
+            assert (try owned.collapse_checkbox("gift", "yes", "no")) is .Err(.BadInput)
+            assert indexed.fields.pairs.len() == 2 && owned.fields.pairs.len() == 2
+        }
+    }
+}

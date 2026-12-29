@@ -1,0 +1,260 @@
+namespace channels
+
+priv struct RecordedMeta {
+    topic: str
+    source: Option<PresenceSource> = .None
+    joins: u64 = 0
+    leaves: u64 = 0
+    state: str
+}
+
+priv fn metadata_count(groups: Map<str, presence.Group>) -> u64 {
+    let n = 0u64
+    for group in groups.values_view() { n += group.metas.len() }
+    n
+}
+
+priv layer RecordMetas(log: std.sync.Mutex<Vec<RecordedMeta>>): PresenceHandler {
+    fn handle_metas(event: PresenceEvent, current: Map<str, presence.Group>) {
+        std.sync.Mutex.with<Vec<RecordedMeta>, ()>(log, { mut saved =>
+            saved.push(RecordedMeta {
+                topic: event.topic.clone(), source: .Some(event.source),
+                joins: metadata_count(event.diff.joins), leaves: metadata_count(event.diff.leaves),
+                state: std.json.encode(current),
+            })
+        })
+    }
+    fn resync(topic: str, current: Option<Map<str, presence.Group>>) {
+        std.sync.Mutex.with<Vec<RecordedMeta>, ()>(log, { mut saved =>
+            let state = if current is .Some(groups) { std.json.encode(groups) } else { "unavailable" }
+            saved.push(RecordedMeta { topic: topic.clone(), state })
+        })
+    }
+}
+
+priv fn observed(mut h: Hub) -> Vec<RecordedMeta> {
+    let saved = std.sync.Mutex.new<Vec<RecordedMeta>>([])
+    flush_records(mut h, saved)
+    assert !h.has_presence_events()
+    std.sync.Mutex.into_inner<Vec<RecordedMeta>>(move saved)
+}
+
+priv fn flush_records(mut h: Hub, saved: std.sync.Mutex<Vec<RecordedMeta>>) {
+    provide { RecordMetas(saved) } { h.flush_presence() }
+}
+
+priv const JOIN_ROOM: str = r#"["1","1","room:1","phx_join",{}]"#
+priv const JOIN_OTHER: str = r#"["2","2","room:2","phx_join",{}]"#
+
+test "presence observers require a valid fixed allowlist before local or remote clients" {
+    let h = Hub.new(Limits {})
+    assert !h.watch_presence(PresenceWatch { topics: [] })
+    assert !h.watch_presence(PresenceWatch { topics: ["a", "a"] })
+    assert !h.watch_presence(PresenceWatch { topics: [""] })
+    assert !h.watch_presence(PresenceWatch { topics: ["a"], messages: 0 })
+    assert !h.watch_presence(PresenceWatch { topics: ["a"], messages: 1025 })
+    assert !h.watch_presence(PresenceWatch { topics: ["a"], state_bytes: 1 })
+    assert !h.watch_presence(PresenceWatch { topics: ["a"], state_bytes: 1_048_577 })
+    assert !h.watch_presence(PresenceWatch { topics: ["a"], bytes: 0 })
+    assert !h.watch_presence(PresenceWatch { topics: ["a"], bytes: 4_194_305 })
+    assert h.replicate(1, 11) && h.attach(2, 22)
+    assert !h.watch_presence(PresenceWatch { topics: ["a"] })
+    assert h.detach(2, 22)
+    assert h.watch_presence(PresenceWatch { topics: ["a"] })
+    assert !h.watch_presence(PresenceWatch { topics: ["b"] })
+    provide { Rooms } {
+        let plain = Hub.new(Limits {})
+        let id = plain.connect(Connect { target: "a" })?
+        assert plain.receive(id, JOIN_ROOM, false) == .Accepted
+        assert !plain.watch_presence(PresenceWatch { topics: ["room:1"] })
+        assert !plain.has_presence_events() && observed(mut plain).is_empty()
+    }
+}
+
+test "batched joins replacements and departures see the exact state after each committed event" {
+    provide { Rooms } {
+        let h = Hub.new(Limits {})
+        assert h.watch_presence(PresenceWatch { topics: ["room:1"] })
+        let first = h.connect(Connect { target: "reader" })?
+        let second = h.connect(Connect { target: "reader" })?
+        assert h.receive(first, JOIN_OTHER, false) == .Accepted && !h.has_presence_events()
+        assert h.receive(first, JOIN_ROOM, false) == .Accepted && h.has_presence_events()
+        assert h.receive(second, JOIN_ROOM, false) == .Accepted
+        assert h.receive(first, r#"["1","3","room:1","away",{}]"#, false) == .Accepted
+        assert h.disconnect(second) && h.disconnect(first)
+        let events = observed(mut h)
+        assert events.len() == 5
+        for event in events { assert event.topic == "room:1" && event.source == .Some(.Local) }
+        assert events[0].state == r#"{"reader":{"metas":[{"phx_ref":"2"}]}}"#
+        assert events[1].state.contains(r#"[{"phx_ref":"2"},{"phx_ref":"3"}]"#)
+        assert events[2].state.contains(r#""phx_ref_prev":"2""#)
+        assert events[2].state.contains(r#""phx_ref":"3""#)
+        assert events[2].joins == 1 && events[2].leaves == 1
+        assert events[3].state.contains("away") && !events[3].state.contains(r#""phx_ref":"3""#)
+        assert events[4].state == "{}" && events[4].joins == 0 && events[4].leaves == 1
+        assert observed(mut h).is_empty()
+    }
+}
+
+test "journal overflow resynchronizes only the affected topics with one complete current snapshot" {
+    provide { Rooms } {
+        let h = Hub.new(Limits {})
+        assert h.watch_presence(PresenceWatch { topics: ["room:1", "room:2"], messages: 2 })
+        let id = h.connect(Connect { target: "reader" })?
+        assert h.receive(id, JOIN_ROOM, false) == .Accepted
+        assert h.receive(id, JOIN_OTHER, false) == .Accepted
+        assert h.receive(id, r#"["1","3","room:1","away",{}]"#, false) == .Accepted
+        let first = observed(mut h)
+        assert first.len() == 2
+        assert first[0].topic == "room:2" && first[0].source == .Some(.Local)
+        assert first[1].topic == "room:1" && first[1].source.is_none()
+        assert first[1].state.contains("away") && first[1].state == (h.presence_json("room:1", 1024) ?? "")
+        assert h.disconnect(id)
+        let next = observed(mut h)
+        assert next.len() == 2
+        for event in next { assert event.state == "{}" && event.source == .Some(.Local) }
+    }
+}
+
+test "an oversized room invalidates earlier state and retries only when something changes" {
+    provide { Rooms } {
+        let h = Hub.new(Limits {})
+        let one = r#"{"rea\"der":{"metas":[{"phx_ref":"1"}]}}"#
+        assert h.watch_presence(PresenceWatch { topics: ["room:1"], state_bytes: one.len() })
+        let a = h.connect(Connect { target: "rea\"der" })?
+        let b = h.connect(Connect { target: "rea\"der" })?
+        assert h.receive(a, JOIN_ROOM, false) == .Accepted
+        let first = observed(mut h)
+        assert first.len() == 1 && first[0].state == one && first[0].source == .Some(.Local)
+        assert h.receive(b, JOIN_ROOM, false) == .Accepted
+        let large = observed(mut h)
+        assert large.len() == 1 && large[0].source.is_none() && large[0].state == "unavailable"
+        assert observed(mut h).is_empty()
+        assert h.disconnect(b)
+        let restored = observed(mut h)
+        assert restored.len() == 1 && restored[0].source.is_none() && restored[0].state == one
+        assert h.disconnect(a)
+        let last = observed(mut h)
+        assert last.len() == 1 && last[0].state == "{}" && last[0].source == .Some(.Local)
+    }
+}
+
+test "remote-only changes include a whole owner loss and oversized batches fall back to a complete state" {
+    provide { Rooms } {
+        let a = Hub.new(Limits {})
+        let b = Hub.new(Limits {})
+        let c = Hub.new(Limits {})
+        assert a.replicate(1, 11) && b.replicate(2, 22) && c.replicate(3, 33)
+        assert b.watch_presence(PresenceWatch { topics: ["room:1"] })
+        assert c.watch_presence(PresenceWatch { topics: ["room:1"], bytes: 1 })
+        assert b.attach(1, 11) && c.attach(1, 11)
+        let first = a.connect(Connect { target: "reader" })?
+        let second = a.connect(Connect { target: "reader" })?
+        assert a.receive(first, JOIN_ROOM, false) == .Accepted
+        assert a.receive(second, JOIN_ROOM, false) == .Accepted
+        transfer(mut b, 1, 11, a.local_snapshot() ?? [])
+        transfer(mut c, 1, 11, a.local_snapshot() ?? [])
+        let peer = observed(mut b)
+        let lost = observed(mut c)
+        assert peer.len() == 1 && peer[0].source == .Some(.Peer) && peer[0].joins == 2
+        assert lost.len() == 1 && lost[0].source.is_none() && lost[0].state == peer[0].state
+        assert !b.detach(1, 12) && !b.has_presence_events() && b.detach(1, 11)
+        assert c.detach(1, 11)
+        let closed = observed(mut b)
+        let gone = observed(mut c)
+        assert closed.len() == 1 && closed[0].source == .Some(.OwnerLoss)
+        assert closed[0].leaves == 2 && closed[0].state == "{}"
+        assert gone.len() == 1 && gone[0].source.is_none() && gone[0].state == "{}"
+        assert b.count() == 0 && c.count() == 0
+    }
+}
+
+priv fn compare_room(h: Hub) {
+    let current = h.presence_state("room:1")
+    let .Some(room) = h.metadata.rooms.get_view("room:1") else { assert false; return }
+    assert room.used == wire_size(current) && room.used == wire_size(room.groups)
+    assert room.groups.len() == current.len()
+    // The order of devices inside a key is not significant across owners.
+    for key in current.keys_view() {
+        let .Some(expected) = current.get_view(key) else { assert false; return }
+        let .Some(actual) = room.groups.get_view(key) else { assert false; return }
+        assert expected.metas.len() == actual.metas.len()
+        for meta in expected.metas {
+            let found = false
+            for saved in actual.metas {
+                if std.json.encode(saved) == std.json.encode(meta) { found = true }
+            }
+            assert found
+        }
+    }
+}
+
+test "a profile-free observer keeps exact state costs when several owners share a public key" {
+    provide { Rooms } {
+        let local = Hub.new(Limits { fetch: .Some(labels("local-only")) })
+        let remote = Hub.new(Limits {})
+        assert local.watch_presence(PresenceWatch { topics: ["room:1"], messages: 2 })
+        assert local.replicate(1, 1) && remote.replicate(2, 2)
+        assert local.attach(2, 2) && remote.attach(1, 1)
+        let me = local.connect(Connect { target: "shared" })?
+        assert local.receive(me, JOIN_ROOM, false) == .Accepted
+        assert (local.presence_json("room:1", 1024) ?? "").contains("local-only")
+        let early = observed(mut local)
+        assert early.len() == 1 && !early[0].state.contains("local-only")
+        compare_room(local)
+        for name in ["shared", "tab\tname", "shared", "é"] {
+            let id = remote.connect(Connect { target: name.clone() })?
+            assert remote.receive(id, JOIN_ROOM, false) == .Accepted
+        }
+        transfer(mut local, 2, 2, remote.publications() ?? [])
+        let gap = observed(mut local)
+        assert gap.len() == 1 && gap[0].source.is_none() && !gap[0].state.contains("local-only")
+        compare_room(local)
+        for id in [1u64, 4, 3, 1, 2] {
+            assert remote.receive(id, r#"["1","2","room:1","away",{}]"#, false) == .Accepted
+            transfer(mut local, 2, 2, remote.publications() ?? [])
+            let changed = observed(mut local)
+            assert changed.len() == 1 && changed[0].source == .Some(.Peer)
+            compare_room(local)
+        }
+        assert local.detach(2, 2)
+        let lost = observed(mut local)
+        assert lost.len() == 1 && lost[0].source == .Some(.OwnerLoss) && lost[0].leaves == 4
+        compare_room(local)
+        assert local.disconnect(me)
+        let _ = observed(mut local)
+        compare_room(local)
+    }
+}
+
+test "an unobserved room still receives all remote metadata before the first subscription" {
+    provide { Rooms } {
+        let h = Hub.new(Limits {})
+        assert h.replicate(1, 1) && h.watch_presence(PresenceWatch { topics: ["room:1"] })
+        assert h.attach(2, 2)
+        let remote = presence.Tracker.new(presence.Limits {})
+        assert remote.set_origin(2, 2)
+        let first = remote.track("room:2", 1, "reader", Map.new())?
+        let second = remote.track("room:2", 2, "reader", Map.new())?
+        let changed: Map<str, std.json.Value> = Map.new()
+        changed.insert("status", .Str { value: "away" })
+        let update = remote.update("room:2", 2, move changed)?
+        let left = remote.untrack("room:2", 1) ?? presence.Diff {}
+        for diff in [first, second, update, left] {
+            let body = std.bytes.of_str(std.json.encode(diff))
+            assert h.relay(2, 2, pubsub.Publication { topic: "room:2", event: "", body })
+        }
+        assert !h.has_presence_events()
+        assert std.json.encode(h.presence_state("room:2")) == std.json.encode(remote.list("room:2"))
+        let visitor = h.connect(Connect { target: "visitor" })?
+        assert h.receive(visitor, JOIN_OTHER, false) == .Accepted
+        let _ = h.pop(visitor)
+        let .Some(joined) = h.pop(visitor) else { assert false; return }
+        assert std.bytes.to_str(joined.bytes)?.contains("away")
+        assert !h.has_presence_events()
+        assert h.detach(2, 2)
+        let .Some(leave) = h.pop(visitor) else { assert false; return }
+        assert std.bytes.to_str(leave.bytes)?.contains("2.2.3")
+        assert !h.has_presence_events()
+    }
+}

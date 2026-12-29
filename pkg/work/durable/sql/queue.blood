@@ -1,0 +1,99 @@
+namespace outbox
+
+/// A queue borrows the application's connection at each operation. Sharing
+/// its name across processes is safe. Every process must agree on capacity.
+pub struct Queue {
+    priv name: str,
+    priv capacity: i64,
+}
+
+priv fn valid_name(value: str) -> bool {
+    if value.is_empty() || value.len() > 128 { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' { continue }
+        if b != '.' && b != '-' && b != '_' { return false }
+    }
+    true
+}
+
+@derive(sql.Row, Copy)
+priv struct Counts { capacity: i64, retained: i64 }
+
+priv fn read_counts(queue: Queue, lock: bool) -> Option<Counts> needs { sql.Db } fails { durable.Error, sql.Error } {
+    let query = sql"SELECT capacity, retained FROM eagle_outbox_limits WHERE namespace=${queue.name}"
+    let statement = if lock && sql.Db.dialect() is .Postgres { sql"$query FOR UPDATE" } else { move query }
+    let limits = statement.query_opt<Counts>()? ?? return .None
+    if limits.capacity != queue.capacity { fail durable.Error.Conflict }
+    if limits.retained < 0 || limits.retained > queue.capacity { fail durable.Error.Storage }
+    .Some(limits)
+}
+
+priv fn counts(queue: Queue, lock: bool) -> Counts needs { sql.Db } fails { durable.Error, sql.Error } {
+    read_counts(queue, lock)? ?? fail durable.Error.Storage
+}
+
+pub fn Queue.open(name: str, capacity: u64) -> Queue needs { sql.Db } fails { durable.Error, sql.Error } {
+    if !valid_name(name) || capacity == 0 || capacity > 1000000 { fail durable.Error.Invalid }
+    let q = Queue { name: name.clone(), capacity: capacity.to_i64() }
+    // Existing workers need only a read, including while a SQLite producer
+    // holds a write transaction. Competing first opens agree on capacity.
+    if read_counts(q, false)?.is_some() { return q }
+    let _ = sql"""
+        INSERT INTO eagle_outbox_limits(namespace, capacity, retained) VALUES($name, ${q.capacity}, 0)
+        ON CONFLICT(namespace) DO NOTHING
+        """.exec()?
+    let _ = counts(q, false)?
+    q
+}
+
+pub fn Queue.len(queue: Queue) -> u64 needs { sql.Db } fails { durable.Error, sql.Error } {
+    counts(queue, false)?.retained.to_u64()
+}
+
+pub fn Queue.lookup(queue: Queue, key: str) -> Option<durable.Job> needs { sql.Db }
+    fails { durable.Error, sql.Error } {
+    if key.is_empty() || key.len() > durable.MAX_KEY || key.contains("\0") { fail durable.Error.Invalid }
+    let row = sql"""
+        SELECT id, job_key, request, status, active, attempts, started, due FROM eagle_outbox_jobs
+        WHERE namespace=${queue.name} AND job_key=$key
+        """.query_opt<Row>()? ?? return .None
+    .Some(decode(row)?)
+}
+
+@derive(sql.Row, Copy)
+priv struct Identifier { id: i64 }
+
+priv fn insert(queue: Queue, request: durable.Request) -> u64 needs { sql.Db }
+    fails { durable.Error, sql.Error } {
+    // Lock the namespace before testing the key. Two racing producers of
+    // the same key must both get the same id, even at the capacity limit.
+    let limits = counts(queue, true)?
+    if queue.lookup(request.key)? is .Some(old) {
+        if old.request != request { fail durable.Error.Conflict }
+        return old.id
+    }
+    if limits.retained >= queue.capacity { fail durable.Error.Full }
+    let value = std.json.encode(request)
+    let row = sql"""
+        INSERT INTO eagle_outbox_jobs(namespace, job_key, request, status, active, attempts, started, due)
+        VALUES(${queue.name}, ${request.key}, $value, 'pending', 1, 0, 0, ${request.available.to_i64()})
+        RETURNING id
+        """.returning_one<Identifier>()?
+    let n = sql"""
+        UPDATE eagle_outbox_limits SET retained=retained+1
+        WHERE namespace=${queue.name} AND retained=${limits.retained}
+        """.exec()?
+    if row.id < 1 || n != 1 { fail durable.Error.Storage }
+    row.id.to_u64()
+}
+
+/// Submit alone, or under sql.InTx for atomicity with application data.
+/// A successful nested call is provisional until the outer transaction commits.
+pub fn Queue.submit(queue: Queue, request: durable.Request) -> u64 needs { sql.Db }
+    fails { durable.Error, sql.Error } {
+    validate(request)?
+    sql.tx_write<u64>({ mut tx =>
+        provide { sql.InTx(tx.id()) } { insert(queue, request)? }
+    })?
+}

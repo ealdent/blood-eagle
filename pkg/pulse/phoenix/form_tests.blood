@@ -1,0 +1,180 @@
+namespace phxview
+
+priv fn reply_form(binding: FormBinding) -> html.Html fails { html.Error } {
+    let attrs = binding.attributes()?
+    html.strict"""
+        <form id="confirm" method="post" $attrs>
+          <button type="submit" name="choice" value="yes">Confirm</button>
+        </form>
+        """?
+}
+
+test "form event attributes distinguish ordinary change, recovery and the HTTP transition" {
+    let events = FormEvents {
+        submit: "notes:save", change: "notes.validate", target_id: "notes-panel", recovery: .Event("restore"),
+    }
+    let bound = events.bind()?
+    let markup = reply_form(bound)?
+    assert markup.as_str().contains("phx-target=\"#notes-panel\"")
+    assert markup.as_str().contains("phx-auto-recover=\"restore\"")
+    assert !markup.as_str().contains("phx-trigger-action")
+    let ignored = FormEvents { change: "type", recovery: .Ignore }
+    assert ignored.bind()?.pairs() == [("phx-change", "type"), ("phx-auto-recover", "ignore")]
+    let invalid: Vec<FormEvents> = [
+        FormEvents {}, FormEvents { submit: "save", recovery: .Ignore },
+        FormEvents { submit: "save", target_id: ".other" }, FormEvents { change: "[command]" },
+        FormEvents { change: "validate", recovery: .Event("") },
+        FormEvents { change: "validate", recovery: .Event("ignore") },
+    ]
+    for bad in invalid { assert (try bad.bind()) is .Err(.InvalidCommand) }
+}
+
+test "one HTTP handoff replaces a plain or structured region only for this connected reply" {
+    let events = FormEvents { submit: "commit" }
+    for structured in [false, true] {
+        let session = pulse.Session.mount<u64>(0, { _ =>
+            let frame = pulse.Frame.new()
+            let form = reply_form(events.bind()?)?
+            if structured { frame.add_rendered("editor", pulse.rendered"$form"?)? }
+            else { frame.add("editor", move form)? }
+            frame.add("neighbor", html.strict"<p>Neighbor</p>"?)?
+            frame
+        })?
+        let wire = Projection.mount("desk", session)?
+        let initial = wire.join_payload(session)?
+        let client = TestClient.new("desk")?
+        let _ = client.accept(channels.Join { accept: true, response: initial.clone() })?
+        let before = client.markup("editor") ?? fail Error.UnknownTarget
+        let old = before.to_owned()
+        let confirm = FormFill { submitter: .Some(("choice", "yes")) }
+        assert !old.contains("phx-trigger-action") && !client.native_form("confirm", confirm)?.triggered
+        let response = wire.trigger_action(session, "editor", events, { binding => reply_form(binding) ?? fail Error.InvalidMessage })?
+        let _ = client.reply(channels.Payload.json(response))?
+        let form = client.markup("editor") ?? fail Error.UnknownTarget
+        assert form.contains("phx-trigger-action=\"true\"") && form.contains("name=\"choice\"")
+        let post = client.native_form("confirm", confirm)?
+        assert post.triggered && post.method == "POST" && post.encoded()? == "choice=yes"
+        assert client.markup("neighbor") == .Some("<p>Neighbor</p>")
+        assert session.version() == 0 && wire.version() == 0 && session.state() == 0
+        let _ = client.accept(channels.Join { accept: true, response: wire.join_payload(session)? })?
+        assert client.markup("editor") == .Some(old) && !client.native_form("confirm")?.triggered
+
+        // Identical HTML with a different split does not change what the client retained.
+        let patch = session.dispatch_region(0, "editor", { _ =>
+            let form = reply_form(events.bind()?)?
+            if structured {
+                pulse.Component.render<u64>(1, { _ => html.strict"$form"? })?
+            } else {
+                pulse.Component.rendered<u64>(1, { _ => pulse.rendered"$form"? })?
+            }
+        })?
+        assert patch.changes.is_empty()
+        let _ = client.reply(wire.reply_payload(session, patch)?)?
+        let second = wire.trigger_action(session, "editor", events, { binding => reply_form(binding)? })?
+        let _ = client.reply(channels.Payload.json(second))?
+        let submitted = client.markup("editor") ?? fail Error.UnknownTarget
+        assert submitted.contains("phx-trigger-action=\"true\"")
+    }
+}
+
+test "HTTP handoff obeys frame budgets and rejects missing, stale or change-only targets" {
+    let session = pulse.Session.mount<u64>(0, { _ =>
+        let frame = pulse.Frame.new(pulse.Limits { max_bytes: 23 })
+        frame.add("form", html.strict"small"?)?
+        frame.add("other", html.strict"body"?)?
+        frame
+    })?
+    let wire = Projection.mount("desk", session)?
+    assert session.frame().replacement_budget("form") == .Some(10)
+    let events = FormEvents { submit: "save" }
+    let change = FormEvents { change: "validate" }
+    let tried = 0u64
+    assert (try wire.trigger_action(session, "absent", events, { binding =>
+        tried += 1
+        reply_form(binding) ?? fail Error.InvalidMessage
+    })) is .Err(.UnknownTarget)
+    assert (try wire.trigger_action(session, "form", change, { binding =>
+        tried += 1
+        reply_form(binding) ?? fail Error.InvalidMessage
+    })) is .Err(.InvalidCommand)
+    assert (try wire.trigger_action(session, "form", events, { binding => reply_form(binding) ?? fail Error.InvalidMessage })) is .Err(.CounterLimit)
+    let _ = session.dispatch_region(0, "form", { _ =>
+        pulse.Component.render<u64>(1, { _ => html.strict"new"? })?
+    })?
+    assert (try wire.trigger_action(session, "form", events, { binding =>
+        tried += 1
+        reply_form(binding) ?? fail Error.InvalidMessage
+    })) is .Err(.OutOfSync)
+    assert tried == 0
+}
+
+test "bound form messages preserve duplicate controls and verify the actual component key" {
+    let events = FormEvents {
+        submit: "save", change: "check", recovery: .Event("restore"), target_id: "editor-pane",
+    }
+    let session = mounted()?
+    let wire = Projection.mount("shelf", session)?
+    let client = TestClient.new("shelf")?
+    client.mount(wire.join(session)?.get("rendered")?)?
+    let rows: Vec<(str, str)> = [("tags", "a"), ("tags", "b")]
+    for phase in [FormPhase.Change, FormPhase.Recover, FormPhase.Submit] {
+        let input = if phase == .Change { "tags" } else { "" }
+        let message = client.bound_form(events, phase, rows.view_of(), "first", input)?
+        let .Event(sent) = wire.read(message, "")? else { fail Error.InvalidMessage }
+        let result = events.read(sent, "first")?
+        assert result.phase == phase && result.body == "tags=a&tags=b"
+        if phase == .Change { assert result.field == .Some("tags") }
+        else { assert result.field.is_none() }
+        assert (try events.read(sent, "second")) is .Err(.UnknownTarget)
+        assert (try events.read(sent)) is .Err(.UnknownTarget)
+    }
+    assert (try client.bound_form(events, .Submit, [])) is .Err(.UnknownTarget)
+    let root = FormEvents { submit: "save" }
+    assert (try client.bound_form(root, .Submit, [], "first")) is .Err(.UnknownTarget)
+    let wrong = client.form("save", [], "first")?
+    let .Event(wrong_target) = wire.read(wrong, "")? else { fail Error.InvalidMessage }
+    assert (try root.read(wrong_target)) is .Err(.UnknownTarget)
+}
+
+priv fn invalid_submission(events: FormEvents, event: Event) -> bool {
+    (try events.read(event)) is .Err(.InvalidMessage)
+}
+
+test "bound form changes and recovery never masquerade as a submission" {
+    let session = mounted()?
+    let wire = Projection.mount("shelf", session)?
+    let client = TestClient.new("shelf")?
+    client.mount(wire.join(session)?.get("rendered")?)?
+    let events = FormEvents { submit: "save", change: "check" }
+    let automatic = client.bound_form(events, .Recover, [("title", "Draft")])?
+    let .Event(notice) = wire.read(automatic, "")? else { fail Error.InvalidMessage }
+    assert events.read(notice)?.phase == .Change
+    let ignored = FormEvents { change: "edit", recovery: .Ignore }
+    assert (try client.bound_form(ignored, .Recover, [])) is .Err(.InvalidCommand)
+    assert (try client.bound_form(ignored, .Submit, [])) is .Err(.InvalidCommand)
+    let duplicate = FormEvents { submit: "check", change: "check" }
+    assert (try duplicate.read(notice)) is .Err(.InvalidCommand)
+    let conflicting = FormEvents { submit: "save", change: "check", recovery: .Event("save") }
+    assert (try conflicting.read(notice)) is .Err(.InvalidCommand)
+    assert !events.handles("") && !events.handles("other") && events.handles("save")
+    let bad = notice.clone()
+    bad.meta = std.json.Value.parse(r#"{"_target":50}"#)?
+    assert invalid_submission(events, bad)
+    bad.meta = .Null
+    bad.name = "wrong"
+    assert invalid_submission(events, bad)
+    bad.name = "save"
+    bad.kind = "click"
+    assert invalid_submission(events, bad)
+    bad.kind = "form"
+    bad.value = .Null
+    assert invalid_submission(events, bad)
+}
+
+test "stock input timing hints choose one valid attribute for the control" {
+    assert timing_pair(.Debounce(185))? == ("phx-debounce", "185")
+    assert timing_pair(.Blur)? == ("phx-debounce", "blur")
+    assert timing_pair(.Throttle(60000))? == ("phx-throttle", "60000")
+    assert (try timing_pair(.Debounce(0))) is .Err(.InvalidCommand)
+    assert (try timing_pair(.Throttle(60001))) is .Err(.InvalidCommand)
+}

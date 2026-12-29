@@ -1,0 +1,91 @@
+namespace generator
+
+/// Compose request logging outside both listener implementations. Each
+/// listener still owns its own connection lifecycle and signal watcher.
+priv fn transport_entry(p: Project, move body: str, services: str) -> str {
+    let raw = r#"priv fn @name@(cfg: Config@meter@, move table: Vec<routes.Route>, signals: std.sys.SignalWatcher@bind_param@) -> u8 needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks@random@, std.sys.Stdio,
+    endpoint.Site@observer@@services@
+} {
+@body@}
+"#
+    let meters = if contains_kind(p, "vitals") { ", meter: vitals.Meter" } else { "" }
+    if contains_kind(p, "socket_vitals") { meters.push(", socket_meter: diagnostics.Meter") }
+    let signature = raw.replace("@random@", if contains_kind(p, "socket") || contains_kind(p, "https") { ", std.sys.Random" } else { "" })
+        .replace("@services@", services)
+        .replace("@meter@", meters)
+    let layers: Vec<str> = []
+    if contains_kind(p, "logger") { layers.push("AccessLog, logger.Observe(records)") }
+    if contains_kind(p, "vitals") { layers.push("vitals.Observe(meter)") }
+    let observed = if layers.is_empty() { body.clone() } else {
+        let names = std.text.join(layers, ", ")
+        let inner = body.trim().replace("\n", "\n    ")
+        "    provide { $names } {\n        $inner\n    }\n"
+    }
+    if !contains_kind(p, "logger") {
+        return signature.replace("@observer@", ", endpoint.Observer").replace("@body@", observed)
+            .replace("@name@", "serve_http")
+    }
+    let wrapper = r#"    let records = telemetry.Buffer.new(ACCESS_LOG_CAPACITY) ?? return startup_failed("invalid request log capacity")
+    defer records.release()
+    provide { std.Log.Null, log.Stderr(log.Stderr.Config { format: .Json }) } {
+        scope {
+            let writer = fork { records.run() }
+            defer {
+                records.close()
+                std.tasks.Task.join_ok<()>(move writer)
+                access_log_summary(records.stats(), log.Stderr.dropped())
+            }
+            serve_observed(cfg@meter_arg@, move table, signals@bind_arg@, records)
+        }
+    }
+"#
+    let source = signature.replace("@name@", "serve_http").replace("@observer@", "").replace("@body@", wrapper)
+    source.push("\n")
+    // The observer borrows a parameter for its complete provision.
+    // The outer scope owns the queue until the writer has been joined.
+    source.push(signature.replace("@name@", "serve_observed").replace("@observer@", "")
+        .replace("@bind_param@", "@bind_param@, records: telemetry.Buffer").replace("@body@", observed))
+    source
+}
+
+priv fn add_logging(mut plan: Plan, p: Project) {
+    let source = r#"namespace @app@
+
+/// Keep only bounded request metadata. No captured path values, query
+/// parameters, cookies, submitted fields or response bodies are logged.
+priv const ACCESS_LOG_CAPACITY: u64 = 256
+
+/// This policy runs on the request lane. Return .None to omit a record.
+/// Reserve I/O for the log writer, which has its own task.
+priv layer AccessLog: logger.Policy {
+    fn finish(event: endpoint.Event) -> Option<std.log.Level> {
+        .Some(logger.status_level(event.status))
+    }
+}
+
+/// Admission is nonblocking. Report any loss after closing admission and
+/// draining accepted records on graceful shutdown.
+priv fn access_log_summary(stats: telemetry.Stats, dropped: u64) needs { std.sys.Stdio } {
+    if stats.full + stats.invalid + stats.closed + dropped > 0 {
+        let summary = "{\"event\":\"access_log.loss\",\"queue\":${std.json.encode(stats)},\"sink\":$dropped}\n"
+        let _ = try std.sys.Stdio.write_err_bytes_no_sigpipe(summary)
+    }
+}
+"#
+    plan.create(p.file("access_log.blood"), source.replace("@app@", p.name))
+}
+
+priv fn add_socket_logging(mut plan: Plan, p: Project) {
+    let source = r#"namespace @app@
+
+/// Keep the owner free of sink I/O. Return .None to skip an observation.
+/// Only operation, transport, opaque local ids and cause reach this layer.
+priv layer SocketLog: socketlog.Policy {
+    fn event(info: channels.Observation) -> Option<std.log.Level> {
+        socketlog.level(info)
+    }
+}
+"#
+    plan.create(p.file("socket_log.blood"), source.replace("@app@", p.name))
+}

@@ -1,0 +1,226 @@
+namespace generator
+
+/// Keep the application-owned worker, its admission limits, and its
+/// existing event choices. An empty allowlist already selects all events.
+priv fn phoenix_pool() -> str {
+    r#"    let pool = channelwork.Pool.new(pulse_worker_config()) ?? return startup_failed("invalid channel worker policy")
+    defer pool.release()
+"#
+}
+
+priv fn phoenix_topic(position: u64) -> str { "lv:eagle-${first_id(position)}-*" }
+
+priv fn phoenix_topics(p: Project, limits: bool) -> str {
+    let rows = ""
+    let policy = if limits {
+        r#",
+            workers: policy.workers, max_in_flight: policy.max_in_flight, per_channel: policy.per_channel,
+            timeout_ms: policy.timeout_ms, result_bytes: policy.result_bytes, result_events: policy.result_events"#
+    } else { "" }
+    for i in 0..p.features.len() {
+        let f = p.features[i]
+        if !phoenix_page(f) { continue }
+        let path = p.file("${f.plural}_${ui_stem(p)}.blood")
+        rows.push("        SocketTopic { topic: \"${phoenix_topic(i)}\", presence: false, source: \"$path\", worker_events: pulse_events(${pulse_pages(f)})$policy },\n")
+    }
+    rows
+}
+
+priv fn phoenix_argument(p: Project, f: Feature) -> str {
+    "${ui_stem(p)}_${snake(f.model)}"
+}
+
+priv fn phoenix_binding(p: Project) -> str {
+    let args: Vec<str> = ["sender"]
+    for f in p.features {
+        if phoenix_page(f) { args.push(phoenix_argument(p, f)) }
+    }
+    "PulseRooms(${std.text.join(args, ", ")})"
+}
+
+priv fn phoenix_socket(p: Project) -> str {
+    let code = r#"@file_router@priv struct PulseCursor {
+    after: @key_type@
+    csrf: str
+    stream: str
+    subject: str = ""
+@editor_state@}
+
+// A removed region takes two more channel round trips. Route both
+// acknowledgements through the same ordered lane as its render.
+priv fn pulse_events(bookmarks: bool) -> Vec<str> {
+    let events = ["event", "cids_will_destroy", "cids_destroyed"]
+    if bookmarks { events.push("live_patch") }
+    events
+}
+
+priv fn pulse_worker_config() -> channelwork.Config {
+    let policy = socket_worker_config()
+    if !policy.events.is_empty() {
+        for event in pulse_events(@bookmarks@) {
+            if !policy.events.contains(event) { policy.events.push(event.clone()) }
+        }
+    }
+    policy
+}
+
+priv shareable service PulsePages {
+    fn join(root: str, id: u64, subject: str, message: channels.Message) -> channels.Join
+    fn refresh(root: str, ctx: channelwork.Context, identity: str, message: channels.Message) -> channels.Action
+@file_transfer@    fn leave(root: str, id: u64)
+}
+
+/// The listener checks a pre-rendered page and attaches the connection.
+/// Reads run on channel workers, through the same bounded repository.
+priv layer PulseRooms(@args@): PulsePages needs { std.sys.Clock@auth@@random@ } {
+    fn join(root: str, id: u64, subject: str, message: channels.Message) -> channels.Join {
+@joins@        channels.Join { accept: false }
+    }
+
+    fn refresh(root: str, ctx: channelwork.Context, @token@: str, message: channels.Message) -> channels.Action {
+        let error = channels.Action { reply: .Error(channels.Payload.empty()) }
+        if ctx.cancelled() { return error }
+@verify@@watch@@events@        error
+    }
+
+@transfer_method@    fn leave(root: str, id: u64) {
+@leaves@    }
+}
+
+priv layer PulseSocket: channels.SocketHandler needs { channels.SocketHandler, PulsePages@lookup@ } {
+    fn connect(req: channels.Connect) -> Option<str> { channels.SocketHandler.connect(req) }
+
+    fn join(id: u64, identity: str, message: channels.Message) -> channels.Join {
+        if message.topic.starts_with("lv:eagle-")@transfer_join@ {
+            let root = @root_reader@ ?? return channels.Join { accept: false }
+@subject@            return PulsePages.join(root, id, @principal@, message)
+        }
+        channels.SocketHandler.join(id, identity, message)
+    }
+
+    fn handle(id: u64, identity: str, message: channels.Message) -> channels.Action {
+@transfer_owner@        if message.topic.starts_with("lv:eagle-") { return channels.Action { reply: .Error(channels.Payload.empty()) } }
+        channels.SocketHandler.handle(id, identity, message)
+    }
+
+    fn leave(id: u64, identity: str, topic: str) {
+        if topic.starts_with("lv:eagle-") {
+            if phxview.topic_root(topic) is .Some(root) { PulsePages.leave(root, id) }
+            return
+        }
+@transfer_leave@        channels.SocketHandler.leave(id, identity, topic)
+    }
+}
+
+priv layer PulseWorker: channelwork.Handler needs { channelwork.Handler, PulsePages } {
+    fn connect(ctx: channelwork.Context, req: channels.Connect) -> channels.ConnectDecision {
+        channelwork.Handler.connect(ctx, req)
+    }
+    fn join(ctx: channelwork.Context, identity: str, message: channels.Message) -> channels.JoinDecision {
+        channelwork.Handler.join(ctx, identity, message)
+    }
+    fn perform(ctx: channelwork.Context, identity: str, message: channels.Message) -> channels.Action {
+@transfer_worker@        if message.topic.starts_with("lv:eagle-") {
+            let root = phxview.topic_root(message.topic) ?? return channels.Action { close: true }
+            return PulsePages.refresh(root, ctx, identity, message)
+        }
+        channelwork.Handler.perform(ctx, identity, message)
+    }
+}
+
+"#
+    let scoped = scoped_socket(p)
+    let linked = linked_web(p)
+    let verify = worker_check(p, "actor", "identity")
+    let watch = if linked { r#"        let watch: Option<std.tasks.CancelSource> = .None
+        defer { if move watch is .Some(signal) { signal.close() } }
+"# } else { "" }
+    let lookup = if scoped { r#"            let subject = socket_subject(identity) ?? return channels.Join { accept: false }
+"# } else { "" }
+    let sender = if split_layout(p) { "${domain_prefix(p)}Sender" } else { "repo.Sender<Command, Result<Reply, Failure>>" }
+    let args = "sender: $sender"
+    let joins = ""
+    let events = ""
+    let editor = ""
+    let bookmarks = false
+    let leaves = ""
+    let transfers = ""
+    for i in 0..p.features.len() {
+        let f = p.features[i]
+        if !phoenix_page(f) { continue }
+        if pulse_pages(f) { bookmarks = true }
+        if f.options.contains("forms") {
+            editor = r#"    draft_revision: u64 = 0
+    creating: bool = false
+    editing: Option<@key_type@> = .None
+"#
+        }
+        args.push(", ${phoenix_argument(p, f)}: std.sync.Shared<std.sync.Mutex<phxview.Pages<PulseCursor>>>")
+        let head = r#"        if root.starts_with("eagle-@slot@-") {
+            let pages = @ui@_@key@.with_mutex { owner => owner.share() }
+            defer pages.release()
+"#
+        head = ui_template(head.replace("@slot@", "${first_id(i)}"), p, f)
+        let join = r#"            return pages.join(root, id, std.sys.Clock.now() / 1000000, message, { input, _, session =>
+                @key@_join(input, subject, session.state())
+            }) ?? channels.Join { accept: false }
+        }
+"#
+        let event = r#"            return provide { @data@@model@Repository(sender@watch_arg@@actor@) } {
+                pages.handle(root, ctx.peer, std.sys.Clock.now() / 1000000, message, { input, page, previous =>
+                    @key@_refresh(input, page, previous, ctx)?
+                }) ?? error
+            }
+        }
+"#
+        let files = phoenix_files(p, f)
+        if files {
+            join = phoenix_file_join(html_uploads(p, f.model))
+            event = phoenix_file_event()
+            transfers.push(head)
+            transfers.push(ui_template(phoenix_file_transfer(), p, f))
+        }
+        joins.push(head)
+        joins.push(ui_template(join, p, f))
+        events.push(head)
+        if checks_drafts(f) {
+            events.push(ui_template(r#"            if message.event == "event" && message.payload.get_view("event") is .Some(name) {
+                if name.as_str() == .Some("validate") {
+                    return pages.query(root, ctx.peer, std.sys.Clock.now() / 1000000, message, "validate", { event, mounted =>
+                        @key@_@ui@_validate(event, mounted.state())?
+                    }) ?? error
+                }
+            }
+"#, p, f))
+        }
+        events.push(template(event, p, f))
+        leaves.push(head)
+        let leave = if files { "leave_form" } else { "leave" }
+        leaves.push("            let _ = pages.$leave(root, id)\n            return\n        }\n")
+    }
+    if bookmarks {
+        editor.push(r#"    showing: Option<@key_type@> = .None
+    back: bool = false
+"#)
+    }
+    let files = !transfers.is_empty()
+    code.replace("@args@", args)
+        .replace("@file_router@", if files { phoenix_file_router() } else { "" })
+        .replace("@random@", if files { ", std.sys.Random" } else { "" })
+        .replace("@file_transfer@", if files { "    fn transfer(id: u64, message: channels.Message) -> channels.Action\n" } else { "" })
+        .replace("@transfer_method@", if files { phoenix_transfer_method(transfers) } else { "" })
+        .replace("@transfer_join@", if files { " || message.topic.starts_with(\"lvu:\")" } else { "" })
+        .replace("@root_reader@", if files { "pulse_upload_root(message)" } else { "phxview.topic_root(message.topic)" })
+        .replace("@transfer_owner@", if files { "        if pulse_transfer(message) { return PulsePages.transfer(id, message) }\n" } else { "" })
+        .replace("@transfer_worker@", if files { "        if pulse_transfer(message) { return PulsePages.transfer(ctx.peer, message) }\n" } else { "" })
+        .replace("@transfer_leave@", if files { "        if topic.starts_with(\"lvu:\") { return }\n" } else { "" })
+        .replace("@joins@", joins).replace("@events@", events).replace("@leaves@", leaves)
+        .replace("@editor_state@", editor).replace("@bookmarks@", "$bookmarks")
+        .replace("@key_type@", key_type(p)).replace("@auth@", socket_worker_needs(p))
+        .replace("@lookup@", if scoped { ", SocketSessions, std.sys.Clock" } else { "" })
+        .replace("@verify@", verify).replace("@subject@", lookup).replace("@watch@", watch)
+        .replace("@watch_arg@", if linked { ", watch" } else { "" })
+        .replace("@actor@", if scoped { ", actor" } else { "" })
+        .replace("@principal@", if scoped { "subject" } else { "\"\"" })
+        .replace("@token@", if scoped { "identity" } else { "_identity" })
+}

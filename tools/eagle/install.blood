@@ -1,0 +1,163 @@
+namespace eagle
+
+/// Project creation never resolves packages unless that choice appears
+/// on the command line. A batch file contains data declarations only.
+@derive(Copy)
+priv struct InstallOptions {
+    install: Option<bool> = .None,
+    offline: bool = false,
+}
+
+priv fn accept_install_option(mut opts: InstallOptions, arg: str) fails { generator.Error } {
+    if (arg == "--install" || arg == "--no-install") && opts.install.is_none() {
+        opts.install = .Some(arg == "--install")
+    } else if arg == "--offline" && !opts.offline {
+        opts.offline = true
+    } else { fail error("unknown or repeated option $arg") }
+}
+
+priv fn parse_new(args: Vec<str>) -> (generator.Project, str, bool) fails { generator.Error } {
+    let choices = InstallOptions {}
+    let fields = parse_new_options(args, mut choices)?
+    if choices.install.is_some() || choices.offline { fail error("pass installation options to batch on the command line") }
+    fields
+}
+
+priv fn lock_args(offline: bool) -> Vec<str> {
+    let args: Vec<str> = ["pkg", "lock"]
+    if offline { args.push("--offline") }
+    args
+}
+
+@derive(std.Json)
+priv struct Resolution {
+    path: str,
+    command: Vec<str>,
+}
+
+priv struct Creation {
+    project: generator.Project,
+    root: str,
+    preview: bool,
+    fresh: bool,
+    steps: Vec<generator.Addition> = [],
+    change: generator.Batch,
+    resolution: Option<Resolution> = .None,
+    offline: bool = false,
+}
+
+/// Check both manifest forms even when this layout creates only one.
+priv fn check_install_root(root: str) needs { std.sys.Fs } fails { generator.Error, std.sys.IoError } {
+    for name in [LOCK, "package.blood", "workspace.blood"] {
+        let path = std.path.join(root, name)
+        if std.sys.Fs.exists(path)? { fail error("file already exists: $path") }
+    }
+}
+
+/// Both preview paths stop at this filesystem-only boundary. The lock
+/// bytes depend on the resolver, so describe how they would be obtained.
+/// `invocation` is how the caller was started, for commands in diagnostics.
+priv fn prepare_creation(args: Vec<str>, invocation: str = "eagle") -> Creation needs { std.sys.Fs }
+    fails { generator.Error, std.sys.IoError } {
+    let choices = InstallOptions {}
+    let app = if args[0] == "batch" {
+        prepare_batch(args, mut choices)?
+    } else {
+        let (project, root, preview) = parse_new_options(args, mut choices)?
+        let change = generator.Batch { plan: new_plan(project, args, invocation)?, slots: [] }
+        Creation { project, root, preview, fresh: true, change }
+    }
+    if choices.install != .Some(true) {
+        if choices.offline { fail error("--offline requires --install") }
+        return app
+    }
+    if !app.fresh { fail error("--install requires a new project. Run eagle deps inside an existing application") }
+    if app.project.layout == "member" || app.project.layout == "library_member" {
+        fail error("the enclosing workspace owns this member's lock")
+    }
+    check_install_root(app.root)?
+    let command: Vec<str> = ["blood"]
+    command.append_move(lock_args(choices.offline))
+    app.resolution = .Some(Resolution { path: LOCK.clone(), command })
+    app.offline = choices.offline
+    app
+}
+
+priv fn show_creation(args: Vec<str>, output: PlanOutput) needs { std.sys.Fs, std.sys.Stdio }
+    fails { generator.Error, std.sys.IoError } {
+    let app = prepare_creation(args, if output == .Source { "eagle plan --source" } else { "eagle plan" })?
+    show_plan(args[0], app.root, app.change.plan, output, app.change.slots, app.resolution)?
+}
+
+priv fn staging_manifests(plan: generator.Plan) -> generator.Plan fails { generator.Error } {
+    let stage = generator.Plan {}
+    for edit in plan.edits {
+        if edit.previous.is_some() { fail error("expected only new project files") }
+        if edit.path == "workspace.blood" || edit.path == "package.blood" || edit.path.ends_with("/package.blood") {
+            stage.create(edit.path.clone(), edit.text.clone())
+        }
+    }
+    if stage.edits.is_empty() { fail error("no package declarations in project") }
+    stage
+}
+
+priv fn generate_project(args: Vec<str>) needs {
+    std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Random, std.sys.Process
+} fails { generator.Error, std.sys.IoError } {
+    let app = prepare_creation(args)?
+    if app.preview {
+        install(app.root, app.change.plan, true)?
+        if app.resolution is .Some(action) {
+            std.sys.Stdio.write_out("resolve ${action.path} in isolation with ${std.json.encode(action.command)}\n")?
+        }
+        return ()
+    }
+    if app.resolution.is_some() {
+        preflight(app.root, app.change.plan)?
+        let stage = staging_manifests(app.change.plan)?
+        let lock = resolve_lock(stage, app.offline)?
+        check_lock(lock, stage, app.project.revision)?
+        check_install_root(app.root)?
+        app.change.plan.create(LOCK.clone(), move lock)
+    }
+    // Recheck the complete output set after resolution. The exclusive
+    // creates and rollback cover the lock and the project together.
+    install(app.root, app.change.plan, false)?
+    if !app.steps.is_empty() {
+        for step in app.steps { generator_notes(app.project, step.feature)? }
+        if app.resolution.is_none() { dependency_note(app.change.plan)? }
+    }
+}
+
+/// Keep dependency operations available from a workspace root even
+/// when only its child package has an eagle.json ledger.
+priv fn dependency_args(args: [str]) -> (Vec<str>, bool) fails { generator.Error } {
+    let fetch = false
+    let offline = false
+    let frozen = false
+    let preview = false
+    for i in 1..args.len {
+        let arg = args[i]
+        if arg == "--fetch" && !fetch && !frozen { fetch = true }
+        else if arg == "--frozen" && !frozen && !fetch { frozen = true }
+        else if arg == "--offline" && !offline { offline = true }
+        else if arg == "--dry-run" && !preview { preview = true }
+        else { fail error("expected deps [--fetch|--frozen] [--offline] [--dry-run]") }
+    }
+    let command = lock_args(offline)
+    if fetch { command[1] = "fetch" }
+    if frozen { command.push("--frozen") }
+    (move command, preview)
+}
+
+priv fn dependencies(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio }
+    fails { generator.Error, std.sys.IoError } {
+    let (params, preview) = dependency_args(args)?
+    if preview {
+        let command: Vec<str> = ["blood"]
+        command.append_move(move params)
+        std.sys.Stdio.write_out("${std.json.encode(command)}\n")?
+        return 0
+    }
+    child("blood", move params, false)?
+}

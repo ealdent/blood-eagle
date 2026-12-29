@@ -1,0 +1,104 @@
+namespace library
+
+@derive(std.Json)
+priv struct Input {
+    title: std.FieldPatch<str> = .Unchanged,
+    author: std.FieldPatch<str> = .Unchanged,
+    year: std.FieldPatch<i64> = .Unchanged,
+}
+
+@derive(std.Json)
+priv struct Problems { errors: Vec<changes.Issue> }
+
+/// An omitted key never enters the submission. Explicit null reaches the same
+/// required-field check as a blank value from the HTML form.
+priv fn fields(input: Input) -> Vec<(str, str)> {
+    let pairs: Vec<(str, str)> = []
+    match input.title {
+        .Set(v) => pairs.push(("title", v.clone())), .Clear => pairs.push(("title", "")), .Unchanged => (),
+    }
+    match input.author {
+        .Set(v) => pairs.push(("author", v.clone())), .Clear => pairs.push(("author", "")), .Unchanged => (),
+    }
+    match input.year {
+        .Set(v) => pairs.push(("year", "$v")), .Clear => pairs.push(("year", "")), .Unchanged => (),
+    }
+    pairs
+}
+
+priv fn etag(book: Book) -> str { "\"book-${book.id}-${book.version}\"" }
+
+priv fn api_reply(handler: str, req: http.Request, links: routes.Links) -> http.Response needs { Books }
+    fails { controller.Error, Failure, routes.LinkError } {
+    if handler == "authors.index" {
+        let report = Books.authors(author_query(req, false)?)?
+        return http.Response.json(200, report.summaries)
+    }
+    if handler == "books.index" {
+        let query = browse(req)?
+        let page = Books.list(query)?
+        let result = http.Response.json(200, page)
+        let relations: Vec<str> = []
+        if adjacent_page(page, query, links, 21, true)? is .Some(target) {
+            relations.push("<$target>; rel=\"prev\"")
+        }
+        if adjacent_page(page, query, links, 21, false)? is .Some(target) {
+            relations.push("<$target>; rel=\"next\"")
+        }
+        if relations.is_empty() { return result }
+        return result.with_header("Link", std.text.join(relations, ", "))
+    }
+    if handler == "books.revise" { return revise_json(req)? }
+    let creating = handler == "books.create"
+    let previous: Option<Book> = .None
+    if !creating {
+        let current = Books.get(member(req)?)?
+        let reading = handler == "books.show"
+        let tag = etag(current)
+        // Lists can narrow a condition, but writes still need an explicit
+        // revision. SQL checks that revision again on the actual mutation.
+        match controller.preconditions(req, .Some(tag.clone()), !reading) {
+            .Proceed => (),
+            .NotModified => return http.Response.empty(304).with_header("ETag", tag),
+            .VersionRequired => return http.Response.error_json(428, "precondition_required", "Send the current ETag in If-Match."),
+            .PreconditionFailed => return controller.problem(.Json, 412),
+            .InvalidCondition => return controller.problem(.Json, 400),
+            .InvalidValidator => return controller.problem(.Json, 500),
+        }
+        if reading { return http.Response.json(200, current).with_header("ETag", tag) }
+        if handler == "books.delete" {
+            Books.delete(current.id, current.version)?
+            return http.Response.no_content()
+        }
+        previous = .Some(current)
+    }
+    let input = controller.json_body<Input>(req)?
+    let attrs = fields(input)
+    let validated = if req.method() == .Patch && previous is .Some(original) {
+        validate_edit(original, attrs)
+    } else {
+        validate(attrs)
+    }
+    let draft = match move validated {
+        .Ok(valid) => valid,
+        .Err(errors) => return http.Response.json(422, Problems { errors }),
+    }
+    if previous is .Some(book) {
+        let result = Books.update(book.id, book.version, draft)?
+        return http.Response.json(200, result).with_header("ETag", etag(result))
+    }
+    add_book(req, draft, links)?
+}
+
+priv fn api(handler: str, req: http.Request, links: routes.Links) -> http.Response needs { Books } {
+    try { api_reply(handler, req, links)? } catch {
+        Failure.Missing => render_error(.Json, .Missing),
+        Failure.Unavailable => render_error(.Json, .Unavailable),
+        Failure.Stale => controller.problem(.Json, 412),
+        routes.LinkError.UnknownRoute { .. } | routes.LinkError.MissingParam { .. } |
+        routes.LinkError.DuplicateParam { .. } | routes.LinkError.ExtraParam { .. } |
+        routes.LinkError.InvalidParam { .. } | routes.LinkError.Unroutable { .. } |
+        routes.LinkError.Shadowed { .. } => controller.problem(.Json, 500),
+        err => controller.problem(.Json, err.status()),
+    }
+}

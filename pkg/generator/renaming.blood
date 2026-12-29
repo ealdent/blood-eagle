@@ -1,0 +1,225 @@
+namespace generator
+
+/// Old manifests use the live package. Only the upgrade command may turn
+/// that package into pulse while keeping application routes and file names.
+pub fn needs_ui_upgrade(project: Project) -> bool {
+    project.legacy_ui == .Some(false) && contains_kind(project, "pulse")
+}
+
+/// Limit automatic source edits to the application files emitted by gen.live.
+/// The client is application-owned JavaScript and has no Blood package imports.
+pub fn ui_files(project: Project) -> Vec<str> {
+    let paths: Vec<str> = []
+    if !needs_ui_upgrade(project) { return paths }
+    paths.push(project.file("registry.blood"))
+    for feature in project.features {
+        if feature.kind != "pulse" { continue }
+        let root = "${feature.plural}_live"
+        paths.push(project.file("$root.blood"))
+        paths.push(project.file("${root}_tests.blood"))
+        if feature.options.contains("forms") {
+            paths.push(project.file("${root}_forms.blood"))
+        }
+    }
+    paths
+}
+
+// Keep the original bytes between replacements, including comments,
+// indentation and line endings. Never expand a current source template over
+// an older application. Its handler and storage contracts may have evolved.
+priv struct UiScan {
+    at: u64 = 0,
+    kept: u64 = 0,
+    out: str = "",
+}
+
+priv fn ui_error(path: str, offset: u64, reason: str) -> Error {
+    reject("cannot migrate $path at byte $offset ($reason)")
+}
+
+priv fn ui_replace(source: str, mut scan: UiScan, start: u64) {
+    scan.out.push(source[scan.kept..start])
+    scan.out.push("pulse")
+    scan.kept = start + 4
+}
+
+priv fn ui_at(source: str, at: u64, token: str) -> bool {
+    let bytes: [u8] = source
+    at + token.len() <= bytes.len() && std.bytes.eq(bytes[at..at + token.len()], token)
+}
+
+priv fn ui_next(source: str, start: u64) -> u64 {
+    let bytes: [u8] = source
+    let i = start
+    while i < bytes.len() {
+        if bytes[i] <= 32 { i += 1 }
+        else if ui_at(source, i, "//") || (i == 0 && ui_at(source, 0, "#!")) {
+            i = std.bytes.find_byte2(bytes, i + 2, bytes.len(), '\n', '\r')
+        } else { break }
+    }
+    i
+}
+
+priv fn ui_word_end(source: str, at: u64) -> u64 {
+    let end = at
+    while end < source.len() {
+        let b = source.byte(end)
+        if !lower(b) && !upper(b) && !digit(b) && b != '_' { break }
+        end += 1
+    }
+    end
+}
+
+// Return the opening brace for a generated pipeline literal. A service
+// label in another application struct is not framework metadata.
+priv fn ui_pipeline(source: str, start: u64) -> u64 {
+    let dot = ui_next(source, start)
+    if !ui_at(source, dot, ".") { return source.len() }
+    let name = ui_next(source, dot + 1)
+    if !ui_at(source, name, "Pipeline") { return source.len() }
+    ui_next(source, name + 8)
+}
+
+priv fn ui_qualifier(path: str, source: str, mut scan: UiScan, start: u64) fails { Error } {
+    let dot = ui_next(source, scan.at)
+    if !ui_at(source, dot, ".") {
+        fail ui_error(path, start, "ambiguous live identifier, rename the local binding first")
+    }
+    let first = ui_next(source, dot + 1)
+    let end = ui_word_end(source, first)
+    let name: view str = source[first..end]
+    match name {
+        "Frame" | "Transition" | "Limits" | "Store" | "Registry" | "Session" | "Error" | "Command" | "Patch" =>
+            ui_replace(source, mut scan, start),
+        _ => fail ui_error(path, start, "custom live API, migrate this reference explicitly first"),
+    }
+}
+
+priv fn ui_raw(path: str, source: str, start: u64, quote: u64) -> u64 fails { Error } {
+    let bytes: [u8] = source
+    let marks = quote - start - 1
+    let after = quote + 1
+    while after < source.len() {
+        let close = std.bytes.find_byte(bytes, after, bytes.len(), '"')
+        if close == source.len() { break }
+        after = close + 1
+        while after < source.len() && after - close - 1 < marks && bytes[after] == '#' { after += 1 }
+        if after - close - 1 == marks { return after }
+    }
+    fail ui_error(path, start, "unterminated raw string")
+}
+
+// Normal strings may contain Blood expressions. Scan the expressions as
+// code, including their own quoted strings, but keep the visible text intact.
+priv fn ui_quote(path: str, source: str, mut scan: UiScan, depth: u64, interpolation: bool) fails { Error } {
+    let start = scan.at
+    let quote = source.byte(start)
+    let block = ui_at(source, start, "\"\"\"")
+    scan.at += if block { 3 } else { 1 }
+    while scan.at < source.len() {
+        let at = scan.at
+        let b = source.byte(at)
+        if b == '\\' { scan.at += 2; continue }
+        if b == quote && (!block || ui_at(source, at, "\"\"\"")) {
+            scan.at += if block { 3 } else { 1 }
+            return
+        }
+        if interpolation && b == '$' && at + 1 < source.len() {
+            if source.byte(at + 1) == '$' { scan.at += 2; continue }
+            if source.byte(at + 1) == '{' {
+                if depth == 32 { fail ui_error(path, at, "interpolation nesting exceeds 32") }
+                scan.at += 2
+                ui_code(path, source, mut scan, depth + 1)?
+                continue
+            }
+        }
+        scan.at += 1
+    }
+    fail ui_error(path, start, "unterminated string or character")
+}
+
+priv fn ui_code(path: str, source: str, mut scan: UiScan, depth: u64) fails { Error } {
+    let closing: Vec<u8> = []
+    let services = 0u64
+    let pipeline = 0u64
+    let opening = source.len()
+    let previous: u8 = 0
+    let label = false
+    let colon = false
+    loop {
+        let at = ui_next(source, scan.at)
+        scan.at = at
+        if at == source.len() { break }
+        let b = source.byte(at)
+        let word = ui_word_end(source, at)
+        if word > at {
+            scan.at = word
+            let token: view str = source[at..word]
+            if token == "r" {
+                let quote = word
+                while quote < source.len() && source.byte(quote) == '#' { quote += 1 }
+                if quote < source.len() && source.byte(quote) == '"' {
+                    scan.at = ui_raw(path, source, at, quote)?
+                } else if quote == word + 1 {
+                    // Escaped identifiers use r#name. Treat them as one word,
+                    // so an escaped field on a record is never a qualifier.
+                    scan.at = ui_word_end(source, quote)
+                    if source[quote..scan.at] == "live" && previous != '.' {
+                        ui_qualifier(path, source, mut scan, quote)?
+                    }
+                }
+            } else if (token == "b" || token == "c") && ui_at(source, word, "\"") {
+                ui_quote(path, source, mut scan, depth, false)?
+            } else if token == "live" && previous != '.' {
+                ui_qualifier(path, source, mut scan, at)?
+            }
+            if token == "routes" && previous != '.' { opening = ui_pipeline(source, word) }
+            label = pipeline != 0 && closing.len() == pipeline && token == "services" && previous != '.'
+            colon = false
+            previous = 0
+            continue
+        }
+        if b == '"' || b == '\'' {
+            // The generated pipeline lists these two service names in a
+            // string array. The same spelling in arbitrary text is prose.
+            let service_name = services != 0 && closing.len() == services && (previous == '[' || previous == ',') &&
+                (ui_at(source, at, "\"live.Registry\"") || ui_at(source, at, "\"live.Store\""))
+            ui_quote(path, source, mut scan, depth, b == '"')?
+            if service_name {
+                let end = ui_next(source, scan.at)
+                if ui_at(source, end, ",") || ui_at(source, end, "]") { ui_replace(source, mut scan, at + 1) }
+            }
+        } else {
+            scan.at += 1
+            if b == '{' {
+                closing.push('}')
+                if at == opening { pipeline = closing.len() }
+            } else if b == '[' {
+                closing.push(']')
+                if colon { services = closing.len() }
+            } else if b == '(' {
+                closing.push(')')
+            } else if b == '}' || b == ']' || b == ')' {
+                if b == '}' && depth > 0 && closing.is_empty() { return }
+                if closing.len() == pipeline { pipeline = 0 }
+                if closing.len() == services { services = 0 }
+                let expected = closing.pop() ?? fail ui_error(path, at, "unexpected closing delimiter")
+                if b != expected { fail ui_error(path, at, "mismatched closing delimiter") }
+            }
+        }
+        colon = label && b == ':'
+        label = false
+        previous = b
+    }
+    if depth != 0 || !closing.is_empty() { fail ui_error(path, scan.at, "unfinished expression") }
+}
+
+/// Return a checked before-image even when the source needs no changes.
+/// The CLI verifies it again after resolving the new lock.
+pub fn rename_ui(project: Project, path: str, before: str) -> Edit fails { Error } {
+    if !ui_files(project).contains(path) { fail reject("expected a generated gen.live source path") }
+    let scan = UiScan {}
+    ui_code(path, before, mut scan, 0)?
+    scan.out.push(before[scan.kept..])
+    Edit { path: path.clone(), previous: .Some(before.clone()), text: move scan.out }
+}

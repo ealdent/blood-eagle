@@ -1,0 +1,310 @@
+/// Each search tab owns its query and visible keyed components. The reader
+/// supplies current book assigns, CSRF protection and a bounded idle store.
+namespace reading
+
+priv struct Search {
+    query: str
+    revision: u64
+}
+
+priv struct SearchEvent {
+    csrf: str
+    stream: str
+    version: u64
+    name: str
+    query: str
+    target: str
+}
+
+priv fn result_card(book: Book, expanded: bool) -> pulse.Component<bool> from {} fails { html.Error } {
+    pulse.Component.render<bool>(expanded, { open =>
+        let target = "book-${book.id}"
+        let click = pulse.bind(.Click, pulse.Binding { event: "details", target: target.clone() })
+        let label = if open { "Hide details" } else { "Show details" }
+        let visible = if open { "true" } else { "false" }
+        let hidden = html.Attrs.new().flag("hidden", !open)
+        let author = if book.author.is_empty() { "Personal addition" } else { book.author.clone() }
+        let progress = if book.finished { "Finished" } else { "To read" }
+        html.strict"""
+            <article class="result">
+              <div>
+                <h2 id="title-${book.id}">${book.title}</h2>
+                <p id="details-${book.id}" $hidden>$author · $progress</p>
+              </div>
+              <button type="submit" name="intent" value="$target" $click id="toggle-$target"
+                  aria-expanded="$visible" aria-controls="details-${book.id}"
+                  aria-labelledby="toggle-$target title-${book.id}">$label</button>
+            </article>
+            """?
+    })?
+}
+
+priv fn contains_title(value: str, needle: str) -> bool {
+    if std.text.is_ascii(value) { return (try std.text.find_fold_from(value, needle, 0)).is_ok() }
+    std.text.lower(value).contains(needle)
+}
+
+priv fn match_books(
+    mut search: pulse.ComponentPage<Search, Book, bool>, shelf: pulse.Session<Shelf>, query: str,
+) fails { html.Error, pulse.Error } {
+    let needle = std.text.lower(query.trim())
+    let assigns: Vec<pulse.Assign<Book>> = []
+    shelf.state().books.for_each { key, book =>
+        if needle.is_empty() || contains_title(book.title, needle) || contains_title(book.author, needle) {
+            assigns.push(pulse.Assign<Book> { key: key.clone(), value: book.clone() })
+        }
+    }
+    let _ = search.components.reconcile(assigns, { _, book, prior =>
+        let expanded = if prior is .Some(child) { child.state().to_owned() } else { false }
+        result_card(book, expanded)?
+    })?
+    search.model.query = query.clone()
+    search.model.revision = shelf.version()
+}
+
+priv fn found(search: pulse.ComponentPage<Search, Book, bool>) -> str {
+    let count = search.components.len()
+    if count == 1 { "1 book" } else { "$count books" }
+}
+
+priv fn results(search: pulse.ComponentPage<Search, Book, bool>) -> pulse.Frame fails { html.Error, pulse.Error } {
+    let frame = pulse.Frame.new(pulse.Limits { max_regions: 40, max_bytes: 196608 })
+    search.components.render(mut frame)?
+    if search.components.len() == 0 {
+        frame.add("empty", html.strict"<p class=\"empty\">No matches. Try a different title or author.</p>"?)?
+    }
+    frame
+}
+
+priv fn search_mount(
+    shelf: pulse.Session<Shelf>, query: str,
+) -> pulse.Session<pulse.ComponentPage<Search, Book, bool>> fails { html.Error, pulse.Error } {
+    let search = pulse.ComponentPage<Search, Book, bool> {
+        model: Search { query: "", revision: shelf.version() },
+        components: pulse.Components.new<Book, bool>(40)?,
+    }
+    match_books(mut search, shelf, query)?
+    pulse.Session.mount<pulse.ComponentPage<Search, Book, bool>>(move search, { page => results(page)? })?
+}
+
+priv fn all_details(action: str) -> bool {
+    action == "expand-all" || action == "collapse-all"
+}
+
+priv fn details_to_change(page: pulse.ComponentPage<Search, Book, bool>, expanded: bool) -> Vec<str> {
+    let keys: Vec<str> = []
+    for key in page.components.keys() {
+        if page.components.get(key) is .Some(child) && child.state() != expanded {
+            keys.push(key.clone())
+        }
+    }
+    keys
+}
+
+priv fn detail_updates(
+    batch: pulse.Batch<Book, bool>, expanded: bool,
+) -> Vec<pulse.Replacement<bool>> from {} fails { html.Error } {
+    let out: Vec<pulse.Replacement<bool>> = Vec.with_capacity(batch.len())
+    for i in 0..batch.len() {
+        out.push(batch.replace(i, result_card(batch.assign(i), expanded)?))
+    }
+    out
+}
+
+priv fn search_update(
+    mut session: pulse.Session<pulse.ComponentPage<Search, Book, bool>>,
+    shelf: pulse.Session<Shelf>, event: SearchEvent,
+) -> pulse.Patch fails { html.Error, pulse.Error, Problem } {
+    if event.version != session.version() { return session.snapshot() }
+    let state = session.state()
+    if event.name == "sync" && state.model.revision == shelf.version() { return session.sync(event.version) }
+    if event.name == "details" && event.query == state.model.query && state.model.revision == shelf.version() {
+        if state.components.get(event.target).is_none() { fail Problem.Invalid }
+        let commands: Vec<pulse.Command> = [pulse.Command.focus("toggle-${event.target}")?, pulse.Command.announce(found(state))]
+        return session.dispatch_child(event.version, event.target, { book, open =>
+            result_card(book, !open)?
+        }, move commands)?
+    }
+    if all_details(event.name) && event.query == state.model.query && state.model.revision == shelf.version() {
+        let expanded = event.name == "expand-all"
+        let keys = details_to_change(state, expanded)
+        if keys.is_empty() { return session.sync(event.version) }
+        let commands: Vec<pulse.Command> = [pulse.Command.announce(found(state))]
+        return session.dispatch_children(event.version, keys, { batch =>
+            detail_updates(batch, expanded)?
+        }, move commands)?
+    }
+    rebuild_search(mut session, shelf, event)?
+}
+
+priv fn rebuild_search(
+    mut session: pulse.Session<pulse.ComponentPage<Search, Book, bool>>,
+    shelf: pulse.Session<Shelf>, event: SearchEvent,
+) -> pulse.Patch fails { html.Error, pulse.Error, Problem } {
+    session.dispatch(event.version, { before =>
+        let toggle = event.name == "details"
+        if !toggle && !all_details(event.name) && event.name != "search" && event.name != "sync" { fail Problem.Invalid }
+        if toggle && before.components.get(event.target).is_none() { fail Problem.Invalid }
+        // A back/forward-cache restore refreshes the committed query. It
+        // never submits a draft the reader had only begun to type.
+        let query = if event.name == "sync" { before.model.query.clone() } else { event.query.clone() }
+        let next = before.clone()
+        if query != before.model.query || before.model.revision != shelf.version() {
+            match_books(mut next, shelf, query)?
+        }
+        let available = toggle && next.components.get(event.target).is_some()
+        if available {
+            let _ = next.components.event(event.target, { book, was_open => result_card(book, !was_open)? })?
+        }
+        if all_details(event.name) {
+            let expanded = event.name == "expand-all"
+            for key in details_to_change(next, expanded) {
+                let _ = next.components.event(key, { book, _ => result_card(book, expanded)? })?
+            }
+        }
+        let count = found(next)
+        let tx = pulse.Transition.render<pulse.ComponentPage<Search, Book, bool>>(move next, { page => results(page)? })?
+        if available { tx = tx.send(pulse.Command.focus("toggle-${event.target}")?) }
+        tx.send(pulse.Command.announce(count))
+    })?
+}
+
+priv fn search_document(
+    session: pulse.Session<pulse.ComponentPage<Search, Book, bool>>, csrf: str, stream: str, stale: bool = false,
+) -> html.Html fails { html.Error, views.Error } {
+    let root = session.root("results")?
+    let attrs = pulse.binding_pairs(.Input, pulse.Binding { event: "search", debounce_ms: 180 })
+    attrs.push(("autocomplete", "off"))
+    attrs.push(("placeholder", "Title or author"))
+    attrs.push(("maxlength", "240"))
+    let field = views.Field {
+        path: views.Path.root("query")?, label: "Title or author", value: session.state().model.query.clone(),
+        rest: views.Globals { attrs },
+    }
+    let input = field.input(.Search)?
+    let count = found(session.state())
+    let warning = if stale {
+        views.notice(.Warning, "Latest results loaded. Review the search before trying again.")?
+    } else { html.Html.empty() }
+    let fields = html.strict"""
+        <input type="hidden" name="stream" value="$stream">
+        <input type="hidden" name="version" value="${session.version()}">
+        <input type="hidden" name="event" value="search">
+        <div class="add">
+          $input
+          <button type="submit">Search</button>
+        </div>
+        <div class="search-actions">
+          <p id="matches" role="status">$count</p>
+          <div class="detail-options">
+            <button type="submit" name="intent" value="expand-all" aria-controls="results">Show all details</button>
+            <button type="submit" name="intent" value="collapse-all" aria-controls="results">Hide all details</button>
+          </div>
+        </div>
+        $root
+        """?
+    let form = views.form(views.Form {
+        action: "/search", method: .Post, id: "search", csrf: csrf.clone(),
+    }, fields)?
+    let logo = brand()?
+    let body = html.strict"""
+        <header>$logo<a class="edit-link" href="/">Reading list</a></header>
+        <main>
+          <h1>Find a book</h1>
+          $warning$form
+        </main>
+        """?
+    let head = html.strict"""
+        <link rel="stylesheet" href="/reading.css">
+        <script type="module" src="/search.js"></script>
+        """?
+    views.document(views.Page { title: "Find a book · Folio", head }, body)?
+}
+
+priv fn new_search(
+    mut user: Reader, stream: str, query: str, now: u64,
+) -> http.Response {
+    let session = search_mount(user.shelf, query) ?? return unavailable()
+    let doc = search_document(session, user.shelf.state().csrf, stream) ?? return unavailable()
+    user.searches.open(stream, now, move session) ?? return unavailable()
+    http.Response.html(200, move doc)
+}
+
+priv fn allowed_query(value: str) -> bool {
+    plain_text(value) && within_limit(value, 240)
+}
+
+/// Native detail buttons name the intent. A Pulse click binds a matching
+/// region and value instead. Both reach the same component handler.
+priv fn search_event(form: controller.Params) -> SearchEvent fails { controller.Error } {
+    let version = std.num.parse_u64(form.require("version")?) ?? fail controller.Error.BadInput
+    let query = form.require("query")?
+    let name = form.require("event")?
+    let stream = form.require("stream")?
+    let target = form.optional("target")? ?? ""
+    let value = form.optional("value")? ?? ""
+    let intent = form.optional("intent")? ?? ""
+    if stream.len() != 64 || !std.enc.is_lower_hex(stream) || !allowed_query(query) {
+        fail controller.Error.BadInput
+    }
+    if name == "details" {
+        if target.is_empty() || value != target || !intent.is_empty() { fail controller.Error.BadInput }
+    } else {
+        if !target.is_empty() { fail controller.Error.BadInput }
+        if name == "search" {
+            if all_details(intent) {
+                name = intent.clone()
+            } else if !intent.is_empty() {
+                name = "details"
+                target = intent.clone()
+            }
+        } else if (name != "sync" && name != "close") || !intent.is_empty() {
+            fail controller.Error.BadInput
+        }
+    }
+    SearchEvent { csrf: form.require("_csrf_token")?, stream, version, name, query, target }
+}
+
+priv fn reply_search(
+    mut store: pulse.Store<pulse.ComponentPage<Search, Book, bool>>,
+    shelf: pulse.Session<Shelf>, event: SearchEvent, now: u64, json: bool,
+) -> http.Response fails { pulse.Error } {
+    if !token_matches(shelf.state(), event.csrf) { fail pulse.Error.InvalidToken }
+    if event.name == "close" {
+        let _ = store.close(event.stream)
+        return http.Response.no_content()
+    }
+    store.with(event.stream, now, { mut session =>
+        let patch = try {
+            search_update(mut session, shelf, event)?
+        } catch {
+            Problem.Invalid => return bad_request(),
+            _ => fail pulse.Error.InvalidPatch,
+        }
+        let stale = patch.reset && event.name != "sync"
+        let status = if stale { 409u16 } else { 200u16 }
+        if json { return http.Response.json(status, patch) }
+        let body = search_document(session, shelf.state().csrf, event.stream, stale) ?? return unavailable()
+        http.Response.html(status, move body)
+    })?
+}
+
+priv fn post_search(
+    store: view pulse.Owners<Reader>, req: http.Request,
+) -> http.Response needs { std.sys.Clock } {
+    let token = session_token(req.header("cookie") ?? "") ?? return expired()
+    let format = controller.accepts(req, [.Html, .Json]) ?? return http.Response.text(406, "Expected HTML or JSON")
+    let event = try {
+        search_event(controller.form(req, controller.Limits { bytes: 8192, fields: 8, name_bytes: 32 })?)?
+    } catch {
+        reason => return http.Response.text(reason.status(), "Invalid search form"),
+    }
+    let now = now_ms()
+    try {
+        store.with(token, now, { mut user =>
+            reply_search(mut user.searches, user.shelf, event, now, format == .Json)?
+        })?
+    } catch {
+        reason => registry_error(reason),
+    }
+}

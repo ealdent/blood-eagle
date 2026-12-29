@@ -1,0 +1,192 @@
+namespace channelwork
+
+priv const JOIN_SLOW: str = r#"["2","2","room:slow","phx_join",{"search":"cat"}]"#
+
+priv fn dispatch_frame(pool: Pool, mut hub: channels.Hub, frame: str) -> channels.Received
+    needs { channels.SocketHandler, std.sys.Clock } {
+    provide { Dispatch(pool) } { hub.receive(1, frame, false) }
+}
+
+priv fn packet_text(mut hub: channels.Hub, peer: u64) -> str {
+    let .Some(frame) = hub.pop(peer) else { return "" }
+    std.bytes.to_str(frame.bytes) ?? ""
+}
+
+priv fn done_join(pool: Pool, job: Job, move decision: channels.JoinDecision) {
+    let item = Finished { generation: job_key(job), result: .Joined(move decision) }
+    assert pool.done.try_send(move item).is_ok()
+}
+
+test "join delegation is optional, exact or terminal wildcard, and separately bounded" {
+    assert !selected_join(Config {}, "room:slow")
+    let config = Config { join_topics: ["room:slow", "feed:*"], workers: 2, max_joins: 1 }
+    config.validate()?
+    assert selected_join(config, "room:slow") && !selected_join(config, "room:slower")
+    assert selected_join(config, "feed:") && selected_join(config, "feed:daily:1")
+    assert !selected_join(config, "feed") && selected_join(Config { join_topics: ["*"] }, "any")
+    for name in ["", "a*b", "a**", "**"] {
+        assert (try Config.validate(Config { join_topics: [name.clone()] })).err() == .Some(.Topics)
+    }
+    assert (try Config.validate(Config { join_topics: ["*"], max_joins: 0 })).err() == .Some(.Capacity)
+    assert (try Config.validate(Config { workers: 1, join_topics: ["*"], max_joins: 2 })).err() == .Some(.Capacity)
+}
+
+test "pending joins have a private ticket, independent admission and one deadline reply" {
+    let pool = Pool.new(Config { workers: 2, join_topics: ["room:slow*"], timeout_ms: 1000 })?
+    defer pool.release()
+    let hub = opened()?
+    provide { std.sys.Host, Reader, channels.Guard.Allow } {
+        assert dispatch_frame(pool, mut hub, JOIN_SLOW) == .Accepted
+        let .Ok(.Channel(first)) = pool.ready.try_recv() else { assert false; return }
+        assert first.message.generation == 0 && first.join_key == 2
+        assert hub.waiting_for_join(1, target(first).message)
+        assert dispatch_frame(pool, mut hub, r#"["3","3","room:slower","phx_join",{}]"#) == .Accepted
+        assert packet_text(mut hub, 1).contains("busy") && pool.stats().rejected == 1
+        assert dispatch_frame(pool, mut hub, r#"["1","4","room:local","lookup",{}]"#) == .Accepted
+        assert pool.stats().pending == 2 && pool.stats().joining == 1
+        let .Ok(.Channel(job)) = pool.ready.try_recv() else { assert false; return }
+        assert job.join_key == 0 && job_key(job) == 1
+        let ok = channels.Action { reply: .Ok(channels.Payload.empty()) }
+        assert pool.done.try_send(Finished { generation: 1, result: .Ready(move ok) }).is_ok()
+        let _ = harvest(pool, mut hub, first.deadline_ms - 1)
+        assert packet_text(mut hub, 1).contains("ok")
+        let _ = harvest(pool, mut hub, first.deadline_ms)
+        assert packet_text(mut hub, 1).contains("timeout") && hub.pending_joins() == 0
+        assert pool.stats().joining == 1 && pool.stats().timed_out == 1
+        done_join(pool, first, .Continue(Map.new()))
+        let _ = harvest(pool, mut hub, first.deadline_ms + 1)
+        assert pool.stats().pending == 0 && pool.stats().joining == 0
+        assert hub.pop(1).is_none() && !hub.joined(1, "room:slow")
+    }
+}
+
+test "late join completion cannot cancel the new generation with the same client references" {
+    let pool = Pool.new(Config { workers: 2, join_topics: ["room:slow"], max_joins: 2 })?
+    defer pool.release()
+    let hub = opened()?
+    provide { std.sys.Host, Reader, channels.Guard.Allow } {
+        assert dispatch_frame(pool, mut hub, JOIN_SLOW) == .Accepted
+        let .Ok(.Channel(first)) = pool.ready.try_recv() else { assert false; return }
+        assert dispatch_frame(pool, mut hub, JOIN_SLOW) == .Accepted
+        let .Ok(.Channel(second)) = pool.ready.try_recv() else { assert false; return }
+        assert first.join_key != second.join_key && pool.stats().joining == 2
+        assert pool.stats().cancelled == 1 && hub.pending_joins() == 1
+        reconcile(pool, hub)
+        done_join(pool, first, .Reject(channels.Payload.empty()))
+        let _ = harvest(pool, mut hub, first.deadline_ms - 1)
+        assert pool.stats().joining == 1 && hub.pop(1).is_none()
+        assert hub.waiting_for_join(1, target(second).message)
+        done_join(pool, second, .Continue(Map.new()))
+        let _ = harvest(pool, mut hub, second.deadline_ms - 1)
+        assert packet_text(mut hub, 1).contains("ok")
+        assert pool.stats().joining == 0 && pool.stats().completed == 1
+        assert hub.current(1, target(second).message) && !hub.current(1, target(first).message)
+    }
+}
+
+priv fn cancel_pending(pool: Pool, mut hub: channels.Hub) -> u64
+    needs { channels.SocketHandler, std.sys.Clock } {
+    provide { Dispatch(pool) } { hub.cancel_pending_joins() }
+}
+
+test "owner drain discards a completed lookup still waiting on the worker queue exactly once" {
+    let pool = Pool.new(Config { workers: 1, join_topics: ["room:slow"] })?
+    defer pool.release()
+    let hub = opened()?
+    provide { std.sys.Host, Reader, channels.Guard.Allow } {
+        assert dispatch_frame(pool, mut hub, JOIN_SLOW) == .Accepted
+        let .Ok(.Channel(job)) = pool.ready.try_recv() else { assert false; return }
+        done_join(pool, job, .Continue(Map.new()))
+        assert cancel_pending(pool, mut hub) == 1
+        assert cancel_pending(pool, mut hub) == 0
+        assert pool.stats().cancelled == 1 && pool.stats().joining == 1
+        let _ = harvest(pool, mut hub, job.deadline_ms - 1)
+        assert pool.stats().pending == 0 && pool.stats().joining == 0
+        assert pool.stats().cancelled == 1 && pool.stats().completed == 0
+        assert hub.joined(1, "room:local") && !hub.joined(1, "room:slow")
+        assert hub.pop(1).is_none()
+    }
+}
+
+test "nested disconnect cancels a pending join and pool shutdown releases admission" {
+    let pool = Pool.new(Config { workers: 1, join_topics: ["room:slow"] })?
+    defer pool.release()
+    let hub = opened()?
+    provide { std.sys.Host, Reader, channels.Guard.Allow } {
+        assert dispatch_frame(pool, mut hub, JOIN_SLOW) == .Accepted
+        assert hub.disconnect(1)
+        reconcile(pool, hub)
+        assert hub.pending_joins() == 0 && pool.stats().cancelled == 1
+        assert pool.stats().joining == 1
+        close(pool)
+        assert pool.stats().pending == 0 && pool.stats().joining == 0
+    }
+}
+
+priv layer OnlyEvents: Handler {
+    fn perform(_ctx: Context, _identity: str, _message: channels.Message) -> channels.Action {
+        channels.Action {}
+    }
+}
+
+test "a selected join cannot fall through to an allowing owner when no worker policy is installed" {
+    let pool = Pool.new(Config { join_topics: ["room:slow"] })?
+    defer pool.release()
+    let hub = opened()?
+    provide { std.sys.Host, Reader, channels.Guard.Allow, OnlyEvents } {
+        assert dispatch_frame(pool, mut hub, JOIN_SLOW) == .Accepted
+        let .Ok(.Channel(job)) = pool.ready.try_recv() else { assert false; return }
+        let ctx = Context {
+            peer: job.peer, generation: job_key(job), deadline_ms: job.deadline_ms,
+            state: pool.state.share(),
+        }
+        defer { release_registry(move ctx.state) }
+        let item = Finished { generation: job_key(job), result: invoke(ctx, job, pool.config) }
+        assert pool.done.try_send(move item).is_ok()
+        let _ = harvest(pool, mut hub, job.deadline_ms - 1)
+        assert packet_text(mut hub, 1).contains("error")
+        assert !hub.joined(1, "room:slow") && pool.stats().pending == 0
+    }
+}
+
+priv fn exercise_reservations(pool: Pool, mut hub: channels.Hub)
+    needs { channels.SocketHandler, channels.Guard, std.sys.Clock } fails { channels.Access } {
+    provide { Dispatch(pool) } {
+        let req = channels.Connect { target: "reader", mount: "limited" }
+        let one = hub.connect(req)?
+        let two = hub.connect(req)?
+        let more = r#"["3","3","room:next","phx_join",{}]"#
+        assert hub.receive(one, JOIN_SLOW, false) == .Accepted
+        assert hub.receive(one, more, false) == .Accepted
+        assert packet_text(mut hub, one).contains("too many channels joined")
+        assert pool.ready.len() == 1 && pool.stats().rejected == 0
+        assert hub.receive(two, more, false) == .Accepted
+        assert pool.stats().joining == 2
+        let .Ok(.Channel(first)) = pool.ready.try_recv() else { assert false; return }
+        let .Ok(.Channel(second)) = pool.ready.try_recv() else { assert false; return }
+        assert first.peer == one && second.peer == two
+        assert hub.receive(one, r#"["2","4","room:slow","phx_leave",{}]"#, false) == .Accepted
+        assert packet_text(mut hub, one).contains("ok")
+        done_join(pool, second, .Continue(Map.new()))
+        done_join(pool, first, .Continue(Map.new()))
+        let _ = harvest(pool, mut hub, first.deadline_ms - 1)
+        assert packet_text(mut hub, two).contains("ok") && hub.joined(two, "room:next")
+        assert hub.pop(one).is_none() && !hub.joined(one, "room:slow")
+        assert hub.receive(one, more, false) == .Accepted
+        let .Ok(.Channel(fresh)) = pool.ready.try_recv() else { assert false; return }
+        assert fresh.peer == one && fresh.join_key != first.join_key
+        done_join(pool, fresh, .Continue(Map.new()))
+        let _ = harvest(pool, mut hub, fresh.deadline_ms - 1)
+        assert packet_text(mut hub, one).contains("ok") && hub.joined(one, "room:next")
+        assert pool.stats().joining == 0 && pool.stats().completed == 2
+    }
+}
+
+test "socket channel limit reserves the second worker for another authorized connection" {
+    let pool = Pool.new(Config { workers: 2, join_topics: ["room:*"], max_joins: 2 })?
+    defer pool.release()
+    let hub = channels.Hub.new(channels.Limits {})
+    provide { std.sys.Host, Reader, channels.Guard.Allow } {
+        exercise_reservations(pool, mut hub)?
+    }
+}

@@ -1,0 +1,119 @@
+namespace pubsub
+
+/// One selection per owner. Only exact topic names can be captured.
+pub struct Selection {
+    pub topics: Vec<str>
+    pub queue: BufferLimits = BufferLimits {}
+    /// Posts per Broker.collect call. Zero drains the full captured prefix.
+    pub batch: u64 = 0
+}
+
+pub struct Broadcast {
+    pub remote: Option<Origin> = .None
+    pub publication: Publication
+}
+
+/// A single owner can defer fan-out until after its application callbacks.
+/// Pending data precedes all reported losses. Once full, later captures in
+/// this batch add to the loss counters so no delivered item crosses a gap.
+pub struct Feed {
+    priv topics: Set<str> = Set.new()
+    priv queue: BufferLimits = BufferLimits {}
+    priv events: std.VecDeque<Broadcast> = std.VecDeque.new()
+    priv bytes: u64 = 0
+    priv batch: u64 = 0
+    priv losses: Map<str, u64> = Map.new()
+}
+
+pub fn Feed.empty() -> Feed { Feed {} }
+
+priv fn bounded(limits: BufferLimits) -> bool {
+    limits.messages != 0 && limits.messages <= 1024 && limits.bytes != 0 && limits.bytes <= 4_194_304
+}
+
+priv fn allowed(s: Selection) -> Option<Set<str>> {
+    if s.batch > 1024 || !bounded(s.queue) || s.topics.is_empty() || s.topics.len() > 64 { return .None }
+    let names: Set<str> = Set.new()
+    for name in s.topics {
+        if name.is_empty() || name.len() > 255 || !names.insert(name.clone()) { return .None }
+    }
+    .Some(move names)
+}
+
+pub fn Feed.configure(mut f: Feed, s: Selection) -> bool {
+    if !f.topics.is_empty() { return false }
+    let .Some(names) = allowed(s) else { return false }
+    f.topics = move names
+    f.queue = s.queue
+    f.batch = s.batch
+    true
+}
+
+/// The final owner turn has no successor. Restore full collection
+/// before that turn, including for any posts the turn itself captures.
+pub fn Feed.clear_batch_limit(mut f: Feed) { f.batch = 0 }
+
+pub fn Feed.watches(f: Feed, topic: str) -> bool { !f.topics.is_empty() && f.topics.contains(topic) }
+
+pub fn Feed.pending(f: Feed) -> bool { !f.events.is_empty() || !f.losses.is_empty() }
+
+/// The owner can prove a queued match even if later messages were
+/// lost. A negative result is conclusive only for a watched topic with
+/// no outstanding loss on that topic.
+@derive(Copy, Eq, Show)
+pub enum FeedMatch { Present, Absent, Gap(u64), Unwatched }
+
+@budget(max_heap_allocs: 0)
+pub fn Feed.find(f: Feed, topic: str, event: str) -> FeedMatch {
+    if !f.watches(topic) { return .Unwatched }
+    for i in 0..f.events.len() {
+        let .Some(item) = f.events.get(i) else { continue }
+        if item.publication.topic == topic && item.publication.event == event { return .Present }
+    }
+    if f.losses.get_view(topic) is .Some(count) { return .Gap(count.to_owned()) }
+    .Absent
+}
+
+priv fn admit(mut f: Feed, topic: str, event: str, bytes: u64) -> bool {
+    if !f.watches(topic) { return false }
+    let size = topic.len().saturating_add(event.len()).saturating_add(bytes)
+    if !f.losses.is_empty() || f.events.len() >= f.queue.messages || size > f.queue.bytes - f.bytes {
+        let slot = f.losses.ensure_str(topic, 0)
+        f.losses.with_value_mut(slot, { mut lost => lost = lost.saturating_add(1) })
+        return false
+    }
+    f.bytes += size
+    true
+}
+
+pub fn Feed.text(mut f: Feed, topic: str, event: str, body: str, remote: Option<Origin> = .None) -> bool {
+    if !admit(mut f, topic, event, body.len()) { return false }
+    let publication = Publication { topic: topic.clone(), event: event.clone(), body: std.bytes.of_str(body) }
+    f.events.push_back(Broadcast { remote, publication })
+    true
+}
+
+pub fn Feed.binary(mut f: Feed, topic: str, event: str, data: [u8], remote: Option<Origin> = .None) -> bool {
+    if !admit(mut f, topic, event, data.len()) { return false }
+    let body: Vec<u8> = []
+    body.push_bytes(data)
+    let publication = Publication { topic: topic.clone(), event: event.clone(), body, binary: true }
+    f.events.push_back(Broadcast { remote, publication })
+    true
+}
+
+/// Take one public broadcast directly on the owner. Accepted messages
+/// precede any loss. A gap combines losses across all selected topics
+/// because this reader subscribes to the entire feed. Use Broker.collect
+/// instead for separate downstream subscriptions.
+pub fn Feed.receive(mut f: Feed) -> Delivery {
+    let .Some(message) = f.events.pop_front() else {
+        if f.losses.is_empty() { return .Empty }
+        let count = 0u64
+        for lost in f.losses.values_view() { count = count.saturating_add(lost) }
+        f.losses.clear()
+        return .Gap(count)
+    }
+    f.bytes -= message.publication.size()
+    .Message(move message)
+}

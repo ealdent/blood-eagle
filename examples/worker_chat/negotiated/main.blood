@@ -1,0 +1,98 @@
+namespace negotiated_chat
+
+priv layer Pages(pool: channelwork.Pool): endpoint.Application {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 1)?
+        b.add(.Get, "/stats", 2)?
+    }
+    fn reply(req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(response) { return move response }
+        if req.route_id == 2 {
+            return http.Response.json(200, pool.stats()).with_header("Cache-Control", "no-store")
+        }
+        http.Response.text(200, "ok")
+    }
+}
+
+/// Both the HTTP/1 socket and HTTP/2 stream handlers must capture the
+/// delegating policy. Bind it outside the negotiated listener's setup.
+priv fn serve(pool: channelwork.Pool, wire: secure.Owner, listener: std.os.Fd,
+    signals: std.sys.SignalWatcher, token: str, sockets: socket.Options, h2: http2.Options) needs {
+    socket.Attachment, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded,
+    endpoint.InvalidLimits, socket.Configuration } {
+    let limits = endpoint.Limits { workers: 2, max_in_flight: 4, drain_ms: sockets.drain_ms }
+    provide { secure.Encrypted(wire), Pages(pool), chat.Rooms(token), channels.Guard.Allow,
+        worker_chat.Lifecycle.Quiet, worker_chat.Rooms(true), worker_chat.Lookup(token) } {
+        pool.with_workers(|| -> () {
+            provide { channelwork.Dispatch(pool), channelwork.Attached(pool) } {
+                http2.serve_channels_using_on(listener, signals, h2, sockets, limits)?
+            }
+        })?
+    }
+}
+
+// Keep the authenticated peer owner alive until both listener codecs
+// have released their streams and the inner worker attachment has stopped.
+priv fn clustered(pool: channelwork.Pool, wire: secure.Owner, listener: std.os.Fd,
+    signals: std.sys.SignalWatcher, token: str, sockets: socket.Options, h2: http2.Options,
+    owner: meshtls.Owner, links: cluster.Cluster) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded,
+    endpoint.InvalidLimits, socket.Configuration } {
+    provide { meshtls.Encrypted(owner), cluster.AttachedUsing(links) } {
+        serve(pool, wire, listener, signals, token, sockets, h2)?
+    }
+}
+
+pub fn main() -> u8 fails {
+    channelwork.Invalid, socket.Configuration, std.sys.IoError, http.RouteConflict,
+    http.WorkerLimitExceeded, endpoint.InvalidLimits, mesh.Error, meshtls.Error,
+} {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let port = std.num.parse_u64(std.sys.Env.var("BLOOD_PORT") ?? "4455") ?? 0
+        let args = std.os.args()
+        if port == 0 || port > 65535 || args.len() != 2 { return 2 }
+        let identity = https.load("localhost", args[0], args[1], .Negotiate) ?? return 2
+        let wire = secure.Owner.negotiated(move identity)
+        defer wire.close()
+        let token = std.sys.Env.var("BLOOD_SOCKET_TOKEN") ?? ""
+        let defaults = endpoint.Limits {}
+        let paths = chat.paths(std.sys.Env.var("BLOOD_READER_ORIGIN"))?
+        let sockets = socket.Options {
+            origin_policy: .HttpsHost, mounts: .Some(move paths), poll_ms: 500, drain_ms: defaults.drain_ms,
+        }
+        chat.configure_versions(mut sockets)?
+        if !chat.configure_controls(mut sockets) { return 2 }
+        chat.configure_origins(mut sockets)
+        if !chat.configure_drain(mut sockets) || !chat.configure_poll_output(mut sockets) { return 2 }
+        let h2 = http2.Options { negotiate: true }
+        if std.sys.Env.var("BLOOD_H2_RESPONSE_BYTES") is .Some(value) {
+            h2.response_bytes = std.num.parse_u64(value) ?? return 2
+        }
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        let listener = http.listen(port.to_u16())?
+        defer std.sys.Net.close_quiet(move listener)
+        let pool = channelwork.Pool.new(channelwork.Config {
+            events: ["lookup", "announce", "store", "recover_after"], join_topics: ["room:slow"],
+            max_connects: 2, max_joins: 1, workers: 4, max_in_flight: 8, per_channel: 2,
+            timeout_ms: 5000, result_bytes: 1024,
+        })?
+        defer pool.release()
+        if std.sys.Env.var("BLOOD_POLL_PEERS").is_some() {
+            let directory = std.sys.Env.var("BLOOD_MESH_TLS") ?? fail mesh.Error.Security
+            let topology = cluster_chat.poll_links(mut sockets)?
+            let owner = cluster_chat.credentials(directory, topology)?
+            defer owner.close()
+            let links = cluster.Cluster.open(move topology, channels.Replication {})?
+            defer links.close()
+            clustered(pool, wire, listener, signals, token, sockets, h2, owner, links)?
+        } else {
+            provide { socket.Attachment.None } {
+                serve(pool, wire, listener, signals, token, sockets, h2)?
+            }
+        }
+        0
+    }
+}

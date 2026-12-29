@@ -1,0 +1,83 @@
+/// Optional in-memory session owner. Use one per actor or protect it with
+/// a mutex. Keys are opaque, unique and generated on the server.
+namespace pulse
+
+priv struct Entry<S> {
+    session: Session<S>
+    touched: u64
+}
+
+/// ExpireOldest is for disposable views such as search results. Reject is
+/// the default for sessions that may contain irreplaceable work.
+@derive(Copy, Eq, Show)
+pub enum AtCapacity { Reject, ExpireOldest }
+
+pub struct Store<S> {
+    priv capacity: u64
+    priv idle_ms: u64
+    priv at_capacity: AtCapacity
+    priv entries: Map<str, Entry<S>>
+    priv expiry: Expiry = Expiry {}
+}
+
+pub fn Store.new<S>(
+    capacity: u64, idle_ms: u64, at_capacity: AtCapacity = .Reject,
+) -> Store<S> fails { Error } {
+    if capacity == 0 || idle_ms == 0 { fail .InvalidLimits }
+    Store<S> { capacity, idle_ms, at_capacity, entries: Map.new() }
+}
+
+pub fn Store.len<S>(store: Store<S>) -> u64 { store.entries.len() }
+
+/// Call from an application timer to reclaim idle state even when no new
+/// sessions arrive. Insertions also reclaim expired entries before refusing.
+pub fn Store.prune<S>(mut store: Store<S>, now_ms: u64) -> u64 {
+    let idle = store.idle_ms
+    if !expiry_due(store.expiry, now_ms, idle) { return 0 }
+    let before = store.len()
+    let next = Expiry {}
+    store.entries.retain { _, entry => expiry_keep(mut next, entry.touched, now_ms, idle) }
+    store.expiry = next
+    before - store.len()
+}
+
+pub fn Store.open<S>(
+    mut store: Store<S>, token: str, now_ms: u64, move session: Session<S>,
+) fails { Error } {
+    if token.is_empty() || token.len() > 256 { fail .InvalidToken }
+    if store.entries.contains_str(token) { fail .DuplicateToken }
+    if store.len() >= store.capacity { let _ = store.prune(now_ms) }
+    if store.len() >= store.capacity {
+        if store.at_capacity == .Reject { fail .Full }
+        // Keep recent readers. Equal timestamps prefer the older insertion.
+        let entries = store.entries.values_view()
+        let first = 0u64
+        for i in 1..entries.len {
+            if entries[i].touched < entries[first].touched { first = i }
+        }
+        let oldest = store.entries.keys_view()[first].clone()
+        let _ = store.close(oldest)
+    }
+    store.entries.insert_str_view(token, Entry<S> { session, touched: now_ms })
+    expiry_note(mut store.expiry, now_ms)
+}
+
+pub fn Store.close<S>(mut store: Store<S>, token: str) -> bool {
+    store.entries.remove(token).is_some()
+}
+
+/// A monotonic timestamp in milliseconds belongs to the caller. Expired and
+/// unknown tokens yield the same error. The callback borrows the stored state.
+pub fn Store.with<S, R>(
+    mut store: Store<S>, token: str, now_ms: u64, visit: (mut Session<S>) -> R fails E,
+) -> R fails { Error, E } {
+    if token.is_empty() || token.len() > 256 { fail .Gone }
+    let .Some(index) = store.entries.index_of_str_opt(token) else { fail .Gone }
+    if expired(store.entries.values_view()[index].touched, now_ms, store.idle_ms) {
+        let _ = store.close(token)
+        fail .Gone
+    }
+    let entries = store.entries.values_view_mut()
+    entries[index].touched = std.num.max(entries[index].touched, now_ms)
+    visit(mut entries[index].session)?
+}

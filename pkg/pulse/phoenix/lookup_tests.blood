@@ -1,0 +1,107 @@
+namespace phxview
+
+priv fn panel(count: u64, reverse: bool) -> pulse.Frame fails { pulse.Error } {
+    let frame = pulse.Frame.new()
+    for i in 0..count {
+        let key = if reverse { count - i } else { i + 1 }
+        frame.add("item-$key", html.Html.empty())?
+    }
+    frame
+}
+
+priv fn indexed_frame(step: u64) -> pulse.Frame fails { pulse.Error } {
+    match step {
+        0 => panel(130, false)?,
+        1 => panel(130, true)?,
+        2 => panel(32, true)?,
+        3 => panel(31, true)?,
+        4 => panel(32, false)?,
+        5 => panel(130, false)?,
+        6 => panel(0, false)?,
+        _ => panel(131, true)?,
+    }
+}
+
+test "reverse lookup follows original component identities through reorder, shrink and reuse" {
+    let session = pulse.Session.mount<u64>(0, { step => indexed_frame(step)? })?
+    let projection = Projection.mount("panel", session)?
+    let retired = 0u64
+    for step in 0..8 {
+        if step > 0 {
+            let version = session.version()
+            let edit = session.dispatch(version, { current =>
+                pulse.Transition.render<u64>(current + 1, { next => indexed_frame(next)? })?
+            })?
+            let _ = projection.reply(session, edit)?
+        }
+        assert projection.key(0).is_none() && projection.key(std.u64.MAX).is_none()
+        assert projection.key(projection.next).is_none()
+        let ids = projection.ids
+        if step == 0 {
+            assert projection.positions is .Ordered
+        } else if ids.len() < INDEX_AT {
+            assert projection.positions is .Scan
+        } else {
+            assert !(projection.positions is .Ordered)
+        }
+        for key in session.frame().keys() {
+            let cid = projection.id(key) ?? fail Error.UnknownTarget
+            let found = projection.key(cid) ?? fail Error.UnknownTarget
+            assert found == key
+        }
+        // Compare every assigned number with the active map, including
+        // retired incarnations of keys inserted again by a later step.
+        let active = 0u64
+        for cid in 1..projection.next {
+            if projection.key(cid) is .Some(key) {
+                assert projection.id(key) == .Some(cid)
+                active += 1
+            }
+        }
+        assert active == ids.len()
+        if step == 1 { retired = projection.id("item-130") ?? fail Error.UnknownTarget }
+        if step >= 2 { assert projection.key(retired).is_none() }
+    }
+}
+
+test "a retirement batch cannot acknowledge an active component in a shuffled view" {
+    let session = pulse.Session.mount<u64>(0, { _ => panel(130, false)? })?
+    let p = Projection.mount("shelf", session)?
+    let edit = session.dispatch(0, { _ =>
+        pulse.Transition.render<u64>(1, { _ => panel(97, true)? })?
+    })?
+    let _ = p.reply(session, edit)?
+    let msg = packet("cids_destroyed", r#"{"cids":[0,1,48,97,98,129,130,131,9007199254740991]}"#)?
+    let .Acknowledge(answer) = p.read(msg, "")? else { fail Error.InvalidMessage }
+    assert answer.encode() == r#"{"cids":[98,129,130]}"#
+}
+
+priv fn churning(step: u64) -> pulse.Frame fails { pulse.Error } {
+    let frame = pulse.Frame.new()
+    frame.add("permanent", html.Html.empty())?
+    for i in 1..70 { frame.add("item-$step-$i", html.Html.empty())? }
+    frame
+}
+
+test "wide gaps after repeated replacements keep the lookup bounded by the live component count" {
+    let session = pulse.Session.mount<u64>(0, { step => churning(step)? })?
+    let projection = Projection.mount("panel", session)?
+    for version in 0..6 {
+        let edit = session.dispatch(version, { current =>
+            pulse.Transition.render<u64>(current + 1, { next => churning(next)? })?
+        })?
+        let _ = projection.reply(session, edit)?
+        if version == 0 {
+            let .Dense { first, slots } = projection.positions else { fail Error.OutOfSync }
+            assert first == 1 && slots.len() == 139
+        } else {
+            let .Sparse(positions) = projection.positions else { fail Error.OutOfSync }
+            assert positions.len() == 70
+        }
+        let permanent = projection.key(1) ?? fail Error.UnknownTarget
+        assert permanent == "permanent"
+        assert projection.key(2 + 69 * version).is_none()
+        let newest = projection.key(70 + 69 * (version + 1)) ?? fail Error.UnknownTarget
+        assert newest == "item-${version + 1}-69"
+    }
+}

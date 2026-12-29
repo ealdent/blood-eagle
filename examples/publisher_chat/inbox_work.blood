@@ -1,0 +1,91 @@
+namespace publisher_chat
+
+// These names are supplied by server code. In particular, a client frame
+// called "change" never reaches this handler.
+priv fn background(kind: channels.InboxKind, topic: str, event: str) -> bool {
+    if kind == .Notify { return event == "refresh" && (topic == "panel:books" || topic == "panel:totals") }
+    topic == "room:books" && event == "change"
+}
+
+priv fn ordered_query(topic: str, event: str) -> bool {
+    topic == "room:books" && event == "inspect"
+}
+
+priv layer WorkerEvents(delay: u64): channelwork.Handler needs { std.tasks.Tasks, std.sys.Clock } {
+    fn call(ctx: channelwork.Context, _identity: str, m: channels.Message) -> Option<channels.Answer> {
+        if delay != 0 { std.tasks.sleep(std.time.millis(delay.to_i64())) ?? return .None }
+        if ctx.cancelled() { return .None }
+        inspect_state(m)
+    }
+
+    fn inbox(ctx: channelwork.Context, _identity: str, m: channels.Message, kind: channels.InboxKind) -> channels.Action {
+        if delay != 0 { std.tasks.sleep(std.time.millis(delay.to_i64())) ?? return channels.Action {} }
+        if ctx.cancelled() { return channels.Action {} }
+        let result = if kind == .Cast { change(m, "casted") } else { notice(m) }
+        move result ?? channels.Action {}
+    }
+
+    // Selecting this client request too gives the caller an ordered read
+    // behind any earlier server messages for the same membership.
+    fn perform(_ctx: channelwork.Context, _identity: str, m: channels.Message) -> channels.Action {
+        if m.topic == "room:books" && m.event == "state" {
+            return channels.Action { reply: .Ok(channels.Payload.json(m.state)) }
+        }
+        channels.Action { reply: .Error(channels.Payload.empty()) }
+    }
+}
+
+priv layer WorkerStats(pool: channelwork.Pool, key: str): socket.Requests needs { socket.Requests } {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        socket.Requests.routes(mut builder)?
+        builder.add(.Get, "/inbox-work", 35)?
+    }
+    fn reply(request: http.Request) -> http.Response {
+        if request.route_id != 35 { return socket.Requests.reply(request) }
+        if http.unmatched_response(request) is .Some(response) { return move response }
+        if key.is_empty() || !std.crypto.ct_eq(request.bearer() ?? "", key) { return http.Response.empty(403) }
+        http.Response.json(200, pool.stats()).with_header("Cache-Control", "no-store")
+    }
+}
+
+priv fn inbox_owner(pool: channelwork.Pool, p: publisher.Publisher, book: Address, key: str,
+    listener: std.os.Fd, signals: std.sys.SignalWatcher, options: socket.Options, workers: http.WorkerConfig) needs {
+    socket.Wire, socket.Attachment, channels.SocketHandler, channels.Inbox, channels.Calls, channels.Guard, socket.Requests,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { socket.Configuration, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    let rules = channelwork.InboxRules { choose: background }
+    provide { WorkerStats(pool, key), channelwork.Dispatch(pool), channelwork.DispatchInbox(pool, rules),
+        channelwork.DispatchCalls(pool, channelwork.CallRules { choose: ordered_query }), channelwork.Attached(pool) } {
+        subscribe_and_listen(p, book, key, listener, signals, options, workers)?
+    }
+}
+
+priv fn with_inbox_workers(pool: channelwork.Pool, p: publisher.Publisher, book: Address, key: str,
+    listener: std.os.Fd, signals: std.sys.SignalWatcher, options: socket.Options, workers: http.WorkerConfig) needs {
+    channelwork.Handler, socket.Wire, socket.Attachment, channels.SocketHandler, channels.Inbox, channels.Calls, channels.Guard, socket.Requests,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { socket.Configuration, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    pool.with_workers(|| -> () {
+        inbox_owner(pool, p, book, key, listener, signals, options, workers)?
+    })?
+}
+
+priv fn listen(p: publisher.Publisher, book: Address, key: str, listener: std.os.Fd, signals: std.sys.SignalWatcher,
+    options: socket.Options, workers: http.WorkerConfig) needs {
+    socket.Wire, socket.Attachment, channels.SocketHandler, channels.Inbox, channels.Calls, channels.Guard, socket.Requests,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { socket.Configuration, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    if book.inbox_workers == 0 {
+        subscribe_and_listen(p, book, key, listener, signals, options, workers)?
+        return
+    }
+    let config = channelwork.Config {
+        workers: book.inbox_workers, events: ["state"], max_in_flight: 16, per_channel: 4,
+        per_peer: 8, per_topic: 12, max_input_bytes: 98_304, result_bytes: 32_768, timeout_ms: 1500,
+    }
+    let pool = channelwork.Pool.new(config) ?? fail std.sys.io(.Invalid, "invalid inbox worker limits")
+    defer pool.release()
+    provide { WorkerEvents(book.inbox_delay) } {
+        with_inbox_workers(pool, p, book, key, listener, signals, options, workers)?
+    }
+}

@@ -1,0 +1,208 @@
+namespace pubsub
+
+priv fn sample_publication(topic: str, value: u8) -> Publication {
+    Publication { topic: topic.clone(), event: "e", body: [value], binary: true }
+}
+
+priv fn invalid_broker(selection: Selection, receivers: u64, mailbox: BufferLimits) -> bool {
+    let broker = Broker.new(selection, receivers, mailbox) ?? return true
+    broker.release()
+    false
+}
+
+test "a broker validates all receiver and capture bounds before allocating" {
+    let mailbox = BufferLimits {}
+    let selection = Selection { topics: ["a"] }
+    assert invalid_broker(Selection { topics: [] }, 1, mailbox)
+    assert invalid_broker(Selection { topics: ["a", "a"] }, 1, mailbox)
+    assert invalid_broker(Selection { topics: [""] }, 1, mailbox)
+    assert invalid_broker(Selection { topics: ["a"], queue: BufferLimits { messages: 0 } }, 1, mailbox)
+    assert invalid_broker(selection, 0, mailbox)
+    assert invalid_broker(selection, 65, mailbox)
+    assert invalid_broker(selection, 17, mailbox)
+    assert invalid_broker(selection, 1, BufferLimits { messages: 1025 })
+    assert invalid_broker(selection, 1, BufferLimits { bytes: 0 })
+    assert invalid_broker(selection, 1, BufferLimits { bytes: 4_194_305 })
+}
+
+test "dynamic routes and independent inboxes preserve the admitted prefix and report a single ordered gap" {
+    let b = Broker.new(Selection { topics: ["a", "b"] }, 2, BufferLimits { messages: 1 })?
+    defer b.release()
+    assert b.attach()
+    assert !b.attach()
+    assert b.subscribe(1, "a") == .Added
+    assert b.subscribe(1, "a") == .AlreadyJoined
+    assert b.subscribe(0, "a") == .Added
+    assert b.subscribe(1, "b") == .Added
+    assert b.subscribe(0, "c") == .InvalidTopic
+    assert b.subscribe(2, "b") == .InvalidReceiver
+    assert b.receive(2) is .Invalid
+    assert b.receive(1, 30_001) is .Invalid
+    assert b.receive(1, 1) is .Empty
+    assert b.publish(sample_publication("a", 0)) == Receipt { delivered: 2 }
+    assert b.receive(1) is .Message(message) && message.remote.is_none() && message.publication.body[0] == 0
+    assert b.publish(sample_publication("a", 1)) == Receipt { delivered: 1, refused: 1 }
+    assert b.receive(1) is .Message(message) && message.publication.body[0] == 1
+    assert b.receive(0) is .Message(message) && message.publication.body[0] == 0
+    assert b.publish(sample_publication("a", 2), .Some(1)) == Receipt { refused: 1 }
+    assert b.receive(0) is .Gap(2)
+    assert b.receive(1) is .Empty
+    assert b.publish(sample_publication("a", 3)) == Receipt { delivered: 2 }
+    assert b.stats(0) is .Some(stats) && stats.pending == 1 && stats.bytes == 3 && stats.gap == 0 &&
+        stats.dropped == 2 && stats.accepted == 2
+    assert b.disconnect(1) == 2
+    assert b.disconnect(1) == 0
+    assert b.unsubscribe(0, "a")
+    assert !b.unsubscribe(0, "a")
+    assert b.publish(sample_publication("a", 4)) == Receipt {}
+    b.close()
+    b.close()
+    assert b.subscribe(0, "a") == .Closed
+    assert !b.attach()
+    assert b.receive(0) is .Message(message) && message.publication.body[0] == 3
+    assert b.receive(1) is .Message(message) && message.publication.body[0] == 3
+    assert b.receive(0) is .Closed
+    assert b.receive(1, 1) is .Closed
+}
+
+test "batch overflow reports skipped selections by topic and preserves source and binary data" {
+    let selection = Selection { topics: ["a", "b"], queue: BufferLimits { messages: 2 } }
+    let b = Broker.new(selection, 2)?
+    defer b.release()
+    let feed = Feed.empty()
+    assert !feed.text("a", "item", "skip")
+    assert feed.configure(b.selection())
+    assert !feed.configure(selection)
+    assert feed.watches("a") && !feed.watches("c")
+    assert b.subscribe(0, "a") == .Added
+    assert b.subscribe(1, "b") == .Added
+    let source = Origin { node: 1, incarnation: 9 }
+    assert feed.binary("a", "one", [255, 0], .Some(source))
+    assert feed.text("b", "two", "ok")
+    assert !feed.text("b", "three", "lost")
+    assert !feed.text("a", "four", "lost")
+    assert !feed.text("c", "ignored", "ignored")
+    assert !feed.text("b", "five", "lost")
+    assert feed.pending()
+    assert b.receive(0) is .Empty
+    b.collect(mut feed)
+    assert !feed.pending()
+    assert b.receive(0) is .Message(message) && message.publication.binary &&
+        message.remote == .Some(source) && message.publication.body[0] == 255
+    assert b.receive(0) is .Gap(1)
+    assert b.receive(1) is .Message(message) && !message.publication.binary &&
+        message.remote.is_none() && message.publication.body[1] == 107
+    assert b.receive(1) is .Gap(2)
+    assert feed.text("b", "six", "ok")
+    b.collect(mut feed)
+    assert b.receive(1) is .Message(message) && message.publication.event == "six"
+}
+
+test "byte pressure signals loss even with no earlier messages to wake a subscriber" {
+    let selection = Selection { topics: ["a"], queue: BufferLimits { bytes: 4 } }
+    let b = Broker.new(selection, 1, BufferLimits { bytes: 3 })?
+    defer b.release()
+    assert b.subscribe(0, "a") == .Added
+    let feed = Feed.empty()
+    assert feed.configure(selection)
+    assert !feed.text("a", "e", "123")
+    assert feed.pending()
+    b.collect(mut feed)
+    assert b.receive(0, 2) is .Gap(1)
+    assert feed.text("a", "e", "12")
+    b.collect(mut feed)
+    assert b.receive(0) is .Gap(1)
+    assert feed.text("a", "e", "1")
+    b.collect(mut feed)
+    assert b.receive(0) is .Message(message) && message.publication.size() == 3
+    assert feed.text("a", "e", "1")
+    b.collect(mut feed)
+    // Releasing an unread mailbox still frees all retained payloads.
+}
+
+test "shared payloads isolate writers and readers and release routing state before callbacks" {
+    let b = Broker.new(Selection { topics: ["a"] }, 3, BufferLimits { messages: 2, bytes: 1030 })?
+    defer b.release()
+    for id in 0..3 { assert b.subscribe(id, "a") == .Added }
+    let large = Publication { topic: "a", event: "x", body: Vec.filled<u8>(512, 7), binary: true }
+    assert b.publish(large).delivered == 3
+    large.body[0] = 99
+    assert b.stats(0) is .Some(s) && s.pending == 1 && s.bytes == 514
+    let .Message(owned) = b.receive(1) else { assert false; return }
+    assert owned.publication.body[0] == 7
+    owned.publication.body[0] = 88
+
+    let sampled = b.with_delivery<u8>(0, { delivery =>
+        let .Message(item) = delivery else { return 0u8 }
+        assert b.stats(0) is .Some(s) && s.reading && s.pending == 1 && s.bytes == 514
+        assert b.receive(0) is .Busy
+        // Both calls require the broker routing mutex. Neither can run
+        // with the original receive still holding that lock.
+        assert b.publish(large, .Some(1)).delivered == 2
+        assert b.receive(2) is .Message(msg) && msg.publication.body[0] == 7
+        item.publication.body[0]
+    })
+    assert sampled == 7
+    for i in [0u64, 2u64] {
+        assert b.receive(i) is .Message(message) && message.publication.body[0] == 99
+    }
+    assert b.with_delivery<bool>(1, { next => next is .Empty })
+    assert b.with_delivery<bool>(3, { next => next is .Invalid })
+    assert b.publish(large).delivered == 3
+    b.close()
+    assert b.with_delivery<bool>(0, { next => next is .Message(_) })
+    assert b.with_delivery<bool>(0, { next => next is .Closed })
+    // The other inboxes retain their shares through close and drop them
+    // on release without requiring a consumer.
+}
+
+test "sharing never discounts mailbox limits or changes gap and feed ordering" {
+    let signature = Selection { topics: ["a"] }
+    let b = Broker.new(signature, 3, BufferLimits { messages: 2, bytes: 514 })?
+    defer b.release()
+    for i in 0..3 { assert b.subscribe(i, "a") == .Added }
+    let feed = Feed.empty()
+    assert feed.configure(signature)
+    let source = Origin { node: 2, incarnation: 31 }
+    let bytes = Vec.filled<u8>(512, 255)
+    assert feed.binary("a", "x", bytes, .Some(source))
+    b.collect(mut feed)
+    assert b.with_delivery<bool>(0, { next =>
+        next is .Message(msg) && msg.remote == .Some(source) && msg.publication.body[511] == 255
+    })
+    let packet = Publication { topic: "a", event: "x", body: bytes.clone(), binary: true }
+    assert b.publish(packet) == Receipt { delivered: 1, refused: 2 }
+    assert b.publish(packet) == Receipt { delivered: 0, refused: 3 }
+    for i in 0..3 {
+        assert b.stats(i) is .Some(s) && s.bytes == 514 && s.pending == 1
+        assert b.receive(i) is .Message(message) && message.remote.is_some() == (i != 0)
+        let lost = b.with_delivery<u64>(i, { next =>
+            if next is .Gap(count) { count } else { 0u64 }
+        })
+        assert lost == if i == 0 { 1 } else { 2 }
+        assert b.stats(i) is .Some(s) && s.bytes == 0 && s.pending == 0 && s.gap == 0
+    }
+    assert b.publish(packet, .Some(0)).delivered == 2
+}
+
+test "a gap callback retires its loss before publishing a fresh ordered prefix" {
+    let ready = BufferLimits { messages: 1, bytes: 514 }
+    let b = Broker.new(Selection { topics: ["a"] }, 2, ready)?
+    defer b.release()
+    for id in 0..2 { assert b.subscribe(id, "a") == .Added }
+    let event = Publication { topic: "a", event: "x", body: Vec.filled<u8>(512, 7) }
+    assert b.publish(event).delivered == 2
+    assert b.publish(event).refused == 2 && b.publish(event).refused == 2
+    for id in 0..2 { assert b.receive(id) is .Message(_) }
+    let retired = b.with_delivery<u64>(0, { delivery =>
+        let .Gap(lost) = delivery else { return 0u64 }
+        assert b.stats(0) is .Some(stats) && stats.reading && stats.gap == 0
+        assert b.receive(0) is .Busy
+        assert b.publish(event) == Receipt { delivered: 1, refused: 1 }
+        assert b.publish(event) == Receipt { refused: 2 }
+        lost
+    })
+    assert retired == 2
+    assert b.receive(0) is .Message(_) && b.receive(0) is .Gap(1)
+    assert b.receive(1) is .Gap(4)
+}

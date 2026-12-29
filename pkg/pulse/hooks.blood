@@ -1,0 +1,156 @@
+/// Ordered, application-defined lifecycle policies. Their data is stored in
+/// the page owner. The caller interprets each policy as a typed function.
+namespace pulse
+
+@derive(Copy, Eq, Show)
+pub enum Stage { Mount, Params, Event, Info, Async }
+
+pub struct Message<T> {
+    pub stage: Stage
+    pub name: str
+    pub target: str = ""
+    pub payload: T
+}
+
+priv struct Hook<H> {
+    stage: Stage
+    name: str
+    policy: H
+}
+
+pub struct Hooks<H> {
+    priv capacity: u64
+    priv items: Vec<Hook<H>>
+}
+
+pub fn Hooks.new<H>(capacity: u64 = 32) -> Hooks<H> fails { Error } {
+    if capacity == 0 { fail .InvalidLimits }
+    Hooks<H> { capacity, items: [] }
+}
+
+pub fn Hooks.len<H>(hooks: Hooks<H>) -> u64 { hooks.items.len() }
+
+pub fn Hooks.attach<H>(
+    mut hooks: Hooks<H>, stage: Stage, name: str, move policy: H,
+) fails { Error } {
+    if !valid_key(name) { fail .InvalidKey }
+    for existing in hooks.items {
+        if existing.stage == stage && existing.name == name { fail .DuplicateKey { key: name.clone() } }
+    }
+    if hooks.len() >= hooks.capacity { fail .Full }
+    hooks.items.push(Hook<H> { stage, name: name.clone(), policy })
+}
+
+pub fn Hooks.detach<H>(mut hooks: Hooks<H>, stage: Stage, name: str) -> bool {
+    for i in 0..hooks.len() {
+        if hooks.items[i].stage == stage && hooks.items[i].name == name {
+            let _ = hooks.items.try_remove(i)
+            return true
+        }
+    }
+    false
+}
+
+pub enum Decision<S> {
+    Continue,
+    Assign(S),
+    Halt(Transition<S>),
+}
+
+/// Identify who supplied a prepared reply. A reset always carries the
+/// current root without entering application code.
+@derive(Copy, Eq, Show)
+pub enum Responder { Handler, Hook, Reset }
+
+/// Policies see the latest proposed state. Retain only the last assignment
+/// and borrow the caller's state until a policy actually supplies one.
+priv fn Hooks.run<H, S: std.Storable, T>(
+    hooks: Hooks<H>, message: Message<T>, state: S,
+    before: (H, Message<T>, S) -> Decision<S> from {} fails E,
+    handle: (Message<T>, S) -> Transition<S> from {} fails E,
+) -> (Transition<S>, Responder) fails E {
+    let assigned: Option<S> = .None
+    for item in hooks.items {
+        if item.stage != message.stage { continue }
+        let decision = if assigned is .Some(next) {
+            before(item.policy, message, next)?
+        } else { before(item.policy, message, state)? }
+        match move decision {
+            .Continue => {},
+            .Assign(next) => assigned = .Some(move next),
+            .Halt(transition) => return (move transition, .Hook),
+        }
+    }
+    if assigned is .Some(next) { return (handle(message, next)?, .Handler) }
+    (handle(message, state)?, .Handler)
+}
+
+/// Run mount policies before the first render. A fresh page has no
+/// addressable regions. Fail a policy to decline the mount entirely.
+pub fn Hooks.mount<H, S: std.Storable, T>(
+    hooks: Hooks<H>, message: Message<T>, state: S,
+    before: (H, Message<T>, S) -> Decision<S> from {} fails E,
+    mount: (Message<T>, S) -> Transition<S> from {} fails E,
+) -> Transition<S> fails { Error, E } {
+    if message.stage != .Mount { fail .InvalidPatch }
+    if !message.target.is_empty() { fail .MissingKey }
+    let (candidate, _) = hooks.run(message, state, before, mount)?
+    move candidate
+}
+
+/// Runs revision checks and target validation before the first hook. A
+/// failing hook vetoes the message. A halted hook returns its own render and
+/// one-shot commands, skipping the application handler and subsequent hooks.
+pub fn Session.handle<S: std.Storable, T, H>(
+    mut session: Session<S>, expected: u64, hooks: Hooks<H>, message: Message<T>,
+    before: (H, Message<T>, S) -> Decision<S> from {} fails E,
+    handle: (Message<T>, S, Frame) -> Transition<S> from {} fails E,
+) -> Patch fails { Error, E } {
+    session.dispatch_with_frame(expected, { state, frame =>
+        let (candidate, _) = hooks.route(message, state, frame, before, handle)?
+        move candidate
+    })?
+}
+
+priv fn Hooks.route<H, S: std.Storable, T>(
+    hooks: Hooks<H>, message: Message<T>, state: S, frame: Frame,
+    before: (H, Message<T>, S) -> Decision<S> from {} fails E,
+    handle: (Message<T>, S, Frame) -> Transition<S> from {} fails E,
+) -> (Transition<S>, Responder) fails { Error, E } {
+    if !message.target.is_empty() && !frame.regions.contains_str(message.target) { fail Error.MissingKey }
+    hooks.run(message, state, before, { input, proposed => handle(input, proposed, frame)? })?
+}
+
+/// A policy can assign new state or return a complete response. Run the
+/// encoder on either path before installing the proposed state and frame.
+/// A failed policy, handler or encoder leaves the prior revision in place.
+pub fn Session.handle_with<S: std.Storable, T, H, R>(
+    mut session: Session<S>, expected: u64, hooks: Hooks<H>, message: Message<T>,
+    before: (H, Message<T>, S) -> Decision<S> from {} fails E,
+    handle: (Message<T>, S, Frame) -> Transition<S> from {} fails E,
+    encode: (Session<S>, Patch, Responder) -> R from {} fails E,
+) -> R fails { Error, E } {
+    check_version(session.version, expected)?
+    let (candidate, source) = hooks.route(message, session.state, session.frame, before, handle)?
+    let (next, patch) = frame_transition(expected, session.frame, move candidate)
+    let response = encode(next, patch, source)?
+    session = move next
+    move response
+}
+
+/// A transport-neutral browser test. Preserve the client view if the
+/// application rejects the action. A stale client must explicitly reconnect.
+pub fn TestClient.send<S, T>(
+    mut client: TestClient, mut session: Session<S>, message: T,
+    deliver: (mut Session<S>, u64, T) -> Patch fails E,
+) -> Patch fails { Error, E } {
+    let patch = deliver(mut session, client.version(), message)?
+    client.apply(patch)?
+    patch
+}
+
+pub fn TestClient.reconnect<S>(mut client: TestClient, session: Session<S>) -> bool fails { Error } {
+    let patch = session.sync(client.version())
+    client.apply(patch)?
+    patch.reset
+}

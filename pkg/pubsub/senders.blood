@@ -1,0 +1,144 @@
+namespace pubsub
+
+/// Additional limits on top of distinct topic and receiver membership.
+/// A receiver can attach several independent registrations to one topic.
+@derive(Copy)
+pub struct SenderLimits {
+    pub membership: Limits = Limits {}
+    pub registrations: u64 = 65536
+    pub per_pair: u64 = 8
+    pub metadata_bytes: u64 = 1_048_576
+}
+
+@derive(Copy, Eq, Show)
+pub enum SenderAdmission { Added, Membership(Subscribe), Registrations, PerPair, Metadata }
+
+@derive(Copy, Eq, Show)
+pub enum Disposition { Delivered, Refused, Filtered }
+
+@derive(Copy, Eq, Show)
+pub struct SenderStats {
+    pub registrations: u64 = 0
+    pub metadata_bytes: u64 = 0
+}
+
+/// A table represents one typed sender on one owner. Only the application
+/// knows the logical size of its metadata. Charge it once at admission.
+pub struct Senders<M> {
+    priv limits: SenderLimits
+    priv measure: fn(M) -> u64
+    priv bus: Bus
+    priv rooms: Map<str, Map<u64, Vec<(M, u64)>>>
+    priv stats: SenderStats
+}
+
+pub fn Senders.new<M: std.Storable>(
+    measure: fn(M) -> u64, limits: SenderLimits = SenderLimits {},
+) -> Senders<M> {
+    Senders<M> { limits, measure, bus: Bus.new(limits.membership), rooms: Map.new(), stats: SenderStats {} }
+}
+
+pub fn Senders.stats<M>(s: Senders<M>) -> SenderStats { s.stats }
+
+pub fn Senders.count<M: std.Storable>(s: Senders<M>, topic: str, id: u64) -> u64 {
+    let .Some(room) = s.rooms.get_view(topic) else { return 0 }
+    let .Some(group) = room.get_view(id) else { return 0 }
+    group.len()
+}
+
+priv fn take_group<M: std.Storable>(mut s: Senders<M>, slot: u64, id: u64) -> Vec<(M, u64)> {
+    let items: Vec<(M, u64)> = []
+    s.rooms.with_value_mut(slot, { mut room => items = room.remove(id) ?? [] })
+    items
+}
+
+priv fn put_group<M: std.Storable>(mut s: Senders<M>, slot: u64, id: u64, move items: Vec<(M, u64)>) {
+    s.rooms.with_value_mut(slot, { mut room =>
+        let group = std.mem.replace<Vec<(M, u64)>>(mut items, [])
+        room.insert(id, move group)
+    })
+}
+
+pub fn Senders.subscribe<M: std.Storable>(mut s: Senders<M>, topic: str, id: u64, move meta: M) -> SenderAdmission {
+    let access = s.bus.check(topic, id)
+    if access != .Added && access != .AlreadyJoined { return .Membership(access) }
+    if s.count(topic, id) >= s.limits.per_pair { return .PerPair }
+    if s.stats.registrations >= s.limits.registrations { return .Registrations }
+    let measure = s.measure
+    let bytes = measure(meta)
+    if bytes > s.limits.metadata_bytes - s.stats.metadata_bytes { return .Metadata }
+    if access == .Added { let _ = s.bus.subscribe(topic, id) }
+    let slot = s.rooms.ensure_str(topic, Map.new())
+    let items = take_group(mut s, slot, id)
+    items.push((move meta, bytes))
+    put_group(mut s, slot, id, move items)
+    s.stats.registrations += 1
+    s.stats.metadata_bytes += bytes
+    .Added
+}
+
+/// Remove matching registrations while preserving the order of the rest.
+pub fn Senders.unsubscribe_sender<M: std.Storable>(
+    mut s: Senders<M>, topic: str, id: u64, matches: (M) -> bool,
+) -> u64 {
+    let .Some(slot) = s.rooms.index_of_opt(topic) else { return 0 }
+    if !s.bus.joined(topic, id) { return 0 }
+    let items = take_group(mut s, slot, id)
+    let kept: Vec<(M, u64)> = []
+    let removed = 0u64
+    for (meta, bytes) in move items {
+        if matches(meta) {
+            removed += 1
+            s.stats.metadata_bytes -= bytes
+        } else { kept.push((move meta, bytes)) }
+    }
+    s.stats.registrations -= removed
+    if kept.is_empty() {
+        let _ = s.bus.unsubscribe(topic, id)
+        if s.bus.members(topic).is_empty() { let _ = s.rooms.remove(topic) }
+    } else {
+        put_group(mut s, slot, id, move kept)
+    }
+    removed
+}
+
+pub fn Senders.unsubscribe<M: std.Storable>(mut s: Senders<M>, topic: str, id: u64) -> u64 {
+    s.unsubscribe_sender(topic, id, { _ => true })
+}
+
+pub fn Senders.disconnect<M: std.Storable>(mut s: Senders<M>, id: u64) -> u64 {
+    let removed = 0u64
+    loop {
+        let names = s.bus.topics(id)
+        if names.is_empty() { break }
+        let topic = names[0].clone()
+        removed += s.unsubscribe(topic, id)
+    }
+    removed
+}
+
+/// Each broadcast owns a fresh accumulator. Finalize once after all
+/// attempted deliveries, including filtered and refused registrations.
+/// The table holds no mutex and retains neither the message nor the state.
+pub fn Senders.broadcast<M: std.Storable, T: std.Storable, S: std.Storable>(
+    s: Senders<M>, topic: str, exclude: Option<u64>, message: T, move state: S,
+    send: (mut S, u64, M, T) -> Disposition, finalize: (mut S) -> (),
+) -> Receipt {
+    let result = Receipt {}
+    let .Some(room) = s.rooms.get_view(topic) else { return result }
+    let ids = room.keys_view()
+    let groups = room.values_view()
+    for index in 0..ids.len() {
+        let id = ids[index]
+        if exclude == .Some(id) { continue }
+        for (meta, _) in groups[index] {
+            match send(mut state, id, meta, message) {
+                .Delivered => result.delivered += 1,
+                .Refused => result.refused += 1,
+                .Filtered => result.filtered += 1,
+            }
+        }
+    }
+    if result.delivered != 0 || result.refused != 0 || result.filtered != 0 { finalize(mut state) }
+    result
+}

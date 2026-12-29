@@ -1,0 +1,225 @@
+namespace http2
+
+priv const LISTENER: u64 = 0
+priv const SIGNALS: u64 = 1
+
+priv fn cleanup(mut state: Loop) needs { endpoint.Application, socket.Ingress, socket.Wire, std.sys.Poll, http.Exchange, http.SseHub } {
+    while !state.clients.is_empty() {
+        let token = state.clients.keys_view()[0]
+        release(mut state, token)
+    }
+    if state.incoming { socket.Ingress.detach() }
+    if state.feed_owner is .Some(id) { http.SseHub.release_reactor(id) }
+    std.sys.Poll.close(mut state.poll) ?? ()
+}
+
+priv fn reactor(listener: std.os.Fd, signals: std.sys.SignalWatcher, router: http.Router,
+    options: Options, drain_ms: u64, secure: bool) needs {
+    socket.Ingress, socket.Wire, endpoint.Application, http.WorkerLane, http.Exchange, http.SseHub, std.sys.Net, std.sys.Poll,
+    std.sys.Random, std.sys.Clock, std.sys.Signals
+} fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let owner = if http.SseHub.is_active() {
+        let bytes = std.sys.Random.bytes(8) ?? fail std.sys.io(.Invalid, "cannot allocate HTTP/2 event owner")
+        std.bytes.load_u64_be(bytes, 0) | 1u64
+    } else { OWNER }
+    let state = Loop { poll: std.sys.Poll.open()? }
+    defer cleanup(mut state)
+    if socket.Ingress.enabled() {
+        socket.Ingress.attach(mut state.poll)?
+        state.incoming = true
+    }
+    let feed_wake = if http.SseHub.is_active() {
+        http.OffloadWake.from_waker(state.poll.waker(std.sys.WAKE_TOKEN)?)
+    } else { http.OffloadWake.none() }
+    if !http.SseHub.claim_reactor(owner, move feed_wake) {
+        fail std.sys.io(.Invalid, "cannot attach the event hub")
+    }
+    state.feed_owner = .Some(owner)
+    let wake = state.poll.waker(std.sys.WAKE_TOKEN)?
+    if !http.WorkerLane.claim_reactor(OWNER, http.OffloadWake.from_waker(move wake)) {
+        fail std.sys.io(.Invalid, "cannot attach the HTTP/2 worker pool")
+    }
+    defer http.WorkerLane.release_reactor(OWNER)
+    let read = std.sys.Interest.of(.Readable)
+    std.sys.Poll.register_fd(mut state.poll, listener.borrow(), std.sys.Token { raw: LISTENER }, read)?
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) {
+        std.sys.Poll.register_fd(mut state.poll, fd, std.sys.Token { raw: SIGNALS }, read)?
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let dates = http.DateCache.new()
+    let timeout = 0u64
+    loop {
+        let _ = std.sys.Poll.wait(mut state.poll, mut events, .Some(timeout))?
+        let now = dates.now()
+        if std.sys.Signals.try_recv(signals)?.is_some() {
+            if state.stop_at.is_some() { break }
+            state.stop_at = .Some(now.ms.saturating_add(drain_ms))
+            std.sys.Poll.deregister_fd(mut state.poll, listener.borrow())?
+            for token in state.clients.keys_view() { let _ = state.awake.insert(token) }
+        }
+        for ev in events {
+            if ev.token.raw == LISTENER {
+                if state.stop_at.is_none() { accept(mut state, listener, options, now) }
+            } else if ev.token.raw == std.sys.WAKE_TOKEN.raw {
+                collect(mut state, now, options)
+                if state.incoming { socket.Ingress.wake(mut state.awake) }
+                if http.SseHub.is_active() {
+                    deliver(mut state.tasks, mut state.clients, mut state.awake, now, options)
+                }
+            } else if ev.token.raw != SIGNALS {
+                ready(mut state, ev)
+            }
+        }
+        timeout = sweep(mut state, router, now, options, secure)
+        if state.stop_at is .Some(until) {
+            if now.ms >= until || state.clients.is_empty() { break }
+        }
+    }
+}
+
+/// Serve a caller-owned listener using the supplied nonblocking wire.
+/// An encrypted provider must select h2 unless negotiation is enabled. The secure flag
+/// validates the scheme and does not provide encryption on its own.
+pub fn serve_using_on(listener: std.os.Fd, signals: std.sys.SignalWatcher, secure: bool,
+    options: Options, limits: endpoint.Limits) needs {
+    socket.Wire, endpoint.Application, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.Signals, std.tasks.Tasks
+} fails { std.sys.IoError, http.RouteConflict, endpoint.InvalidLimits, http.WorkerLimitExceeded } {
+    provide { NoStreams, http.SseHub.None } {
+        serve_streams_using_on(listener, signals, secure, options, limits)?
+    }
+}
+
+/// Add routes registered through Exchange.routes with RouterBuilder.add_stream.
+/// The caller supplies an exchange and optionally an active event hub.
+pub fn serve_streams_using_on(listener: std.os.Fd, signals: std.sys.SignalWatcher, secure: bool,
+    options: Options, limits: endpoint.Limits) needs {
+    socket.Wire, endpoint.Application, http.Exchange, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.Signals, std.tasks.Tasks
+} fails { std.sys.IoError, http.RouteConflict, endpoint.InvalidLimits, http.WorkerLimitExceeded } {
+    provide { socket.Ingress.Buffered } {
+        serve_incoming_using_on(listener, signals, secure, options, limits)?
+    }
+}
+
+/// Prior-knowledge or TLS HTTP/2 with a caller-owned body consumer. For
+/// a negotiated dual-protocol listener use serve_channels_incoming_using_on.
+pub fn serve_incoming_using_on(listener: std.os.Fd, signals: std.sys.SignalWatcher, secure: bool,
+    options: Options, limits: endpoint.Limits) needs {
+    socket.Ingress, socket.Wire, endpoint.Application, http.Exchange, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.Signals, std.tasks.Tasks
+} fails { std.sys.IoError, http.RouteConflict, endpoint.InvalidLimits, http.WorkerLimitExceeded } {
+    let pool = endpoint.worker_pool(limits)?
+    defer pool.release()
+    provide { http.WorkerLane.FromPool(pool) } {
+        serve_pools_on(listener, signals, secure, options, limits, endpoint.share_pool(pool))?
+    }
+}
+
+/// Use a caller-selected lane. Pass one shared handle per distinct pool
+/// used by that lane, and the aggregate limits. The listener owns the
+/// worker tasks and consumes those handles on every exit.
+pub fn serve_pools_on(listener: std.os.Fd, signals: std.sys.SignalWatcher, secure: bool,
+    options: Options, limits: endpoint.Limits, move pools: Vec<http.WorkerPool>) needs {
+    socket.Ingress, socket.Wire, endpoint.Application, http.Exchange, http.SseHub, http.WorkerLane,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks
+} fails { std.sys.IoError, http.RouteConflict, endpoint.InvalidLimits } {
+    defer { for pool in move pools { pool.release() } }
+    provide { endpoint.CheckedWorker(limits) } {
+        run_workers(listener, signals, secure, options, limits, pools.view_linear(), .None)?
+    }
+}
+
+priv fn run_workers(listener: std.os.Fd, signals: std.sys.SignalWatcher, secure: bool,
+    options: Options, limits: endpoint.Limits, pools: [http.WorkerPool],
+    links: Option<view endpoint.Links>) needs {
+    socket.Ingress, socket.Wire, endpoint.Application, http.Exchange, http.SseHub,
+    http.WorkerHandler, http.WorkerLane, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.Signals, std.tasks.Tasks
+} fails { std.sys.IoError, http.RouteConflict, endpoint.InvalidLimits } {
+    if options.negotiate && (socket.Ingress.enabled() || !secure) { fail endpoint.InvalidLimits {} }
+    validate(options)?
+    endpoint.validate_pools(pools, limits)?
+    let builder = http.RouterBuilder.new()
+    endpoint.Application.routes(mut builder)?
+    http.Exchange.routes(mut builder)?
+    let router = builder.compile()?
+    let effective = options.clone()
+    effective.response_bytes = std.num.min(options.response_bytes, http.WorkerLane.max_response_bytes())
+    validate(effective)?
+    endpoint.with_group(pools, limits, links, || -> () {
+        reactor(listener, signals, router, effective, limits.drain_ms, secure)?
+    })?
+}
+
+/// Buffered HTTP/2 or a TLS listener negotiating HTTP/2 and HTTP/1.1.
+/// A reset retires only its stream. The caller owns the registry.
+pub fn serve_linked_using_on(listener: std.os.Fd, signals: std.sys.SignalWatcher, secure: bool,
+    options: Options, limits: endpoint.Limits, move records: Vec<routes.Route>, links: endpoint.Links) needs {
+    socket.Wire, endpoint.Site, endpoint.Observer, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.Signals, std.tasks.Tasks
+} fails { std.sys.IoError, http.RouteConflict, endpoint.InvalidLimits, http.WorkerLimitExceeded } {
+    let site = endpoint.LinkedSite.new(move records)
+    provide { socket.Ingress.Buffered, NoStreams, http.SseHub.None } {
+        serve_linked_incoming_on(listener, signals, secure, options, limits, site, links)?
+    }
+}
+
+/// Supply the application's own request streams, event hub and body
+/// consumer. Only buffered requests can take the worker lane.
+pub fn serve_linked_incoming_on(listener: std.os.Fd, signals: std.sys.SignalWatcher, secure: bool,
+    options: Options, limits: endpoint.Limits, site: endpoint.LinkedSite, links: endpoint.Links) needs {
+    socket.Ingress, socket.Wire, endpoint.Site, endpoint.Observer, http.Exchange, http.SseHub,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks
+} fails { std.sys.IoError, http.RouteConflict, endpoint.InvalidLimits, http.WorkerLimitExceeded } {
+    let pool = endpoint.worker_pool(limits)?
+    defer pool.release()
+    provide { http.WorkerLane.FromPool(pool) } {
+        serve_linked_pools_on(listener, signals, secure, options, limits, site, links, endpoint.share_pool(pool))?
+    }
+}
+
+/// Register tracked jobs before the lane can queue or promote them.
+pub fn serve_linked_pools_on(listener: std.os.Fd, signals: std.sys.SignalWatcher, secure: bool,
+    options: Options, limits: endpoint.Limits, site: endpoint.LinkedSite, links: endpoint.Links,
+    move pools: Vec<http.WorkerPool>) needs {
+    socket.Ingress, socket.Wire, endpoint.Site, endpoint.Observer, http.Exchange, http.SseHub, http.WorkerLane,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks
+} fails { std.sys.IoError, http.RouteConflict, endpoint.InvalidLimits } {
+    defer { for pool in move pools { pool.release() } }
+    provide { endpoint.LinkedApplication(site, links), endpoint.LinkedWorker(site, links, limits),
+        endpoint.Track(links, limits) } {
+        run_workers(listener, signals, secure, options, limits, pools.view_linear(), Option<view endpoint.Links>.Some(links))?
+    }
+}
+
+/// Cleartext, prior-knowledge HTTP/2 on loopback. No HTTP/1 upgrade.
+pub fn serve(port: u16, move records: Vec<routes.Route>, options: Options, limits: endpoint.Limits) needs {
+    endpoint.Site, endpoint.Observer, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.Signals, std.tasks.Tasks
+} fails { std.sys.IoError, http.RouteConflict, endpoint.InvalidLimits, http.WorkerLimitExceeded } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let listener = http.listen(port)?
+    defer std.sys.Net.close_quiet(move listener)
+    let transport = http.SocketTransport { listener: listener.borrow().raw_fd() }
+    provide { socket.Wire.Tcp(transport), endpoint.SharedSite(move records) } {
+        serve_using_on(listener, signals, false, options, limits)?
+    }
+}
+
+/// Cleartext prior-knowledge HTTP/2 with additional streaming routes.
+pub fn serve_streams(port: u16, move records: Vec<routes.Route>, options: Options, limits: endpoint.Limits) needs {
+    endpoint.Site, endpoint.Observer, http.Exchange, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.Signals, std.tasks.Tasks
+} fails { std.sys.IoError, http.RouteConflict, endpoint.InvalidLimits, http.WorkerLimitExceeded } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let listener = http.listen(port)?
+    defer std.sys.Net.close_quiet(move listener)
+    let transport = http.SocketTransport { listener: listener.borrow().raw_fd() }
+    provide { socket.Wire.Tcp(transport), endpoint.SharedSite(move records) } {
+        serve_streams_using_on(listener, signals, false, options, limits)?
+    }
+}

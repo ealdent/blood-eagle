@@ -1,0 +1,126 @@
+namespace socket
+
+@derive(Copy, Eq)
+priv enum Mode { Negotiating, Http, Authorizing, Working, Writing, WebSocket, Pending, Closing, Finishing, Dead }
+
+/// A poll token survives until this exact connection is released. It is
+/// independent of file descriptor numbers, which the OS can reuse at once.
+priv struct Client {
+    fd: i32
+    token: u64
+    timer: u64
+    until_ms: u64
+    streams: bool = false
+    streaming: bool = false
+    // An HTTP/2 poll collects one typed reply for its own stream.
+    collected: Vec<http.Response> = []
+    mode: Mode = .Http
+    body_mode: http.BodyMode = .Full
+    ticket: u64 = 0
+    peer: u64 = 0
+    guard_peer: u64 = 0
+    session: str = ""
+    /// Exact local peer of a parked GET, independent of optional guards.
+    poll_peer: u64 = 0
+    /// While forwarding, poll_peer carries an epoch-fenced local ticket.
+    forwarding: bool = false
+    // Long POST and simultaneous GET can share an HTTP/2 wake token.
+    // Only the former owns a reservation in Server.posts.
+    posting: bool = false
+    origin: str = ""
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    reader: Reader = Reader {}
+    requests: u64 = 0
+    watching: bool = false
+    keep: bool = false
+    idle: bool = false
+    eof: bool = false
+    readable: bool = true
+    write_ms: u64 = 5000
+    fragments: Fragments = Fragments.new()
+    probe: ProbeState = ProbeState {}
+    fragment_until: u64 = std.u64.MAX
+    write_until: u64 = std.u64.MAX
+    again: bool = false
+    writable: bool = false
+    can_write: bool = false
+    buffered: bool = false
+    pending: bool = false
+    revoked: bool = false
+}
+
+priv struct Session {
+    audience: str = ""
+    path: str = ""
+    peer: u64
+    until_ms: u64
+    waiting: Option<u64> = .None
+    revoked: bool = false
+}
+
+pub struct Server {
+    priv options: Options
+    priv routes: Paths
+    priv guarded: bool = false
+    priv stopping: bool = false
+    priv hub: channels.Hub
+    priv spare_rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv spare_tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv compressed: DeflateCache = DeflateCache {}
+    priv handshakes: Map<u64, Handshake> = Map.new()
+    priv verifying_polls: u64 = 0
+    priv poll_heads: PollHeadSizes = PollHeadSizes {}
+    priv poll_cache: PollCache = PollCache {}
+    priv relay: Vec<Relay> = []
+    priv posts: Map<u64, Post> = Map.new()
+    priv post_bytes: u64 = 0
+    priv post_packets: u64 = 0
+    priv post_values: u64 = 0
+    priv sessions: Map<str, Session> = Map.new()
+    // WebSocket peer ID to descriptor token. Poll GETs use Session.waiting.
+    priv destinations: Map<u64, u64> = Map.new()
+    priv poll_slots: Map<u64, u64> = Map.new()
+    priv poll_deadlines: std.sys.TimerHeap = std.sys.TimerHeap.new()
+}
+
+priv fn start(options: Options) -> Server {
+    let selected = options.clone()
+    let mounts = std.mem.replace<Option<Paths>>(mut selected.mounts, .None)
+    let routes = move mounts ?? Paths {
+        websocket: options.websocket.clone(), longpoll: options.longpoll.clone(), polling: !options.longpoll.is_empty(),
+    }
+    Server { options: move selected, routes: move routes, hub: channels.Hub.new(options.channels) }
+}
+
+priv fn answer(mut c: Client, move response: http.Response, now: http.Now, mode: http.BodyMode) {
+    if c.streams {
+        c.collected.push(move response)
+        c.mode = .Closing
+        return
+    }
+    http.write_response(mut c.tx, move response, now.date, !c.keep, mode)
+    c.mode = if c.keep { .Writing } else { .Closing }
+    c.until_ms = now.ms + c.write_ms
+}
+
+priv fn reject(mut c: Client, status: u16, now: http.Now) {
+    c.keep = false
+    answer(mut c, http.Response.empty(status), now, c.body_mode)
+}
+
+priv fn close_ws(mut c: Client, code: u16, now: http.Now) {
+    let data: Vec<u8> = []
+    data.push_u16_be(code)
+    http.ws_encode_frame_into(mut c.tx, true, http.WS_OPCODE_CLOSE, data, .None)
+    c.mode = .Closing
+    c.again = false
+    c.until_ms = now.ms + 1000
+}
+
+priv fn deadline(c: Client) -> u64 {
+    if c.streaming { return std.num.min(c.until_ms, c.write_until) }
+    if c.mode != .WebSocket { return c.until_ms }
+    std.num.min(c.until_ms, std.num.min(c.fragment_until, c.write_until))
+}

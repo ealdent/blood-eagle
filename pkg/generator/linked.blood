@@ -1,0 +1,286 @@
+namespace generator
+
+/// Linked projects use a stable application callback from day one. The
+/// listener only needs a connection table once a resource uses a store.
+priv fn linked_web(p: Project) -> bool {
+    p.linked_reads == .Some(true) && (contains_kind(p, "json") || contains_kind(p, "html"))
+}
+
+priv fn linked_interface(p: Project, move source: str, named: bool) -> str {
+    if p.linked_reads != .Some(true) { return source }
+    let key = if named { "client" } else { "_client" }
+    let args = "req: http.Request, $key: Option<endpoint.Client>) -> http.Response"
+    let callback = r#"            _ => Features.respond(route, req),
+        }"#
+    let tracked = r#"            _ => Features.respond(route, req, tx.client),
+        }
+        if tx.response.status == 499 && tx.client.is_some() { tx.stage = "storage.abandoned" }"#
+    source.replace("fn respond(route: routes.Route, req: http.Request) -> http.Response",
+        "fn respond(route: routes.Route, $args")
+        .replace("fn respond(_route: routes.Route, _req: http.Request) -> http.Response",
+            "fn respond(_route: routes.Route, _$args")
+        .replace(callback, tracked)
+}
+
+priv fn linked_guide(p: Project) -> str {
+    let text = r#"
+## Checking for abandoned reads
+
+The repository's second argument is an optional borrowed
+`std.tasks.CancelSource`. Bind the option to a local, even for `.None`.
+Keep it alive across the call and release it afterward. Use `.Some(...)`
+to share a cancellation signal. Only reads observe it. The database
+owner never receives the handle and a claimed query can still finish.
+"#
+    if !library(p) {
+        text.push(r#"
+On GET and HEAD resource requests, the HTTP worker watches the current
+client while waiting for the database. A disconnect can release this
+worker early. An abandoned request uses the internal status 499.
+Writes retain their normal deadline even if the client leaves. This
+mode can share a listener with sockets. A socket disconnect applies
+only to its own transport. Closing a separate tab with an HTTP request
+can retire that request without changing socket memberships.
+"#)
+    }
+    text
+}
+
+/// The layer borrows even an empty handle. Give it an explicit owner
+/// and release point so generated tests also type-check as consumers.
+priv fn ordinary_watch(move code: str) -> str {
+    let release = r#"        defer sender.release()"#
+    let with_watch = r#"        defer sender.release()
+        let watch: Option<std.tasks.CancelSource> = .None
+        defer { if move watch is .Some(stop) { stop.close() } }"#
+    code.replace(release, with_watch)
+        .replace("@model@Repository(sender", "@model@Repository(sender, watch")
+}
+
+/// The sender's request layer borrows the watch. A call carries the
+/// domain command alone across the mailbox, even in a split workspace.
+priv fn linked_repository(source: str, f: Feature) -> str {
+    let sender = "sender: repo.Sender<Command, Result<Reply, Failure>>"
+    let reads = if f.preload.is_empty() { "" } else { " || cmd is .WithParents(_)" }
+    if !f.summary_field.is_empty() {
+        reads.push(" || cmd is .Summaries(_)")
+        if !f.preload.is_empty() { reads.push(" || cmd is .SummaryWithParents(_)") }
+    }
+    let before = r#"    -> @model@Reply fails { Failure } {
+    let reply = submit(sender, "#
+    let after = r#"    -> @model@Reply needs { std.sys.Clock } fails { Failure } {
+    let read = cmd is .List(_) || cmd is .Find(_)@related@
+    let reply = submit(sender, watch, read, "#
+    source.replace(sender, "$sender, watch: Option<std.tasks.CancelSource>")
+        .replace("): @store@ {", "): @store@ needs { std.sys.Clock } {")
+        .replace(before, after.replace("@related@", reads))
+        .replace("    -> @model@ fails { Failure } {\n    let .Record(row)",
+            "    -> @model@ needs { std.sys.Clock } fails { Failure } {\n    let .Record(row)")
+        .replace("submit_@key@(sender, ", "submit_@key@(sender, watch, ")
+        .replace("@key@_record(sender, ", "@key@_record(sender, watch, ")
+}
+
+priv fn linked_submission(owner: str, wait: u64) -> str {
+    let before = r#"priv fn submit(sender: repo.Sender<Command, Result<Reply, Failure>>, move cmd: Command) -> Reply fails { Failure } {
+    let reply = repo.call<Command, Result<Reply, Failure>>(sender, move cmd) ?? fail Failure.Unavailable"#
+    let after = r#"/// Ask the same admitted job for its result until the absolute
+/// deadline or client departure. Never send a second command to poll.
+priv fn read_slice(signal: std.tasks.CancelSource, start: u64) -> u64 needs { std.sys.Clock } {
+    if signal.is_cancelled() { return 0 }
+    let now = std.sys.Clock.now()
+    if now < start || now - start >= @ns@ { return 0 }
+    std.num.min(10000000u64, @ns@u64 - (now - start))
+}
+
+priv fn submit(sender: repo.Sender<Command, Result<Reply, Failure>>, watch: Option<std.tasks.CancelSource>,
+    read: bool, move cmd: Command) -> Reply needs { std.sys.Clock } fails { Failure } {
+    let reply = try {
+        if read && watch is .Some(signal) {
+            let start = std.sys.Clock.now()
+            repo.call_while<Command, Result<Reply, Failure>>(sender, move cmd, { => read_slice(signal, start) })?
+        } else {
+            repo.call_for<Command, Result<Reply, Failure>>(sender, move cmd, @ns@)?
+        }
+    } catch {
+        repo.WaitError.Busy | repo.WaitError.Closed | repo.WaitError.Expired => fail Failure.Withdrawn,
+        repo.WaitError.Unconfirmed => fail Failure.Unconfirmed,
+    }"#
+    owner.replace(before, after.replace("@ns@", "${wait * 1000000}"))
+}
+
+/// The same access check runs before opening a watch for a private
+/// route. A lost watch is an internal outcome, never a retry signal.
+priv fn linked_call(p: Project, f: Feature, name: str, args: str, first: u64, scoped: bool) -> str {
+    let api = f.kind == "json"
+    let access = if scoped {
+        let check = r#"            let access = match request_account(req, config, keys, @api@) {
+                .Err(status) => return controller.problem(@kind@, status).with_header("Cache-Control", "private, no-store"),
+                .Ok(checked) => checked,
+            }
+"#
+        check.replace("@api@", "$api").replace("@kind@", if api { ".Json" } else { ".Html" })
+    } else { "" }
+    let state = if !scoped || api { "" } else if f.kind == "pulse" { ", access" } else { ", access.state, access.now" }
+    let cache = if scoped { ".with_header(\"Cache-Control\", \"private, no-store\")" } else { "" }
+    let body = r#"        if route.id >= @start@ && route.id < @end@ {
+@access@            let watch: Option<std.tasks.CancelSource> = if client is .Some(id) { clients.watch(id) } else { .None }
+            defer { if move watch is .Some(source) { source.close() } }
+            if client.is_some() && watch.is_none() { return http.Response.empty(499) }
+            let response = provide { @data@@model@Repository(sender, watch@principal@) } {
+                @name@(@args@@state@)
+            }
+            if watch is .Some(signal) && signal.is_cancelled() { return http.Response.empty(499) }
+            return response@cache@
+        }
+"#
+    let code = body.replace("@start@", "$first").replace("@end@", "${first + 16}")
+        .replace("@access@", access).replace("@principal@", if scoped { ", access.actor" } else { "" })
+        .replace("@name@", name).replace("@args@", args).replace("@state@", state).replace("@cache@", cache)
+    template(code, p, f)
+}
+
+/// Only routes that can wait for a linked read point to the budget
+/// callback. The Pulse event route posts a command on the normal deadline.
+priv fn linked_trace(p: Project) -> str {
+    let source = r#"routes.Source { stage: "wait", file: "@registry@", symbol: "read_slice" }"#
+    source.replace("@registry@", domain_file(p, "registry.blood"))
+}
+
+priv fn linked_listener(p: Project) -> str {
+    if !container_release(p) {
+        return r#"        endpoint.serve_linked_on_signals(cfg.port, move table, endpoint.Limits {
+            @http_limits@,
+        }, clients, signals)?"#
+    }
+    r#"        let limits = endpoint.Limits { @http_limits@ }
+        let config = http.ServerConfig { addr: address, port: cfg.port, drain_ms: limits.drain_ms }
+        let pool = endpoint.worker_pool(limits)?
+        defer pool.release()
+        provide { http.SseHub.None, http.WorkerLane.FromPool(pool) } {
+            let owned = Vec.new_linear<http.WorkerPool>()
+            owned.push_linear(pool.share())
+            endpoint.run_linked(move config, move table, limits, clients, signals, move owned)?
+        }"#
+}
+
+/// Without a running owner, queue depth distinguishes a skipped read
+/// from one the caller withdrew after admitting it.
+priv fn linked_read_test(p: Project, scoped: bool) -> str {
+    let source = r#"
+test "@table@ skip an already cancelled read before admission" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let queue = repo.Queue.new<Command, Result<Reply, Failure>>(1)?
+        defer queue.release()
+        defer queue.close()
+        let sender = queue.sender()
+        defer sender.release()
+        let source = std.tasks.CancelSource.new()
+        source.cancel()
+        let watch: Option<std.tasks.CancelSource> = .Some(move source)
+        defer { if move watch is .Some(stop) { stop.close() } }
+        scope {
+            provide { @model@Repository(sender) } {
+                assert (try @store@.list(@first_page@)) == .Err(Failure.Withdrawn)
+            }
+        }
+        assert queue.pending() == 0
+    }
+}
+"#
+    id_tests(p, test_repository(source, scoped)).replace("@model@Repository(sender", "@model@Repository(sender, watch")
+}
+
+/// The socket owner multiplexes HTTP with both Phoenix transports. Give it
+/// the endpoint's linked worker lane and keep event workers independent.
+priv fn routed_socket_startup(p: Project, options: str, layers: str, required: str) -> str {
+    let workers = channel_workers(p)
+    let linked = linked_web(p)
+    let encrypted = contains_kind(p, "https")
+    let call = if explicit_lane(p) { route_transport(p) }
+        else if encrypted { https_socket_call(linked) }
+        else if linked { "channelhttp.serve_linked_site_on(listener, signals, options, limits, site, clients)?" }
+        else { "channelhttp.serve_using_on(listener, signals, options, limits)?" }
+    let entry = if workers {
+        let site = if linked { ", site, clients" } else { "" }
+        let policy = if p.route_workers.is_some() { ", ${route_policy()}" } else { "" }
+        if admission_report(p) { policy.push(", meter") }
+        "            serve_socket_workers(pool, listener, signals, options, limits$site$policy)?"
+    } else {
+        "            $call"
+    }
+    if phoenix_pages(p) {
+        entry = "            provide { PulseSocket, PulseWorker } {\n    $entry\n            }"
+    }
+    let body = r#"    let options = @options@
+    let limits = endpoint.Limits {
+        @http_limits@, drain_ms: options.drain_ms,
+    }
+@site@@pool@    try {
+        let listener = @listen@?
+        defer { std.sys.Net.close(move listener) ?? () }
+@setup@        provide { @wire@, socket.Attachment.None@registry@ } {
+@entry@
+        }
+        0
+    } catch {
+        std.sys.IoError { kind, path } => startup_failed("$path ${kind.message()}"),
+        http.WorkerLimitExceeded { .. } => startup_failed("too many workers"),
+        endpoint.InvalidLimits {} => startup_failed("invalid capacity"),
+        _ => @transport_error@,
+    }
+"#
+    let app = if linked { layers.clone() } else { ", endpoint.SharedSite(move table)$layers" }
+    if pushes_updates(p) { app.push(", channels.Inbox.Ignore, channels.Calls.Ignore, publisher.Attached(bus)") }
+    let logs = contains_kind(p, "socket_logger")
+    if logs { app.push(", SocketLog, socketlog.Observe(records)") }
+    if contains_kind(p, "socket_vitals") {
+        if !logs { app.push(", diagnostics.Hooks.Silent") }
+        app.push(", diagnostics.Observe(socket_meter)")
+    } else if logs {
+        app.push(", diagnostics.Events(256)")
+    }
+    let sources = push_limit(p)
+    let subscription = if sources > 16 { "\n    options.channels.subscriptions.per_subscriber = $sources" } else { "" }
+    let source = body.replace("@entry@", entry).replace("@registry@", app).replace("@options@", "$options$subscription")
+        .replace("@site@", if linked { "    let site = endpoint.LinkedSite.new(move table)\n" } else { "" })
+        .replace("@pool@", if phoenix_pages(p) { phoenix_pool() } else if workers { socket_pool_startup() } else { "" })
+    let setup = if encrypted { "" } else { "        let wire = http.SocketTransport { listener: listener.borrow().raw_fd() }\n" }
+    source = source.replace("@setup@", setup).replace("@wire@", if encrypted { "secure.Encrypted(encryption)" } else { "socket.Wire.Tcp(wire)" })
+    let text = if linked { linked_entry(p, move source, required) }
+        else { transport_entry(p, move source, required) }
+    if pushes_updates(p) {
+        text = text.replace("@bind_param@", ", bus: publisher.Publisher@bind_param@").replace("@bind_arg@", ", bus@bind_arg@")
+    }
+    // Both worker layers borrow the pool for the entire listener lifetime.
+    // Pass it through a read parameter so an alias cannot outlive the borrow.
+    if workers {
+        let args = if linked { ",\n    site: endpoint.LinkedSite, clients: endpoint.Links" } else { "" }
+        if p.route_workers.is_some() { args.push(", route_policy: keyed.Policy") }
+        if admission_report(p) { args.push(", meter: vitals.Meter") }
+        text.push(r#"
+priv fn serve_socket_workers(pool: channelwork.Pool, listener: std.os.Fd,
+    signals: std.sys.SignalWatcher, options: socket.Options, limits: endpoint.Limits@args@) needs {
+    channelwork.Handler, socket.Wire, socket.Attachment, channels.Guard, channels.SocketHandler,
+    @application@, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random,
+    std.sys.Signals, std.tasks.Tasks,
+} fails { socket.Configuration, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, endpoint.InvalidLimits } {
+    pool.with_workers(|| -> () {
+        provide { channelwork.Dispatch(pool), channelwork.Attached(pool) } {
+            @call@
+        }
+    })?
+}
+"#.replace("@args@", args)
+            .replace("@application@", if linked { "endpoint.Site, endpoint.Observer" }
+                else if p.route_workers.is_some() && checks_expiry(p) { "endpoint.Application, endpoint.Observer" }
+                else { "endpoint.Application" })
+            .replace("@call@", call))
+    }
+    text
+}
+
+priv fn linked_entry(p: Project, move source: str, required: str) -> str {
+    transport_entry(p, move source, required)
+        .replace("signals: std.sys.SignalWatcher@bind_param@", "signals: std.sys.SignalWatcher, clients: endpoint.Links@bind_param@")
+        .replace("signals@bind_arg@", "signals, clients@bind_arg@")
+}

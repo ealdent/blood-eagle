@@ -1,0 +1,143 @@
+namespace channels
+
+priv layer TwoPolicies: SocketHandler {
+    fn connect(req: Connect) -> Option<str> { .Some(req.target.clone()) }
+    fn join(_id: u64, _name: str, _m: Message) -> Join {
+        let direct = Intercept { events: ["notice"], handle: policy, assigns: assigns_for("muted") }
+        let followed = Subscriptions { topics: ["news"], handle: watch_source, assigns: assigns_for("brief") }
+        Join { accept: true, intercept: .Some(move direct), subscriptions: .Some(move followed) }
+    }
+    fn handle(_id: u64, _name: str, _m: Message) -> Action { Action {} }
+    fn leave(_id: u64, _name: str, _topic: str) {}
+}
+
+priv fn appearance(view: str, target: AssignTo = .Subscriptions) -> Action {
+    Action { update_assigns: .Some(assigns_for(view)), assign_to: target }
+}
+
+test "subscription assigns change the followed event only, even with an intercept on the same channel" {
+    provide { TwoPolicies, Guard.Allow } {
+        let h = Hub.new(Limits {})
+        let peer = subscribe(mut h, "first")?
+        let other = subscribe(mut h, "second")?
+        let notice = Push { event: "notice" }
+        let .Some(before) = h.member_reference(peer, "public") else { fail std.Malformed { at: 1 } }
+        assert h.complete(peer, before, appearance("raw")) == .Accepted
+        assert h.broadcast("news", .None, notice)?.delivered == 2
+        assert next_text(mut h, peer) == r#"["1",null,"public","notice",{}]"#
+        assert next_text(mut h, other) == r#"["1",null,"public","headline",{}]"#
+        assert h.broadcast("public", .None, notice)?.filtered == 2
+        let .Some(now) = h.member_reference(peer, "public") else { fail std.Malformed { at: 2 } }
+        assert now.revision == 1 && now.state.is_empty()
+        let intercept = Action { update_assigns: .Some(assigns_for("plain")) }
+        assert h.complete(peer, now, move intercept) == .Accepted
+        assert h.broadcast("public", .None, notice)?.delivered == 1
+        assert next_text(mut h, peer) == r#"[null,null,"public","notice",{}]"#
+        assert h.broadcast("news", .None, notice)?.delivered == 2
+        assert next_text(mut h, peer) == r#"["1",null,"public","notice",{}]"#
+        assert next_text(mut h, other) == r#"["1",null,"public","headline",{}]"#
+    }
+}
+
+test "subscription assigns swap sources and state together and reject late actions across joins" {
+    provide { Following, Guard.Allow } {
+        let h = Hub.new(Limits {})
+        let peer = subscribe(mut h, "brief")?
+        let .Some(before) = h.member_reference(peer, "public") else { fail std.Malformed { at: 1 } }
+        before.reply_ref = .Some("stale")
+        let update = appearance("raw")
+        update.update_subscriptions = .Some(["other"])
+        update.update_state = .Some(assigns_for("private"))
+        assert h.complete(peer, before, move update) == .Accepted
+        let stale = appearance("brief")
+        stale.update_subscriptions = .Some(["news"])
+        stale.pushes = [Push { event: "stale" }]
+        assert h.complete(peer, before, move stale) == .Accepted
+        assert next_text(mut h, peer).contains("invalid subscription assigns") && h.pop(peer).is_none()
+        let .Some(now) = h.member_reference(peer, "public") else { fail std.Malformed { at: 2 } }
+        assert h.refresh_state(peer, mut now) && now.revision == 1 && std.json.encode(now.state) == r#"{"view":"private"}"#
+        let notice = Push { event: "notice" }
+        assert h.broadcast("news", .None, notice)?.delivered == 0
+        assert h.broadcast("other", .None, notice)?.delivered == 1
+        assert next_text(mut h, peer) == r#"["1",null,"public","notice",{}]"#
+        assert h.receive(peer, r#"["1","3","public","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut h, peer).contains("phx_close") && next_text(mut h, peer).contains("ok")
+        assert h.complete(peer, now, appearance("raw")) == .Ignored
+        assert h.broadcast("other", .None, notice)?.delivered == 0
+        assert h.broadcast("news", .None, notice)?.delivered == 1
+        assert next_text(mut h, peer) == r#"["1",null,"public","headline",{}]"#
+    }
+}
+
+test "subscription assigns cannot add a missing rule or bypass action or membership limits" {
+    provide { Following, Guard.Allow } {
+        let h = Hub.new(Limits { assign_bytes: 16 })
+        let peer = subscribe(mut h, "raw")?
+        let ordinary = subscribe(mut h, "ordinary")?
+        let notice = Push { event: "notice" }
+        for id in [peer, ordinary] {
+            let .Some(before) = h.member_reference(id, "public") else { fail std.Malformed { at: 1 } }
+            before.reply_ref = .Some("ref")
+            let view = if id == peer { "longer_than_limit" } else { "raw" }
+            let invalid = appearance(view)
+            assert invalid.fits(wire_size(assigns_for(view)), 0)
+            assert !invalid.fits(wire_size(assigns_for(view)) - 1, 0)
+            invalid.update_subscriptions = .Some(["other"])
+            invalid.update_state = .Some(assigns_for("hidden"))
+            invalid.pushes = [Push { event: "unexpected" }]
+            assert h.complete(id, before, move invalid) == .Accepted
+            assert next_text(mut h, id).contains("invalid subscription assigns")
+            assert h.refresh_state(id, mut before) && before.state.is_empty() && before.revision == 0
+            assert h.pop(id).is_none()
+        }
+        assert h.broadcast("news", .None, notice)?.delivered == 1
+        assert next_text(mut h, peer) == r#"["1",null,"public","notice",{}]"#
+        assert h.broadcast("other", .None, notice)?.delivered == 0 && h.pop(ordinary).is_none()
+    }
+}
+
+test "subscription assigns never fall back to updating another rule" {
+    let notice = Push { event: "notice" }
+    provide { Subscribers, Guard.Allow } {
+        let h = Hub.new(Limits {})
+        let peer = subscribe(mut h, "muted")?
+        let .Some(before) = h.member_reference(peer, "public") else { fail std.Malformed { at: 1 } }
+        before.reply_ref = .Some("1")
+        assert h.complete(peer, before, appearance("plain")) == .Accepted
+        assert next_text(mut h, peer).contains("invalid subscription assigns")
+        assert h.broadcast("public", .None, notice)?.filtered == 1 && h.pop(peer).is_none()
+    }
+    provide { Following, Guard.Allow } {
+        let h = Hub.new(Limits {})
+        let peer = subscribe(mut h, "brief")?
+        let .Some(before) = h.member_reference(peer, "public") else { fail std.Malformed { at: 2 } }
+        before.reply_ref = .Some("1")
+        let direct = Action { update_assigns: .Some(assigns_for("raw")) }
+        assert h.complete(peer, before, move direct) == .Accepted
+        assert next_text(mut h, peer).contains("invalid interception assigns")
+        assert h.broadcast("news", .None, notice)?.delivered == 1
+        assert next_text(mut h, peer) == r#"["1",null,"public","headline",{}]"#
+    }
+}
+
+priv fn delivery_fields_cost(size: u64, target: AssignTo) -> u64 needs { SocketHandler, Guard } fails { Access, std.Malformed } {
+    let h = Hub.new(Limits {})
+    let peer = subscribe(mut h, "reader")?
+    let .Some(before) = h.member_reference(peer, "public") else { fail std.Malformed { at: 1 } }
+    let update = appearance(std.text.repeat("x", size), target)
+    let start = std.perf.heap_bytes()
+    assert h.complete(peer, before, move update) == .Accepted
+    let cost = std.perf.heap_bytes() - start
+    assert h.member_reference(peer, "public") is .Some(now) && now.revision == 1
+    cost
+}
+
+test "subscription assigns transfer the prepared map without copying long private fields" {
+    provide { TwoPolicies, Guard.Allow } {
+        for target in [AssignTo.Intercept, AssignTo.Subscriptions] {
+            let small = delivery_fields_cost(16, target)?
+            let large = delivery_fields_cost(1500, target)?
+            assert large <= small + 128
+        }
+    }
+}

@@ -1,0 +1,511 @@
+name: Verify
+on:
+  pull_request:
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+  # The version-tag workflow calls Verify directly, without path filters.
+  workflow_call:
+    outputs:
+      full_suite_passed:
+        description: All verification jobs ran and passed, including the generated app matrix.
+        value: ${{ jobs.framework.outputs.result == 'success' && jobs.allocations.outputs.result == 'success' && jobs.generated.outputs.result == 'success' }}
+  workflow_dispatch:
+    inputs:
+      http2_commits:
+        description: Optional HTTP/2 comparison (one or two full commit IDs separated by a space)
+        type: string
+        required: false
+  push:
+    # The PR event covers feature branches. Release owns version tags.
+    branches: [main]
+    paths-ignore:
+      - '**/*.md'
+      - 'docs/**'
+concurrency:
+  group: verify-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  allocations:
+    outputs:
+      result: ${{ job.status }}
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      HTTP2_COMMITS: ${{ inputs.http2_commits }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: ${{ env.HTTP2_COMMITS != '' && 64 || 1 }}
+      - name: Install pinned Blood release
+        run: bash .github/install-blood.sh
+      - run: blood pkg fetch && git diff --exit-code package.lock
+      - name: Check controller, channel, Presence, PubSub, translation and Pulse allocations
+        run: BLOOD_RT_LOCKDEP=strict python3 bench/allocations.py
+      - name: Verify derived route paths and allocation bounds in a fresh Git consumer
+        run: python3 tests/routes/path.py --bench
+      - uses: actions/setup-node@v6
+        if: env.HTTP2_COMMITS != ''
+        with:
+          node-version: 24
+      - name: Compare selected HTTP changes against their first parents
+        if: env.HTTP2_COMMITS != ''
+        run: |
+          read -r -a commits <<< "$HTTP2_COMMITS"
+          python3 bench/body_commits.py --split -- "${commits[@]}"
+  framework:
+    outputs:
+      result: ${{ job.status }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install pinned Blood release
+        run: bash .github/install-blood.sh
+      - run: blood pkg fetch && git diff --exit-code package.lock
+      - name: Test release packaging in a temporary repository
+        run: bash tests/release/package.sh
+      - run: blood check && blood lint
+      - name: Run the native suite except the deterministic virtual clock cases
+        run: blood test --engine native --skip-tag virtual
+      - name: Run the deterministic virtual clock cases in the VM
+        run: blood test --engine vm --tag virtual pkg/work pkg/work/supervision
+      - name: Check all framework packages as Git dependencies outside the workspace
+        run: python3 tests/docs/packages.py
+      - run: mkdir -p build && blood build catalog.main -o build/catalog
+      - run: blood build worker.main -o build/worker
+      - run: python3 tests/work/restart.py build/worker
+      - run: blood build standalone.main -o build/standalone && build/standalone /api/books/featured
+      - name: Run real listener flows with lock ordering checks enabled
+        run: BLOOD_RT_LOCKDEP=strict python3 tests/listener.py build/catalog
+      - name: Withdraw abandoned HTTP requests and wake a waiting worker on disconnect
+        run: BLOOD_RT_LOCKDEP=strict python3 tests/linked.py build/catalog
+      - name: Serve localized HTML and JSON across concurrent workers
+        run: |
+          blood build languages.main --dev -o build/languages
+          BLOOD_RT_LOCKDEP=strict python3 tests/languages/listener.py build/languages
+      - name: Parse MIME independently and exercise delivery to a loopback relay
+        run: |
+          blood build notices.main --dev -o build/notices
+          BLOOD_RT_LOCKDEP=strict python3 tests/mail/relay.py build/notices
+      - name: Switch routes while an earlier request is queued and drain on shutdown
+        run: |
+          blood build rollout.main --dev -o build/rollout
+          BLOOD_RT_LOCKDEP=strict BLOOD_THREADS=1 python3 tests/rollout/listener.py build/rollout
+          BLOOD_RT_LOCKDEP=strict BLOOD_THREADS=4 python3 tests/rollout/listener.py build/rollout
+          BLOOD_RT_LOCKDEP=strict BLOOD_THREADS=1 python3 tests/rollout/settings.py build/rollout
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - run: npm ci
+        working-directory: examples/client
+      - name: Check the React migration, plain HTML and Pulse updates
+        run: |
+          CHROMIUM_PATH="$(command -v google-chrome)" python3 tests/migration.py build/catalog
+      - name: Check channel transports and concurrent HTTP on one port
+        run: |
+          blood build chat.main -o build/chat
+          BLOOD_CHAT_PROFILE=1 BLOOD_RT_LOCKDEP=strict build/chat > build/chat-profile.jsonl
+          python3 tests/chat/allocations.py --chat build/chat-profile.jsonl
+          python3 tests/chat/listener.py build/chat
+          BLOOD_RT_LOCKDEP=strict python3 tests/chat/deflate.py build/chat
+          BLOOD_RT_LOCKDEP=strict python3 tests/chat/controls.py build/chat
+          npm --prefix tests/chat ci --ignore-scripts
+          CHROMIUM_PATH="$(command -v google-chrome)"
+          export CHROMIUM_PATH
+          python3 tests/chat/browser.py build/chat
+          BLOOD_RT_LOCKDEP=strict python3 tests/chat/custom.py build/chat
+          BLOOD_DEFLATE=1 python3 tests/chat/browser.py build/chat
+      - name: Confirm socket identities and revoke one signed-in browser across transports
+        run: |
+          blood build session_chat.main --dev -o build/session-demo
+          BLOOD_SESSION_PROFILE=1 BLOOD_RT_LOCKDEP=strict build/session-demo > build/session-profile.jsonl
+          python3 tests/chat/allocations.py --session build/session-profile.jsonl
+          BLOOD_RT_LOCKDEP=strict CHROMIUM_PATH="$(command -v google-chrome)" python3 tests/chat/session_browser.py build/session-demo
+      - name: Stream large multipart and raw uploads without tying up HTTP workers
+        run: |
+          blood build intake_demo.main --dev -o build/intake
+          BLOOD_RT_LOCKDEP=strict python3 tests/intake/listener.py build/intake
+          BLOOD_RT_LOCKDEP=strict node tests/intake/streams.mjs build/intake
+      - name: Keep unrelated channel events responsive during slow work
+        run: |
+          blood build worker_chat.main --dev -o build/worker-chat
+          BLOOD_RT_LOCKDEP=strict python3 tests/chat/workers.py build/worker-chat
+          CHROMIUM_PATH="$(command -v google-chrome)" python3 tests/chat/worker_browser.py build/worker-chat
+          blood build negotiated_chat.main --dev -o build/negotiated-chat
+          CHROMIUM_PATH="$(command -v google-chrome)" BLOOD_RT_LOCKDEP=strict node tests/chat/negotiated.mjs build/negotiated-chat --browser
+          BLOOD_RT_LOCKDEP=strict node tests/cluster/negotiated.mjs build/negotiated-chat
+      - name: Exercise Pulse updates, reconnection and plain forms in Chromium
+        run: |
+          blood build reading.main -o build/reading
+          CHROMIUM_PATH="$(command -v google-chrome)" node tests/pulse/browser.test.mjs build/reading
+      - name: Exercise the published Phoenix LiveView client over WebSocket and LongPoll
+        run: |
+          blood build phxboard.main --dev -o build/phxboard
+          npm ci --prefix examples/pulse/phoenix --ignore-scripts
+          CHROMIUM_PATH="$(command -v google-chrome)" npm test --prefix examples/pulse/phoenix
+          blood build tally.main --dev -o build/tally
+          CHROMIUM_PATH="$(command -v google-chrome)" node tests/pulse/tally.test.mjs build/tally
+      - name: Verify SQLite-backed forms and conditional API updates
+        run: |
+          blood build library.main --dev -o build/library
+          python3 tests/library/listener.py build/library
+          BLOOD_THREADS=1 python3 tests/library/readers.py build/library
+          python3 tests/library/saturation.py build/library
+          CHROMIUM_PATH="$(command -v google-chrome)" python3 tests/library/browser.py build/library
+      - name: Check the same forms, edits, restart and row locks on an isolated PostgreSQL cluster
+        run: |
+          PG_BINDIR="$(pg_config --bindir)"
+          export PG_BINDIR
+          BLOOD_RT_LOCKDEP=strict python3 tests/library/postgres.py build/library
+          BLOOD_RT_LOCKDEP=strict python3 tests/library/linked.py build/library --postgres
+          CHROMIUM_PATH="$(command -v google-chrome)" python3 tests/library/browser.py build/library --postgres
+      - name: Verify in-memory and cross-process session commits and revocation
+        run: |
+          blood build preferences.main --dev -o build/preferences
+          PG_BINDIR="$(pg_config --bindir)" BLOOD_RT_LOCKDEP=strict python3 tests/sessions/listener.py build/preferences --postgres
+      - name: Check HTTP, Unix sockets and TLS with temporary test certificates
+        run: |
+          blood build transports.main --dev -o build/transports
+          python3 tests/transports/listener.py build/transports
+          CHROMIUM_PATH="$(command -v google-chrome)" python3 tests/transports/browser.py build/transports
+      - name: Check concurrent HTTP/2 streams, cancellation and drain in cleartext and TLS
+        run: |
+          blood build multiplex.main --dev -o build/multiplex
+          BLOOD_RT_LOCKDEP=strict python3 tests/chat/plain_http.py build/multiplex
+          BLOOD_RT_LOCKDEP=strict python3 tests/chat/linked_http.py build/multiplex
+          node tests/http2/listener.mjs build/multiplex
+          BLOOD_RT_LOCKDEP=strict node tests/http2/linked.mjs build/multiplex
+          BLOOD_RT_LOCKDEP=strict node tests/http2/lanes.mjs build/multiplex
+          BLOOD_RT_LOCKDEP=strict node tests/http2/streams.mjs build/multiplex
+          BLOOD_RT_LOCKDEP=strict node tests/http2/chunks.mjs build/multiplex
+          CHROMIUM_PATH="$(command -v google-chrome)" node tests/http2/channels.mjs build/multiplex --browser
+          BLOOD_LINKED=on BLOOD_RT_LOCKDEP=strict CHROMIUM_PATH="$(command -v google-chrome)" node tests/http2/channels.mjs build/multiplex --browser
+      - name: Verify stream backpressure, static delivery and browser reload
+        run: |
+          blood build streaming.main -o build/streaming
+          python3 tests/assets/listener.py build/streaming
+          BLOOD_THREADS=1 python3 tests/assets/files.py build/streaming
+          BLOOD_THREADS=4 python3 tests/assets/files.py build/streaming
+          CHROMIUM_PATH="$(command -v google-chrome)" python3 tests/assets/browser.py build/streaming
+      - name: Check the local dashboard, route privacy and overload accounting
+        run: |
+          blood build monitor.main --dev -o build/monitor
+          BLOOD_THREADS=1 python3 tests/monitor/listener.py build/monitor
+          BLOOD_THREADS=1 python3 tests/monitor/occupancy.py build/monitor
+          BLOOD_THREADS=1 python3 tests/monitor/logging_test.py build/monitor
+          BLOOD_THREADS=1 python3 tests/monitor/spans.py build/monitor
+          CHROMIUM_PATH="$(command -v google-chrome)" python3 tests/monitor/browser.py build/monitor
+      - name: Verify three-node delivery, presence and recovery
+        run: |
+          blood build cluster_chat.main --dev -o build/cluster_chat
+          python3 tests/cluster/peers.py build/cluster_chat
+          python3 tests/cluster/backoff.py build/cluster_chat
+          CHROMIUM_PATH="$(command -v google-chrome)" python3 tests/cluster/browser.py build/cluster_chat
+          CHROMIUM_PATH="$(command -v google-chrome)" python3 tests/cluster/secure.py build/cluster_chat --browser
+      - name: Publish HTTP events to local and remote socket subscribers
+        run: |
+          blood build publisher_chat.main --dev -o build/publisher_chat
+          BLOOD_RT_LOCKDEP=strict CHROMIUM_PATH="$(command -v google-chrome)" python3 tests/cluster/publisher.py build/publisher_chat --browser
+          BLOOD_RT_LOCKDEP=strict CHROMIUM_PATH="$(command -v google-chrome)" python3 tests/cluster/profiles.py build/publisher_chat --browser
+          BLOOD_RT_LOCKDEP=strict CHROMIUM_PATH="$(command -v google-chrome)" python3 tests/cluster/relay.py build/cluster_chat --browser --publisher build/publisher_chat
+      - name: Check TLS policy, HTTP keep-alive, WebSocket and polling together
+        run: |
+          blood build secure_chat.main --dev -o build/secure_chat
+          python3 tests/chat/secure.py build/secure_chat
+      - name: Check channel inventory, telemetry and access controls
+        run: |
+          blood build inspector.main --dev -o build/inspector
+          python3 tests/chat/inspection.py build/inspector
+          CHROMIUM_PATH="$(command -v google-chrome)" python3 tests/chat/inspection_browser.py build/inspector
+      - name: Interrupt a supervised HTTP export and recover its lease
+        run: |
+          blood build jobs.main --dev -o build/jobs
+          python3 tests/work/durable.py build/jobs
+      - name: Race SQL workers, lose acknowledgments and recover receipts
+        run: |
+          blood build orders.main --dev -o build/orders
+          PG_BINDIR="$(pg_config --bindir)" BLOOD_RT_LOCKDEP=strict python3 tests/work/outbox.py build/orders --postgres
+          PG_BINDIR="$(pg_config --bindir)" BLOOD_RT_LOCKDEP=strict python3 tests/work/mail.py build/orders --postgres
+
+  generated:
+    outputs:
+      result: ${{ job.status }}
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [tools, accounts, storage, queues, releases]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install pinned Blood release
+        run: bash .github/install-blood.sh
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Compare the optional application client and the embedded generator template
+        run: |
+          node tests/pulse/client-template.mjs
+          node --test tests/pulse/push-client.test.mjs tests/pulse/pages-client.test.mjs
+      - name: Build Eagle and install the browser test client
+        run: |
+          blood pkg fetch
+          git diff --exit-code package.lock
+          mkdir -p build
+          blood build eagle.main --dev -o build/eagle
+          npm --prefix examples/client ci
+          echo "CHROMIUM_PATH=$(command -v google-chrome)" >> "$GITHUB_ENV"
+          echo "EAGLE_BROWSER=1" >> "$GITHUB_ENV"
+      - name: Fetch the pinned framework with read-only repository access
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh auth setup-git --hostname github.com
+          eagle="$GITHUB_WORKSPACE/build/eagle"
+          cd "$RUNNER_TEMP"
+          "$eagle" new cachewarm --db-wait-ms 3500 --linked-reads --route-workers 1
+          cd cachewarm
+          "$eagle" deps
+          # Git fetches each package directory on demand. Include the
+          # optional layers before dropping the read-only job token.
+          "$eagle" gen.assets
+          "$eagle" gen.auth Accounts User users --persistent --mailer
+          "$eagle" gen.presence Room --scope --worker
+          "$eagle" gen.pulse Library Book books title --javascript --scope --push
+          "$eagle" gen.json Library Book books
+          "$eagle" gen.logger
+          "$eagle" gen.vitals --sockets
+          # gen.https replaces channelhttp with the negotiated adapter.
+          # Resolve the plain socket app while its package is still declared.
+          "$eagle" deps
+          "$eagle" gen.https
+          "$eagle" deps
+      - name: Check private request reports with and without a signed-in operator
+        if: matrix.suite == 'accounts'
+        run: python3 tests/generator/vitals.py build/eagle
+      - name: Check worker expiration and authenticated diagnostics during saturation
+        if: matrix.suite == 'queues'
+        run: python3 tests/generator/reserved.py build/eagle
+      - name: Count admitted and refused requests while other routes make progress
+        if: matrix.suite == 'storage'
+        run: python3 tests/generator/route_workers.py build/eagle --admission
+      - name: Share a queue deadline across HTTP/1 and HTTP/2 with sockets
+        if: matrix.suite == 'releases'
+        run: python3 tests/generator/route_workers.py build/eagle --https --sockets --docker
+      - name: Verify socket reports and private request charts in a split app
+        if: matrix.suite == 'storage'
+        run: python3 tests/generator/vitals.py build/eagle --combined --failures
+      - name: Serve a generated application over HTTPS and inspect its settings
+        if: matrix.suite == 'tools'
+        run: python3 tests/generator/https.py build/eagle
+      - name: Serve linked database reads over HTTPS
+        if: matrix.suite == 'queues'
+        run: python3 tests/generator/https.py build/eagle --layout linked
+      - name: Negotiate HTTPS alongside WebSocket and long polling
+        if: matrix.suite == 'accounts'
+        run: python3 tests/generator/https.py build/eagle --layout channels
+      - name: Check Pulse updates and both Vitals dashboards on one HTTPS port
+        if: matrix.suite == 'releases'
+        run: python3 tests/generator/https.py build/eagle --layout combined --route-workers --admission --reserve-worker
+      - name: Compile the first-route guide and run it as an external consumer
+        if: matrix.suite == 'tools'
+        run: python3 tests/docs/guide.py
+      - name: Check and merge six application translation files without modifying originals
+        if: matrix.suite == 'tools'
+        run: |
+          blood build languages.main --dev -o build/languages
+          python3 tests/languages/merge.py build/eagle build/languages
+      - name: Generate fresh independent applications and inspect their routes
+        if: matrix.suite == 'tools'
+        run: python3 tests/generator/fresh.py build/eagle
+      - name: Compare route output on terminals, pipes and redirects
+        if: matrix.suite == 'tools'
+        run: python3 tests/generator/route_display.py build/eagle
+      - name: Resolve new application locks in isolation and check the offline cache
+        if: matrix.suite == 'tools'
+        run: python3 tests/generator/install.py build/eagle --check
+      - name: Diagnose wiring drift without changing generated files
+        if: matrix.suite == 'tools'
+        run: python3 tests/generator/doctor.py build/eagle
+      - name: Compare read-only source previews with the generated tree
+        if: matrix.suite == 'tools'
+        run: python3 tests/generator/plan.py build/eagle
+      - name: Check selected JSON actions in typed routes, OpenAPI and live requests
+        if: matrix.suite == 'tools'
+        run: python3 tests/generator/actions.py build/eagle --check --test
+      - name: Verify the project guide against files in split and standalone applications
+        if: matrix.suite == 'tools'
+        run: python3 tests/generator/guide.py build/eagle
+      - name: Exercise generated multipart forms and check route examples against the application
+        if: matrix.suite == 'tools'
+        run: python3 tests/generator/uploads.py build/eagle --check
+      - name: Verify generated LiveSocket file selection, binary transfer and HTML fallback
+        if: matrix.suite == 'tools'
+        run: python3 tests/generator/uploads.py build/eagle --check --phoenix
+      - name: Compare documented JSON responses with generated HTTP replies
+        if: matrix.suite == 'releases'
+        run: python3 tests/generator/replies.py build/eagle --check
+      - name: Exercise public Pulse forms, conflict handling and native fallback
+        if: matrix.suite == 'tools'
+        run: python3 tests/generator/pulse_forms.py build/eagle --check
+      - name: Refresh generated Pulse pages on committed writes and recover without a WebSocket
+        if: matrix.suite == 'tools'
+        run: python3 tests/generator/pulse_push.py build/eagle --phoenix
+      - name: Keep push notifications private after a database command outlives its HTTP caller
+        if: matrix.suite == 'releases'
+        run: python3 tests/generator/pulse_push.py build/eagle --scope --phoenix
+      - name: Verify scoped Pulse forms and bookmarks across accounts
+        if: matrix.suite == 'accounts'
+        run: python3 tests/generator/pulse_forms.py build/eagle --check --scope --pages
+      - name: Verify selected HTML actions, form overrides and fallback navigation
+        if: matrix.suite == 'accounts'
+        run: python3 tests/generator/browser_actions.py build/eagle --check --test
+      - name: Verify selected HTML actions against PostgreSQL
+        if: matrix.suite == 'releases'
+        run: PG_BINDIR="$(pg_config --bindir)" python3 tests/generator/browser_actions.py build/eagle --check --postgres
+      - name: Compare batched generation with sequential runs and check the fresh application
+        if: matrix.suite == 'tools'
+        run: python3 tests/generator/batch.py build/eagle --check
+      - name: Build a generated app with local template overrides
+        if: matrix.suite == 'tools'
+        run: python3 tests/generator/templates.py build/eagle
+      - name: Check scoped compiler commands and HTTP behavior across a development rebuild
+        if: matrix.suite == 'tools'
+        run: python3 tests/generator/incremental.py build/eagle
+      - name: Keep application schema and context edits during generation
+        if: matrix.suite == 'tools'
+        run: python3 tests/generator/reuse.py build/eagle --check
+      - name: Migrate generated applications and data libraries from Blood 0.0.23 and 0.0.24
+        if: matrix.suite == 'tools'
+        run: python3 tests/generator/upgrade.py build/eagle
+      - name: Migrate existing reactive pages to Pulse and serve their original URLs
+        if: matrix.suite == 'tools'
+        run: |
+          python3 tests/generator/rename_ui.py build/eagle
+          python3 tests/generator/rename_member.py build/eagle
+      - name: Generate a development certificate and connect over TLS
+        if: matrix.suite == 'tools'
+        run: |
+          blood build transports.main --dev -o build/transports
+          python3 tests/generator/cert.py build/eagle build/transports
+      - name: Keep the running application through bad builds and restarts
+        if: matrix.suite == 'tools'
+        run: |
+          python3 tests/generator/ready_process.py build/eagle
+          python3 tests/generator/watch.py build/eagle
+      - name: Resume login and logout across process loss
+        if: matrix.suite == 'accounts'
+        run: python3 tests/generator/persistent.py build/eagle
+      - name: Re-pin an application on the current compiler and confirm account links in MIME previews
+        if: matrix.suite == 'accounts'
+        run: python3 tests/generator/mailer.py build/eagle
+      - name: Follow mounted account links and check default ownership in a split web application
+        if: matrix.suite == 'accounts'
+        run: python3 tests/generator/auth_mount.py build/eagle --mailer --check
+      - name: Build standalone and split scaffolds on disposable PostgreSQL
+        if: matrix.suite == 'queues'
+        run: PG_BINDIR="$(pg_config --bindir)" python3 tests/generator/postgres.py build/eagle
+      - name: Keep generated PostgreSQL operations and schema changes in the selected namespace
+        if: matrix.suite == 'queues'
+        run: PG_BINDIR="$(pg_config --bindir)" python3 tests/generator/prefix.py build/eagle --check
+      - name: Check migration retry, rollback and checksum drift on both database adapters
+        if: matrix.suite == 'storage'
+        run: PG_BINDIR="$(pg_config --bindir)" python3 tests/generator/migrations.py build/eagle --postgres
+      - name: Compare installed migrations with the SQLite and PostgreSQL ledger without modifying it
+        if: matrix.suite == 'storage'
+        run: |
+          python3 tests/generator/migration_status.py build/eagle --check
+          PG_BINDIR="$(pg_config --bindir)" python3 tests/generator/migration_status.py build/eagle --check --postgres
+      - name: Keep unrelated reads moving while a PostgreSQL write waits
+        if: matrix.suite == 'queues'
+        run: PG_BINDIR="$(pg_config --bindir)" python3 tests/generator/pooled.py build/eagle --both
+      - name: Distinguish withdrawn and unconfirmed PostgreSQL writes across restart
+        if: matrix.suite == 'queues'
+        run: PG_BINDIR="$(pg_config --bindir)" python3 tests/generator/bounded.py build/eagle
+      - name: Release generated HTTP workers after reader disconnects and preserve write deadlines
+        if: matrix.suite == 'storage'
+        run: |
+          python3 tests/generator/linked_reads.py build/eagle --check
+          PG_BINDIR="$(pg_config --bindir)" python3 tests/generator/linked_reads.py build/eagle --check --postgres
+      - name: Keep public and authenticated channels alive during disconnected database reads
+        if: matrix.suite == 'queues'
+        run: |
+          python3 tests/generator/linked_reads.py build/eagle --channels --check
+          PG_BINDIR="$(pg_config --bindir)" python3 tests/generator/linked_reads.py build/eagle --channels --check --postgres
+      - name: Race conditional updates to a generated JSON resource
+        if: matrix.suite == 'queues'
+        run: python3 tests/generator/preconditions.py build/eagle
+      - name: Exercise omitted and cleared fields on SQLite and split PostgreSQL
+        if: matrix.suite == 'queues'
+        run: PG_BINDIR="$(pg_config --bindir)" python3 tests/generator/optional.py build/eagle --both --test
+      - name: Serve SQLite reads during a database write lock and drain on exit
+        if: matrix.suite == 'queues'
+        run: python3 tests/generator/readers.py build/eagle
+      - name: Check managed UTC timestamps across layout and dialect boundaries
+        if: matrix.suite == 'storage'
+        run: PG_BINDIR="$(pg_config --bindir)" python3 tests/generator/stamps.py build/eagle --postgres
+      - name: Keep scoped SQL, Pulse and socket resources private to each account
+        if: matrix.suite == 'accounts'
+        run: python3 tests/generator/scoped.py build/eagle
+      - name: Verify generated worker isolation and overload across both channel transports
+        if: matrix.suite == 'accounts'
+        run: python3 tests/generator/channel_workers.py build/eagle
+      - name: Exercise bounded access logs with slow and disconnected readers
+        if: matrix.suite == 'accounts'
+        run: python3 tests/generator/logging_test.py build/eagle --both
+      - name: Enforce generated field validation and account-aware database constraints
+        if: matrix.suite == 'accounts'
+        run: python3 tests/generator/fields.py build/eagle
+      - name: Round-trip typed arrays in standalone and split applications
+        if: matrix.suite == 'storage'
+        run: python3 tests/generator/arrays.py build/eagle
+      - name: Exercise mapped and externally managed SQLite tables including schema mismatch
+        if: matrix.suite == 'storage'
+        run: python3 tests/generator/tables.py build/eagle
+      - name: Keep redacted values out of generated forms, responses and Pulse pages
+        if: matrix.suite == 'accounts'
+        run: python3 tests/generator/redaction.py build/eagle
+      - name: Verify generated UUIDv7 keys and cross-package references with a fresh consumer
+        if: matrix.suite == 'storage'
+        run: python3 tests/generator/binary.py build/eagle
+      - name: Load parent references in scoped SQLite snapshots
+        if: matrix.suite == 'accounts'
+        run: python3 tests/generator/associations.py build/eagle --check
+      - name: Preload scoped parent labels in generated HTML and Pulse lists
+        if: matrix.suite == 'accounts'
+        run: python3 tests/generator/parent_labels.py build/eagle --check
+      - name: Load parent references in scoped PostgreSQL snapshots
+        if: matrix.suite == 'storage'
+        run: PG_BINDIR="$(pg_config --bindir)" python3 tests/generator/associations.py build/eagle --check --postgres
+      - name: Follow mounted resource links with and without JavaScript
+        if: matrix.suite == 'accounts'
+        run: python3 tests/generator/mounts.py build/eagle
+      - name: Match generated OpenAPI schemas to HTTP responses
+        if: matrix.suite == 'storage'
+        run: python3 tests/generator/typed.py build/eagle
+      - name: Round-trip exact decimals, base64 and civil time values
+        if: matrix.suite == 'tools'
+        run: python3 tests/generator/scalars.py build/eagle
+      - name: Check nested JSON maps in generated inputs and stored rows
+        if: matrix.suite == 'releases'
+        run: python3 tests/generator/maps.py build/eagle
+      - name: Generate an independent data library and use it outside HTTP
+        if: matrix.suite == 'releases'
+        run: python3 tests/generator/library.py build/eagle
+      - name: Exercise a web server with an independent data package
+        if: matrix.suite == 'releases'
+        run: python3 tests/generator/split.py build/eagle
+      - name: Add a web application to an existing data library
+        if: matrix.suite == 'releases'
+        run: python3 tests/generator/new_web.py build/eagle --check
+      - name: Check the generated container context and opt-in listener
+        if: matrix.suite == 'releases'
+        run: python3 tests/generator/deploy.py build/eagle
+      - name: Build and serve a release with optional layers together
+        if: matrix.suite == 'releases'
+        run: python3 tests/generator/stack.py build/eagle

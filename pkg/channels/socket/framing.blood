@@ -1,0 +1,170 @@
+namespace socket
+
+/// Incremental per-request input. Parse each head once. Keep decoded chunks
+/// separate from the unread pipeline until the terminal trailer is validated.
+priv struct Reader {
+    input: Incoming = Incoming {}
+    scan: u64 = 0
+    ceiling: u64 = std.u64.MAX
+    head: Option<http.RequestHead> = .None
+    end: u64 = 0
+    decoder: http.ChunkedDecoder = http.ChunkedDecoder.new()
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+    wire: u64 = 0
+    line: u64 = 0
+}
+
+priv fn span(start: u64, length: u64) -> std.bytes.Span {
+    std.bytes.Span { off: start.to_u32(), len: length.to_u32() }
+}
+
+priv fn chunks(
+    mut r: Reader, mut rx: std.bytes.Bytes, head: http.RequestHead, options: Options,
+) -> http.Parsed {
+    let body_limit = std.num.min(r.ceiling, options.http_body_bytes)
+    let limit = body_limit + options.http_chunk_overhead
+    let at = r.end + r.wire
+    let stop = std.num.min(r.end + limit, rx.len())
+    let in_line = r.decoder.in_size_line()
+    let line: u64 = 0
+    let consumed = try {
+        r.decoder.feed_bounded_line(rx.view_range(at, stop), mut r.body, body_limit, mut line)?
+    } catch {
+        http.BadReply { .. } => return .Refused { status: 400, at },
+        http.BodyTooLarge { .. } => return .Refused { status: 413, at },
+    }
+    // When a trailer or chunk body spans reads, feed_bounded_line reports
+    // this read's start. Remember the last actual size line across reads.
+    if in_line || line != r.wire { r.line = line }
+    r.wire += consumed
+    if r.wire > r.body.len() + options.http_chunk_overhead {
+        return .Refused { status: 413, at }
+    }
+    if !r.decoder.is_done() {
+        if r.wire >= limit { return .Refused { status: 413, at } }
+        return .More
+    }
+    let end = r.end + r.wire
+    let trailers = r.end + r.line
+    while trailers < end - 2 && rx.byte(trailers) != '\n' { trailers += 1 }
+    trailers += 1
+    if trailers > end - 2 { return .Refused { status: 400, at } }
+    rx.copy_from_slice(r.end, r.body.view_of(), 0, r.body.len())
+    let req = http.WireRequest {
+        head, body: span(r.end, r.body.len()), trailers: span(trailers, end - 2 - trailers),
+    }
+    .Whole { req }
+}
+
+priv fn prepare(mut r: Reader, rx: std.bytes.Bytes, options: Options) -> http.HeadStep {
+    let limits = http.ConnLimits {
+        max_head: options.http_head_bytes, max_headers: options.http_headers, max_body: options.http_body_bytes,
+    }
+    let step = http.next_head(rx.view_of(), mut r.scan, limits)
+    if step is .Whole { head, end } {
+        if head.is_upgrade() && (head.chunked || head.content_length != 0) {
+            return .Refused { status: 400, at: end }
+        }
+        r.head = .Some(head)
+        r.end = end
+    }
+    step
+}
+
+priv fn framed(mut r: Reader, mut rx: std.bytes.Bytes, options: Options) -> http.Parsed {
+    if r.head.is_none() {
+        match prepare(mut r, rx, options) {
+            .More => return .More,
+            .Refused { status, at } => return .Refused { status, at },
+            .Whole { .. } => (),
+        }
+    }
+    let .Some(head) = r.head else { return .More }
+    if head.content_length > std.num.min(r.ceiling, options.http_body_bytes) {
+        return .Refused { status: 413, at: r.end }
+    }
+    if head.chunked { return chunks(mut r, mut rx, head, options) }
+    if rx.len() - r.end < head.content_length { return .More }
+    .Whole { req: http.WireRequest { head, body: span(r.end, head.content_length) } }
+}
+
+/// Never give handlers bytes from the next request. Moving the whole buffer
+/// takes the common path. Only a read crossing the boundary copies the tail.
+priv fn take_request(mut c: Client, wire: http.WireRequest) -> http.Request {
+    extract(mut c.reader, mut c.rx, wire)
+}
+
+priv fn extract(mut reader: Reader, mut rx: std.bytes.Bytes, wire: http.WireRequest) -> http.Request {
+    let end = wire.wire_len()
+    let bytes = std.mem.take(mut rx)
+    if bytes.len() > end {
+        rx.push_bytes(bytes.view_range(end, bytes.len()))
+        bytes.truncate(end)
+    }
+    reader = Reader {}
+    http.Request.from_wire(wire, move bytes)
+}
+
+/// Incremental HTTP/1 request framing for another buffered listener. Supply
+/// the same append-only receive buffer until Ready or Refused. The decoder
+/// retains the next request in that buffer when a read crosses a boundary.
+pub struct RequestDecoder {
+    priv reader: Reader
+}
+
+pub enum Input {
+    More,
+    Body { expect_continue: bool },
+    Refused { status: u16 },
+    Ready(http.Request),
+}
+
+pub fn RequestDecoder.new() -> RequestDecoder { RequestDecoder { reader: Reader {} } }
+
+priv fn invalid_buffer(reader: Reader, length: u64, body_bytes: u64) -> bool {
+    body_bytes > 67108864 || reader.end > length || reader.wire > length - reader.end || reader.scan > length
+}
+
+pub fn RequestDecoder.next(mut parser: RequestDecoder, mut rx: std.bytes.Bytes, body_bytes: u64) -> Input {
+    if invalid_buffer(parser.reader, rx.len(), body_bytes) { return .Refused { status: 400 } }
+    let first = parser.reader.head.is_none()
+    decoded(mut parser, mut rx, Options { http_body_bytes: body_bytes }, first)
+}
+
+/// Enforce a narrower route budget before Continue and as chunks arrive.
+/// Use the same router through dispatch. This preflight performs no routing
+/// callbacks and only looks up requests with a possible body.
+pub fn RequestDecoder.next_routed(mut parser: RequestDecoder, mut rx: std.bytes.Bytes, body_bytes: u64,
+    router: http.Router) -> Input {
+    if invalid_buffer(parser.reader, rx.len(), body_bytes) { return .Refused { status: 400 } }
+    let first = parser.reader.head.is_none()
+    let options = Options { http_body_bytes: body_bytes }
+    if first {
+        match prepare(mut parser.reader, rx, options) {
+            .More => return .More,
+            .Refused { status, .. } => return .Refused { status },
+            .Whole { head, .. } => {
+                if (head.chunked || head.content_length > 0) && head.method != .Connect {
+                    let spans = [http.ParamSpan { off: 0, len: 0 }; 16]
+                    if router.match_target_bytes(head.method, http.path_bytes(rx.view_of(), head), mut spans) is .Found { policy, .. } {
+                        parser.reader.ceiling = policy.effective_max_body() ?? body_bytes
+                    }
+                }
+            },
+        }
+    }
+    decoded(mut parser, mut rx, options, first)
+}
+
+priv fn decoded(mut parser: RequestDecoder, mut rx: std.bytes.Bytes, options: Options, first: bool) -> Input {
+    match framed(mut parser.reader, mut rx, options) {
+        .More => {
+            if first && parser.reader.head is .Some(head) {
+                return .Body { expect_continue: head.expect_continue && head.minor >= 1 }
+            }
+            .More
+        },
+        .Refused { status, .. } => .Refused { status },
+        .Whole { req } => .Ready(extract(mut parser.reader, mut rx, req)),
+    }
+}

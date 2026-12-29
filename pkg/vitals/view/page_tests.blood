@@ -1,0 +1,134 @@
+namespace vitalsview
+
+test "unfinished upload refusals report the earlier pressure independently of worker occupancy" {
+    let sample = std.json.decode<vitals.Sample>(r#"{"pending_body_refusals":{"declarations":2,"blocks":1,
+        "last":{"held_bytes":19,"maximum_bytes":20,"offered_bytes":3,"declared":false}}}"#)?
+    let document = page(sample)?
+    assert document.as_str().contains("Unfinished uploads")
+    assert document.as_str().contains("refused 2 at the headers")
+    assert document.as_str().contains("held 19 of")
+    assert document.as_str().contains("an incoming block of 3 bytes")
+    assert !document.as_str().contains("Worker request bodies")
+    assert !page(vitals.Sample {})?.as_str().contains("Unfinished uploads")
+}
+
+test "display the byte limit with its own refusal count when a budget is attached" {
+    let sample = std.json.decode<vitals.Sample>(r#"{"body_budget":{"held_bytes":18,"maximum_bytes":21,"refused":7}}"#)?
+    let document = page(sample)?
+    assert document.as_str().contains("18 of 21 bytes held.")
+    assert document.as_str().contains("byte limit has refused 7 requests")
+    assert !page(vitals.Sample {})?.as_str().contains("Worker request bodies")
+}
+
+test "a fresh sample has an illustrated empty state and only read links" {
+    let document = page(vitals.Sample {})?
+    let text = document.as_str()
+    assert text.contains("Vitals · Request activity") && text.contains("be-voyage") && text.contains("class=\"empty\"")
+    assert text.contains(views.icon(.Vitals)?.as_str())
+    assert text.contains(views.illustration(.Wayfinder)?.as_str())
+    assert text.contains("href=\"/vitals\"") && text.contains("href=\"/vitals/metrics.json\"")
+    assert text.contains("href=\"/vitals/metrics\"")
+    assert !text.contains("class=\"be-action probe\"") && !text.contains("/wait/") && !text.contains("<script")
+}
+
+test "a dashboard escapes metadata and honours an explicit local prefix and action" {
+    let sample = vitals.Sample {
+        routes: [vitals.Series {
+            method: "GET", route: "/home/<tag>",
+            counts: vitals.Counts { requests: 2, elapsed_ns: 10000, worker_samples: 1, max_worker_delay_ms: 12 },
+        }],
+    }
+    let document = page(sample, Options {
+        refresh: "/ops", sockets: .Some("/ops/sockets"), json: "/ops/report", metrics: "/ops/scrape",
+        detail: "Blue & <green>", action: .Some(Action { label: "Go <now>", href: "/test" }),
+    })?
+    let text = document.as_str()
+    assert text.contains("GET /home/&lt;tag&gt;") && !text.contains("class=\"empty\"")
+    assert text.contains("href=\"/ops/sockets\"") && text.contains("Sockets</a>")
+    assert text.contains("Blue &amp; &lt;green&gt;") && text.contains("Go &lt;now&gt;")
+    assert text.contains("href=\"/ops\"") && text.contains("href=\"/ops/report\"")
+    assert text.contains("href=\"/ops/scrape\"") && text.contains("href=\"/test\"")
+    assert text.contains("Mean µs\">5</td>") && text.contains("Max delay (ms)\">12</td>")
+}
+
+test "admission adds a per-route column and the rejecting gate without conflating failures" {
+    let sample = vitals.Sample {
+        admission: .Some(vitals.Admission {
+            refused: 3, unlabelled: 1,
+            last: .Some(vitals.Budget { in_flight: 6, max_in_flight: 6, retry_after_secs: .Some(1) }),
+        }),
+        routes: [vitals.Series { method: "GET", route: "/wait/{ms}", refused: .Some(2) }],
+    }
+    let document = page(sample)?
+    let text = document.as_str()
+    assert text.contains("Worker refusals 3") && text.contains("6 of 6 slots in use")
+    assert text.contains(">Refused</th>") && text.contains("data-label=\"Refused\">2</td>")
+    let none = page(vitals.Sample { admission: .Some(vitals.Admission {}) })?
+    assert none.as_str().contains("colspan=\"7\"") && none.as_str().contains("Worker refusals 0")
+    let plain = page(vitals.Sample {})?
+    assert !plain.as_str().contains("Refused") && plain.as_str().contains("colspan=\"6\"")
+}
+
+test "active handlers can precede the first response and share the table with refusals" {
+    let sample = vitals.Sample {
+        admission: .Some(vitals.Admission {}),
+        unlabelled_activity: .Some(vitals.Activity { active: 1, peak: 5 }),
+        routes: [vitals.Series {
+            method: "GET", route: "/books/{id}", activity: .Some(vitals.Activity { active: 2, peak: 3 }),
+        }],
+    }
+    let document = page(sample)?
+    let text = document.as_str()
+    assert text.contains("Active / peak</th>") && text.contains("data-label=\"Active / peak\">2 / 3</td>")
+    assert text.contains("1 active without a label, peak 5.") && text.contains("data-label=\"Count\">0</td>")
+    assert text.contains("data-label=\"Refused\">0</td>")
+    let none = page(vitals.Sample { admission: .Some(vitals.Admission {}), unlabelled_activity: .Some(vitals.Activity {}) })?
+    assert none.as_str().contains("colspan=\"8\"")
+    let plain = page(vitals.Sample {})?
+    assert !plain.as_str().contains("Active / peak") && !plain.as_str().contains("active without a label")
+}
+
+test "expired work has its own column, delay and last limit" {
+    let summary = std.json.decode<vitals.Expirations>(
+        r#"{"count":5,"unlabelled":2,"last":{"delay_ms":250,"limit_ms":150,"retry_after_secs":1}}"#)?
+    let document = page(vitals.Sample {
+        expiry: .Some(summary), routes: [vitals.Series { method: "GET", route: "/books", expired: .Some(3) }],
+    })?
+    let text = document.as_str()
+    assert text.contains("data-label=\"Expired\">3</td>") && text.contains("Expired before dispatch 5")
+    assert text.contains("250 ms against a 150 ms limit") && !text.contains("Refused")
+    let blank = page(vitals.Sample {})?
+    assert !blank.as_str().contains("Expired")
+}
+
+test "optional original failure counts keep the route columns and final status counts" {
+    let counts = vitals.Counts { requests: 3, client_errors: 1,
+        failures: .Some(vitals.Failures { fallback: 1, rejected: 1 }) }
+    let doc = page(vitals.Sample {
+        total: counts.clone(),
+        routes: [vitals.Series { method: "GET", route: "/books", counts: move counts },
+            vitals.Series { method: "GET", route: "/health", counts: vitals.Counts { failures: .Some(vitals.Failures {}) } }],
+    })?
+    let text = doc.as_str()
+    assert text.contains("Reported failures")
+    assert text.contains("<code>GET /books</code><br><small>Routing 0 · Rejected 1 · Fallback 1</small>")
+    assert text.contains("<code>GET /health</code></th>")
+    assert text.contains("data-label=\"4xx\">1</td>")
+    let blank = page(vitals.Sample {})?
+    assert !blank.as_str().contains("Reported failures")
+}
+
+test "only local links can leave the dashboard" {
+    let sample = vitals.Sample {}
+    assert (try page(sample, Options { sockets: .Some("//example.org") })).is_err()
+    assert (try page(sample, Options { refresh: "https://example.org/" })).is_err()
+    assert (try page(sample, Options { action: .Some(Action { label: "Next", href: "//example.org" }) })).is_err()
+    assert (try page(sample, Options { json: "https://example.org/" })).is_err()
+    assert (try page(sample, Options { metrics: "https://example.org/" })).is_err()
+}
+
+test "a sample with missing buckets still renders route measurements" {
+    let doc = page(vitals.Sample { duration: [], routes: [vitals.Series { method: "GET", route: "/health" }] })?
+    let text = doc.as_str()
+    assert text.contains("Duration buckets unavailable") && text.contains("GET /health")
+}

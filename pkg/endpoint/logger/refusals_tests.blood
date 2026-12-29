@@ -1,0 +1,63 @@
+namespace logger
+
+priv layer Busy: http.WorkerLane needs { http.WorkerLane } {
+    fn try_submit(_id: u64, conn: http.ConnId, _meta: http.RequestMeta, move req: http.Request,
+        move _body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        if conn.slot == 1 { return .Ok(()) }
+        .Err((http.Overloaded { in_flight: 2, max_in_flight: 5, retry_after_secs: .Some(8) }, move req))
+    }
+    ..
+}
+
+priv layer QuietAdmission: Policy needs { Policy } {
+    fn refused(method: str, route: str, reason: http.Overloaded) -> Option<std.log.Level> {
+        assert method == "POST" && route == "/books/{id}" && reason.retry_after_secs == .Some(8)
+        .None
+    }
+    ..
+}
+
+priv fn submit_book(slot: u32) -> bool needs { http.WorkerLane } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("POST /books/123?q=user HTTP/1.1\r\nHost: local\r\nContent-Length: 7\r\n\r\nprivate")
+    let scan = 0u64
+    let .Whole { req } = http.next_request(bytes.view_of(), mut scan, 512) else { assert false; return false }
+    let request = http.Request.from_wire(req, move bytes)
+    request.pattern = "/books/{id}"
+    let conn = http.ConnId { slot, gen: 1 }
+    let meta = http.RequestMeta { conn_id: conn, start_ns: 1 }
+    match http.WorkerLane.try_submit(7, conn, meta, move request, .Buffered) {
+        .Ok(()) => true,
+        .Err((reason, original)) => {
+            assert reason.in_flight == 2 && reason.max_in_flight == 5 && reason.retry_after_secs == .Some(8)
+            assert original.pattern == "/books/{id}" && original.header("Host") == .Some("local")
+            assert (std.bytes.to_str(original.body_bytes()) ?? "") == "private"
+            false
+        },
+    }
+}
+
+test "one public record per refused worker offer, even when slots remain" {
+    let queue = telemetry.Buffer.new(1)?
+    defer queue.release()
+    provide { std.sys.Clock.Fixed, Policy.Normal, http.WorkerLane.None, Busy } {
+        exercise_refusals(queue)
+    }
+    assert queue.stats().accepted == 1 && queue.stats().full == 1
+    let record = queue.take() ?? fail std.NotFound {}
+    assert record.level == .Warn && record.event == "endpoint.refused" && record.status == 503
+    assert record.method == "POST" && record.pattern == "/books/{id}" && record.stage.is_empty()
+    assert record.id == 0 && record.parameters.is_none() && record.worker_delay_ms.is_none()
+    assert record.context is .Refused { in_flight: 2, max_in_flight: 5, retry_after_secs: .Some(8) }
+    queue.close()
+}
+
+priv fn exercise_refusals(queue: telemetry.Buffer) needs { std.sys.Clock, Policy, http.WorkerLane } {
+    provide { QuietAdmission, Observe(queue), endpoint.ReportRefusals } { assert !submit_book(2) }
+    assert queue.take().is_none()
+    provide { Observe(queue), endpoint.ReportRefusals } {
+        assert submit_book(1)
+        assert queue.take().is_none()
+        assert !submit_book(2) && !submit_book(3)
+    }
+}

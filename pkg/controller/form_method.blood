@@ -1,0 +1,100 @@
+namespace controller
+
+priv fn posted_method(value: Option<str>) -> http.Method fails { Error } {
+    let .Some(verb) = value else { return .Post }
+    posted_verb(verb)?
+}
+
+priv fn posted_verb(verb: str) -> http.Method fails { Error } {
+    if verb.eq_ignore_ascii_case("patch") { return .Patch }
+    if verb.eq_ignore_ascii_case("put") { return .Put }
+    if verb.eq_ignore_ascii_case("delete") { return .Delete }
+    if verb.eq_ignore_ascii_case("post") { return .Post }
+    fail Error.BadInput
+}
+
+/// Reuse fields decoded from a POST body, for example after checking a CSRF
+/// token. Never pass query fields or a merged action parameter set here.
+pub fn Params.form_method(fields: Params) -> http.Method fails { Error } {
+    let end = fields.pairs.len()
+    let selected = end
+    let repeated = false
+    for i in 0..end {
+        let key: view str = fields.pairs[i].0
+        if key.starts_with("_method[") { fail Error.BadInput }
+        if key == "_method" {
+            if selected != end { repeated = true }
+            selected = i
+        }
+    }
+    // As before, a compound selector anywhere wins over duplicate or
+    // invalid scalar values. Read the selected value without copying.
+    if repeated { fail Error.Duplicate }
+    if selected == end { return .Post }
+    posted_verb(fields.pairs[selected].1)?
+}
+
+/// File fields cannot supply a method, even beside a valid text field.
+pub fn MultipartIndex.form_method(body: MultipartIndex) -> http.Method fails { Error } {
+    form_verb(body.fields, body.files)?
+}
+
+priv fn form_verb(fields: Params, files: [FilePart]) -> http.Method fails { Error } {
+    for file in files {
+        if file.field == "_method" || file.field.starts_with("_method[") { fail Error.BadInput }
+    }
+    fields.form_method()?
+}
+
+/// Opt in to a JSON _method on the same POST that accepts ordinary
+/// forms. A query field, path capture or nested property cannot select a
+/// method. The caller still verifies the original token and route policy.
+pub fn ActionParams.body_method(inputs: ActionParams, original: http.Method) -> http.Method fails { Error } {
+    if original != .Post { return original }
+    let .Some(body) = inputs.json else { return form_verb(inputs.form, inputs.files)? }
+    if !inputs.form.pairs.is_empty() || !inputs.files.is_empty() { fail Error.BadInput }
+    let .Object { keys, values } = body else { return .Post }
+    let chosen: Option<http.Method> = .None
+    for i in 0..keys.len() {
+        if keys[i].starts_with("_method[") { fail Error.BadInput }
+        if keys[i] != "_method" { continue }
+        if chosen.is_some() { fail Error.Duplicate }
+        let .Str { value } = values[i] else { fail Error.BadInput }
+        chosen = .Some(posted_verb(value)?)
+    }
+    chosen ?? .Post
+}
+
+// URL-encoded forms need no extra parameters. Keep the multipart header
+// intact so the bounded parser can validate its boundary.
+priv fn multipart_header(req: http.Request, limits: Limits) -> Option<str> fails { Error } {
+    if req.body_bytes().len() > limits.bytes { fail Error.TooLarge }
+    let header = body_header(req, limits, true)?
+    let media = media_name(header)
+    if same_media(media, "application/x-www-form-urlencoded") { return .None }
+    if same_media(media, "multipart/form-data") { return .Some(std.bytes.to_str(header) ?? fail Error.BadInput) }
+    fail Error.Unsupported
+}
+
+/// Read one bounded URL-encoded or multipart body for several checks.
+/// URL-encoded forms have no files. Do not merge query or path values.
+pub fn form_data(req: http.Request, limits: Limits = Limits {}) -> MultipartIndex fails { Error } {
+    if multipart_header(req, limits)? is .Some(header) {
+        return index_multipart(header, req.body_bytes(), limits)?
+    }
+    let raw = std.bytes.to_str(req.body_bytes()) ?? fail Error.BadInput
+    MultipartIndex { fields: parse(raw, limits)? }
+}
+
+/// Select a verb from one bounded form POST. No header or query overrides.
+/// A missing selector means POST. Native methods bypass body inspection.
+pub fn form_method(req: http.Request, limits: Limits = Limits {}) -> http.Method fails { Error } {
+    if req.method() != .Post { return req.method() }
+    if multipart_header(req, limits)? is .Some(header) {
+        return index_multipart(header, req.body_bytes(), limits)?.form_method()?
+    }
+    let body = std.bytes.to_str(req.body_bytes()) ?? fail Error.BadInput
+    let ignored = Params {}
+    let key: view str = "_method"
+    posted_method(decode(body, limits, mut ignored, .Some(key), true)?)?
+}

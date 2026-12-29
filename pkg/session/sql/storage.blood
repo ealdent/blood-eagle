@@ -1,0 +1,111 @@
+namespace sessiondb
+
+@derive(sql.Row, Copy)
+priv struct Usage { total_rows: u64, total_bytes: u64 }
+
+@derive(sql.Row, Copy)
+priv struct Size { weight: u64 }
+
+@derive(sql.Row)
+priv struct Sealed { revision: u64, expires_at: u64, weight: u64, payload: str }
+
+/// This pair of private tables is independent of application migrations.
+/// Only this backend may modify them. No application records are inspected.
+pub fn install() needs { sql.Db } fails { sql.Error } {
+    let _ = sql"CREATE TABLE IF NOT EXISTS eagle_sessions (id TEXT PRIMARY KEY NOT NULL, revision BIGINT NOT NULL CHECK (revision > 0), expires_at BIGINT NOT NULL, weight BIGINT NOT NULL CHECK (weight >= 0), payload TEXT NOT NULL)".exec()?
+    let _ = sql"CREATE INDEX IF NOT EXISTS eagle_sessions_expiry ON eagle_sessions (expires_at, id)".exec()?
+    let _ = sql"CREATE TABLE IF NOT EXISTS eagle_session_usage (slot BIGINT PRIMARY KEY CHECK (slot = 1), total_rows BIGINT NOT NULL CHECK (total_rows >= 0), total_bytes BIGINT NOT NULL CHECK (total_bytes >= 0))".exec()?
+    let _ = sql"INSERT INTO eagle_session_usage(slot, total_rows, total_bytes) VALUES(1, 0, 0) ON CONFLICT(slot) DO NOTHING".exec()?
+}
+
+priv fn fetch(id: str, now: u64, limits: session.Limits) -> Option<session.Record>
+    needs { sql.Db } fails { sql.Error } {
+    if id.is_empty() || id.len() > 128 || now > std.i64.MAX.to_u64() { return .None }
+    let .Some(row) = sql"SELECT revision, expires_at, weight, payload FROM eagle_sessions WHERE id=$id AND expires_at>$now".query_opt<Sealed>()? else { return .None }
+    if row.weight != row.payload.len() || row.weight > limits.record_bytes { fail sql.Error.Decode }
+    .Some(session.Record {
+        version: session.Version { id: id.clone(), revision: row.revision },
+        expires_at: row.expires_at, value: move row.payload,
+    })
+}
+
+priv fn subtract(mut usage: Usage, bytes: u64) fails { sql.Error } {
+    if usage.total_rows == 0 || usage.total_bytes < bytes { fail sql.Error.Decode }
+    usage.total_bytes -= bytes
+    usage.total_rows -= 1
+}
+
+/// The usage row serializes writes across processes, including on PostgreSQL.
+/// Readers need no lock. Reclaim a bounded batch on each save so a large
+/// expiration burst cannot turn a single request into a table-wide cleanup.
+priv fn release_expired(mut usage: Usage, now: u64) needs { sql.Db } fails { sql.Error } {
+    let old = sql"DELETE FROM eagle_sessions WHERE id IN (SELECT id FROM eagle_sessions WHERE expires_at <= $now ORDER BY expires_at, id LIMIT 16) RETURNING weight".returning_all<Size>()?
+    for row in old { subtract(mut usage, row.weight)? }
+}
+
+priv fn replace_row(mut usage: Usage, old: Option<session.Version>, next: session.Record, limits: session.Limits,
+    now: u64) -> Result<(), session.StoreError> needs { sql.Db } fails { sql.Error } {
+    let id = next.version.id
+    let revision = next.version.revision
+    if next.expires_at <= now || next.expires_at > std.i64.MAX.to_u64() || id.is_empty() ||
+        id.len() > 128 || revision == 0 || revision > std.i64.MAX.to_u64() { return .Err(.Conflict) }
+    release_expired(mut usage, now)?
+    let previous_size = 0u64
+    if old is .Some(expected) {
+        if expected.revision != revision - 1 { return .Err(.Conflict) }
+        let .Some(row) = sql"SELECT weight FROM eagle_sessions WHERE id=${expected.id} AND revision=${expected.revision} AND expires_at>$now".query_opt<Size>()? else { return .Err(.Conflict) }
+        if row.weight > usage.total_bytes || usage.total_rows == 0 { fail sql.Error.Decode }
+        previous_size = row.weight
+    } else {
+        if revision != 1 { return .Err(.Conflict) }
+        if usage.total_rows >= limits.sessions { return .Err(.Capacity) }
+    }
+    let size = next.value.len()
+    if size > limits.record_bytes || size > limits.total_bytes.saturating_sub(usage.total_bytes - previous_size) {
+        return .Err(.Capacity)
+    }
+    if old is .Some(expected) {
+        let changed = sql"UPDATE eagle_sessions SET id=$id, revision=$revision, expires_at=${next.expires_at}, weight=$size, payload=${next.value} WHERE id=${expected.id} AND revision=${expected.revision} AND expires_at>$now".exec()?
+        if changed != 1 { return .Err(.Conflict) }
+    } else {
+        let changed = sql"INSERT INTO eagle_sessions(id,revision,expires_at,weight,payload) VALUES($id,$revision,${next.expires_at},$size,${next.value}) ON CONFLICT(id) DO NOTHING".exec()?
+        if changed != 1 { return .Err(.Conflict) }
+        usage.total_rows += 1
+    }
+    usage.total_bytes = usage.total_bytes - previous_size + size
+    .Ok(())
+}
+
+priv fn change(cmd: Command, limits: session.Limits) -> Result<(), session.StoreError> needs { sql.Db } fails { sql.Error } {
+    let usage = sql"UPDATE eagle_session_usage SET total_rows=total_rows WHERE slot=1 RETURNING total_rows,total_bytes".returning_one<Usage>()?
+    let result: Result<(), session.StoreError> = match cmd {
+        .Save { previous, next, now } => replace_row(mut usage, previous, next, limits, now)?,
+        .Remove(id) => {
+            if sql"DELETE FROM eagle_sessions WHERE id=$id RETURNING weight".returning_opt<Size>()? is .Some(row) {
+                subtract(mut usage, row.weight)?
+            }
+            .Ok(())
+        },
+        .Fetch { .. } => fail sql.Error.Usage,
+    }
+    // A capacity refusal may have reclaimed expired rows. Keep that progress.
+    let changed = sql"UPDATE eagle_session_usage SET total_rows=${usage.total_rows}, total_bytes=${usage.total_bytes} WHERE slot=1".exec()?
+    if changed != 1 { fail sql.Error.Decode }
+    move result
+}
+
+priv fn perform(cmd: Command, limits: session.Limits) -> Option<session.Record> needs { sql.Db } fails { session.StoreError } {
+    if cmd is .Fetch { id, now } {
+        return fetch(id, now, limits) ?? fail session.StoreError.Unavailable
+    }
+    let outcome = try {
+        sql.tx_write<Result<(), session.StoreError>>({ mut tx =>
+            provide { sql.InTx(tx.id()) } { change(cmd, limits)? }
+        })?
+    } catch {
+        sql.Error.UniqueViolation => fail session.StoreError.Conflict,
+        _ => fail session.StoreError.Unavailable,
+    }
+    if outcome is .Err(reason) { fail reason }
+    .None
+}

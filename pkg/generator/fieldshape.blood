@@ -1,0 +1,223 @@
+namespace generator
+
+/// Store the complete declaration in Field.kind. This preserves the original
+/// ledger shape and keeps simple declarations such as "str" byte-identical.
+priv fn scalar(name: str) -> str fails { Error } {
+    if name.starts_with("redact:") {
+        let inner = field_scalar(name[7..].clone())?
+        return "redact:$inner"
+    }
+    field_scalar(name)?
+}
+
+priv fn field_scalar(name: str) -> str fails { Error } {
+    if name == "optional" { return "optional:str" }
+    if name.starts_with("optional:") {
+        let inner = plain_scalar(name[9..].clone())?
+        return "optional:$inner"
+    }
+    plain_scalar(name)?
+}
+
+priv fn plain_scalar(name: str) -> str fails { Error } {
+    let parts = name.split(":")
+    if parts.is_empty() { fail reject("empty field type") }
+    let unique = parts[parts.len() - 1] == "unique"
+    if unique { let _ = parts.try_pop() }
+    if parts.is_empty() { parts.push("str") }
+    let tail = if unique { ":unique" } else { "" }
+    if parts[0] == "map" {
+        if unique || parts.len() != 1 { fail reject("maps do not support uniqueness or type arguments") }
+        return "map"
+    }
+    if parts[0] == "array" {
+        if parts.len() != 2 { fail reject("expected array:TYPE") }
+        let inner = array_kind(parts[1])?
+        return "array:$inner$tail"
+    }
+    if parts[0] == "references" {
+        if parts.len() != 2 || !sql_name(parts[1]) { fail reject("expected references:TABLE") }
+        return "references:${parts[1]}$tail"
+    }
+    if parts[0] == "enum" {
+        if parts.len() < 3 || parts.len() > 33 { fail reject("expected enum with 2 to 32 choices") }
+        let seen: Set<str> = Set.new()
+        for i in 1..parts.len() {
+            let choice = parts[i]
+            if !identifier(choice) || choice == "unique" || !seen.insert(choice.clone()) {
+                fail reject("invalid or duplicate enum choice $choice")
+            }
+        }
+        let declaration = std.text.join(parts, ":")
+        return "$declaration$tail"
+    }
+    if parts.len() != 1 { fail reject("unexpected field modifiers on $name") }
+    let base = match parts[0] {
+        "string" | "text" | "str" => "str",
+        "integer" | "int" | "i64" => "i64",
+        "boolean" | "bool" => "bool",
+        "float" | "f64" => "f64",
+        "uuid" => "uuid",
+        "date" => "date",
+        "utc_datetime" => "utc_datetime",
+        "datetime" => "naive_datetime",
+        "decimal" | "binary" | "time" | "time_usec" | "naive_datetime" |
+        "naive_datetime_usec" | "utc_datetime_usec" => parts[0].clone(),
+        _ => fail reject("unsupported field type $name"),
+    }
+    "$base$tail"
+}
+
+priv fn field_type(field: Field) -> str {
+    let start: u64 = if redacted(field) { 7 } else { 0 }
+    if optional_field(field) { start += 9 }
+    let end = if unique_field(field) { field.kind.len() - 7 } else { field.kind.len() }
+    if start == 0 && end == field.kind.len() { return field.kind.clone() }
+    field.kind[start..end].clone()
+}
+
+priv fn unique_field(field: Field) -> bool { field.kind.ends_with(":unique") }
+
+priv fn reference(field: Field) -> Option<str> {
+    let kind = field_type(field)
+    if kind.starts_with("references:") { return .Some(kind[11..kind.len()].clone()) }
+    .None
+}
+
+priv fn enum_choices(field: Field) -> Vec<str> {
+    let kind = field_type(field)
+    if !kind.starts_with("enum:") { return [] }
+    kind[5..kind.len()].clone().split(":")
+}
+
+priv fn value_type(p: Project, field: Field) -> str {
+    let kind = field_type(field)
+    if kind == "map" { return "std.json.Value" }
+    if kind.starts_with("array:") { return "Vec<${array_element(field)}>" }
+    if kind.starts_with("references:") { return id_type(p) }
+    match kind { "i64" | "bool" | "f64" => kind, _ => "str" }
+}
+
+priv fn has_references(schema: Feature) -> bool {
+    for field in schema.fields {
+        if field.kind.starts_with("references:") || field.kind.starts_with("redact:references:") ||
+            field.kind.starts_with("optional:references:") || field.kind.starts_with("redact:optional:references:") { return true }
+    }
+    false
+}
+
+priv fn has_unique(schema: Feature) -> bool {
+    for field in schema.fields {
+        if unique_field(field) { return true }
+    }
+    false
+}
+
+/// Index both the resource name and its optional physical table. Store
+/// the declaration slot so ownership and visibility share one lookup.
+priv fn remember_parent(mut parents: Map<str, u64>, schema: Feature, slot: u64) {
+    parents.insert(schema.plural.clone(), slot)
+    if schema.storage.is_some() { parents.insert(sql_table(schema), slot) }
+}
+
+priv fn verify_keys(p: Project, parents: Map<str, u64>, schema: Feature) fails { Error } {
+    for field in schema.fields {
+        if schema.kind == "embedded" && (unique_field(field) || reference(field).is_some()) {
+            fail reject("database constraints require a persisted schema")
+        }
+        if reference(field) is .Some(parent) {
+            let index = parents.get_str(parent) ?? fail reject("create the referenced table $parent first")
+            if requested_scope(p.features[index]) != requested_scope(schema) {
+                fail reject("${schema.plural} and $parent need the same ownership policy")
+            }
+        }
+    }
+}
+
+priv fn enum_control(choices: [str]) -> str {
+    let body = "field_@field@.select([\n        views.Choice { value: \"\", label: \"Choose\" },\n"
+    for choice in choices {
+        body.push("        views.Choice { value: \"$choice\", label: \"${label(choice)}\" },\n")
+    }
+    body.push("    ])?")
+    body
+}
+
+priv fn special_checks(p: Project, field: Field) -> Option<str> {
+    let kind = field_type(field)
+    let choices = enum_choices(field)
+    if !choices.is_empty() {
+        let names: Vec<str> = []
+        for value in choices { names.push("\"$value\"") }
+        let code = r#"    c.one_of("@field@", [@choices@])
+    let v_@field@ = c.get("@field@") ?? ""
+"#
+        return .Some(code.replace("@choices@", std.text.join(names, ", ")))
+    }
+    if reference(field).is_some() {
+        if binary_ids(p) {
+            return .Some(r#"    let raw_@field@ = c.get("@field@") ?? ""
+    let v_@field@ = if (try parse_resource_id(raw_@field@)) is .Ok(id) {
+        id.text()
+    } else {
+        if !raw_@field@.is_empty() { c.reject("@field@", "uuid", "Enter a UUIDv7 record ID.") }
+        ""
+    }
+"#)
+        }
+        return .Some(r#"    let v_@field@ = c.integer("@field@", 1, std.i64.MAX) ?? 0
+"#)
+    }
+    if extended_scalar(kind) { return .Some(extended_check(kind)) }
+    if kind == "date" {
+        return .Some(r#"    let v_@field@ = c.get("@field@") ?? ""
+    if !v_@field@.is_empty() && (try std.time.parse_date(v_@field@)).is_err() {
+        c.reject("@field@", "date", "Enter a calendar date in YYYY-MM-DD format.")
+    }
+"#)
+    }
+    if kind == "uuid" {
+        return .Some(r#"    let raw_@field@ = c.get("@field@") ?? ""
+    let v_@field@ = if (try std.Uuid.parse(raw_@field@)) is .Ok(id) { id.text() } else {
+        if !raw_@field@.is_empty() { c.reject("@field@", "uuid", "Enter a valid UUID.") }
+        ""
+    }
+"#)
+    }
+    if kind == "utc_datetime" {
+        return .Some(r#"    let raw_@field@ = c.get("@field@") ?? ""
+    let v_@field@ = if (try std.time.parse_rfc3339(raw_@field@)) is .Ok(instant) {
+        std.time.format_rfc3339(instant)
+    } else {
+        if !raw_@field@.is_empty() { c.reject("@field@", "utc_datetime", "Enter a date and time with a UTC offset.") }
+        ""
+    }
+"#)
+    }
+    .None
+}
+
+priv fn field_examples(p: Project, field: Field) -> str {
+    let choices = enum_choices(field)
+    if !choices.is_empty() { return choices[0].clone() }
+    if reference(field).is_some() { return if binary_ids(p) { SAMPLE_ID.clone() } else { "1" } }
+    if map_field(field) { return r#"{\"items\":[1,true]}"# }
+    if array_field(field) {
+        return match array_element(field) {
+            "str" => r#"[\"one\",\"two\"]"#,
+            "i64" => "[1,-2]",
+            "f64" => "[2.5,0.25]",
+            _ => "[true,false]",
+        }
+    }
+    match field_type(field) {
+        "i64" => "42", "bool" => "true", "f64" => "2.5", "date" => "2024-02-29",
+        "utc_datetime" => "2024-02-29T21:05:00Z", "uuid" => "71a6ffd1-335b-4292-9138-caeeed33e6e0",
+        "decimal" => "123.45", "binary" => "AQI=",
+        "time" => "14:30:00", "time_usec" => "14:30:00.123456",
+        "naive_datetime" => "2024-02-29T14:30:00",
+        "naive_datetime_usec" => "2024-02-29T14:30:00.123456",
+        "utc_datetime_usec" => "2024-02-29T14:30:00.123456Z",
+        _ => "sample 'value'",
+    }
+}

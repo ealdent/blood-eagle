@@ -1,0 +1,81 @@
+namespace queries
+
+test "ranked preloads apply scope and filters before resolving ties and nulls within each parent" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        fixture()?
+        let set = schema()?
+        let recent = Top { take: 2, order: [Sort { field: "date", direction: .Desc }] }
+        provide { sql.QueryBudget(2) } {
+            let groups = set.preload_top<i64, Article>([9, 8, 7, 7, 42], "owner", sql"owner = 7 OR owner = 9",
+                [compare("id", .Above, sql.int(1))], recent, { row => row.owner }, Preload { batch: 2 })?
+            assert sql.QueryBudgetCtrl.used() == 2 && groups.len() == 4
+            let latest = groups.many(7) ?? fail RelationError.WrongParent
+            assert latest.len() == 2 && latest[0].id == 2 && latest[1].id == 3
+            let other = groups.many(9) ?? fail RelationError.WrongParent
+            assert other.len() == 2 && other[0].id == 6 && other[1].year.is_none()
+            assert groups.one(8)?.is_none() && groups.one(42)?.is_none()
+        }
+        let tied = set.preload_top<i64, Article>([7], "owner", unrestricted(), [], recent, { row => row.owner })?
+        let both = tied.many(7) ?? fail RelationError.WrongParent
+        assert both[0].id == 1 && both[1].id == 2
+    }
+}
+
+@derive(sql.Table)
+@sql.Table(name: "scores")
+priv struct Score {
+    id: i64,
+    team: str,
+    @sql.Table(column: "__eagle_POSITION_0") points: i64,
+}
+
+test "text keys, a column name collision, explicit descending identifiers and grouped limits" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        sql.exec_script(Score.create_table_sql(.Sqlite))?
+        sql.exec_script("INSERT INTO scores VALUES (1,'a',42),(2,'a',42),(3,'b',1),(4,'b',8),(5,'a',10)")?
+        let scores = source<Score>([
+            Field { name: "id", kind: .Integer, sortable: true },
+            Field { name: "grade", column: "__eagle_POSITION_0", kind: .Integer, sortable: true },
+        ])?
+        let top = Top { take: 1, order: [
+            Sort { field: "grade", direction: .Desc }, Sort { field: "id", direction: .Desc },
+        ] }
+        let by_team = scores.preload_top<str, Score>(["a", "b", "a"], "team", unrestricted(), [],
+            top, { score => score.team.clone() }, Preload { rows: 2 })?
+        assert by_team.len() == 2
+        let a = by_team.one("a")? ?? fail RelationError.WrongParent
+        let b = by_team.one("b")? ?? fail RelationError.WrongParent
+        assert a.id == 2 && a.points == 42 && b.id == 4 && b.points == 8
+        let overflow = try {
+            let _ = scores.preload_top<str, Score>(["a", "b"], "team", unrestricted(), [],
+                top, { score => score.team.clone() }, Preload { rows: 1, batch: 1 })?
+            false
+        } catch { RelationError.TooManyRows => true, _ => ? }
+        assert overflow
+    }
+}
+
+test "invalid rank instructions fail before running any SQL" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory, sql.QueryBudget(0) } {
+        let set = schema()?
+        let none = set.preload_top<i64, Article>([], "owner", unrestricted(), [], Top { take: 1 }, { r => r.owner })?
+        assert none.len() == 0
+        for n in [0u64, 101u64] {
+            let invalid = try {
+                let _ = set.preload_top<i64, Article>([7], "owner", unrestricted(), [], Top { take: n }, { r => r.owner })?
+                false
+            } catch { Error.InvalidSize => true, _ => ? }
+            assert invalid
+        }
+        let missing = try {
+            let _ = set.preload_top<i64, Article>([7], "owner", unrestricted(), [],
+                Top { take: 1, order: [Sort { field: "year" }] }, { r => r.owner })?
+            false
+        } catch { Error.UnknownField => true, _ => ? }
+        let mismatch = try {
+            let _ = set.preload_top<str, Score>(["x"], "team", unrestricted(), [], Top { take: 1 }, { s => s.team.clone() })?
+            false
+        } catch { Error.InvalidField => true, _ => ? }
+        assert missing && mismatch && sql.QueryBudgetCtrl.used() == 0
+    }
+}

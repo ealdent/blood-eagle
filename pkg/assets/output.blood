@@ -1,0 +1,81 @@
+namespace assets
+
+/// Publish logical originals, fingerprints and selected codings into a
+/// separate application-owned directory, keeping its manifest history.
+pub fn digest_to(source: str, output: str, options: Options = Options {}) -> Manifest
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+    provide { Standard } { digest_to_with(source, output, options)? }
+}
+
+priv fn below(root: str, path: str) -> bool {
+    if path.len() <= root.len() || !path.starts_with(root) { return false }
+    let flavor = std.path.host_flavor()
+    std.path.is_sep_in(flavor, root.byte(root.len() - 1)) ||
+        std.path.is_sep_in(flavor, path.byte(root.len()))
+}
+
+/// An explicit source and output that resolve to the same directory use
+/// the in-place path. Neither directory may be nested inside the other.
+pub fn digest_to_with(source: str, output: str, options: Options = Options {}) -> Manifest
+    needs { std.sys.Fs, std.sys.Clock, Compressor } fails { Error, std.sys.IoError } {
+    if source == output { return digest_with(source, options)? }
+    check_root(source)?
+    if output.is_empty() { fail .InvalidRoot }
+    if std.sys.Fs.exists(output)? { check_root(output)? }
+    let input = std.sys.Fs.resolve(source)?
+    let target = std.sys.Fs.resolve(output)?
+    if below(input, target) || below(target, input) { fail .OverlappingRoots }
+    compile(input, target, options)?
+}
+
+priv fn source_bytes(row: Prepared) -> [u8] from { row } {
+    if row.original is .Some(bytes) { return bytes }
+    row.output
+}
+
+/// The previous manifest authorizes replacement only if its recorded bytes
+/// are still present. A byte-identical original may seed an empty generation,
+/// for example the first build following a full clean.
+priv fn copy_needed(
+    build: Build, name: str, hash: str, m: Manifest,
+) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let path = "${build.target}/$name"
+    // Walk each existing component even for a missing file. A missing leaf
+    // under a symlink must not permit a write outside the selected root.
+    if !regular(build.target, name)? {
+        if std.sys.Fs.exists(path)? { fail .Occupied }
+        return true
+    }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, build.options.limits.max_file_bytes)?
+    let actual = integrity(bytes.view_of())
+    if actual == hash { return false }
+    let .Some(old) = m.copies.get_view(name) else { fail .Occupied }
+    if old != actual { fail .Changed }
+    true
+}
+
+priv fn prepare_copies(build: Build, mut m: Manifest, mut copies: Vec<u64>)
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let names = build.ready.keys_view()
+    let rows = build.ready.values_view()
+    let updated: Map<str, str> = Map.new()
+    for i in 0..names.len() {
+        let row = rows[i]
+        let hash = if row.original is .Some(bytes) { integrity(bytes) } else { row.integrity.clone() }
+        if copy_needed(build, names[i], hash, m)? { copies.push(i) }
+        updated.insert(names[i].clone(), move hash)
+    }
+    m.copies = move updated
+}
+
+priv fn publish_copies(build: Build, copies: [u64]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = build.ready.keys_view()
+    let rows = build.ready.values_view()
+    std.sys.Fs.make_dir_all(build.target)?
+    for i in copies {
+        let path = "${build.target}/${names[i]}"
+        let parent = std.path.parent(path) ?? fail std.sys.io(.Invalid, path)
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.Fs.write_atomic(path, source_bytes(rows[i]))?
+    }
+}

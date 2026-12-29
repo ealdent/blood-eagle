@@ -1,0 +1,130 @@
+namespace intake
+
+/// The worker authorizes a head without a body. Form inherits the smallest
+/// of the parser, compiled route and pool byte limits. File stages an opaque
+/// entity, with a path borrowed by the callback for the duration of the call.
+pub enum Plan {
+    Reject(http.Response),
+    Form(controller.Limits),
+    File,
+}
+
+pub shareable service Handler {
+    fn authorize(req: http.Request, plan: http.BodyPlan) -> Plan
+    fn form(_req: http.Request, mut _batch: uploads.Batch) -> http.Response {
+        http.Response.empty(501)
+    }
+    fn file(_req: http.Request, _body: http.CompletedBody) -> http.Response {
+        http.Response.empty(501)
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct Options {
+    pub writers: u64 = 4
+    pub max_bytes: u64 = 67_108_864
+}
+
+@derive(Copy, Eq, Show)
+pub struct Invalid {}
+
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    pub admitted: u64 = 0
+    pub full: u64 = 0
+    pub active: u64 = 0
+    pub high_water: u64 = 0
+    pub cancelled: u64 = 0
+    pub finished: u64 = 0
+    pub received_bytes: u64 = 0
+    pub cleanup_errors: u64 = 0
+}
+
+priv struct Head {
+    req: http.Request
+    plan: http.BodyPlan
+    limit: u64
+}
+
+@derive(Copy, Eq)
+priv enum Phase { Free, Starting, Busy, Ready, Reading, Data, Last, Reply, Cancelled }
+
+priv struct Slot {
+    token: u64 = 0
+    peer: u64 = 0
+    phase: Phase = .Free
+    head: Option<Head> = .None
+    reply: Option<http.Response> = .None
+    block: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv struct Table {
+    slots: Vec<Slot> = []
+    wake: Option<std.sys.Waker> = .None
+    stopped: bool = false
+    stats: Stats = Stats {}
+}
+
+/// Each writer owns its open descriptors for the lifetime of one request.
+/// A mailbox holds exactly one block and a coalescing signal. Only the
+/// listener starts a job or submits a block.
+pub struct Pool {
+    priv folder: uploads.Directory
+    priv options: Options
+    priv table: std.sync.Mutex<Table>
+    priv signals: Vec<std.sync.Channel<u8>>
+    priv started: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+}
+
+pub fn Pool.new(move folder: uploads.Directory, options: Options = Options {}) -> Pool
+    needs { std.tasks.Tasks } fails { Invalid } {
+    if options.writers == 0 || options.writers > 64 || options.writers > std.tasks.Tasks.carrier_limit()
+        || options.max_bytes == 0 || options.max_bytes > 0xffff_ffff { fail Invalid {} }
+    let table = Table {}
+    let signals = Vec.new_linear<std.sync.Channel<u8>>()
+    for _ in 0..options.writers {
+        table.slots.push(Slot {})
+        signals.push_linear(std.sync.Channel.new<u8>(1))
+    }
+    Pool { folder, options, table: std.sync.Mutex.new<Table>(move table), signals }
+}
+
+pub fn Pool.stats(pool: Pool) -> Stats {
+    std.sync.Mutex.with<Table, Stats>(pool.table, { t => t.stats })
+}
+
+pub fn Pool.close(pool: Pool) {
+    let prior = std.sync.Mutex.with<Table, Option<std.sys.Waker>>(pool.table, { mut t =>
+        t.stopped = true
+        std.mem.replace<Option<std.sys.Waker>>(mut t.wake, .None)
+    })
+    if move prior is .Some(wake) { wake.release() }
+    for i in 0..pool.options.writers { pool.signals.view_linear()[i].close() }
+}
+
+/// Close before joining run. Release only after all worker tasks have exited.
+pub fn Pool.release(move pool: Pool) {
+    pool.close()
+    let Pool { table, signals, .. } = move pool
+    for signal in move signals { signal.release() }
+    let Table { slots, wake, .. } = std.sync.Mutex.into_inner<Table>(move table)
+    if move wake is .Some(w) { w.release() }
+    for i in 0..slots.len() { slots[i].block.zeroize() }
+}
+
+priv fn clear_slot(mut t: Table, i: u64) {
+    let block = std.mem.take(mut t.slots[i].block)
+    block.clear()
+    t.slots[i] = Slot { block }
+    t.stats.active -= 1
+}
+
+priv fn signal(pool: Pool, index: u64) {
+    let _ = pool.signals.view_linear()[index].try_send(1)
+}
+
+priv fn notify(move share: Option<std.sys.Waker>) {
+    let .Some(w) = move share else { return }
+    w.wake()
+    w.release()
+}

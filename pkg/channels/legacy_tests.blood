@@ -1,0 +1,162 @@
+namespace channels
+
+test "legacy messages preserve escaped fields and references without emitting join_ref" {
+    let raw = r#"{"ref":"r","event":"phx_join","topic":"room:\"é","payload":{"x":"y"}}"#
+    let m = decode(raw, false, raw.len(), .V1)?
+    assert m.topic == "room:\"é" && m.reply_ref == .Some("r") && m.join_ref == m.reply_ref
+    let ok = encode_reply(m, true, Payload.json(m.payload), .V1)?
+    assert std.bytes.to_str(ok.bytes)? == r#"{"topic":"room:\"é","event":"phx_reply","ref":"r","payload":{"status":"ok","response":{"x":"y"}}}"#
+    let event = Push { event: "quoted\"\n" }
+    let direct = encode_push(m.topic, m.join_ref, event, .V1)?
+    assert direct.bytes == encode_broadcast(m.topic, event, .V1)?.bytes
+    let decoded = decode(direct.bytes, false, 512, .V1)?
+    assert decoded.event == event.event && decoded.reply_ref.is_none() && decoded.join_ref.is_none()
+    assert (try decode(raw, false, raw.len() - 1, .V1)).err() == .Some(.TooLarge)
+    assert (try decode(raw, false, 512)).is_err()
+    let binary = large_push()
+    assert (try encode_broadcast("room", binary, .V1)).err() == .Some(.Payload)
+    assert (try encode_push("room", .None, binary, .V1)).err() == .Some(.Payload)
+    assert (try encode_reply(m, true, binary.payload, .V1)).err() == .Some(.Payload)
+}
+
+test "legacy frames reject missing duplicate malformed and binary fields before dispatch" {
+    for raw in [
+        r#"[null,"1","x","e",{}]"#,
+        r#"{"topic":"x","event":"e","payload":{}}"#,
+        r#"{"topic":"x","event":"e","ref":null,"payload":[]}"#,
+        r#"{"topic":"x","event":"e","ref":null,"payload":{}}x"#,
+        r#"{"topic":"x","event":"e","ref":"1","r\u0065f":"2","payload":{}}"#,
+        r#"{"topic":"x","event":"e","ref":1,"payload":{}}"#,
+        r#"{"topic":"x","event":"","ref":null,"payload":{}}"#,
+        r#"{"topic":"x","event":"e","ref":null,"join_ref":{},"payload":{}}"#,
+    ] { assert (try decode(raw, false, 512, .V1)).is_err() }
+    let raw = r#"{"topic":"x","event":"e","ref":null,"payload":{},"join_ref":"2"}"#
+    assert decode(raw, false, 512, .V1)?.join_ref == .Some("2")
+    assert (try decode(raw, true, 512, .V1)).is_err()
+}
+
+priv fn legacy_reader(mut h: Hub, mode: str) -> u64 needs { SocketHandler } fails { Access } {
+    let peer = h.connect(Connect { target: mode.clone(), serializer: .V1 })?
+    let join = r#"{"topic":"public","event":"phx_join","ref":"1","payload":{}}"#
+    assert h.receive(peer, join, false) == .Accepted && h.serializer(peer) == .V1
+    assert next_text(mut h, peer).contains("phx_reply")
+    peer
+}
+
+test "mixed serializers charge each queue for its actual bytes and release both shared buffers" {
+    provide { Subscribers } {
+        let h = Hub.new(Limits {})
+        let modern = subscribe(mut h, "common")?
+        let peers: Vec<u64> = []
+        for _ in 0..7 { peers.push(legacy_reader(mut h, "common")?) }
+        let event = Push { event: "ordinary" }
+        let v2 = encode_broadcast("public", event)?
+        let v1 = encode_broadcast("public", event, .V1)?
+        let receipt = h.broadcast("public", .None, event)?
+        assert receipt == pubsub.Receipt { delivered: 8 }
+        assert h.mailbox_usage() == MailboxUsage {
+            packets: 8, logical_bytes: v2.bytes.len() + v1.bytes.len() * 7,
+            retained_bytes: v1.bytes.len() + v2.bytes.len(), shared_packets: 2,
+        }
+        assert h.queued_bytes(modern) == v2.bytes.len() && h.queued_bytes(peers[0]) == v1.bytes.len()
+        assert h.pop(peers[0], v1.bytes.len() - 1).is_none()
+        assert next_text(mut h, peers[0]) == std.bytes.to_str(v1.bytes)?
+        assert next_text(mut h, modern) == std.bytes.to_str(v2.bytes)?
+        for id in peers { assert h.disconnect(id) }
+        assert h.mailbox_usage() == MailboxUsage {} && h.mail.alternatives.is_empty()
+    }
+}
+
+test "legacy recipients preserve hooks, text replies and version checks alongside binary senders" {
+    provide { Subscribers } {
+        let h = Hub.new(Limits {})
+        let modern = subscribe(mut h, "common")?
+        let first = legacy_reader(mut h, "common")?
+        let other = legacy_reader(mut h, "private")?
+        let notice = Push { event: "notice" }
+        assert h.broadcast("public", .Some(modern), notice)?.delivered == 2
+        assert h.pop(modern).is_none()
+        assert next_text(mut h, first) == r#"{"topic":"public","event":"notice","ref":null,"payload":{}}"#
+        assert next_text(mut h, other) == r#"{"topic":"public","event":"private","ref":null,"payload":{}}"#
+        let event = Push { event: "binary", payload: Payload.binary([0, 1]) }
+        assert h.broadcast("public", .None, event)? == pubsub.Receipt { delivered: 1, filtered: 2 }
+        assert h.pop(first).is_none() && h.pop(other).is_none() && h.pop(modern).is_some()
+        let v2 = prepare(r#"[null,"1","phoenix","heartbeat",{}]"#, false, 512)?
+        let raw = r#"{"topic":"phoenix","event":"heartbeat","ref":"2","payload":{}}"#
+        let v1 = prepare(raw, false, 512, .V1)?
+        assert h.receive_prepared(first, move v2) == .Malformed
+        assert h.receive_prepared(modern, move v1) == .Malformed
+        assert h.receive(first, raw, false) == .Accepted
+        assert next_text(mut h, first).contains("phx_reply")
+    }
+}
+
+test "one-version listeners use one encoding and decline unsupported binary output without disconnecting" {
+    provide { Subscribers, Guard.Allow } {
+        let h = Hub.new(Limits {})
+        let peer = legacy_reader(mut h, "common")?
+        let saved = Message { generation: h.generation, topic: "public", event: "later",
+            join_ref: .Some("1"), reply_ref: .Some("2") }
+        let plain = Push { event: "plain" }
+        assert h.broadcast("public", .None, plain)?.delivered == 1
+        assert next_text(mut h, peer) == r#"{"topic":"public","event":"plain","ref":null,"payload":{}}"#
+        let binary = Push { event: "blob", payload: Payload.binary([0]) }
+        assert !h.push(peer, "public", binary)?
+        assert h.broadcast("public", .None, binary)? == pubsub.Receipt { filtered: 1 }
+        let result = Action { reply: .Ok(Payload.binary([42])), pushes: [large_push(), plain] }
+        assert h.complete(peer, saved, move result) == .Accepted
+        let reply = decode(next_text(mut h, peer), false, 512, .V1)?
+        assert reply.reply_ref == .Some("2") && reply.payload.get("status")?.as_str() == .Some("error")
+        assert next_text(mut h, peer).contains("plain")
+        assert h.joined(peer, "public") && h.pop(peer).is_none()
+    }
+}
+
+test "a V1 audience on a mixed listener pays for no V2 frames" {
+    provide { Subscribers } {
+        let h = Hub.new(Limits {})
+        let _ = h.connect(Connect { target: "parked" })?
+        let readers: Vec<u64> = []
+        for _ in 0..8 { readers.push(legacy_reader(mut h, "common")?) }
+        let invalid = Push { event: "", payload: Payload.binary([1]) }
+        assert (try h.broadcast("public", .None, invalid)).err() == .Some(.Metadata)
+        let payload = Payload.binary(Vec.filled<u8>(16384, 9))
+        let blob = Push { event: "blob", payload }
+        let before = std.perf.heap_bytes()
+        let ignored = h.broadcast("public", .None, blob)?
+        let bytes = std.perf.heap_bytes() - before
+        assert ignored == pubsub.Receipt { filtered: 8 } && bytes < 16384
+        assert h.mailbox_usage() == MailboxUsage {} && h.mail.next_buffer == 0
+
+        let notice = Push { event: "notice" }
+        assert h.broadcast("public", .None, notice)? == pubsub.Receipt { delivered: 8 }
+        assert h.mail.next_buffer == 1 && h.mailbox_usage().shared_packets == 1
+        for id in readers {
+            assert next_text(mut h, id) == r#"{"topic":"public","event":"notice","ref":null,"payload":{}}"#
+        }
+        assert h.mailbox_usage() == MailboxUsage {}
+    }
+}
+
+test "only original recipients need a shared encoding after interception" {
+    provide { Subscribers } {
+        let h = Hub.new(Limits {})
+        for _ in 0..4 {
+            let _ = subscribe(mut h, "muted")?
+            let _ = legacy_reader(mut h, "muted")?
+        }
+        let changed = subscribe(mut h, "private")?
+        let legacy = legacy_reader(mut h, "private")?
+        let notice = Push { event: "notice" }
+        assert h.broadcast("public", .None, notice)? == pubsub.Receipt { delivered: 2, filtered: 8 }
+        assert next_text(mut h, changed) == r#"["1",null,"public","private",{}]"#
+        assert next_text(mut h, legacy) == r#"{"topic":"public","event":"private","ref":null,"payload":{}}"#
+        assert h.mail.next_buffer == 0 && h.mailbox_usage() == MailboxUsage {}
+        let plain = subscribe(mut h, "common")?
+        assert h.broadcast("public", .None, notice)? == pubsub.Receipt { delivered: 3, filtered: 8 }
+        assert h.shared_packet_key(plain).is_some() && h.shared_packet_key(changed).is_none()
+        assert h.shared_packet_key(legacy).is_none() && h.mail.next_buffer == 1
+        assert next_text(mut h, plain) == r#"[null,null,"public","notice",{}]"#
+        assert h.mailbox_usage().shared_packets == 0
+    }
+}

@@ -1,0 +1,80 @@
+/// Cost of resolving browser component IDs, acknowledging retired IDs
+/// in a batch, and rebuilding a projection on a list reorder.
+namespace phxboard
+
+priv fn lookup_frame(size: u64, layout: u64) -> pulse.Frame fails { pulse.Error } {
+    let frame = pulse.Frame.new(pulse.Limits { max_regions: size })
+    for i in 0..size {
+        let cid = if layout == 0 { i + 1 } else { size - i }
+        if layout == 2 && cid % 4 == 0 { continue }
+        frame.add("row-$cid", html.Html.empty())?
+    }
+    frame
+}
+
+priv fn lookup_edit(mut session: pulse.Session<u64>, size: u64, layout: u64) -> pulse.Patch fails { pulse.Error } {
+    session.dispatch(0, { _ =>
+        pulse.Transition.render<u64>(layout, { order => lookup_frame(size, order)? })?
+    })?
+}
+
+priv fn timed_ids(mut b: std.perf.Bencher, size: u64, shuffled: bool) -> u64 {
+    let session = pulse.Session.mount<u64>(0, { order => lookup_frame(size, order)? }) ?? return 0
+    let projection = phxview.Projection.mount("list", session) ?? return 0
+    if shuffled {
+        let edit = lookup_edit(mut session, size, 1) ?? return 0
+        let _ = projection.reply(session, edit) ?? return 0
+    }
+    let total = 0u64
+    let at = 0u64
+    while b.step() {
+        // A step coprime to each fixture size covers every live ID.
+        at = (at + 131) % size
+        let key = projection.key((at + 1).black_box()) ?? return 0
+        total = total.wrapping_add(key.len().black_box())
+    }
+    total
+}
+
+priv fn timed_movement(mut b: std.perf.Bencher, size: u64) -> u64 {
+    let session = pulse.Session.mount<u64>(0, { order => lookup_frame(size, order)? }) ?? return 0
+    let original = phxview.Projection.mount("list", session) ?? return 0
+    let edit = lookup_edit(mut session, size, 1) ?? return 0
+    let total = 0u64
+    while b.step() {
+        // Start with identical component numbers on every iteration. This
+        // includes the clone of the original map and the projection reply.
+        let projection = original.clone()
+        let _ = projection.reply(session, edit) ?? return 0
+        total = total.wrapping_add(projection.version().black_box())
+    }
+    total
+}
+
+pub fn bench_lookup_ordered_512(mut b: std.perf.Bencher) -> u64 { timed_ids(mut b, 512, false) }
+pub fn bench_lookup_reverse_40(mut b: std.perf.Bencher) -> u64 { timed_ids(mut b, 40, true) }
+pub fn bench_lookup_reverse_512(mut b: std.perf.Bencher) -> u64 { timed_ids(mut b, 512, true) }
+pub fn bench_lookup_reverse_4096(mut b: std.perf.Bencher) -> u64 { timed_ids(mut b, 4096, true) }
+pub fn bench_lookup_reorder_40(mut b: std.perf.Bencher) -> u64 { timed_movement(mut b, 40) }
+pub fn bench_lookup_reorder_512(mut b: std.perf.Bencher) -> u64 { timed_movement(mut b, 512) }
+
+pub fn bench_lookup_retire_4096(mut b: std.perf.Bencher) -> u64 {
+    let session = pulse.Session.mount<u64>(0, { order => lookup_frame(4096, order)? }) ?? return 0
+    let projection = phxview.Projection.mount("list", session) ?? return 0
+    let edit = lookup_edit(mut session, 4096, 2) ?? return 0
+    let _ = projection.reply(session, edit) ?? return 0
+    let ids = std.buf.new<std.json.Value>()
+    for i in 1..4097 { ids.push(std.json.Value.from_u64(i)) }
+    let payload = std.json.object()
+    payload.push("cids", .List { items: move ids })
+    let request = channels.Message { topic: "lv:list", event: "cids_destroyed", payload: payload.finish() }
+    let total = 0u64
+    while b.step() {
+        let reply = projection.read(request, "") ?? return 0
+        let .Acknowledge(result) = reply else { return 0 }
+        let removed = result.get_view("cids") ?? return 0
+        if removed.len() != 1024 { return 0 }
+        total = total.wrapping_add(removed.len().black_box())
+    }
+    total
+}

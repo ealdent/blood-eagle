@@ -1,0 +1,201 @@
+namespace phxboard
+
+priv fn weather_revision(board: Board) -> u64 {
+    let .Some(embedded) = board.station else { return 0 }
+    embedded.session.version()
+}
+
+test "a child weather update and HTTP render both leave the parent revision alone" {
+    let board = mount("private", "csrf", "ticket")?
+    install_station(mut board, "weather-ticket", .Socket)?
+    let parent = phxview.TestClient.new("private")?
+    let _ = parent.accept(channels.Join { accept: true, response: board.wire.join_payload(board.log)? })?
+    let children = parent.children()?
+    assert children.len() == 1 && children[0].id == "weather-private" && children[0].mode == .Nested
+    let params = std.json.Value.parse(r#"{"_csrf_token":"csrf"}"#)?
+    let (client, join) = parent.open_child(children[0].id, params)?
+    let event = channels.Message {
+        topic: "lv:weather-private", event: "event",
+        payload: std.json.Value.parse(r#"{"type":"form","event":"weather","value":"_csrf_token=csrf&revision=0&sky=Rain"}"#)?,
+    }
+    assert (try weather_event(mut board, 1, "private", event)) is .Err(.InvalidToken)
+    let _ = client.joined(bind_weather(mut board, 1, "private", join)?)?
+    let first = board.log.snapshot()
+    let rain = client.submit_form("weather", phxview.FormFill { submitter: .Some(("sky", "Rain")) })?
+    assert rain.topic == join.topic && rain.payload.get("value")? == event.payload.get("value")?
+    let _ = client.action(weather_event(mut board, 1, "private", rain)?)?
+    assert board.log.snapshot() == first
+    let .Some(station) = board.station else { fail pulse.Error.MissingKey }
+    assert station.session.state().sky == "Rain"
+    let duplicate = client.action(weather_event(mut board, 1, "private", event)?)?
+    assert duplicate.events.is_empty() && duplicate.reply is .Ok(_)
+    let changed = client.form("weather", [("_csrf_token", "csrf"), ("revision", "0"), ("sky", "Clear")])?
+    let stale = client.action(weather_event(mut board, 1, "private", changed)?)?
+    let warning = stale.event("field:weather-conflict") ?? fail pulse.Error.InvalidPatch
+    assert warning.as_str() == .Some("weather-private") && stale.reply is .Ok(_)
+    let controls = client.markup("conditions") ?? fail pulse.Error.InvalidPatch
+    assert controls.contains("Recorded Rain") && controls.contains("value=\"1\"")
+    let invalid = client.form("weather", [("_csrf_token", "csrf"), ("revision", "0"), ("sky", "Wrong")])?
+    assert (try weather_event(mut board, 1, "private", invalid)) is .Err(.InvalidPatch)
+    let future = client.form("weather", [("_csrf_token", "csrf"), ("revision", "2"), ("sky", "Clear")])?
+    assert (try weather_event(mut board, 1, "private", future)) is .Err(.InvalidPatch)
+    let forged = client.form("weather", [("_csrf_token", "wrong"), ("revision", "0"), ("sky", "Clear")])?
+    assert (try weather_event(mut board, 1, "private", forged)) is .Err(.InvalidToken)
+    assert (try weather_event(mut board, 2, "private", event)) is .Err(.InvalidToken)
+    assert weather_revision(board) == 1
+    let _ = apply(mut board, .Filter(true))?
+    assert weather_revision(board) == 1
+    let version = board.log.version()
+    let slot = board.log.frame().body("station") ?? fail pulse.Error.MissingKey
+    assert slot.as_str().contains("weather-ticket") && !slot.as_str().contains("<form")
+    assert page(board, .Socket)?.as_str().contains("Recorded Rain")
+    assert board.log.version() == version && verified(board)?
+}
+
+test "an ordinary native weather form observes its own sequence and cannot address a missing panel" {
+    let board = mount("private", "csrf", "ticket")?
+    let weather = controller.parse("_csrf_token=csrf&revision=0&sky=Clear")?
+    assert native_weather(mut board, weather).status == 404
+    install_station(mut board, "weather-ticket", .Native)?
+    let wrong = controller.parse("_csrf_token=wrong&revision=0&sky=Clear")?
+    assert native_weather(mut board, wrong).status == 403
+    let invalid = controller.parse("_csrf_token=csrf&revision=0&sky=Invalid")?
+    assert native_weather(mut board, invalid).status == 409
+    assert native_weather(mut board, weather).status == 303
+    assert native_weather(mut board, weather).status == 409
+    let doc = page(board, .Native)?
+    assert doc.as_str().contains("Recorded Clear") && !doc.as_str().contains("weather-ticket")
+    assert !doc.as_str().contains("data-phx-parent-id")
+}
+
+test "only an authenticated reconnect can release an orphaned selection and child binding" {
+    let board = mount("private", "csrf", "ticket")?
+    install_station(mut board, "weather-ticket", .Socket)?
+    let child = channels.Message {
+        topic: "lv:weather-private", event: "phx_join",
+        payload: std.json.Value.parse(r#"{"session":"weather-ticket","params":{"_csrf_token":"csrf"}}"#)?,
+    }
+    let selected = phxview.Event {
+        name: "select", kind: "form", target: .Some("upload"), meta: .Null,
+        value: .Str { value: "_csrf_token=csrf&next=4" },
+        uploads: std.json.Value.parse(r#"{"sightings":[{"name":"list.txt","ref":"12","size":100,"type":"text/plain"}]}"#)?,
+    }
+    let _ = file_event(mut board, 7, selected, 0)?
+    assert bind_weather(mut board, 7, "private", child)?.accept
+    let owners = pulse.Owners.new<Board>(1, 100, 1)?
+    defer owners.release()
+    owners.open("user", 1, move board)?
+    owners.join("user", 7, 2, { _, _ => () })?
+    // The old leave lost its chance to clean up state while a native
+    // handler was busy. The directory could still revoke the membership.
+    assert owners.leave("user", 7) == .Some(0)
+    let request = phxview.JoinRequest {
+        root: "private", token: "wrong", path: "/log/private",
+        params: std.json.Value.parse(r#"{"_csrf_token":"csrf"}"#)?,
+    }
+    let denied = try owners.join_with("user", 8, 3, { state, _ =>
+        authorize_root(state, request)?
+    }, { mut state, connection =>
+        connected(mut state, request, connection)?
+    })
+    assert denied is .Err(.InvalidToken)
+    let bytes = owners.with("user", 4, { mut state => state.transfer.reserved() })?
+    assert bytes == 100
+    request.token = "ticket"
+    let accepted = owners.join_with("user", 8, 5, { state, _ =>
+        authorize_root(state, request)?
+    }, { mut state, connection =>
+        connected(mut state, request, connection)?
+    })?
+    assert accepted.accept
+    owners.handle("user", 8, 6, { mut state =>
+        assert state.transfer.reserved() == 0
+        assert bind_weather(mut state, 8, "private", child)?.accept
+        assert verified(state)?
+    })?
+}
+
+test "a sticky weather view survives same-peer navigation and loses authority on replacement" {
+    let board = mount("private", "csrf", "ticket")?
+    install_station(mut board, "weather-ticket", .Socket, .Sticky)?
+    let child = channels.Message {
+        topic: "lv:weather-private", event: "phx_join",
+        payload: std.json.Value.parse(r#"{"session":"weather-ticket","params":{"_csrf_token":"csrf"},"sticky":true}"#)?,
+    }
+    let event = channels.Message {
+        topic: "lv:weather-private", event: "event",
+        payload: std.json.Value.parse(r#"{"type":"form","event":"weather","value":"_csrf_token=csrf&revision=0&sky=Rain"}"#)?,
+    }
+    let request = phxview.JoinRequest {
+        root: "private", token: "ticket", path: "/log/private/summary", navigating: true,
+        params: std.json.Value.parse(r#"{"_csrf_token":"csrf"}"#)?,
+    }
+    let peer = pulse.Connection { id: 4, peers: 0, phase: .Reconnect }
+    assert bind_weather(mut board, peer.id, "private", child)?.accept
+    leave_weather(mut board, peer.id, "lv:private")
+    authorize_root(board, request)?
+    assert connected(mut board, request, peer)?.accept
+    let .Some(first) = board.summary else { fail pulse.Error.MissingKey }
+    assert first.wire.id("station").is_some()
+    let _ = weather_event(mut board, peer.id, "private", event)?
+    assert weather_revision(board) == 1
+    let replacement = pulse.Connection { id: 5, peers: 0, phase: .Reconnect }
+    assert connected(mut board, request, replacement)?.accept
+    assert (try weather_event(mut board, peer.id, "private", event)) is .Err(.InvalidToken)
+    assert bind_weather(mut board, replacement.id, "private", child)?.accept
+    leave_weather(mut board, peer.id, child.topic)
+    event.payload = std.json.Value.parse(r#"{"type":"form","event":"weather","value":"_csrf_token=csrf&revision=1&sky=Clear"}"#)?
+    let _ = weather_event(mut board, replacement.id, "private", event)?
+    assert weather_revision(board) == 2
+    leave_weather(mut board, replacement.id, child.topic)
+    assert (try weather_event(mut board, replacement.id, "private", event)) is .Err(.InvalidToken)
+}
+
+test "a regular nested channel cannot rejoin on the summary" {
+    let board = mount("private", "csrf", "ticket")?
+    install_station(mut board, "weather-ticket", .Socket)?
+    let _ = summary_join(mut board)?
+    let child = channels.Message {
+        topic: "lv:weather-private", event: "phx_join",
+        payload: std.json.Value.parse(r#"{"session":"weather-ticket","params":{"_csrf_token":"csrf"},"sticky":false}"#)?,
+    }
+    assert (try bind_weather(mut board, 3, "private", child)) is .Err(.InvalidToken)
+    let .Some(report) = board.summary else { fail pulse.Error.MissingKey }
+    assert report.wire.id("station").is_none()
+}
+
+test "only a separately authorized sticky root may join ahead of the main membership" {
+    let owners = pulse.Owners.new<Board>(2, 100, 1)?
+    defer owners.release()
+    let ordinary = mount("private", "csrf", "ticket")?
+    install_station(mut ordinary, "weather-ticket", .Socket)?
+    owners.open("ordinary", 1, move ordinary)?
+    let board = mount("private", "csrf", "ticket")?
+    install_station(mut board, "weather-ticket", .Socket, .Sticky)?
+    owners.open("persistent", 1, move board)?
+    let child = channels.Message {
+        topic: "lv:weather-private", event: "phx_join",
+        payload: std.json.Value.parse(r#"{"session":"weather-ticket","params":{"_csrf_token":"csrf"},"sticky":false}"#)?,
+    }
+    assert (try join_weather(owners, "ordinary", "private", 8, child, 2)) is .Err(.NotJoined)
+    child.payload = std.json.Value.parse(r#"{"session":"wrong","params":{"_csrf_token":"csrf"},"sticky":true}"#)?
+    assert (try join_weather(owners, "persistent", "private", 8, child, 3)) is .Err(.InvalidToken)
+    child.payload = std.json.Value.parse(r#"{"session":"weather-ticket","params":{"_csrf_token":"wrong"},"sticky":true}"#)?
+    assert (try join_weather(owners, "persistent", "private", 8, child, 4)) is .Err(.InvalidToken)
+    child.payload = std.json.Value.parse(r#"{"session":"weather-ticket","params":{"_csrf_token":"csrf"},"sticky":true}"#)?
+    assert (try join_weather(owners, "ordinary", "private", 8, child, 5)) is .Err(.InvalidToken)
+    assert (try join_weather(owners, "persistent", "wrong", 8, child, 5)) is .Err(.InvalidToken)
+    assert join_weather(owners, "persistent", "private", 8, child, 6)?.accept
+    assert (try owners.handle("persistent", 8, 7, { mut state => weather_revision(state) })) is .Err(.NotJoined)
+    let request = phxview.JoinRequest {
+        root: "private", token: "ticket", path: "/log/private/summary", navigating: true,
+        params: std.json.Value.parse(r#"{"_csrf_token":"csrf"}"#)?,
+    }
+    let joined = owners.join_with("persistent", 8, 8, { state, _ => authorize_root(state, request)? },
+        { mut state, connection => connected(mut state, request, connection)? })?
+    assert joined.accept
+    owners.handle("persistent", 8, 9, { mut state =>
+        let .Some(active) = state.station else { fail pulse.Error.MissingKey }
+        assert active.gate.bound(8)
+    })?
+}

@@ -1,0 +1,129 @@
+namespace routes
+
+@derive(std.Json)
+priv struct InventoryMount {
+    first_id: u32,
+    declarations: Vec<Inspection>,
+}
+
+@derive(std.Json)
+priv struct InventoryEntry {
+    declaration: Inspection,
+    pattern: Option<str> = .None,
+    via: Vec<u32> = [],
+    blocked_at: Option<u64> = .None,
+}
+
+@derive(std.Json)
+priv struct MountedInventory {
+    host_pattern: str,
+    mounts: Vec<InventoryMount>,
+    routes: Vec<InventoryEntry>,
+}
+
+// A host selector has a global ID index, but each slot belongs to
+// just one host. Never read a declaration at another site's local slot.
+@budget(max_heap_allocs: 0)
+priv fn level_slot(parent: CheckTable, method: http.Method, id: u32) -> Option<u64> {
+    let i = parent.slots.find(id) ?? return .None
+    if i >= parent.table.len() { return .None }
+    let route = parent.table[i]
+    if route.id != id || route.method != method || route.forward_prefix.is_empty() { return .None }
+    .Some(i)
+}
+
+priv fn inventory_mount(
+    parent: CheckTable, depth: u64, first_id: u32,
+) -> InventoryMount fails { InvalidMount } {
+    let bad = InvalidMount { depth, first_id }
+    if first_id.to_u64() + 2 * FORWARD_METHODS.len() > std.u32.MAX.to_u64() { fail bad }
+    let host = parent.host.to_owned()
+    let declarations: Vec<Inspection> = []
+    for i in 0..FORWARD_METHODS.len() {
+        let method = FORWARD_METHODS[i]
+        let id = first_id + (2 * i).to_u32()
+        let prefix = level_slot(parent, method, id)
+        let wildcard = level_slot(parent, method, id + 1)
+        if prefix.is_none() && wildcard.is_none() { continue }
+        let top = prefix ?? fail bad
+        let rest = wildcard ?? fail bad
+        if !forwarding_pair(parent.table[top], parent.table, parent.slots) { fail bad }
+        declarations.push(info(parent.table[top], method, host))
+        declarations.push(info(parent.table[rest], method, host))
+    }
+    if declarations.is_empty() { fail bad }
+    InventoryMount { first_id, declarations }
+}
+
+// Rows appear in pairs, first the prefix, then the wildcard. A declared
+// HEAD can pass through a parent that only declares GET.
+priv fn declared_mount(level: InventoryMount, method: http.Method) -> Option<u64> {
+    let wanted = http.method_name(method)
+    let fallback: Option<u64> = .None
+    for i in 0..(level.declarations.len() / 2) {
+        let at = i * 2
+        let verb = level.declarations[at].method
+        if verb == wanted { return .Some(at) }
+        if method == .Head && verb == "GET" { fallback = .Some(at) }
+    }
+    fallback
+}
+
+// Assemble a display pattern once, from outermost to innermost. A
+// non-root part uses the wildcard of every preceding mount. The bare
+// prefix remains selected for any subsequent chain of root mounts.
+priv fn inventory_entry(route: Route, host: str, mounts: [InventoryMount]) -> InventoryEntry {
+    let declaration = info(route, route.method, host)
+    let via: Vec<u32> = Vec.with_capacity(mounts.len())
+    let pattern = ""
+    let tails = 0u64
+    for depth in 0..mounts.len() {
+        let level = mounts[depth]
+        let at = declared_mount(level, route.method) ?? {
+            return InventoryEntry { declaration, blocked_at: .Some(depth) }
+        }
+        let prefix = level.declarations[at]
+        let id = prefix.id ?? { return InventoryEntry { declaration, blocked_at: .Some(depth) } }
+        via.push(id)
+        if prefix.pattern != "/" {
+            pattern.push(prefix.pattern)
+            tails = depth
+        }
+    }
+    if route.pattern != "/" {
+        pattern.push(route.pattern)
+        tails = mounts.len()
+    }
+    if pattern.is_empty() { pattern.push("/") }
+    for i in 0..tails { via[i] += 1 }
+    InventoryEntry { declaration, pattern: .Some(move pattern), via }
+}
+
+priv fn inventory_chain(root: CheckTable, through: [CheckMount]) -> str fails { InvalidMount } {
+    let mounts: Vec<InventoryMount> = Vec.with_capacity(through.len())
+    for depth in 0..through.len() {
+        let parent = level_table(root, through, depth)
+        mounts.push(inventory_mount(parent, depth, through[depth].first_id)?)
+    }
+    let leaf = level_table(root, through, through.len())
+    let host = leaf.host.to_owned()
+    let rows: Vec<InventoryEntry> = Vec.with_capacity(leaf.table.len())
+    for route in leaf.table { rows.push(inventory_entry(route, host, mounts)) }
+    std.json.encode(MountedInventory { host_pattern: root.host.to_owned(), mounts, routes: rows })
+}
+
+/// Describe child declarations under explicit parent mounts. Does not
+/// compile a router, try an example target or call any application code.
+pub fn Matcher.inventory_through(
+    compiled: Matcher, through: [CheckMount],
+) -> str fails { InvalidMount } {
+    inventory_chain(local_check_table(compiled), through)?
+}
+
+/// Select the site before listing child declarations. The JSON contains
+/// the configured host pattern but never the received authority or SNI.
+pub fn Hosts.inventory_through(
+    sites: Hosts, host: str, through: [CheckMount], sni: Option<[u8]> = .None,
+) -> str fails { HostError, InvalidMount } {
+    inventory_chain(hosted_check_table(sites, host, sni)?, through)?
+}

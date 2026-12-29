@@ -1,0 +1,184 @@
+/// An encrypted, bounded draft. The browser submits controls for existing
+/// keys. The next key is kept in the session, never in an add button.
+namespace postage
+
+priv const PARCEL_PAGE: u32 = 50
+priv const PARCEL_FORM: u32 = 51
+priv const MAX_PARCELS: u64 = 4
+priv const PARCEL_MAX_BODY: u64 = 1536
+
+@derive(std.Json)
+priv struct Box {
+    key: u64,
+    units: str,
+    care: Vec<str> = [],
+}
+
+@derive(std.Json)
+priv struct Draft {
+    revision: u64,
+    next_key: u64,
+    boxes: Vec<Box>,
+}
+
+priv fn care_choices() -> Vec<views.Choice> {
+    [
+        views.Choice { value: "fragile", label: "Fragile" },
+        views.Choice { value: "upright", label: "Keep upright" },
+    ]
+}
+
+priv fn parcel_units(text: str) -> Option<u64> {
+    let units = std.num.parse_u64(text) ?? return .None
+    if units > 0 && units <= 1000 { .Some(units) } else { .None }
+}
+
+priv fn shipment_units(draft: Draft) -> Option<u64> {
+    let total = 0u64
+    for item in draft.boxes {
+        let units = parcel_units(item.units)?
+        if units > 1000 - total { return .None }
+        total += units
+    }
+    .Some(total)
+}
+
+priv fn parcel_rows(site: Catalog, state: session.Session, draft: Draft, status: u16)
+    -> http.Response fails { views.Error, html.Error, routes.LinkError } {
+    let config = views.Form {
+        id: "shipment", action: site.shops.path(PARCEL_FORM, [])?,
+        csrf: state.csrf(), method: .Post,
+    }
+    // The form is the submit bar. The rows and their edit buttons live
+    // in the following section and use this same form owner.
+    let group = config.detached_path("boxes")?
+    let values: Vec<(u64, str)> = []
+    for item in draft.boxes { values.push((item.key, item.units.clone())) }
+    let handling = care_choices()
+    let controls = group.inputs_for<str>(values, { path, text, i =>
+        let id = values[i].0
+        let field = views.Field {
+            path: path.child("units")?, label: "Units in parcel $id", value: text.clone(), required: true,
+            rest: views.Globals { attrs: [("maxlength", "4"), ("inputmode", "numeric")] },
+        }
+        if status == 422 && parcel_units(text).is_none() {
+            field.errors.push("Enter 1 to 1000 units.")
+        }
+        let input = field.input(.Text)?
+        let care = views.Field { path: path.child("care")?, label: "Handling for parcel $id" }
+        let marker = care.selection_marker()?
+        let menu = care.multiple_select(handling, draft.boxes[i].care)?
+        let before = if i > 0 { group.row_button(.Earlier(id), "Move parcel $id earlier")? }
+            else { html.Html.empty() }
+        let after = if i + 1 < values.len() { group.row_button(.Later(id), "Move parcel $id later")? }
+            else { html.Html.empty() }
+        let drop = if values.len() > 1 { group.row_button(.Drop(id), "Remove parcel $id")? }
+            else { html.Html.empty() }
+        html.strict"<fieldset><legend>Parcel $id</legend>$input$marker$menu$before$after$drop</fieldset>"?
+    })?
+    let save = group.row_button(.Save, "Use total")?
+    let append = if values.len() < MAX_PARCELS { group.row_button(.Append, "Add parcel")? }
+        else { html.Html.empty() }
+    let first = if values.len() < MAX_PARCELS { group.row_button(.Prepend, "Add at start")? }
+        else { html.Html.empty() }
+    let version = config.detached_path("_revision")?.hidden("${draft.revision}")?
+    // Enter in a text input should choose Save, never a structural operation.
+    let form = views.form(config, save)?
+    let hint = if status == 422 {
+        html.strict"<p role=\"alert\">Check every parcel and keep the total at or below 1000 units.</p>"?
+    } else { html.Html.empty() }
+    let page = html.strict"""
+        <main><h1>Split a shipment</h1>
+          <p>Handling notes stay with each parcel in this draft. Only units affect the estimate.</p>
+          $hint$form
+          <section aria-label="Parcels">$version$first$controls$append</section>
+        </main>
+        """?
+    controller.browser_headers(http.Response.html(status, move page))
+}
+
+priv fn apply_boxes(mut draft: Draft, fields: controller.Params) -> views.RowAction fails { controller.Error } {
+    let group = views.Path.scoped("shipment", "boxes") ?? fail controller.Error.BadInput
+    let keys: Vec<u64> = []
+    for item in draft.boxes { keys.push(item.key) }
+    let policy = views.RowPolicy {
+        min_rows: 1, max_rows: MAX_PARCELS, next_key: .Some(draft.next_key),
+        allow_drop: true, order: .Buttons,
+    }
+    let rules = [views.FieldRule { name: "units" }, views.FieldRule.selection("care")]
+    let edit = group.read_edit(keys, rules, fields.pairs, policy)
+        ?? fail controller.Error.BadInput
+    let boxes: Vec<Box> = []
+    let handling = care_choices()
+    for row in edit.rows {
+        let text = if edit.inserted == .Some(row.key) { "" }
+            else { row.require("units") ?? fail controller.Error.BadInput }
+        if text.len() > 4 { fail controller.Error.TooLarge }
+        let care: Vec<str> = []
+        if row.submitted("care") {
+            care = permitted(row.all("care"), handling) ?? fail controller.Error.BadInput
+        } else if edit.inserted != .Some(row.key) {
+            for prior in draft.boxes {
+                if prior.key == row.key { care = prior.care.clone(); break }
+            }
+        }
+        boxes.push(Box { key: row.key, units: text, care })
+    }
+    if edit.inserted.is_some() { draft.next_key += 1 }
+    draft.revision += 1
+    draft.boxes = move boxes
+    edit.action
+}
+
+priv fn parcels(site: Catalog, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Random }
+    fails { session.Error } {
+    let now = seconds()?
+    let config = cookies()
+    let state = if req.method() == .Get {
+        session.load(req, config, site.keys, now)?
+    } else {
+        let saved = session.existing(config, site.keys, req.header("Cookie") ?? "", now)?
+        saved ?? return http.Response.empty(403)
+    }
+    let draft = if state.get("draft") is .Some(saved) {
+        std.json.decode<Draft>(saved) ?? fail session.Error.Unavailable
+    } else {
+        if req.method() != .Get { return http.Response.empty(403) }
+        let fresh = Draft { revision: 1, next_key: 2, boxes: [Box { key: 1, units: "" }] }
+        state.put("draft", std.json.encode(fresh))
+        move fresh
+    }
+    if req.method() == .Get {
+        let page = parcel_rows(site, state, draft, 200) ?? return http.Response.empty(500)
+        return state.commit(config, site.keys, now, move page)?
+    }
+    let data = try {
+        controller.form_data(req, controller.Limits { bytes: PARCEL_MAX_BODY, fields: 24, files: 0 })?
+    } catch { err => return http.Response.empty(err.status()) }
+    let token = data.csrf_field() ?? return http.Response.empty(400)
+    state.protect(config, req, token) ?? return http.Response.empty(403)
+    for (key, _) in data.fields.pairs {
+        if key != "_csrf_token" && key != "_revision" && !key.starts_with("boxes[") {
+            return http.Response.empty(400)
+        }
+    }
+    let revision = data.fields.require("_revision") ?? return http.Response.empty(400)
+    if revision != "${draft.revision}" || draft.revision == std.u64.MAX || draft.next_key == std.u64.MAX {
+        return http.Response.empty(409)
+    }
+    let action = try { apply_boxes(mut draft, data.fields)? } catch {
+        err => return http.Response.empty(err.status()),
+    }
+    state.put("draft", std.json.encode(draft))
+    let reply = if action != .Save {
+        let local = site.shops.path(PARCEL_PAGE, []) ?? return http.Response.empty(500)
+        http.Response.empty(303).with_header("Location", local)
+    } else if shipment_units(draft) is .Some(units) {
+        let local = site.shops.path(EDITOR, []) ?? return http.Response.empty(500)
+        http.Response.empty(303).with_header("Location", local)
+            .with_header("Set-Cookie", "units=$units; Path=/quote; HttpOnly; SameSite=Lax")
+    } else {
+        parcel_rows(site, state, draft, 422) ?? return http.Response.empty(500)
+    }
+    state.commit(config, site.keys, now, move reply)?
+}

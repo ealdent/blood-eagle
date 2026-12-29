@@ -1,0 +1,480 @@
+namespace generator
+
+/// Older application-owned sockets only implement SocketSessions.subject.
+/// Reconstruct their original registry when extending those projects.
+priv fn socket_session_reads(p: Project) -> bool {
+    for f in p.features {
+        if f.kind == "socket" { return f.options.contains("session_reads") }
+    }
+    false
+}
+
+/// Sockets with session_reads but no session_grants share an empty lock.
+/// Their lookup reports a busy store even for a grant it has verified.
+priv fn socket_session_grants(p: Project) -> bool {
+    for f in p.features {
+        if f.kind == "socket" { return f.options.contains("session_grants") }
+    }
+    false
+}
+
+priv fn guarded_source(p: Project, f: Feature) -> str {
+    let source = r#"namespace @app@
+
+@derive(Eq)
+priv enum SocketGrant { Active(auth.Scope), Busy, Denied }
+
+/// The listener and its workers must recheck the same live grant.
+priv shareable service SocketSessions {
+    fn resume(token: str, now: u64) -> SocketGrant
+}
+
+/// since is the earliest time the store accepted this grant. A session is
+/// invalid before it was issued, and a renewed scope does not record when.
+priv struct SocketProof { actor: auth.Scope, since: u64 }
+
+/// Grants already verified under the account lock, by private token.
+/// Never log or publish the keys.
+priv struct SocketGrants { live: Map<str, SocketProof> = Map.new() }
+
+// The default account directory holds at most this many sessions.
+priv const MAX_SOCKET_GRANTS: u64 = 16384
+
+priv fn SocketGrants.keep(mut known: SocketGrants, token: str, actor: auth.Scope, now: u64) {
+    if known.live.index_of_str_opt(token) is .Some(i) {
+        let proofs = known.live.values_view_mut()
+        if now < proofs[i].since { proofs[i].since = now }
+        return
+    }
+    if known.live.len() >= MAX_SOCKET_GRANTS {
+        known.live.retain { _, proof => now < proof.actor.expires_at }
+        if known.live.len() >= MAX_SOCKET_GRANTS { return }
+    }
+    known.live.insert(token.clone(), SocketProof { actor: actor.clone(), since: now })
+}
+
+priv layer SocketLookup(accounts: std.sync.Shared<std.sync.Mutex<auth.@directory@>>,
+    grants: std.sync.Shared<std.sync.Mutex<SocketGrants>>): SocketSessions {
+    fn resume(token: str, now: u64) -> SocketGrant {
+        // Hold the grants only for this short lookup. Always try the account
+        // lock without waiting so a journal commit cannot stall the listener.
+        grants.with_mutex { mut known =>
+            let result = accounts.try_with_mutex { state => try state.resume(token, now) }
+            let .Some(lookup) = result else {
+                // SocketAccounts drops a revoked grant before the revocation
+                // returns. One still held here has not been revoked.
+                let proof = known.live.get_str(token) ?? return .Busy
+                if now >= proof.actor.expires_at { return .Denied }
+                // The clock moved back. Only the store knows if this is too early.
+                if now < proof.since { return .Busy }
+                return .Active(proof.actor.clone())
+            }
+            let .Ok(actor) = lookup else {
+                let _ = known.live.remove(token)
+                return .Denied
+            }
+            if actor.user.subject.len() != 43 { return .Denied }
+            known.keep(token, actor, now)
+            .Active(move actor)
+        }
+    }
+}
+
+priv fn socket_change<R>(grants: std.sync.Shared<std.sync.Mutex<SocketGrants>>,
+    move result: Result<R, auth.Error>) -> R fails { auth.Error } {
+    match move result {
+        .Ok(value) => move value,
+        .Err(err) => {
+            // An uncertain commit invalidates every earlier answer.
+            if err == .Storage { grants.with_mutex { mut known => known.live.clear() } }
+            fail err
+        },
+    }
+}
+
+/// Keep the user's other valid sessions. A sign-in can retire the oldest one.
+priv fn recheck_sockets(grants: std.sync.Shared<std.sync.Mutex<SocketGrants>>, subject: str, now: u64)
+    needs { auth.Accounts } {
+    let tokens = grants.with_mutex { known =>
+        let found: Vec<(str, u64)> = []
+        for i in 0..known.live.len() {
+            let proof = known.live.values_view()[i]
+            if proof.actor.user.subject == subject { found.push((known.live.keys_view()[i].clone(), proof.since)) }
+        }
+        move found
+    }
+    for (token, since) in tokens {
+        // A slow operation can finish after a newer session was issued. Its
+        // own start time would reject that session without a revocation.
+        if (try auth.Accounts.resume(token, std.num.max(now, since))).is_err() {
+            grants.with_mutex { mut known => let _ = known.live.remove(token) }
+        }
+    }
+}
+
+priv fn socket_granted(grants: std.sync.Shared<std.sync.Mutex<SocketGrants>>,
+    move result: Result<auth.Grant, auth.Error>, now: u64) -> auth.Grant needs { auth.Accounts } fails { auth.Error } {
+    let grant = socket_change<auth.Grant>(grants, move result)?
+    recheck_sockets(grants, grant.scope.user.subject, now)
+    grant
+}
+
+/// Every account change must pass through this layer. It settles the socket
+/// grants before returning, so none outlives a completed logout or revocation.
+priv layer SocketAccounts(grants: std.sync.Shared<std.sync.Mutex<SocketGrants>>): auth.Accounts
+    needs { auth.Accounts } {
+    fn request(email: str, now: u64, register: bool) -> Option<auth.Delivery> fails { auth.Error } {
+        socket_change<Option<auth.Delivery>>(grants, try auth.Accounts.request(email, now, register))?
+    }
+    fn consume(token: str, now: u64) -> auth.Grant fails { auth.Error } {
+        socket_granted(grants, try auth.Accounts.consume(token, now), now)?
+    }
+    fn resume(token: str, now: u64) -> auth.Scope fails { auth.Error } { auth.Accounts.resume(token, now)? }
+    fn renew(token: str, now: u64) -> auth.Grant fails { auth.Error } {
+        socket_granted(grants, try auth.Accounts.renew(token, now), now)?
+    }
+    fn logout(token: str) -> bool fails { auth.Error } {
+        let removed = socket_change<bool>(grants, try auth.Accounts.logout(token))?
+        grants.with_mutex { mut known => let _ = known.live.remove(token) }
+        removed
+    }
+    fn logout_all(token: str, now: u64) -> u64 fails { auth.Error } {
+        let owner = auth.Accounts.resume(token, now)?
+        let removed = socket_change<u64>(grants, try auth.Accounts.logout_all(token, now))?
+        recheck_sockets(grants, owner.user.subject, now)
+        removed
+    }
+    fn change_email(token: str, email: str, now: u64) -> auth.Delivery fails { auth.Error } {
+        socket_change<auth.Delivery>(grants, try auth.Accounts.change_email(token, email, now))?
+    }
+    fn confirm_email(token: str, proof: str, now: u64) -> auth.Grant fails { auth.Error } {
+        socket_granted(grants, try auth.Accounts.confirm_email(token, proof, now), now)?
+    }
+    fn set_password(token: str, password: str, now: u64) -> auth.Grant fails { auth.Error } {
+        socket_granted(grants, try auth.Accounts.set_password(token, password, now), now)?
+    }
+    fn sign_in(email: str, password: str, now: u64) -> auth.Grant fails { auth.Error } {
+        socket_granted(grants, try auth.Accounts.sign_in(email, password, now), now)?
+    }
+}
+
+priv fn socket_label(text: str) -> bool {
+    if text.len() != 43 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' {
+            continue
+        }
+        return false
+    }
+    true
+}
+
+priv fn socket_subject(token: str) -> Option<str> needs { SocketSessions, std.sys.Clock } {
+    let time = std.sys.Clock.wall().ns
+    if time < 0 { return .None }
+    let .Active(actor) = SocketSessions.resume(token, time.to_u64() / 1000000000) else { return .None }
+    .Some(actor.user.subject.clone())
+}
+
+/// The encrypted browser session is the only credential accepted here.
+/// Never send the token to a topic, presence metadata or a log.
+priv fn socket_cookie(req: channels.Connect, config: session.Config, keys: session.Keys)
+    -> Option<str> needs { std.sys.Random, std.sys.Clock } {
+    let expected = config.origin.clone() ?? return .None
+    if req.origin.is_empty() {
+        // A same-origin browser GET can omit Origin on a long poll.
+        if req.transport != .LongPoll || req.headers.lookup_str("sec-fetch-site") != .Some("same-origin") {
+            return .None
+        }
+    } else if req.origin != expected { return .None }
+    let cookie = req.headers.lookup_str("cookie") ?? return .None
+    let time = std.sys.Clock.wall().ns
+    if time < 0 { return .None }
+    let state = session.open(config, keys, cookie, time.to_u64() / 1000000000) ?? return .None
+    state.get("account_token")
+}
+
+priv fn @key@_socket_connect(req: channels.Connect, config: session.Config, keys: session.Keys)
+    -> Option<str> needs { SocketSessions, std.sys.Random, std.sys.Clock } {
+    let token = socket_cookie(req, config, keys) ?? return .None
+    let _ = socket_subject(token) ?? return .None
+    .Some(move token)
+}
+
+priv layer SocketGuard(config: session.Config, keys: session.Keys): channels.Guard
+    needs { SocketSessions, std.sys.Random, std.sys.Clock } {
+    fn active(identity: str) -> bool { socket_subject(identity).is_some() }
+    fn resume(identity: str, request: channels.Connect) -> bool {
+        let same = socket_cookie(request, config, keys) ?? return false
+        std.crypto.ct_eq(identity, same)
+    }
+}
+"#
+    let owner = if persistent_accounts(p) { "Durable" } else { "Directory" }
+    template(source.replace("@directory@", owner), p, f)
+}
+
+priv fn guarded_test(p: Project, f: Feature) -> str {
+    let source = r#"namespace @app@
+
+priv const SOCKET_READER: str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
+priv layer TestSocketSessions: SocketSessions {
+    fn resume(token: str, _now: u64) -> SocketGrant {
+        if token != "fixture" { return .Denied }
+        .Active(auth.Scope {
+            user: auth.User { id: 1, email: "viewer@example.test", subject: SOCKET_READER.clone() },
+            authenticated_at: 1, expires_at: std.u64.MAX,
+        })
+    }
+}
+
+test "@model@ socket requires the authenticated browser, rechecking origin and session on resume" {
+    provide { std.sys.Host, TestSocketSessions } {
+        let origin = "http://127.0.0.1:4000"
+        let config = session.Config { secure: false, origin: .Some(origin.clone()) }
+        let keys = session.Keys.fresh()?
+        let now = std.sys.Clock.wall().ns.to_u64() / 1000000000
+        let state = session.open(config, keys, "", now)?
+        state.put("account_token", "fixture")
+        let cookie = state.header(config, keys, now)? ?? fail session.Error.Unavailable
+        let req = channels.Connect { origin, target: "/socket/websocket", transport: .WebSocket }
+        provide { SocketRegistry(config, keys), SocketGuard(config, keys) } {
+            let hub = channels.Hub.new(channels.Limits {})
+            assert (try hub.connect(req)).is_err()
+            req.headers.insert("cookie", cookie.split(";")[0].clone())
+            let id = hub.connect(req)?
+            assert hub.active(id) && hub.resume(id, req)
+            req.origin = "https://elsewhere.example.test"
+            assert !hub.resume(id, req) && (try hub.connect(req)).is_err()
+            req.origin = ""
+            assert !hub.resume(id, req)
+            req.transport = .LongPoll
+            req.headers.insert("sec-fetch-site", "same-origin")
+            assert hub.resume(id, req)
+            assert hub.disconnect(id)
+        }
+    }
+}
+"#
+    source.push(socket_contention_test(p))
+    template(source, p, f)
+}
+
+priv fn scoped_channel_test(tracked: bool) -> str {
+    let source = r#"namespace @app@
+
+test "@model@ @purpose@ uses only the public account subject" {
+    provide { std.sys.Host, TestSocketSessions } {
+        let keys = session.Keys.fresh()?
+        let config = session.Config { secure: false }
+        provide { SocketRegistry(config, keys) } {
+            let join = channels.Message { topic: "@key@:$SOCKET_READER", event: "phx_join" }
+            let other = channels.Message {
+                topic: "@key@:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB", event: "phx_join",
+            }
+            assert !channels.SocketHandler.join(1, "fixture", other).accept
+            assert !channels.SocketHandler.join(1, "expired", join).accept
+            let answer = channels.SocketHandler.join(1, "fixture", join)
+            assert answer.accept
+@checks@        }
+    }
+}
+"#
+    let checks = if tracked {
+        r#"            let .Some(entry) = answer.presence else { fail session.Error.Unavailable }
+            assert entry.key == SOCKET_READER
+"#
+    } else {
+        r#"            let event = channels.Message { topic: join.topic.clone(), event: "echo" }
+            assert channels.SocketHandler.handle(1, "fixture", event).reply is .Ok(_)
+            assert channels.SocketHandler.handle(1, "expired", event).close
+"#
+    }
+    source.replace("@purpose@", if tracked { "presence" } else { "channel" }).replace("@checks@", checks)
+}
+
+priv fn socket_contention_test(p: Project) -> str {
+    let example = r#"
+priv fn read_socket_grant(grant: auth.Grant) -> bool needs { SocketSessions } {
+    for _ in 0..256 {
+        if SocketSessions.resume(grant.token, 103) != .Active(grant.scope.clone()) { return false }
+    }
+    true
+}
+
+priv fn check_busy_socket() needs { std.sys.Random, std.tasks.Tasks@storage@ } fails { auth.Error } {
+    let accounts = std.sync.Shared.new_mutex(@directory@?)
+    defer std.sync.Shared.release_mutex(move accounts)
+    let grants = std.sync.Shared.new_mutex(SocketGrants {})
+    defer std.sync.Shared.release_mutex(move grants)
+    provide { auth.@provider@(accounts), SocketAccounts(grants), SocketLookup(accounts, grants) } {
+        let delivery = auth.Accounts.request("viewer@example.test", 101, true)? ?? fail auth.Error.InvalidCredentials
+        let grant = auth.Accounts.consume(delivery.token, 102)?
+        // Nothing has verified this grant yet, so a busy store cannot vouch for it.
+        assert accounts.with_mutex({ _state => SocketSessions.resume(grant.token, 103) }) == .Busy
+        scope {
+            let worker = fork { read_socket_grant(grant) }
+            let listener = read_socket_grant(grant)
+            let completed = std.tasks.Task.join_ok<bool>(move worker)
+            assert listener && completed
+        }
+        accounts.with_mutex { _state =>
+            assert SocketSessions.resume(grant.token, 104) == .Active(grant.scope.clone())
+            assert SocketSessions.resume(grant.token, grant.scope.expires_at) == .Denied
+        }
+        assert SocketSessions.resume(grant.token, grant.scope.expires_at) == .Denied
+        assert SocketSessions.resume(grant.token, 105) == .Active(grant.scope.clone())
+        // Revoking one session keeps the user's other grant.
+        let again = auth.Accounts.request("viewer@example.test", 200, false)? ?? fail auth.Error.InvalidCredentials
+        let other = auth.Accounts.consume(again.token, 201)?
+        assert SocketSessions.resume(other.token, 202) == .Active(other.scope.clone())
+        // This renewal started before the other session was issued.
+        let renewed = auth.Accounts.renew(grant.token, 200)?
+        accounts.with_mutex { _state =>
+            assert SocketSessions.resume(grant.token, 204) == .Busy
+            assert SocketSessions.resume(other.token, 204) == .Active(other.scope.clone())
+        }
+        assert SocketSessions.resume(grant.token, 205) == .Denied
+        assert SocketSessions.resume(renewed.token, 205) == .Active(renewed.scope.clone())
+        // The renewed scope keeps its first sign-in time, 102. Between then and
+        // the renewal the token is invalid, so a busy store must not accept it.
+        assert renewed.scope.authenticated_at == 102
+        assert accounts.with_mutex({ _state => SocketSessions.resume(renewed.token, 150) }) == .Busy
+        assert SocketSessions.resume(renewed.token, 150) == .Denied
+        // A verified earlier time extends the grant back to it, no further.
+        assert SocketSessions.resume(renewed.token, 205) is .Active(_)
+        assert accounts.with_mutex({ _state => SocketSessions.resume(renewed.token, 203) }) == .Busy
+        assert SocketSessions.resume(renewed.token, 203) is .Active(_)
+        accounts.with_mutex { _state =>
+            assert SocketSessions.resume(renewed.token, 203) == .Active(renewed.scope.clone())
+            assert SocketSessions.resume(renewed.token, 202) == .Busy
+        }
+        assert auth.Accounts.logout(renewed.token)?
+        assert accounts.with_mutex({ _state => SocketSessions.resume(renewed.token, 206) }) == .Busy
+        assert auth.Accounts.logout_all(other.token, 207)? == 1
+        assert accounts.with_mutex({ _state => SocketSessions.resume(other.token, 208) }) == .Busy
+        assert SocketSessions.resume(other.token, 209) == .Denied
+    }
+}
+
+test "socket readers keep a verified grant while the store is busy, never one that expired or was revoked" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+@check@    }
+}
+
+priv layer SocketTestRoom: channels.SocketHandler {
+    fn connect(req: channels.Connect) -> Option<str> { .Some(req.target.clone()) }
+    fn join(_id: u64, _token: str, _message: channels.Message) -> channels.Join { channels.Join { accept: true } }
+    fn handle(_id: u64, _token: str, _message: channels.Message) -> channels.Action { channels.Action {} }
+    fn leave(_id: u64, _token: str, _topic: str) {}
+}
+
+priv fn check_busy_delivery() needs { std.sys.Random, std.sys.Clock@storage@ }
+    fails { auth.Error, session.Error, channels.Access } {
+    let accounts = std.sync.Shared.new_mutex(@directory@?)
+    defer std.sync.Shared.release_mutex(move accounts)
+    let grants = std.sync.Shared.new_mutex(SocketGrants {})
+    defer std.sync.Shared.release_mutex(move grants)
+    let config = session.Config { secure: false }
+    let keys = session.Keys.fresh()?
+    provide { auth.@provider@(accounts), SocketAccounts(grants), SocketLookup(accounts, grants),
+        SocketGuard(config, keys) } {
+        let now = std.sys.Clock.wall().ns.to_u64() / 1000000000
+        let delivery = auth.Accounts.request("viewer@example.test", now, true)? ?? fail auth.Error.InvalidCredentials
+        let grant = auth.Accounts.consume(delivery.token, now)?
+        let event = channels.Message { topic: "test", event: "echo", reply_ref: .Some("1") }
+        provide { SocketRegistry(config, keys) } {
+            assert !channels.SocketHandler.handle(1, grant.token, event).close
+            // An event handled by the listener must not end the channel.
+            assert !accounts.with_mutex({ _state => channels.SocketHandler.handle(1, grant.token, event).close })
+        }
+        provide { SocketTestRoom } {
+            let hub = channels.Hub.new(channels.Limits {})
+            let id = hub.connect(channels.Connect { target: grant.token.clone() })?
+            assert hub.receive(id, "[\"1\",\"1\",\"test\",\"phx_join\",{}]", false) == .Accepted
+            let _ = hub.pop(id)
+            event.generation = (hub.member_reference(id, "test") ?? fail channels.Access.Denied).generation
+            // A worker result that arrives during a commit still reaches the client.
+            accounts.with_mutex { _state =>
+                let done = channels.Action { reply: .Ok(channels.Payload.empty()) }
+                assert hub.complete(id, event, move done) == .Accepted
+            }
+            assert hub.queued_bytes(id) > 0
+            let _ = hub.pop(id)
+            assert auth.Accounts.logout(grant.token)?
+            accounts.with_mutex { _state =>
+                let late = channels.Action { reply: .Ok(channels.Payload.empty()) }
+                assert hub.complete(id, event, move late) == .Ignored
+            }
+            assert hub.queued_bytes(id) == 0
+            assert !hub.active(id)
+        }
+    }
+}
+
+test "a busy store neither closes a valid channel nor drops a finished reply" {
+    provide { std.sys.Host } {
+@delivery@    }
+}
+"#
+    if persistent_accounts(p) { example.push(failed_commit_test()) }
+    let first = socket_test_store(p, example, "check_busy_socket()", "@check@")
+    let second = socket_test_store(p, first, "check_busy_delivery()", "@delivery@")
+    socket_test_store(p, second, "check_failed_commit(broken)", "@failure@")
+}
+
+priv fn failed_commit_test() -> str {
+    r#"
+priv layer SocketTestJournal(broken: std.sync.Shared<std.sync.Mutex<bool>>): auth.Storage needs { auth.Storage } {
+    fn load(limit: u64) -> Vec<auth.Row> fails { auth.Error } { auth.Storage.load(limit)? }
+    fn commit(batch: [auth.Mutation]) fails { auth.Error } {
+        if broken.with_mutex({ now => now }) { fail auth.Error.Storage }
+        auth.Storage.commit(batch)?
+    }
+}
+
+priv fn check_failed_commit(broken: std.sync.Shared<std.sync.Mutex<bool>>) needs { std.sys.Random, auth.Storage }
+    fails { auth.Error } {
+    provide { SocketTestJournal(broken) } {
+        let accounts = std.sync.Shared.new_mutex(auth.Durable.open()?)
+        defer std.sync.Shared.release_mutex(move accounts)
+        let grants = std.sync.Shared.new_mutex(SocketGrants {})
+        defer std.sync.Shared.release_mutex(move grants)
+        provide { auth.Persistent(accounts), SocketAccounts(grants), SocketLookup(accounts, grants) } {
+            let delivery = auth.Accounts.request("viewer@example.test", 101, true)? ?? fail auth.Error.InvalidCredentials
+            let grant = auth.Accounts.consume(delivery.token, 102)?
+            assert SocketSessions.resume(grant.token, 103) is .Active(_)
+            broken.with_mutex { mut now => now = true }
+            assert (try auth.Accounts.request("other@example.test", 104, true)).is_err()
+            assert accounts.with_mutex({ _state => SocketSessions.resume(grant.token, 105) }) == .Busy
+            assert SocketSessions.resume(grant.token, 105) == .Denied
+        }
+    }
+}
+
+test "a failed account commit withdraws every verified socket grant" {
+    provide { std.sys.Host } {
+        let broken = std.sync.Shared.new_mutex(false)
+        defer std.sync.Shared.release_mutex(move broken)
+@failure@    }
+}
+"#
+}
+
+priv fn socket_test_store(p: Project, example: str, call: str, slot: str = "@check@") -> str {
+    let durable = persistent_accounts(p)
+    let check = if durable {
+        r#"        let tmp = std.r#test.TempDir.with_prefix("eagle_socket")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = accountstore.Store.open(std.r#test.TempDir.path(tmp))?
+        defer accountstore.Store.release(move store)
+        provide { accountstore.Journal(store) } { @call@? }
+"#
+    } else { "        @call@?\n" }
+    example.replace("@storage@", if durable { ", auth.Storage" } else { "" })
+        .replace("@directory@", if durable { "auth.Durable.open()" } else { "auth.Directory.new(auth.Config {})" })
+        .replace("@provider@", if durable { "Persistent" } else { "Memory" })
+        .replace(slot, check.replace("@call@", call))
+}

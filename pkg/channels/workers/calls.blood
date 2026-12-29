@@ -1,0 +1,175 @@
+namespace channelwork
+
+/// Choose private server calls by topic and event. A client request cannot
+/// dispatch to this selector, even when the event names are identical.
+@derive(Copy)
+pub struct CallRules {
+    pub choose: fn(str, str) -> bool
+}
+
+pub layer DispatchCalls(pool: Pool, rules: CallRules): channels.Calls
+    needs { channels.Calls, std.sys.Clock } {
+    fn start_call(peer: u64, identity: str, message: channels.Message, move port: channels.CallSender)
+        -> channels.CallStart {
+        let choose = rules.choose
+        if !choose(message.topic, message.event) {
+            return channels.Calls.start_call(peer, identity, message, move port)
+        }
+        let now = std.sys.Clock.now() / 1_000_000
+        admit_call(pool, peer, identity, message, now, move port)
+    }
+
+    fn handle_call(peer: u64, identity: str, message: channels.Message) -> Option<channels.Answer> {
+        channels.Calls.handle_call(peer, identity, message)
+    }
+}
+
+// The pool owns at most one outstanding reply handle per admitted job.
+// Commands and completions carry only the private ticket. The sender
+// cannot be cloned into a worker snapshot or a second completion.
+priv struct Reply {
+    ticket: u64
+    port: channels.CallSender
+}
+
+priv struct Replies {
+    next: u64 = 0
+    slots: Map<u64, u64> = Map.new()
+    live: Vec<Reply> = Vec.new_linear<Reply>()
+}
+
+priv fn remove_port(mut replies: Replies, ticket: u64) -> Option<channels.CallSender> {
+    let .Some(slot) = replies.slots.remove(ticket) else { return .None }
+    let last = replies.live.len_linear() - 1
+    if last != slot {
+        let tail = replies.live.view_linear()[last].ticket
+        replies.live.swap(slot, last)
+        replies.slots.insert(tail, slot)
+    }
+    let Reply { port, .. } = replies.live.pop_linear() ?? return .None
+    .Some(move port)
+}
+
+priv fn abandoned(replies: Replies, ticket: u64) -> bool {
+    let .Some(slot) = replies.slots.get_view(ticket) else { return true }
+    replies.live.view_linear()[slot].port.abandoned()
+}
+
+priv fn stale_call(mut replies: Replies, ticket: u64) {
+    if ticket == 0 { return }
+    let .Some(port) = remove_port(mut replies, ticket) else { return }
+    if port.abandoned() { port.release() } else { port.reject(.Stale) }
+}
+
+/// Used only when retiring the whole lane. Leave unrelated memberships
+/// alone even when a caller timed out while its handler was finishing.
+priv fn retire_calls(mut replies: Replies, mut lane: Lane) {
+    if replies.slots.is_empty() { return }
+    stale_call(mut replies, lane.head.call)
+    while lane.waiting.pop_front() is .Some(job) { stale_call(mut replies, job.input.call) }
+}
+
+priv fn close_replies(move replies: Replies) {
+    let Replies { live, .. } = move replies
+    for item in move live { item.port.close() }
+}
+
+priv fn release_registry(move state: std.sync.Shared<std.sync.Mutex<Registry>>) {
+    std.sync.Shared.release_mutex_with<Registry>(move state, |move registry: Registry| {
+        let Registry { replies, .. } = move registry
+        close_replies(move replies)
+    })
+}
+
+priv fn admit_call(pool: Pool, peer: u64, identity: str, message: channels.Message, now_ms: u64,
+    move port: channels.CallSender) -> channels.CallStart {
+    let until = now_ms.saturating_add(pool.config.timeout_ms)
+    let input = if pool.config.max_input_bytes == 0 { Input {} } else { compact(identity, message) }
+    pool.state.with_mutex { mut state =>
+        let ticket = state.replies.next.saturating_add(1)
+        input.call = ticket
+        if state.replies.next == std.u64.MAX ||
+            !submit(mut state, pool.ready, pool.config, peer, identity, message, until, 0, mut input, "") {
+            state.stats.rejected = state.stats.rejected.saturating_add(1)
+            channels.CallStart.Busy(move port)
+        } else {
+            state.replies.next = ticket
+            state.replies.slots.insert(ticket, state.replies.live.len_linear())
+            state.replies.live.push_linear(Reply { ticket, port })
+            channels.CallStart.Deferred
+        }
+    }
+}
+
+// Finish outside the registry lock. A successful action may itself close
+// the channel, which synchronously retires any following queued calls.
+priv fn answer_call(pool: Pool, mut hub: channels.Hub, target: Target, move result: Outcome)
+    -> channels.Received needs { channels.SocketHandler, channels.Guard } {
+    let reply = pool.state.with_mutex { mut state => remove_port(mut state.replies, target.call) }
+    let .Some(port) = move reply else { return .Ignored }
+    if port.abandoned() { port.release(); return .Ignored }
+    match move result {
+        .Answered(private_reply) => {
+            let delivery: Option<channels.Answer> = match move private_reply {
+                .Some(boxed) => .Some(boxed.take()), .None => .None,
+            }
+            match hub.complete_call(target.peer, target.message, move delivery, move port) {
+                .Answered => .Accepted,
+                .Failed(.Busy) => .Full,
+                .Failed(.Stale) => .Ignored,
+                .Failed(.TooLarge) => .TooLarge,
+                _ => .Malformed,
+            }
+        },
+        .Timeout => { port.timeout(); .Accepted },
+        .TooLarge => { port.reject(.TooLarge); .Accepted },
+        .Cancelled => { port.reject(.Stale); .Ignored },
+        _ => { port.reject(.Invalid); .Malformed },
+    }
+}
+
+// Only a pressured membership needs a search before promotion. A running
+// callback keeps its credit until completion. Freed reservations belong
+// to abandoned waiting calls and cannot include a submitted job.
+priv fn reclaim_calls(mut state: Registry, key: u64, config: Config, bytes: u64) {
+    let .Some(slot) = state.active.index_of_opt(key) else { return }
+    let lanes = state.active.values_view_mut()
+    let count = lanes[slot].waiting.len()
+    if count == 0 || !lanes[slot].queued_calls || lanes[slot].cancelled { return }
+    let blocked = state.stats.pending >= config.max_in_flight || count + 1 >= config.per_channel ||
+        bytes > config.max_input_bytes - state.stats.input_bytes
+    if !blocked && config.per_peer != 0 {
+        blocked = (state.reserved.peers.lookup(lanes[slot].head.peer) ?? 0) >= config.per_peer
+    }
+    if !blocked && config.per_topic != 0 {
+        blocked = (state.reserved.topics.lookup(lanes[slot].head.message.topic) ?? 0) >= config.per_topic
+    }
+    if !blocked { return }
+    // Leave the queue untouched when every waiting caller is still live.
+    let found = false
+    let any_calls = false
+    for index in 0..count {
+        if lanes[slot].waiting.get(index) is .Some(job) && job.input.call != 0 {
+            any_calls = true
+            if abandoned(state.replies, job.input.call) { found = true; break }
+        }
+    }
+    lanes[slot].queued_calls = false
+    if !found { lanes[slot].queued_calls = any_calls; return }
+    let released = 0u64
+    for _ in 0..count {
+        let .Some(job) = lanes[slot].waiting.pop_front() else { break }
+        if job.input.call != 0 && abandoned(state.replies, job.input.call) {
+            stale_call(mut state.replies, job.input.call)
+            released += job.input.bytes
+        } else {
+            if job.input.call != 0 { lanes[slot].queued_calls = true }
+            lanes[slot].waiting.push_back(move job)
+        }
+    }
+    let lost = count - lanes[slot].waiting.len()
+    if lost == 0 { return }
+    lanes[slot].waiting_bytes -= released
+    release_jobs(mut state.reserved, mut state.stats, lanes[slot].head, lost, released)
+    state.stats.cancelled = state.stats.cancelled.saturating_add(lost)
+}

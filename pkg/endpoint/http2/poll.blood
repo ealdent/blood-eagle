@@ -1,0 +1,68 @@
+namespace http2
+
+/// The listener owns the compiled socket paths. The codec releases
+/// stream state on reset. The channel owner must also detach its waiter.
+priv struct Polls {
+    incoming: Vec<(u32, http.Request)> = []
+    waiting: Map<u32, socket.StreamWait> = Map.new()
+    cancelled: Set<u32> = Set.new()
+}
+
+priv fn reset_poll(mut polls: Polls, stream: u32) {
+    if polls.waiting.contains(stream) || !polls.incoming.is_empty() {
+        let _ = polls.cancelled.insert(stream)
+    }
+}
+
+priv fn close_polls(mut server: socket.Server, move polls: Polls) {
+    while !polls.waiting.is_empty() {
+        let id = polls.waiting.keys_view()[0]
+        if polls.waiting.remove(id) is .Some(wait) { server.cancel_poll(move wait) }
+    }
+}
+
+priv fn answer_polls(mut p: Peer, mut server: socket.Server, now: http.Now, options: Options)
+    -> bool needs { channels.SocketHandler, channels.Guard, std.sys.Random } {
+    if p.closing || !server.paths().has_poll() { return false }
+    for id in p.polls.cancelled.items_view() {
+        if p.polls.waiting.remove(id) is .Some(wait) { server.cancel_poll(move wait) }
+    }
+    let answered = false
+    if !p.polls.incoming.is_empty() {
+        let batch = std.mem.replace<Vec<(u32, http.Request)>>(mut p.polls.incoming, [])
+        for (id, req) in move batch {
+            if p.polls.cancelled.contains(id) { continue }
+            match server.begin_poll(p.token, req, now, options.response_bytes) {
+                .Reply(response) => {
+                    respond(mut p, id, move response, req.method() == .Head, now, options)
+                    answered = true
+                },
+                .Waiting(wait) => {
+                    p.polls.waiting.insert(id, move wait)
+                },
+            }
+            if p.dead || p.closing { break }
+        }
+    }
+    p.polls.cancelled.clear()
+    let i = 0u64
+    while !p.dead && !p.closing && i < p.polls.waiting.len() {
+        let id = p.polls.waiting.keys_view()[i]
+        let waits = p.polls.waiting.values_view_mut()
+        if server.take_poll(mut waits[i], now) is .Some(response) {
+            let _ = p.polls.waiting.remove(id)
+            p.idle = now.ms + options.idle_ms
+            respond(mut p, id, move response, false, now, options)
+            answered = true
+        } else { i += 1 }
+    }
+    answered
+}
+
+priv fn wake_deadline(p: Peer) -> u64 {
+    let next = deadline(p)
+    if !p.closing {
+        for item in p.polls.waiting.values_view() { next = std.num.min(next, item.deadline()) }
+    }
+    next
+}

@@ -1,0 +1,120 @@
+namespace layers
+
+/// A complete incoming request and a deterministic decision. Avoid
+/// conflating a meter update with network I/O or real worker scheduling.
+priv layer Decision: http.WorkerLane needs { http.WorkerLane } {
+    fn try_submit(_id: u64, _conn: http.ConnId, meta: http.RequestMeta, move req: http.Request,
+        move _body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        if meta.route_id.black_box() == 1 { return .Ok(()) }
+        .Err((http.Overloaded { in_flight: 4, max_in_flight: 4, retry_after_secs: .Some(1) }, move req))
+    }
+    ..
+}
+
+priv fn offers(mut b: std.perf.Bencher, accepted: bool, collect: bool = false) -> u64 needs { http.WorkerLane } {
+    let out: Vec<http.OffloadResult<http.Outcome>> = []
+    let total = 0u64
+    let conn = http.ConnId { slot: 1, gen: 1 }
+    let meta = http.RequestMeta { conn_id: conn, start_ns: 42, route_id: if accepted { 1 } else { 2 } }
+    while b.step() {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str("GET /library/books/123 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        let scan = 0u64
+        let .Whole { req } = http.next_request(bytes.view_of(), mut scan, 512) else { return 0 }
+        let request = http.Request.from_wire(req, move bytes)
+        request.pattern = "/library/books/{id}"
+        match http.WorkerLane.try_submit(7, conn, meta, move request, .Empty) {
+            .Ok(()) => {
+                if collect {
+                    if http.WorkerLane.drain_into(7, mut out) != 1 { return 0 }
+                    if out.try_pop().is_none() { return 0 }
+                }
+                total = total.wrapping_add(1)
+            },
+            .Err((why, original)) => total = total.wrapping_add(why.max_in_flight + original.path().len()),
+        }
+    }
+    total
+}
+
+priv fn submissions(mut b: std.perf.Bencher, tracked: bool, accepted: bool) -> u64 {
+    let meter = vitals.Meter.new()
+    defer meter.release()
+    provide { http.WorkerLane.None, Decision } {
+        if tracked {
+            provide { vitals.ObserveAdmission(meter) } { return offers(mut b, accepted) }
+        }
+        offers(mut b, accepted)
+    }
+}
+
+pub fn bench_accept_plain(mut b: std.perf.Bencher) -> u64 { submissions(mut b, false, true) }
+pub fn bench_accept_observed(mut b: std.perf.Bencher) -> u64 { submissions(mut b, true, true) }
+pub fn bench_refuse_plain(mut b: std.perf.Bencher) -> u64 { submissions(mut b, false, false) }
+pub fn bench_refuse_observed(mut b: std.perf.Bencher) -> u64 { submissions(mut b, true, false) }
+
+/// Compare the same successful offer and one collection. Reuse the
+/// output buffer in both cases and omit handler and network time.
+priv layer Collect: http.WorkerLane needs { http.WorkerLane } {
+    fn is_active() -> bool { true }
+    fn claim_reactor(_id: u64, move wake: http.OffloadWake) -> bool {
+        wake.release()
+        true
+    }
+    fn drain_into(_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        out.push(http.OffloadResult<http.Outcome> { conn: http.ConnId { slot: 1, gen: 1 }, value: .Abort })
+        1
+    }
+    ..
+}
+
+priv fn collect_offers(mut b: std.perf.Bencher, enabled: bool) -> u64 {
+    let meter = vitals.Meter.configure(vitals.Options { occupancy: enabled })
+    defer meter.release()
+    provide { http.WorkerLane.None, Decision, Collect, vitals.ObserveAdmission(meter) } {
+        if !http.WorkerLane.claim_reactor(7, http.OffloadWake.none()) { return 0 }
+        defer http.WorkerLane.release_reactor(7)
+        offers(mut b, true, true)
+    }
+}
+
+pub fn bench_collect_admission(mut b: std.perf.Bencher) -> u64 { collect_offers(mut b, false) }
+pub fn bench_collect_occupancy(mut b: std.perf.Bencher) -> u64 { collect_offers(mut b, true) }
+
+/// Reuse the same method and route values the handler already owns.
+priv fn completions(mut b: std.perf.Bencher, count: u64, limit: u64, activity: bool = false,
+    failures: bool = false, report: bool = false) -> u64 {
+    let meter = vitals.Meter.configure(vitals.Options { route_limit: limit, activity, failures })
+    defer meter.release()
+    let events: Vec<endpoint.Event> = []
+    let methods = ["GET", "PATCH", "PUT", "DELETE"]
+    for i in 0..count {
+        events.push(endpoint.Event {
+            request_id: i + 1, method: methods[i % 4].clone(),
+            route: "/library/sections/${i / 4}/books/{id}", stage: "show",
+            status: 200, request_bytes: 0, response_bytes: 256, elapsed_ns: 12000, worker_delay_ms: .Some(3),
+            failure: if report { .Some(.Fallback(404)) } else { .None },
+        })
+        meter.start(events[i].method, events[i].route)
+        meter.finish(events[i])
+    }
+    let pos = 0u64
+    while b.step() {
+        meter.start(events[pos].method, events[pos].route)
+        meter.finish(events[pos])
+        pos = (pos + 1) % count
+    }
+    meter.snapshot().total.requests
+}
+
+pub fn bench_complete_aggregate(mut b: std.perf.Bencher) -> u64 { completions(mut b, 1, 0) }
+pub fn bench_complete_label_1(mut b: std.perf.Bencher) -> u64 { completions(mut b, 1, 1) }
+pub fn bench_complete_label_128(mut b: std.perf.Bencher) -> u64 { completions(mut b, 128, 128) }
+pub fn bench_complete_active_128(mut b: std.perf.Bencher) -> u64 { completions(mut b, 128, 128, true) }
+pub fn bench_complete_label_full(mut b: std.perf.Bencher) -> u64 { completions(mut b, 128, 16) }
+
+/// Same 128 registered labels and final status, including a fallback
+/// that was handled before completion.
+pub fn bench_complete_watch_128(mut b: std.perf.Bencher) -> u64 { completions(mut b, 128, 128, false, true) }
+pub fn bench_complete_cause_128(mut b: std.perf.Bencher) -> u64 { completions(mut b, 128, 128, false, true, true) }
+pub fn bench_complete_ignore_128(mut b: std.perf.Bencher) -> u64 { completions(mut b, 128, 128, false, false, true) }

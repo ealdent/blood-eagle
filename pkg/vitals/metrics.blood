@@ -1,0 +1,299 @@
+/// In-process telemetry. One bounded registry per measured application.
+/// The endpoint emits declared route patterns and standard method names.
+namespace vitals
+
+@derive(std.Json)
+pub struct Counts {
+    pub requests: u64 = 0
+    pub client_errors: u64 = 0
+    pub server_errors: u64 = 0
+    /// How a response was selected. Independent of its final status.
+    @std.Json(omit_empty: true)
+    pub failures: Option<Failures> = .None
+    pub elapsed_ns: u64 = 0
+    pub max_ns: u64 = 0
+    pub worker_samples: u64 = 0
+    pub worker_delay_ms: u64 = 0
+    pub max_worker_delay_ms: u64 = 0
+    pub request_bytes: u64 = 0
+    pub response_bytes: u64 = 0
+}
+
+/// Matched starts minus completions and the largest concurrent count.
+@derive(std.Json, Copy)
+pub struct Activity {
+    pub active: u64 = 0
+    pub peak: u64 = 0
+}
+
+@derive(std.Json)
+pub struct Series {
+    pub method: str
+    pub route: str
+    pub counts: Counts = Counts {}
+    /// Refused before dispatch. These never contribute to counts.requests.
+    @std.Json(omit_empty: true)
+    pub refused: Option<u64> = .None
+    @std.Json(omit_empty: true)
+    pub activity: Option<Activity> = .None
+    @std.Json(omit_empty: true)
+    pub expired: Option<u64> = .None
+}
+
+@derive(std.Json, Copy)
+pub struct Transport {
+    pub overflow: u64 = 0
+    pub peer_closed: u64 = 0
+    pub write_timeout: u64 = 0
+    pub io_error: u64 = 0
+    pub shutdown: u64 = 0
+}
+
+@derive(std.Json)
+pub struct Sample {
+    pub total: Counts = Counts {}
+    pub active: u64 = 0
+    pub peak: u64 = 0
+    pub unlabelled: u64 = 0
+    @std.Json(omit_empty: true)
+    pub unlabelled_failures: Option<Failures> = .None
+    /// In activity mode, starts without a retained label share this bucket.
+    @std.Json(omit_empty: true)
+    pub unlabelled_activity: Option<Activity> = .None
+    pub routes: Vec<Series> = []
+    pub transport: Transport = Transport {}
+    /// Present when an observed worker lane has attached to the listener.
+    @std.Json(omit_empty: true)
+    pub admission: Option<Admission> = .None
+    /// Admitted requests awaiting collection across attached worker lanes.
+    @std.Json(omit_empty: true)
+    pub occupancy: Option<Occupancy> = .None
+    /// Present after the first listener refusal for pending body bytes.
+    @std.Json(omit_empty: true)
+    pub pending_body_refusals: Option<PendingRefusals> = .None
+    /// Current reservations and cumulative byte-limit refusals.
+    @std.Json(omit_empty: true)
+    pub body_budget: Option<endpoint.BodyUsage> = .None
+    /// Present after the first reported dispatch deadline.
+    @std.Json(omit_empty: true)
+    pub expiry: Option<Expirations> = .None
+    /// Each bucket counts completions in (previous bound, bound]. The last
+    /// counts everything above one second.
+    pub duration: Vec<u64> = Vec.filled(8, 0u64)
+    pub worker_delay: Vec<u64> = Vec.filled(8, 0u64)
+}
+
+pub fn bounds_ms() -> Vec<u64> { [1, 5, 10, 50, 100, 250, 1000] }
+
+priv struct Registry {
+    limit: u64
+    indexes: Map<str, Map<str, u64>> = Map.new()
+    sample: Sample = Sample {}
+    budget: Option<endpoint.BodyBudget> = .None
+}
+
+pub struct Meter {
+    priv data: std.sync.Shared<std.sync.Mutex<Registry>>
+    priv tickets: Option<Tickets>
+}
+
+/// Zero disables per-route series. Additional labels never displace existing
+/// series or prevent their events from contributing to the total.
+/// Enable activity to see each route before its first completion.
+pub fn Meter.new(route_limit: u64 = 128, activity: bool = false) -> Meter {
+    Meter.configure(Options { route_limit, activity })
+}
+
+/// Enable each group of measurements independently.
+@derive(Copy)
+pub struct Options {
+    pub route_limit: u64 = 128
+    pub activity: bool = false
+    pub occupancy: bool = false
+    pub failures: bool = false
+}
+
+pub fn Meter.configure(options: Options) -> Meter {
+    let registry = Registry { limit: std.num.min(options.route_limit, 1024u64) }
+    if options.failures {
+        registry.sample.total.failures = .Some(Failures {})
+        registry.sample.unlabelled_failures = .Some(Failures {})
+    }
+    if options.activity { registry.sample.unlabelled_activity = .Some(Activity {}) }
+    let tickets: Option<Tickets> = if options.occupancy { .Some(counters()) } else { .None }
+    Meter { data: std.sync.Shared.new_mutex(move registry), tickets }
+}
+
+pub fn Meter.release(move meter: Meter) {
+    let Meter { data, tickets } = move meter
+    if move tickets is .Some(t) { release_tickets(move t) }
+    std.sync.Shared.release_mutex_with<Registry>(move data, |move registry: Registry| {
+        let Registry { budget, .. } = move registry
+        if move budget is .Some(b) { b.release() }
+    })
+}
+
+/// Attach one budget for the life of this meter. Sharing the handle lets
+/// snapshots read the lane's own counters without another submission hook.
+/// Changing the budget would silently reset a cumulative counter.
+pub fn Meter.watch_bodies(meter: Meter, budget: endpoint.BodyBudget) fails { endpoint.InvalidLimits } {
+    let added = meter.data.with_mutex { mut registry =>
+        if registry.budget.is_some() { return false }
+        let previous = std.mem.replace<Option<endpoint.BodyBudget>>(mut registry.budget, .Some(budget.share()))
+        // The guard above excludes a previous handle. Consume the
+        // linear option explicitly even in the empty case.
+        if move previous is .Some(prior) { prior.release() }
+        true
+    }
+    if !added { fail endpoint.InvalidLimits {} }
+}
+
+/// Copy the registry consistently, then sample the separate admission
+/// counters. A request can move between phases during the observation.
+pub fn Meter.snapshot(meter: Meter) -> Sample {
+    let result = meter.data.with_mutex { registry =>
+        let copy = registry.sample.clone()
+        if registry.budget is .Some(b) { copy.body_budget = .Some(b.snapshot()) }
+        move copy
+    }
+    if meter.tickets is .Some(t) {
+        if result.admission.is_some() { result.occupancy = .Some(occupancy(t)) }
+    }
+    move result
+}
+
+priv fn add(mut row: Counts, event: endpoint.Event) {
+    row.requests = row.requests.saturating_add(1)
+    if event.failure is .Some(cause) { count_failure(mut row.failures, cause) }
+    if event.status >= 500 { row.server_errors = row.server_errors.saturating_add(1) }
+    else if event.status >= 400 { row.client_errors = row.client_errors.saturating_add(1) }
+    row.elapsed_ns = row.elapsed_ns.saturating_add(event.elapsed_ns)
+    row.max_ns = std.num.max(row.max_ns, event.elapsed_ns)
+    if event.worker_delay_ms is .Some(ms) {
+        row.worker_samples = row.worker_samples.saturating_add(1)
+        row.worker_delay_ms = row.worker_delay_ms.saturating_add(ms)
+        row.max_worker_delay_ms = std.num.max(row.max_worker_delay_ms, ms)
+    }
+    row.request_bytes = row.request_bytes.saturating_add(event.request_bytes)
+    row.response_bytes = row.response_bytes.saturating_add(event.response_bytes)
+}
+
+priv fn slot(mut r: Registry, method: str, route: str) -> Option<u64> {
+    if r.limit == 0 || route.is_empty() || route.len() > 256 || method.len() > 16 { return .None }
+    // A label is a pair. Look up each borrowed part directly, including
+    // when a full registry sees a label it will never retain.
+    if r.indexes.get_view_str(method) is .Some(by_path) {
+        if by_path.lookup_str(route) is .Some(i) { return .Some(i) }
+    }
+    let i = r.sample.routes.len()
+    if i >= r.limit { return .None }
+    let index = r.indexes.ensure_str(method, Map.new<str, u64>())
+    r.indexes.with_value_mut(index, { mut by_path => by_path.insert_str_view(route, i) })
+    let row = Series { method: method.clone(), route: route.clone() }
+    if r.sample.total.failures.is_some() { row.counts.failures = .Some(Failures {}) }
+    if r.sample.unlabelled_activity.is_some() { row.activity = .Some(Activity {}) }
+    r.sample.routes.push(move row)
+    .Some(i)
+}
+
+priv fn bucket(ns: u64) -> u64 {
+    let limits: [u64; 7] = [1, 5, 10, 50, 100, 250, 1000]
+    for i in 0..7 { if ns <= limits[i] * 1000000 { return i } }
+    7
+}
+
+priv fn record(mut r: Registry, event: endpoint.Event) {
+    r.sample.active = r.sample.active.saturating_sub(1)
+    add(mut r.sample.total, event)
+    let index = bucket(event.elapsed_ns)
+    r.sample.duration[index] = r.sample.duration[index].saturating_add(1)
+    if event.worker_delay_ms is .Some(ms) {
+        let which = bucket(ms.saturating_mul(1000000))
+        r.sample.worker_delay[which] = r.sample.worker_delay[which].saturating_add(1)
+    }
+    if slot(mut r, event.method, event.route) is .Some(i) {
+        add(mut r.sample.routes[i].counts, event)
+        finished(mut r.sample.routes[i].activity)
+    } else {
+        r.sample.unlabelled = r.sample.unlabelled.saturating_add(1)
+        if event.failure is .Some(cause) { count_failure(mut r.sample.unlabelled_failures, cause) }
+        finished(mut r.sample.unlabelled_activity)
+    }
+}
+
+priv fn close(mut t: Transport, reason: http.StreamCloseReason) {
+    match reason {
+        .Closed => (),
+        .PeerClosed => t.peer_closed = t.peer_closed.saturating_add(1),
+        .Overflow => t.overflow = t.overflow.saturating_add(1),
+        .WriteTimeout => t.write_timeout = t.write_timeout.saturating_add(1),
+        .IoError => t.io_error = t.io_error.saturating_add(1),
+        .Shutdown => t.shutdown = t.shutdown.saturating_add(1),
+    }
+}
+
+priv fn started(mut value: Option<Activity>) {
+    if value is .Some(a) {
+        let active = a.active.saturating_add(1)
+        value = .Some(Activity { active, peak: std.num.max(active, a.peak) })
+    }
+}
+
+priv fn finished(mut value: Option<Activity>) {
+    if value is .Some(a) {
+        value = .Some(Activity { active: a.active.saturating_sub(1), peak: a.peak })
+    }
+}
+
+/// For custom observers. Pair each start with one finish. With activity
+/// enabled use the same method and declared pattern for both. Observe
+/// already calls both for its own meter.
+pub fn Meter.start(meter: Meter, method: str = "", route: str = "") {
+    meter.data.with_mutex { mut registry =>
+        registry.sample.active = registry.sample.active.saturating_add(1)
+        registry.sample.peak = std.num.max(registry.sample.active, registry.sample.peak)
+        if registry.sample.unlabelled_activity.is_some() {
+            if slot(mut registry, method, route) is .Some(i) {
+                started(mut registry.sample.routes[i].activity)
+            } else { started(mut registry.sample.unlabelled_activity) }
+        }
+    }
+}
+
+/// Supply the declared route pattern in the event. Never pass a raw URL.
+pub fn Meter.finish(meter: Meter, event: endpoint.Event) {
+    meter.data.with_mutex { mut registry => record(mut registry, event) }
+}
+
+/// Wrap an existing observer such as endpoint.Silent or a structured logger.
+/// The handler duration excludes the wrapped observer, queue and socket I/O.
+pub layer Observe(meter: Meter): endpoint.Observer needs { endpoint.Observer, std.sys.Clock } {
+    fn now_ns() -> u64 { std.sys.Clock.now() }
+    fn start(id: u64, method: str, route: str) {
+        if endpoint.Observer.enabled() { endpoint.Observer.start(id, method, route) }
+        meter.start(method, route)
+    }
+    fn finish(event: endpoint.Event) {
+        meter.finish(event)
+        if endpoint.Observer.enabled() { endpoint.Observer.finish(event) }
+    }
+    fn expired(method: str, route: str, age: endpoint.Expiry) {
+        meter.expired(method, route, age)
+        if endpoint.Observer.enabled() { endpoint.Observer.expired(method, route, age) }
+    }
+    fn pending_refused(event: endpoint.PendingBodyRefusal) {
+        meter.pending_refused(event)
+        if endpoint.Observer.enabled() { endpoint.Observer.pending_refused(event) }
+    }
+    fn refused(method: str, route: str, reason: http.Overloaded) {
+        // ObserveAdmission owns the refusal count, including when the
+        // lane forwards events to a separate logger.
+        if endpoint.Observer.enabled() { endpoint.Observer.refused(method, route, reason) }
+    }
+    fn closed(reason: http.StreamCloseReason) {
+        if reason != .Closed {
+            meter.data.with_mutex { mut registry => close(mut registry.sample.transport, reason) }
+        }
+        endpoint.Observer.closed(reason)
+    }
+}

@@ -1,0 +1,103 @@
+namespace pulse
+
+test "a lease surviving pruning restores its deadline on both success and failure" {
+    for denied in [true, false] {
+        let pool = Owners.new<u64>(2, 10, 1)?
+        defer pool.release()
+        let side = pool.share()
+        defer side.release()
+        pool.open("first", 1, 0)?
+        pool.open("later", 9, 0)?
+        let result = try pool.with("first", 6, { mut value =>
+            assert side.prune(11) == 0 && side.prune(12) == 0
+            assert (try side.open("third", 12, 0)) == .Err(.Full)
+            if denied { fail Error.InvalidToken }
+            value += 1
+            value
+        })
+        if denied {
+            assert result == .Err(.InvalidToken) && pool.prune(12) == 1
+        } else {
+            assert result == .Ok(1) && pool.prune(15) == 0 && pool.prune(16) == 1
+        }
+        assert pool.prune(18) == 0 && pool.prune(19) == 1
+        assert pool.metrics().sessions == 0 && pool.metrics().expired == 2
+        assert pool.metrics().in_flight == 0
+    }
+}
+
+test "owner admission observes the oldest eligible session after refresh, backdating and removal" {
+    let pool = Owners.new<u64>(2, 10)?
+    defer pool.release()
+    pool.open("a", 10, 1)?
+    pool.open("b", 12, 2)?
+    assert pool.with("a", 19, { mut value => value })? == 1
+    assert (try pool.open("new", 20, 3)) == .Err(.Full)
+    assert (try pool.open("new", 21, 3)) == .Err(.Full)
+    pool.open("new", 22, 3)?
+    assert pool.metrics().expired == 1
+    assert pool.close("a")?
+    pool.open("past", 8, 4)?
+    assert pool.prune(7) == 0 && pool.prune(18) == 1
+    assert pool.with("new", 9, { mut value => value })? == 3
+    assert pool.prune(31) == 0 && pool.prune(32) == 1
+    assert pool.metrics().expired == 3 && pool.metrics().closed == 1
+}
+
+test "idle checks avoid overflowing at the end of the clock range" {
+    let final_tick = std.u64.MAX
+    let pool = Owners.new<u64>(2, 10)?
+    defer pool.release()
+    pool.open("last", final_tick, 1)?
+    pool.open("prior", final_tick - 10, 2)?
+    assert pool.prune(final_tick - 1) == 0 && pool.prune(final_tick) == 1
+    assert pool.metrics().sessions == 1
+    let store = Store.new<u64>(2, 10)?
+    store.open("last", final_tick, counter(1)?)?
+    store.open("prior", final_tick - 10, counter(2)?)?
+    assert store.prune(final_tick - 1) == 0 && store.prune(final_tick) == 1
+    assert store.len() == 1 && store.close("last")
+}
+
+test "a store refresh can leave an early estimate but cannot conceal a newly opened older entry" {
+    let store = Store.new<u64>(2, 10)?
+    store.open("one", 8, counter(1)?)?
+    store.open("two", 14, counter(2)?)?
+    assert store.with("one", 16, { mut session => session.state().to_owned() })? == 1
+    assert store.prune(18) == 0 && store.prune(19) == 0
+    assert store.close("two")
+    store.open("early", 7, counter(3)?)?
+    assert store.prune(6) == 0 && store.prune(17) == 1
+    assert store.prune(25) == 0 && store.prune(26) == 1
+}
+
+test "full job admission reclaims expired tickets, preserving newer queued and ready work" {
+    let jobs = Jobs.new<u64, u64>(2, 10)?
+    defer jobs.release()
+    let later = jobs.start(1, 20)?
+    let early = jobs.start(2, 9)?
+    assert jobs.step({ _, item => item + 1 })
+    assert jobs.prune(18) == 0
+    assert (try jobs.start(3, 18)) is .Err(.Full)
+    let fresh = jobs.start(3, 19)?
+    assert jobs.state(early) == .Gone && jobs.state(later) == .Ready
+    assert jobs.step({ _, _ => 0u64 }) && jobs.state(fresh) == .Queued
+    assert jobs.take(later, 21)? == .Some(2)
+    assert jobs.prune(28) == 0 && jobs.prune(29) == 1
+}
+
+test "single and grouped upload admission share idle bounds across progress, cancellation and clearing" {
+    let files = imports()?
+    files.begin_many([("a", text_file(2))], 10)?
+    let _ = files.begin("b", text_file(3), 17)?
+    let _ = files.chunk("a", 0, "x", 18)?
+    assert files.prune(20) == 0 && files.reserved() == 5
+    assert files.cancel("b")
+    files.begin_many([("past", text_file(1))], 9)?
+    assert files.prune(19) == 1 && files.reserved() == 2
+    assert files.prune(27) == 0 && files.prune(28) == 1
+    let _ = files.begin("last", text_file(6), 100)?
+    files.clear()
+    let _ = files.begin("fresh", text_file(2), 1)?
+    assert files.prune(11) == 1 && files.reserved() == 0
+}

@@ -1,0 +1,87 @@
+/// Drive a single real file channel in stages. The caller supplies the
+/// accepted grant, file body and message handler and dispatches progress
+/// on the parent channel. Nothing is queued in a test client or server.
+namespace phxview
+
+pub struct TestTransfer {
+    priv upload: view TestUpload
+    priv number: u64
+    priv body: [u8]
+    // Keep the immutable grants and body borrowed across test client
+    // updates. The cursor is local to the test, with no new buffer.
+    priv offset: std.cell.Cell<u64>
+    priv reported: std.cell.Cell<u64>
+    priv running: std.cell.Cell<bool>
+}
+
+/// Borrow a granted selection and exactly one file's bytes. Join the
+/// channel with upload.join before asking the cursor to send any data.
+/// External providers have no file channel and use upload.provider.
+pub fn TestUpload.transfer(
+    upload: TestUpload, number: u64, bytes: [u8],
+) -> TestTransfer from { upload, bytes } fails { Error } {
+    let grant = upload.grants.get_view("$number") ?? fail Error.InvalidTicket
+    if grant.is_object() { fail .Unsupported }
+    let size = upload.sizes.get(number) ?? fail Error.InvalidMessage
+    if size == 0 || size != bytes.len() || upload.chunk_bytes == 0 { fail .InvalidMessage }
+    TestTransfer {
+        upload, number, body: bytes, offset: std.cell.Cell.new(0u64),
+        reported: std.cell.Cell.new(0u64), running: std.cell.Cell.new(false),
+    }
+}
+
+/// Successfully delivered bytes, including part of a failed step.
+pub fn TestTransfer.sent(part: TestTransfer) -> u64 { part.offset.get() }
+
+/// The actual percentage returned by the last successful step.
+pub fn TestTransfer.percent(part: TestTransfer) -> u64 { part.reported.get() }
+
+// Ceiling of size * percent / 100 without overflowing the product.
+priv fn upload_boundary(size: u64, percent: u64) -> u64 {
+    (size / 100) * percent + ((size % 100) * percent + 99) / 100
+}
+
+priv fn finish_step(part: TestTransfer) { part.running.set(false) }
+
+/// Send an additional percentage from the last completed step. Bytes
+/// round up. Small files may therefore advance more than requested.
+/// Dispatch the returned progress message and apply the server response
+/// separately. A failed callback must mean that chunk was not accepted.
+pub fn TestTransfer.advance(
+    part: TestTransfer, client: TestClient, additional: u64,
+    send: channels.Message -> () from {} fails E,
+) -> channels.Message fails { Error, E } {
+    if part.running.replace(true) { fail Error.Occupied }
+    defer finish_step(part)
+    if additional == 0 || additional > 100 - part.percent() { fail Error.InvalidMessage }
+    let percent = part.percent() + additional
+    let end = upload_boundary(part.body.len(), percent)
+    let offset = part.sent()
+    if end <= offset { fail Error.InvalidMessage }
+    while percent < 100 && upload_boundary(part.body.len(), percent + 1) == end { percent += 1 }
+
+    // Check the current owner and, for a rendered input, the active
+    // grant before calling send. A cancellation stops further delivery.
+    let progress = test_progress(part.upload, client, part.number, percent, .Transfer(part.number))?
+    while offset < end {
+        let count = std.num.min(end - offset, part.upload.chunk_bytes)
+        let next = offset + count
+        let packet = part.upload.chunk(client, part.number, part.body[offset..next])?
+        send(packet)?
+        // A retry of the same step skips all accepted chunks. Only a
+        // fully sent step changes the next percentage's starting point.
+        part.offset.set(next)
+        offset = next
+    }
+    part.reported.set(percent)
+    move progress
+}
+
+/// Send all remaining bytes, including after a rounded partial step.
+pub fn TestTransfer.finish(
+    part: TestTransfer, client: TestClient,
+    send: channels.Message -> () from {} fails E,
+) -> channels.Message fails { Error, E } {
+    let remaining = 100 - part.percent()
+    part.advance(client, remaining, send)?
+}

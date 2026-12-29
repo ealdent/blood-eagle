@@ -1,0 +1,151 @@
+namespace languages
+
+priv const SHELF_MEDIA: str = "application/vnd.eagle.shelf+json"
+
+@derive(std.Json)
+priv struct Edition {
+    version: u64,
+    language: str,
+    message: Page,
+}
+
+// The two JSON clients expect different wire shapes. The browser plan
+// retains its typed view and both HTML wrappers.
+@derive(Copy)
+priv enum EditionView {
+    Browser(controller.Template<Presentation, Frame>),
+    Message,
+    Export,
+}
+
+priv fn edition_offers() -> controller.Offers<EditionView> fails { controller.Error } {
+    let offers = controller.Offers.new<EditionView>()
+    offers.add("html", "text/html", .Browser(controller.Template {
+        view: Presentation { part: .Full }, layout: .Some(.Article), root: .Some(.Document),
+    }))?
+    offers.add("json", "application/json", .Message)?
+    offers.add("shelf-json", SHELF_MEDIA, .Export)?
+    move offers
+}
+
+priv fn edition_views() -> controller.MediaRendering<EditionView> fails { controller.Error, controller.RenderingError } {
+    let pages = controller.MediaRendering.new<EditionView>()
+    pages.add("Shelf.show", edition_offers()?)?
+    let reader = edition_offers()?
+    reader.policy = .ClientOrder
+    pages.add("Shelf.reader", move reader)?
+    let browser = edition_offers()?
+    browser.policy = .PreferHtml
+    pages.add("Shelf.browser", move browser)?
+    move pages
+}
+
+priv fn editions() -> Vec<routes.Route> {
+    [
+        routes.Route {
+            id: 1, method: .Get, pattern: "/{language}/shelf", handler: "show",
+            source: "examples/languages/edition.blood", presentation: "negotiated",
+            services: ["Editions"], max_body: .Some(0),
+        },
+        routes.Route {
+            id: 2, method: .Get, pattern: "/{language}/shelf/download", handler: "download",
+            source: "examples/languages/edition.blood", presentation: "shelf-json",
+            services: ["Editions"], max_body: .Some(0),
+        },
+        routes.Route {
+            id: 3, method: .Get, pattern: "/{language}/shelf/reader", handler: "reader",
+            source: "examples/languages/edition.blood", presentation: "client order",
+            services: ["Editions"], max_body: .Some(0),
+        },
+        routes.Route {
+            id: 4, method: .Get, pattern: "/{language}/shelf/browser", handler: "browser",
+            source: "examples/languages/edition.blood", presentation: "browser",
+            services: ["Editions"], max_body: .Some(0),
+        },
+    ]
+}
+
+// The operation returns ordinary application data. It knows nothing
+// about formats, HTTP responses, translations or attachment headers.
+priv struct BookCount { name: str, count: u64 }
+priv enum CountIssue { BadInput, InvalidCount(str) }
+
+priv fn book_count(move name: str, raw: str) -> BookCount fails { CountIssue } {
+    if name.is_empty() || name.len() > 128 { fail CountIssue.BadInput }
+    let count = std.num.parse_u64(raw) ?? fail CountIssue.InvalidCount(move name)
+    BookCount { name, count }
+}
+
+priv fn read_count(params: controller.Params) -> BookCount fails { CountIssue } {
+    let name = params.optional("name") ?? fail CountIssue.BadInput
+    let count = params.optional("count") ?? fail CountIssue.BadInput
+    book_count(name ?? "Sam", count ?? "1")?
+}
+
+priv fn render_edition(
+    selected: controller.SelectedMedia<EditionView>, catalog: gettext.Catalog,
+    language: str, name: str, count: Option<u64>, download: bool,
+) -> http.Response {
+    let status: u16 = if count.is_some() { 200 } else { 422 }
+    let page = translate_count(catalog, name.clone(), count) ?? return http.Response.empty(500)
+    match selected.plan {
+        .Browser(template) => {
+            let data = Content { language: language.clone(), page }
+            let body = controller.render<Presentation, Frame, Content>(template, data, show, wrap)
+                ?? return http.Response.empty(500)
+            http.Response.html(status, move body)
+        },
+        .Message => http.Response.json(status, page),
+        .Export => {
+            let record = Edition { version: 1, language: language.clone(), message: page }
+            let reply = http.Response.json(status, record).with_content_type(selected.media.to_owned())
+            if download && status == 200 {
+                let file = controller.disposition("shelf-$language.json") ?? return http.Response.empty(500)
+                reply = reply.with_header("Content-Disposition", file)
+            }
+            move reply
+        },
+    }
+}
+
+priv layer Editions(move library: Library, move pages: controller.MediaRendering<EditionView>): endpoint.Site {
+    fn handle(route: routes.Route, req: http.Request, mut tx: endpoint.Exchange) {
+        let .Some(index) = library.supported.find(req.param(0) ?? "") else {
+            tx.reject(http.Response.empty(404))
+            return
+        }
+        let language = library.supported.names()[index].clone()
+        let download = route.handler == "download"
+        let params = controller.query(req, controller.Limits { bytes: 1024, fields: 4 }) catch {
+            err => {
+                let refusal = http.Response.empty(err.status())
+                tx.reject(if download { move refusal } else { controller.vary_accept(move refusal) })
+                return
+            },
+        }
+        let target: controller.RenderTarget = match route.handler {
+            "download" => .Named("Shelf.show.shelf-json"),
+            "browser" => .Query("Shelf.browser", params),
+            "reader" => .Query("Shelf.reader", params),
+            _ => .Query("Shelf.show", params),
+        }
+        let result = pages.run_action(req, target,
+            { => try read_count(params) },
+            { chosen, books =>
+                render_edition(chosen, library.messages[index], language, books.name, .Some(books.count), download)
+            },
+            { chosen, err => match err {
+                .BadInput => http.Response.empty(400),
+                .InvalidCount(name) => render_edition(chosen, library.messages[index], language, name, .None, false),
+            } },
+        )
+        let controller.ActionReply { origin, response } = move result
+        let status = response.status
+        tx.failure = match origin {
+            .Success => .None,
+            .Fallback => .Some(.Fallback(status)),
+            .SelectionError(_) => .Some(.Rejected(status)),
+        }
+        tx.response = response.with_header("Content-Language", language)
+    }
+}

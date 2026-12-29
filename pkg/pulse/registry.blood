@@ -1,0 +1,326 @@
+/// Concurrent, bounded ownership of one typed value per server-issued token.
+/// An application can group several independent Pulse roots under the same
+/// lease, idle deadline and authorized set of connected browsers.
+/// The directory lock is held for lookup and return only. User code never
+/// runs under it. Concurrent use of one session fails fast with Error.Busy.
+namespace pulse
+
+@derive(Copy, Eq, Show)
+pub enum Phase { First, Additional, Reconnect }
+
+/// A single-peer owner may explicitly authorize a replacement before
+/// the transport has reported the previous peer's disconnect.
+@derive(Copy, Eq, Show)
+pub enum Overlap { Reject, Resume }
+
+@derive(Copy, Eq, Show)
+pub struct Connection {
+    pub id: u64
+    pub peers: u64
+    pub phase: Phase
+}
+
+/// Gauges and counters include no tokens or application data.
+@derive(Eq, Show, std.Json)
+pub struct Metrics {
+    pub sessions: u64 = 0
+    pub clients: u64 = 0
+    pub in_flight: u64 = 0
+    pub opened: u64 = 0
+    pub expired: u64 = 0
+    pub closed: u64 = 0
+    pub joined: u64 = 0
+    pub left: u64 = 0
+    pub visits: u64 = 0
+    pub rejected: u64 = 0
+    pub busy: u64 = 0
+}
+
+priv struct Record<S> {
+    // None while a callback owns the value. This reserves its capacity
+    // and prevents expiry, replacement or concurrent mutation.
+    session: Option<S>
+    touched: u64
+    ids: Vec<u64> = []
+    joined: bool = false
+}
+
+priv struct Directory<S> {
+    capacity: u64
+    idle_ms: u64
+    clients_per_session: u64
+    entries: Map<str, Record<S>>
+    idle_policy: IdlePolicy
+    waiting: Vec<Expired<S>> = []
+    expiry: Expiry = Expiry {}
+    metrics: Metrics = Metrics {}
+}
+
+pub linear struct Owners<S> {
+    priv directory: std.sync.Shared<std.sync.Mutex<Directory<S>>>
+}
+
+pub fn Owners.new<S: std.Portable + std.Storable>(
+    capacity: u64, idle_ms: u64, clients_per_session: u64 = 8, idle_policy: IdlePolicy = .Discard,
+) -> Owners<S> fails { Error } {
+    if capacity == 0 || idle_ms == 0 || clients_per_session == 0 { fail .InvalidLimits }
+    let directory = Directory<S> { capacity, idle_ms, clients_per_session, entries: Map.new(), idle_policy }
+    Owners<S> { directory: std.sync.Shared.new_mutex(move directory) }
+}
+
+pub fn Owners.share<S: std.Portable + std.Storable>(registry: Owners<S>) -> Owners<S> {
+    Owners<S> { directory: registry.directory.share() }
+}
+
+pub fn Owners.release<S: std.Portable + std.Storable>(move registry: Owners<S>) {
+    let Owners { directory } = move registry
+    std.sync.Shared.release_mutex(move directory)
+}
+
+pub fn Owners.metrics<S: std.Portable + std.Storable>(registry: Owners<S>) -> Metrics {
+    registry.directory.with_mutex { d => d.metrics.clone() }
+}
+
+priv fn reap<S>(mut d: Directory<S>, now: u64) -> u64 {
+    let idle = d.idle_ms
+    if !expiry_due(d.expiry, now, idle) { return 0 }
+    if d.idle_policy == .Collect { return collect_due(mut d, now) }
+    let next = Expiry {}
+    let disconnected = 0u64
+    d.entries.retain { _, record =>
+        // An in-flight lease cannot expire. Checkin restores its timestamp
+        // to the bound even if the callback failed or ran past the cutoff.
+        if record.session.is_none() { return true }
+        if expiry_keep(mut next, record.touched, now, idle) { return true }
+        disconnected += record.ids.len()
+        false
+    }
+    d.expiry = next
+    let count = d.metrics.sessions - d.entries.len()
+    d.metrics.sessions -= count
+    d.metrics.clients -= disconnected
+    d.metrics.expired = d.metrics.expired.wrapping_add(count)
+    count
+}
+
+pub fn Owners.prune<S: std.Portable + std.Storable>(registry: Owners<S>, now_ms: u64) -> u64 {
+    registry.directory.with_mutex { d => reap(mut d, now_ms) }
+}
+
+pub fn Owners.open<S: std.Portable + std.Storable>(
+    registry: Owners<S>, token: str, now_ms: u64, move session: S,
+) fails { Error } {
+    if token.is_empty() || token.len() > 256 { fail .InvalidToken }
+    let incoming = Option.Some(move session)
+    let result: Result<(), Error> = registry.directory.with_mutex { d =>
+        if d.entries.contains_str(token) { return .Err(.DuplicateToken) }
+        if d.entries.len() + d.waiting.len() >= d.capacity {
+            // Expired values in collection mode still consume their
+            // slots until the application receives them.
+            if d.idle_policy == .Collect || reap(mut d, now_ms) == 0 { return .Err(.Full) }
+        }
+        d.entries.insert_str_view(token, Record<S> { session: incoming.take(), touched: now_ms })
+        expiry_note(mut d.expiry, now_ms)
+        d.metrics.sessions += 1
+        d.metrics.opened = d.metrics.opened.wrapping_add(1)
+        .Ok(())
+    }
+    match result { .Ok(_) => (), .Err(e) => fail e }
+}
+
+priv fn unlink<S>(mut d: Directory<S>, token: str, i: u64) {
+    d.metrics.clients -= d.entries.values_view()[i].ids.len()
+    d.metrics.sessions -= 1
+    d.metrics.closed = d.metrics.closed.wrapping_add(1)
+    let _ = d.entries.remove(token)
+}
+
+pub fn Owners.close<S: std.Portable + std.Storable>(registry: Owners<S>, token: str) -> bool fails { Error } {
+    let result: Result<bool, Error> = registry.directory.with_mutex { d =>
+        let .Some(i) = d.entries.index_of_str_opt(token) else { return .Ok(false) }
+        if d.entries.values_view()[i].session.is_none() { return .Err(.Busy) }
+        unlink(mut d, token, i)
+        .Ok(true)
+    }
+    match result { .Ok(closed) => closed, .Err(e) => fail e }
+}
+
+@derive(Copy)
+priv enum Access { Direct, Join { id: u64, overlap: Overlap }, Handle { id: u64 } }
+
+priv linear struct Lease<S> {
+    session: S
+    access: Access
+    phase: Phase
+    peers: u64
+    success: bool = false
+}
+
+priv fn borrow_session<S: std.Storable>(mut d: Directory<S>, token: str, now: u64, access: Access) -> Lease<S> fails { Error } {
+    if token.is_empty() || token.len() > 256 { fail .Gone }
+    let i = d.entries.index_of_str_opt(token) ?? fail .Gone
+    let entries = d.entries.values_view_mut()
+    if entries[i].session.is_none() {
+        d.metrics.busy = d.metrics.busy.wrapping_add(1)
+        fail .Busy
+    }
+    if expired(entries[i].touched, now, d.idle_ms) {
+        let policy = d.idle_policy
+        remove_expired(mut d, token, policy)
+        fail .Gone
+    }
+    let peers = entries[i].ids.len()
+    let resume = false
+    match access {
+        .Direct => (),
+        .Join { id, overlap } => {
+            resume = overlap == .Resume
+            if resume && d.clients_per_session != 1 { fail .InvalidLimits }
+            if entries[i].ids.contains(id) { fail .AlreadyJoined }
+            if !resume && peers >= d.clients_per_session { fail .Full }
+        },
+        .Handle(id) => if !entries[i].ids.contains(id) { fail .NotJoined },
+    }
+    let phase = if peers > 0 && !resume { Phase.Additional } else if entries[i].joined { Phase.Reconnect } else { Phase.First }
+    let session = entries[i].session.take() ?? fail .Busy
+    d.metrics.in_flight += 1
+    Lease<S> { session, access, phase, peers }
+}
+
+priv fn checkin<S: std.Portable + std.Storable>(registry: Owners<S>, token: str, now: u64, move lease: Lease<S>) {
+    let Lease { session, access, success, .. } = move lease
+    let incoming = Option.Some(move session)
+    registry.directory.with_mutex { d =>
+        let .Some(i) = d.entries.index_of_str_opt(token) else { return }
+        let entries = d.entries.values_view_mut()
+        entries[i].session = incoming.take()
+        d.metrics.in_flight -= 1
+        if success { entries[i].touched = std.num.max(entries[i].touched, now) }
+        expiry_note(mut d.expiry, entries[i].touched)
+        if !success {
+            d.metrics.rejected = d.metrics.rejected.wrapping_add(1)
+            return
+        }
+        if access is .Join { id, overlap } {
+            // A late leave can detach the prior peer during authorization.
+            // Use the current count to avoid counting a departure twice.
+            if overlap == .Resume && !entries[i].ids.is_empty() {
+                entries[i].ids.clear()
+                d.metrics.clients -= 1
+                d.metrics.left = d.metrics.left.wrapping_add(1)
+            }
+            entries[i].ids.push(id)
+            entries[i].joined = true
+            d.metrics.clients += 1
+            d.metrics.joined = d.metrics.joined.wrapping_add(1)
+        } else {
+            d.metrics.visits = d.metrics.visits.wrapping_add(1)
+        }
+    }
+}
+
+priv fn visit<S: std.Portable + std.Storable, R>(
+    registry: Owners<S>, token: str, now_ms: u64, access: Access,
+    body: (mut S, u64, Phase) -> R from {} fails E,
+) -> R fails { Error, E } {
+    let parked = registry.directory.with_mutex { d => try borrow_session(mut d, token, now_ms, access) }
+    let lease = match parked { .Ok(item) => move item, .Err(e) => fail e }
+    defer checkin(registry, token, now_ms, move lease)
+    let result = body(mut lease.session, lease.peers, lease.phase)?
+    lease.success = true
+    result
+}
+
+/// Atomically revoke a session and return its state for application cleanup.
+/// Authorization runs without the directory lock. The peer count is from
+/// checkout. Peers may leave in the meantime but nobody can join, handle
+/// a message or replace the session before authorization returns.
+pub fn Owners.retire<S: std.Portable + std.Storable>(
+    registry: Owners<S>, token: str, now_ms: u64, authorize: (S, u64) -> () from {} fails E,
+) -> S fails { Error, E } {
+    let parked = registry.directory.with_mutex { d => try borrow_session(mut d, token, now_ms, .Direct) }
+    let lease = match parked { .Ok(item) => move item, .Err(e) => fail e }
+    errdefer { checkin(registry, token, now_ms, move lease) }
+    authorize(lease.session, lease.peers)?
+    registry.directory.with_mutex { d =>
+        // A record with an outstanding lease is protected from removal.
+        let .Some(i) = d.entries.index_of_str_opt(token) else { return }
+        unlink(mut d, token, i)
+        d.metrics.in_flight -= 1
+    }
+    let Lease { session, .. } = move lease
+    move session
+}
+
+/// For application-owned messages and authenticated HTTP requests.
+pub fn Owners.with<S: std.Portable + std.Storable, R>(
+    registry: Owners<S>, token: str, now_ms: u64, body: (mut S) -> R from {} fails E,
+) -> R fails { Error, E } {
+    visit(registry, token, now_ms, .Direct, { mut session, _, _ => body(mut session)? })?
+}
+
+/// Visit an owner with the number of attached peers at checkout. A peer
+/// can leave during the callback, but no peer can join until it returns.
+/// Use this to distinguish a detached HTTP visit from a preview of a
+/// connected page without a separate, racy membership lookup.
+pub fn Owners.with_peers<S: std.Portable + std.Storable, R>(
+    registry: Owners<S>, token: str, now_ms: u64, body: (mut S, u64) -> R from {} fails E,
+) -> R fails { Error, E } {
+    visit(registry, token, now_ms, .Direct, { mut session, peers, _ => body(mut session, peers)? })?
+}
+
+/// Reject the join by failing the callback. Only a successful callback
+/// attaches this connection and refreshes the session's idle deadline.
+pub fn Owners.join<S: std.Portable + std.Storable, R>(
+    registry: Owners<S>, token: str, id: u64, now_ms: u64,
+    authorize: (S, Connection) -> R from {} fails E,
+) -> R fails { Error, E } {
+    visit(registry, token, now_ms, .Join { id, overlap: .Reject }, { mut session, peers, phase =>
+        authorize(session, Connection { id, peers, phase })?
+    })?
+}
+
+pub fn Owners.handle<S: std.Portable + std.Storable, R>(
+    registry: Owners<S>, token: str, id: u64, now_ms: u64, body: (mut S) -> R from {} fails E,
+) -> R fails { Error, E } {
+    visit(registry, token, now_ms, .Handle(id), { mut session, _, _ => body(mut session)? })?
+}
+
+/// Detach an existing connection and return the remaining peer count.
+/// Disconnects do not extend the deadline or discard the reconnect state.
+pub fn Owners.leave<S: std.Portable + std.Storable>(registry: Owners<S>, token: str, id: u64) -> Option<u64> {
+    registry.directory.with_mutex { d =>
+        let i = d.entries.index_of_str_opt(token)?
+        let entries = d.entries.values_view_mut()
+        for j in 0..entries[i].ids.len() {
+            if entries[i].ids[j] == id {
+                let _ = entries[i].ids.try_remove(j)?
+                d.metrics.clients -= 1
+                d.metrics.left = d.metrics.left.wrapping_add(1)
+                return .Some(entries[i].ids.len())
+            }
+        }
+        .None
+    }
+}
+
+/// Authorize read-only, then prepare mutable connection state under the
+/// same lease. Useful when a reconnect must release a previous peer's
+/// ephemeral state before producing the authoritative join reply.
+/// Only successful preparation attaches the peer. As with Owners.handle,
+/// callbacks must stage fallible work before mutating persistent state.
+/// With a single-peer owner, .Resume allows an authorized reconnect
+/// while the previous peer is still active. Check the reconnect proof in
+/// authorize when connection.peers > 0. Only success revokes the prior id.
+pub fn Owners.join_with<S: std.Portable + std.Storable, R>(
+    registry: Owners<S>, token: str, id: u64, now_ms: u64,
+    authorize: (S, Connection) -> () from {} fails E,
+    prepare: (mut S, Connection) -> R from {} fails E,
+    overlap: Overlap = .Reject,
+) -> R fails { Error, E } {
+    visit(registry, token, now_ms, .Join { id, overlap }, { mut session, peers, phase =>
+        let connection = Connection { id, peers, phase }
+        authorize(session, connection)?
+        prepare(mut session, connection)?
+    })?
+}

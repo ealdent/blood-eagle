@@ -1,0 +1,119 @@
+namespace phxview
+
+priv enum ShelfPolicy { Unlisted(str) }
+
+test "admission policy receives a rendered picker's browser hints before issuing any ticket" {
+    let session = pulse.Session.mount<FileSetState>(FileSetState { reference: "list" }, { state =>
+        picker_frame(state)?
+    })?
+    let wire = Projection.mount("shelf", session)?
+    let input = multi(wire, "pick")?
+    let client = TestClient.new("shelf")?
+    client.mount(wire.join(session)?.get("rendered")?)?
+    let files = [(7u64, test_file("front.txt", 3)), (4u64, test_file("back.txt", 2))]
+    let hints = [
+        TestFileDetails {
+            last_modified: .Some(1741234567000), relative_path: .Some("books/front.txt"),
+            meta: .Some(std.json.Value.parse(r#"{"edition":"second"}"#)?),
+        },
+        TestFileDetails { last_modified: .Some(-1), relative_path: .Some(""), meta: .Some(.Null) },
+    ]
+    assert (try client.files("list", files, "pick", [TestFileDetails {}])) is .Err(.InvalidMessage)
+    let (upload, selection) = client.select_files("upload", "list", files, FormFill {}, hints)?
+    let .Event(event) = wire.read(selection, "", true)? else { fail Error.InvalidMessage }
+    let seen: Vec<str> = []
+    let rejected = try {
+        input.select_with(wire, 9, event, 1, { item =>
+            seen.push(item.entry.to_owned())
+            assert item.reference == "list" && item.field()? == .Some("book[cover]")
+            let meta = item.meta() ?? fail Error.InvalidMessage
+            if item.entry == "7" {
+                assert item.relative_path()? == .Some("books/front.txt")
+                assert item.last_modified()? == .Some(1741234567000)
+                assert meta.get("edition")?.as_str() == .Some("second")
+            } else {
+                assert item.relative_path()? == .Some("") && item.last_modified()? == .Some(-1)
+                assert meta.is_null()
+                fail ShelfPolicy.Unlisted(item.file.name.clone())
+            }
+        })?
+        false
+    } catch { ShelfPolicy.Unlisted(name) => name == "back.txt", _ => ? }
+    assert rejected && seen == ["7", "4"] && input.len() == 0 && input.reserved() == 0
+    input.select_with(wire, 9, event, 2, { item =>
+        if item.file.size > 3 { fail ShelfPolicy.Unlisted(item.file.name.clone()) }
+    })?
+    let pending = picker_update(mut session, input)?
+    let _ = client.reply(wire.reply_payload(session, pending)?)?
+    let preflight = upload.preflight(client)?
+    let entries = preflight.payload.get("entries")?
+    let first = entries.at_view(0) ?? fail Error.InvalidMessage
+    assert first.get_view("path").is_none() && first.get("relative_path")?.as_str() == .Some("books/front.txt")
+    assert first.get("meta")?.get("edition")?.as_str() == .Some("second")
+    let _ = input.allow(wire, 9, preflight, ["front", "back"], 3)?
+    assert input.len() == 2 && input.reserved() == 5
+}
+
+test "admission policy validates only additions and preserves prior progress on refusal" {
+    let wire = Projection.mount("shelf", mounted()?)?
+    let input = multi(wire)?
+    input.select(wire, 7, selected()?, 0)?
+    let _ = input.allow(wire, 7, preflight()?, ["ticket"], 1)?
+    input.join(wire, 7, file_join()?, 2)?
+    let _ = input.chunk(wire, 7, bytes_message(b"ab"), 3)?
+    let calls = 0u64
+    let incoming = two_files()?
+    let refused = try {
+        input.select_with(wire, 7, incoming, 4, { item =>
+            calls += 1
+            assert item.entry == "1" && item.file.name == "next.txt"
+            assert item.field()?.is_none() && item.meta().is_none()
+            assert item.last_modified()?.is_none() && item.relative_path()?.is_none()
+            fail ShelfPolicy.Unlisted(item.file.name.clone())
+        })?
+        false
+    } catch { ShelfPolicy.Unlisted(name) => name == "next.txt", _ => ? }
+    assert refused && calls == 1 && input.reserved() == 3 && input.len() == 1
+    assert input.chunk(wire, 7, bytes_message(b"c"), 5)?.complete
+    let wrong = try {
+        input.select_with(wire, 8, incoming, 6, { _ => calls += 1 })?
+        false
+    } catch { Error.InvalidMessage => true, _ => ? }
+    assert wrong && calls == 1
+    incoming.uploads = std.json.Value.parse(r#"{"list":[
+        {"ref":"0","name":"list.txt","size":3,"type":"text/plain","meta":"previous"},
+        {"ref":"1","name":"next.txt","size":2,"type":"text/plain","meta":"added"}
+    ]}"#)?
+    input.select_with(wire, 7, incoming, 7, { item =>
+        calls += 1
+        let meta = item.meta() ?? fail Error.InvalidMessage
+        assert item.entry == "1" && meta.as_str() == .Some("added")
+    })?
+    input.select_with(wire, 7, incoming, 8, { _ => calls += 1 })?
+    assert calls == 2 && input.len() == 2 && input.reserved() == 5
+}
+
+test "admission policy handles an invalid single replacement and validates browser hints only on request" {
+    let input = slot()?
+    let next = selected()?
+    next.uploads = std.json.Value.parse(r#"{"list":[{"ref":"1","name":"new.txt","size":2,"type":"text/plain",
+        "path":true,"relative_path":1,"last_modified":"yesterday","meta":["edition"]}]}"#)?
+    let calls = 0u64
+    input.select_with(7, selected()?, 1, { _ => calls += 1 })?
+    input.select_with(7, selected()?, 2, { _ => calls += 1 })?
+    assert calls == 1 && input.reserved() == 3
+    let denied = try {
+        input.select_with(7, next, 3, { item =>
+            assert item.entry == "1" && item.reference == "list" && item.file.size == 2
+            assert (try item.field()) is .Err(.InvalidMessage)
+            assert (try item.relative_path()) is .Err(.InvalidMessage)
+            let meta = item.meta() ?? fail Error.InvalidMessage
+            assert meta.is_array()
+            let _ = item.last_modified()?
+        })?
+        false
+    } catch { Error.InvalidMessage => true, _ => ? }
+    assert denied && input.reserved() == 0 && input.state().file.is_none()
+    input.select(7, next, 4)?
+    assert input.state().entry == "1" && input.reserved() == 2
+}

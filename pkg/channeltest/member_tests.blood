@@ -1,0 +1,130 @@
+namespace channeltest
+
+priv fn book_set(value: std.json.Value) -> Map<str, std.json.Value> {
+    let state: Map<str, std.json.Value> = Map.new()
+    state.insert("book", value.clone())
+    state
+}
+
+priv layer Books: channels.SocketHandler {
+    fn connect(req: channels.Connect) -> Option<str> { .Some(req.target.clone()) }
+    fn assign_socket(_req: channels.Connect, identity: str, mut setup: channels.SocketSetup) {
+        setup.assign<str>(identity)
+    }
+    fn join(_id: u64, _identity: str, msg: channels.Message) -> channels.Join {
+        channels.Join {
+            accept: msg.topic == "books", state: book_set(msg.payload), response: channels.Payload.json(msg.payload),
+        }
+    }
+    fn handle(_id: u64, _identity: str, _msg: channels.Message) -> channels.Action {
+        channels.Action { reply: .Error(channels.Payload.empty()) }
+    }
+    fn leave(_id: u64, _identity: str, _topic: str) {}
+}
+
+priv fn check_address(identity: str, m: channels.Message) {
+    assert m.socket_assigns.read<str>() == .Some(identity.clone())
+    assert m.topic == "books" && m.reply_ref.is_none() && m.join_ref.is_some()
+    assert m.generation > 0 && m.revision > 0 && m.state.contains("book")
+}
+
+priv layer Shelves: channels.Inbox {
+    fn handle_info(_id: u64, identity: str, m: channels.Message) -> Option<channels.Action> {
+        check_address(identity, m)
+        if m.event != "read" { return .None }
+        let prior = m.state.get("book") ?? return .None
+        let item = channels.Push { event: "book", payload: channels.Payload.json(prior) }
+        .Some(channels.Action { pushes: [item] })
+    }
+    fn handle_cast(_id: u64, identity: str, m: channels.Message) -> Option<channels.Action> {
+        check_address(identity, m)
+        if m.event != "replace" { return .None }
+        .Some(channels.Action { update_state: .Some(book_set(m.payload)) })
+    }
+    fn socket_id(_identity: str) -> Option<str> { .None }
+}
+
+priv layer Loans: channels.Calls {
+    fn handle_call(_id: u64, identity: str, m: channels.Message) -> Option<channels.Answer> {
+        check_address(identity, m)
+        if m.event != "borrow" { return .None }
+        let action = channels.Action { update_state: .Some(book_set(m.payload)) }
+        .Some(channels.Answer { value: m.state.get("book") ?? return .None, action })
+    }
+}
+
+priv layer Expired: channels.Guard {
+    fn active(_identity: str) -> bool { false }
+    fn resume(_identity: str, _request: channels.Connect) -> bool { false }
+}
+
+test "a trusted membership drives calls, casts and info separately from an incoming client message" {
+    provide { Books, Shelves, Loans, channels.Guard.Allow } {
+        for wire in [channels.Serializer.V1, channels.Serializer.V2] {
+            let hub = channels.Hub.new(channels.Limits {})
+            let p = Probe.connect(mut hub, channels.Connect { target: "sam", serializer: wire })?
+            let a = Body { value: "雪" }
+            let b = Body { value: "雨" }
+            assert (try p.member(hub, "books")).err() == .Some(.NotJoined)
+            let _ = p.join_as<Body, Body>(mut hub, "unused", a, "error")?
+            assert (try p.member(hub, "unused")).err() == .Some(.NotJoined)
+            assert p.join_as<Body, Body>(mut hub, "books", a)?.value == a.value
+            let target = p.member(hub, "books")?
+            assert target.address.reply_ref.is_none() && target.address.payload is .Null
+            assert target.address.binary.is_none() && target.address.socket_assigns.is_empty()
+            assert target.address.state.is_empty() && target.address.revision == 1
+            let incoming = p.push<Body>(mut hub, "books", "replace", b)?
+            let _ = p.reply(mut hub, "books", incoming, "error")?
+            assert target.info<Body>(mut hub, "replace", b) == .Ignored
+            assert target.cast<Body>(mut hub, "read", b) == .Ignored
+            assert target.info<Body>(mut hub, "phx_leave", b) == .Malformed
+            assert target.call_as<Body, Body>(mut hub, "borrow", b)?.value == a.value
+            assert p.empty(hub)
+            assert target.info<Body>(mut hub, "read", a) == .Accepted
+            assert p.event_as<Body>(mut hub, "books", "book")?.value == b.value
+            assert target.cast<Body>(mut hub, "replace", a) == .Accepted
+            assert p.empty(hub) && p.member(hub, "books")?.address.revision == 3
+            assert (try target.call_as<Body, Body>(mut hub, "borrow", b, 1)).err() == .Some(.Rejected(.TooLarge))
+            assert target.call_as<Body, Body>(mut hub, "borrow", b)?.value == a.value
+            assert (try target.call_as<Body, u64>(mut hub, "borrow", a)).err() == .Some(.Payload)
+            assert target.call_as<Body, Body>(mut hub, "borrow", b)?.value == a.value
+            let left = p.leave(mut hub, "books")?
+            let _ = p.reply(mut hub, "books", left)?
+            let _ = p.event(mut hub, "books", "phx_close")?
+            assert (try p.member(hub, "books")).err() == .Some(.NotJoined)
+            let _ = p.join_as<Body, Body>(mut hub, "books", a)?
+            assert target.info<Body>(mut hub, "read", a) == .Ignored
+            assert (try target.call_as<Body, Body>(mut hub, "borrow", b)).err() == .Some(.Rejected(.Stale))
+            assert target.cast<Body>(mut hub, "replace", b) == .Ignored
+            let current = p.member(hub, "books")?
+            assert current.call_as<Body, Body>(mut hub, "borrow", b)?.value == a.value
+            assert p.empty(hub) && p.close(mut hub)
+            assert current.info<Body>(mut hub, "read", a) == .Offline
+            assert (try p.member(hub, "books")).err() == .Some(.NotJoined)
+        }
+    }
+}
+
+test "live and stored references honor revocation and full mailboxes" {
+    provide { Books, Shelves, Loans, channels.Guard.Allow } {
+        let hub = channels.Hub.new(channels.Limits { queue_packets: 1 })
+        let p = Probe.connect(mut hub, channels.Connect { target: "lee" })?
+        let a = Body { value: "a" }
+        let _ = p.join_as<Body, Body>(mut hub, "books", a)?
+        let current = p.member(hub, "books")?
+        provide { Expired } {
+            assert (try p.member(hub, "books")).err() == .Some(.NotJoined)
+            assert current.info<Body>(mut hub, "read", a) == .Ignored
+            assert current.cast<Body>(mut hub, "replace", a) == .Ignored
+            assert (try current.call_as<Body, Body>(mut hub, "borrow", a)).err() == .Some(.Rejected(.Stale))
+        }
+        assert p.empty(hub)
+        assert current.info<Body>(mut hub, "read", a) == .Accepted
+        assert current.info<Body>(mut hub, "read", a) == .Full
+        assert hub.full(p.id)
+        assert (try p.member(hub, "books")).err() == .Some(.NotJoined)
+        assert current.cast<Body>(mut hub, "replace", a) == .Full
+        assert (try current.call_as<Body, Body>(mut hub, "borrow", a)).err() == .Some(.Rejected(.Busy))
+        assert p.close(mut hub)
+    }
+}

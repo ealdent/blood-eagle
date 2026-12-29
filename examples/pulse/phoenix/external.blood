@@ -1,0 +1,91 @@
+/// Demonstrate an application uploader without introducing a network
+/// provider into the framework. This application's same-origin staging
+/// endpoint checks its own authorization and the one-use reservation.
+namespace phxboard
+
+priv fn file_destination(path: str, permit: str) -> std.json.Value {
+    let fields = std.json.object()
+    fields.push("path", .Str { value: path.clone() })
+    fields.push("permit", .Str { value: permit.clone() })
+    fields.finish()
+}
+
+priv fn external_allow(
+    mut board: Board, id: u64, message: channels.Message, tickets: [str], now: u64,
+) -> Outcome fails { pulse.Error } {
+    let path = "/log/${board.log.state().model.root}/upload"
+    let destination = phxview.Destination { uploader: "FieldLog", metadata_bytes: 2048 }
+    let grant = board.transfer.allow_external(board.wire, id, message, tickets, now, destination,
+        { _, _, permit => file_destination(path, permit) }) ?? {
+        let invalid = stop_file(mut board, id, import_help())?
+        return .Json(board.transfer.reject(invalid, "invalid") ?? fail .InvalidPatch)
+    }
+    let reply = show_file(mut board)?
+    .Json(grant.into_reply(reply) ?? fail .InvalidPatch)
+}
+
+/// File bytes arrive in a separate HTTP request. Keep parsed names only.
+/// A mismatch cannot consume a ticket or overwrite an earlier staged file.
+priv fn stage_external(
+    mut transfer: phxview.FileSet, mut writer: ListWriter, wire: phxview.Projection,
+    entry: str, permit: str, media: str, bytes: [u8], now: u64,
+) -> bool {
+    if writer.files.contains_str(entry) { return false }
+    let _ = transfer.confirm_external(wire, entry, permit, now, { key, file =>
+        // The application uploader supplies this HTTP default only for a
+        // browser File with an empty type. Keep the selected metadata intact.
+        let matches = if file.media.is_empty() { media == "application/octet-stream" } else { file.media == media }
+        if !matches || bytes.len() != file.size { fail ImportError.Invalid }
+        write_line_chunk(mut writer, key, file, 0, bytes)?
+        bytes.len()
+    }) ?? {
+        // No prior value exists for this entry. Roll back a partial
+        // parser write without copying unrelated staged files.
+        let _ = writer.files.remove(entry)
+        return false
+    }
+    true
+}
+
+priv fn external_request(
+    store: view pulse.Owners<Board>, req: http.Request, key: str,
+) -> http.Response needs { std.sys.Clock } {
+    let source = req.header("Sec-Fetch-Site") ?? "same-origin"
+    if source != "same-origin" { return http.Response.empty(403) }
+    let csrf = req.header("X-CSRF-Token") ?? return http.Response.empty(403)
+    let entry = req.header("X-Upload-Entry") ?? return http.Response.empty(400)
+    let permit = req.header("X-Upload-Permit") ?? return http.Response.empty(403)
+    let media = req.header("Content-Type") ?? return http.Response.empty(415)
+    if req.body_bytes().len() > 8192 { return http.Response.empty(413) }
+    let now = now_ms()
+    try {
+        store.with(key, now, { mut board =>
+            let log = board.log.state().model
+            if !log.external || !equal_token(log.csrf, csrf) { return http.Response.empty(403) }
+            if board.transfer.prune(now) {
+                board.writer.files.clear()
+                return http.Response.empty(410)
+            }
+            let ok = stage_external(mut board.transfer, mut board.writer, board.wire,
+                entry, permit, media, req.body_bytes(), now)
+            if ok { http.Response.empty(204) } else { http.Response.empty(409) }
+        })?
+    } catch {
+        reason => if reason == pulse.Error.Gone { expired() } else { unavailable() },
+    }
+}
+
+priv fn take_external(
+    mut transfer: phxview.FileSet, writer: ListWriter, p: phxview.Projection, id: u64, now: u64, room: u64,
+) -> Vec<str> fails { ImportError } {
+    try {
+        transfer.consume_external(p, id, now, { files =>
+            let names: Vec<str> = []
+            files.for_each { key, file => append_entry(writer, key, file, room, mut names)? }?
+            names
+        })?
+    } catch {
+        ImportError.Full => fail .Full,
+        _ => fail .Invalid,
+    }
+}

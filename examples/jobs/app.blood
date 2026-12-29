@@ -1,0 +1,89 @@
+namespace jobs
+
+@derive(std.Json)
+priv struct Book {
+    title: str
+    copies: u64
+}
+
+@derive(std.Json)
+priv struct Status {
+    id: u64
+    state: str
+    attempts: u64
+}
+
+priv fn table() -> Vec<routes.Route> {
+    [
+        routes.Route { id: 1, method: .Post, pattern: "/exports/{id}", max_body: .Some(4096), handler: "submit" },
+        routes.Route { id: 2, method: .Get, pattern: "/exports/{id}", handler: "status" },
+        routes.Route { id: 3, method: .Delete, pattern: "/exports/{id}", handler: "cancel" },
+        routes.Route { id: 4, method: .Get, pattern: "/exports/{id}/file", handler: "download" },
+        routes.Route { id: 5, method: .Get, pattern: "/health", handler: "health", inline_handler: true },
+    ]
+}
+
+priv fn report(job: durable.Job, status: u16) -> http.Response {
+    let state = match job.state {
+        .Completed => "completed", .Running => "running", .Pending => "pending",
+        .Delivering => "delivering", .Review => "review",
+        .Cancelled => "cancelled", .Exhausted => "exhausted", .Expired => "expired",
+    }
+    http.Response.json(status, Status { id: job.id, state, attempts: job.attempts })
+}
+
+priv fn file(root: str, job: durable.Job) -> http.Response needs { std.sys.Fs } {
+    if job.state != .Completed { return http.Response.status(409) }
+    let path = "$root/files/${job.id}.json"
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, 16384) ?? return http.Response.status(503)
+    let contents = data.to_str() ?? return http.Response.status(503)
+    let response = http.Response.ok(contents)
+    response.content_type = "application/json"
+    response.with_header("Content-Disposition", "attachment")
+}
+
+priv fn reply(owner: durable.Owner, root: str, route: routes.Route, req: http.Request) -> http.Response
+    needs { durable.Journal, std.sys.Clock, std.sys.Fs } fails { durable.Error } {
+    if route.handler == "health" { return http.Response.ok("ok") }
+    let key = req.param(0) ?? ""
+    let id = std.num.parse_u64(key) ?? 0
+    if id == 0 || "$id" != key { return http.Response.status(400) }
+    if route.handler == "submit" {
+        let book = controller.json_body<Book>(req, 4096) ?? return http.Response.status(400)
+        if book.title.is_empty() || book.title.len() > 500 || book.copies == 0 { return http.Response.status(422) }
+        let _ = owner.submit(durable.Request {
+            key: key.clone(), payload: std.json.encode(book), retry_ms: 100, max_retry_ms: 500,
+        })?
+    }
+    let .Some(job) = owner.lookup(key)? else { return http.Response.status(404) }
+    match route.handler {
+        "submit" => report(job, 202).with_header("Location", "/exports/$key"),
+        "download" => file(root, job),
+        "cancel" => {
+            if owner.cancel(job.id)? { http.Response.no_content() } else { http.Response.status(409) }
+        },
+        _ => report(job, 200),
+    }
+}
+
+priv layer Site(owner: durable.Owner, root: str, offline: std.tasks.CancelSource): endpoint.Site needs {
+    durable.Journal, std.sys.Clock, std.sys.Fs
+} {
+    fn enter(_step: str, _req: http.Request, mut _tx: endpoint.Exchange) -> bool { true }
+    fn handle(route: routes.Route, req: http.Request, mut tx: endpoint.Exchange) {
+        tx.stage = route.handler.clone()
+        if offline.is_cancelled() { tx.response = http.Response.status(503); return }
+        let response = try { reply(owner, root, route, req)? } catch {
+            durable.Error.Conflict => http.Response.status(409),
+            durable.Error.Stale => http.Response.status(409),
+            durable.Error.Missing => http.Response.status(404),
+            durable.Error.Invalid => http.Response.status(422),
+            durable.Error.Full => http.Response.status(503),
+            durable.Error.Closed => http.Response.status(503),
+            durable.Error.Storage => http.Response.status(503),
+            durable.Error.Exhausted => http.Response.status(503),
+        }
+        tx.response = response.with_header("Cache-Control", "no-store")
+    }
+    fn leave(_step: str, mut _tx: endpoint.Exchange) {}
+}

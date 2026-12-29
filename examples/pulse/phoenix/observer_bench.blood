@@ -1,0 +1,83 @@
+/// Change the same survey region using a committed patch or an atomic
+/// server push. Timer admission and browser delivery are outside timing.
+namespace phxboard
+
+priv fn observer_update(mut b: std.perf.Bencher, targeted: bool) -> u64 {
+    let data = Weather { root: "survey", csrf: "sample", observer: true }
+    let session = pulse.Session.mount<Weather>(move data, { state => weather_frame(state)? }) ?? return 0
+    let wire = phxview.Projection.mount("weather-survey", session) ?? return 0
+    let cid = wire.id("conditions") ?? return 0
+    let total = 0u64
+    while b.step() {
+        let expected = session.state().revision
+        let value = if expected % 2 == 0 { "Cloudy" } else { "Rain" }
+        let event = if targeted {
+            wire.send_update(mut session, cid, { key, current =>
+                if key != "conditions" { fail pulse.Error.InvalidPatch }
+                weather_cell(current, expected, value)?
+            }) ?? return 0
+        } else {
+            let version = session.version()
+            let patch = session.dispatch_region(version, "conditions", { current =>
+                weather_cell(current, expected, value)?
+            }) ?? return 0
+            wire.push(session, patch) ?? return 0
+        }
+        total = total.wrapping_add(event.payload.size().black_box())
+    }
+    total
+}
+
+pub fn bench_observer_committed(mut b: std.perf.Bencher) -> u64 { observer_update(mut b, false) }
+pub fn bench_observer_targeted(mut b: std.perf.Bencher) -> u64 { observer_update(mut b, true) }
+
+/// Reconfirm one report versus serializing the full connected survey.
+/// Neither case submits an update or includes a network round trip.
+@derive(Copy)
+priv enum ObserverEncoding { Refresh, Direct, Join }
+
+priv fn observer_response(mut b: std.perf.Bencher, encoding: ObserverEncoding) -> u64 {
+    let data = Weather { root: "survey", csrf: "sample", observer: true, revision: 1, sky: "Rain" }
+    let session = pulse.Session.mount<Weather>(move data, { state => weather_frame(state)? }) ?? return 0
+    let wire = phxview.Projection.mount("weather-survey", session) ?? return 0
+    let events = [pulse.Command.event("field:weather-conflict", wire.root())]
+    let total = 0u64
+    while b.step() {
+        let output = match encoding {
+            .Join => wire.join_payload(session, "", "", events) ?? return 0,
+            .Refresh => channels.Payload.json(wire.refresh_component(session, "conditions", events) ?? return 0),
+            .Direct => wire.refresh_payload(session, "conditions", events) ?? return 0,
+        }
+        total = total.wrapping_add(output.size().black_box())
+    }
+    total
+}
+
+pub fn bench_observer_refresh(mut b: std.perf.Bencher) -> u64 { observer_response(mut b, .Refresh) }
+pub fn bench_observer_rejoin(mut b: std.perf.Bencher) -> u64 { observer_response(mut b, .Join) }
+pub fn bench_observer_refresh_payload(mut b: std.perf.Bencher) -> u64 { observer_response(mut b, .Direct) }
+
+/// Change one component and respond to a hook with an ordered event.
+priv fn observer_callback(mut b: std.perf.Bencher, direct: bool) -> u64 {
+    let data = Weather { root: "survey", csrf: "sample", observer: true }
+    let session = pulse.Session.mount<Weather>(move data, { state => weather_frame(state)? }) ?? return 0
+    let wire = phxview.Projection.mount("weather-survey", session) ?? return 0
+    let result = std.json.Value.parse(r#"{"accepted":true}"#) ?? return 0
+    let total = 0u64
+    while b.step() {
+        let revision = session.state().revision
+        let value = if revision % 2 == 0 { "Rain" } else { "Cloudy" }
+        let version = session.version()
+        let patch = session.dispatch_region(version, "conditions", { current =>
+            weather_cell(current, revision, value)?
+        }) ?? return 0
+        patch.commands.push(pulse.Command.event("field:updated", value, .Before))
+        let response = if direct { wire.reply_payload(session, patch, .Some(result.clone())) ?? return 0 }
+            else { channels.Payload.json(wire.reply(session, patch, .Some(result.clone())) ?? return 0) }
+        total = total.wrapping_add(response.size().black_box())
+    }
+    total
+}
+
+pub fn bench_observer_hook(mut b: std.perf.Bencher) -> u64 { observer_callback(mut b, false) }
+pub fn bench_observer_hook_payload(mut b: std.perf.Bencher) -> u64 { observer_callback(mut b, true) }

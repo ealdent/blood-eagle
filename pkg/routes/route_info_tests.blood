@@ -1,0 +1,113 @@
+namespace routes
+
+test "route information reports the selected declaration and borrows captures by name and position" {
+    let table = link_table()
+    table[0].pipelines.push("books")
+    let book = matcher(move table)?
+    let target = "/books/42?id=hidden&private=secret"
+    let .Matched(details) = book.route_info(.Head, target) else { assert false; return () }
+    assert details.route.id == 90 && details.route.pattern == "/books/{id}"
+    assert details.method == .Head && details.route.method == .Get
+    assert details.route.handler == "by_id" && details.route.pipelines == ["books"]
+    assert details.route.middleware == ["trace", "access"] && details.route.services == ["Catalog"]
+    assert details.host_pattern == "" && details.len() == 1
+    let output = book.inspect(.Head, target)
+    assert output == inspect(book.table, .Head, target)?
+    assert !output.contains("secret") && !output.contains("hidden")
+    assert (details.param(0) ?? fail std.NotFound {}).name == "id"
+    assert details.param(1).is_none() && details.field("private").is_none()
+    assert details.capture<u64>("id")? == 42
+    assert (try details.segments("id")) is .Err(.InvalidParam { id: 90, name: "id" })
+    let .Matched(feature) = book.route_info(.Get, "/books/featured") else { assert false; return () }
+    assert feature.route.id == 7 && feature.len() == 0 && feature.param(0).is_none()
+    let .Matched(inline) = book.route_info(.Get, "/fr/v3/book-978%2B2.pdf") else { assert false; return () }
+    assert inline.len() == 3 && (inline.field("lang") ?? fail std.NotFound {}).encoded == "fr"
+    assert (inline.param(1) ?? fail std.NotFound {}).name == "edition" && inline.capture<u64>("edition")? == 3
+    assert (inline.param(2) ?? fail std.NotFound {}).encoded == "978%2B2" && inline.capture<str>("isbn")? == "978+2"
+    assert (try inline.capture<u32>("isbn")) is .Err(.InvalidParam { id: 4, name: "isbn" })
+}
+
+test "typed recognition distinguishes OPTIONS, missed paths, method mismatch and malformed raw targets" {
+    let compiled = matcher(fixtures())?
+    assert compiled.route_info(.Get, "/missing") is .Missing
+    let .WrongMethod { allow } = compiled.route_info(.Post, "/books/1") else { assert false; return () }
+    assert allow == "GET, HEAD"
+    let .Options { allow: methods } = compiled.route_info(.Options, "*") else { assert false; return () }
+    assert methods.contains("GET") && methods.contains("HEAD")
+    for bad in ["", "books/5", "/books/5#part", "/books/%xx", "/books/3?key=#part", "/books/a%2Fb", "*"] {
+        assert compiled.route_info(.Get, bad) is .BadTarget
+    }
+    let encoded = matcher([Route {
+        id: 4_000_000_000, method: .Get, pattern: "/alias/{name}", handler: "alias", encoding: .Encoded,
+    }])?
+    let .Matched(alias) = encoded.route_info(.Get, "/alias/a%2Fb+%2520") else { assert false; return () }
+    assert alias.route.id == 4_000_000_000 && (alias.field("name") ?? fail std.NotFound {}).encoded == "a%2Fb+%2520"
+    assert alias.capture<str>("name")? == "a/b+%20"
+    let .Matched(nontext) = encoded.route_info(.Get, "/alias/%FF") else { assert false; return () }
+    assert (try nontext.capture<str>("name")) is .Err(.InvalidParam { id: 4_000_000_000, name: "name" })
+}
+
+test "wildcard recognition preserves component boundaries and forwarded scopes" {
+    let outer = Scope { prefix: "/org/{tenant}" }.forward(Forward {
+        first_id: 20, path: "/library", handler: "library", methods: [.Get],
+    })?
+    let compiled = matcher(move outer)?
+    let .Matched(rest) = compiled.route_info(.Get, "/org/main/library/one+two/%C3%A9%20%252F/?q=3") else {
+        assert false; return ()
+    }
+    assert rest.route.forward_prefix == "/org/{tenant}/library" && rest.route.id == 21
+    assert (rest.field("rest") ?? fail std.NotFound {}).wildcard && !(rest.field("tenant") ?? fail std.NotFound {}).wildcard
+    assert rest.segments("rest")? == ["one+two", "é %2F", ""]
+    assert rest.capture<str>("tenant")? == "main"
+    assert (try rest.segments("extra")) is .Err(.ExtraParam { id: 21 })
+    let .Matched(empty) = compiled.route_info(.Get, "/org/team/library/") else { assert false; return () }
+    assert empty.segments("rest")?.is_empty()
+    let .Matched(root) = compiled.route_info(.Get, "/org/team/library") else { assert false; return () }
+    assert root.route.id == 20 && root.field("rest").is_none()
+}
+
+test "host-aware route information uses the selected site's local slots and enforces SNI" {
+    let sites = hosts(site_fixtures())?
+    let .Matched(books) = sites.route_info("east.example.org", .Get, "/books/4")? else { assert false; return () }
+    assert books.route.id == 90 && books.host_pattern == "*.example.org"
+    assert books.capture<u32>("id")? == 4
+    let .Matched(only) = sites.route_info("staff.example.org", .Post, "/logs/4")? else { assert false; return () }
+    assert only.route.id == 45 && only.host_pattern == "staff.example.org"
+    assert only.capture<u32>("code")? == 4 && only.route.max_body == .Some(4)
+    assert sites.route_info("staff.example.org", .Get, "/books/4")? is .Missing
+    assert (try sites.route_info("bad host", .Get, "/books/4")) is .Err(HostError { status: 400 })
+    assert (try sites.route_info("east.example.org", .Get, "/books/4", .Some(b"west.example.org")))
+        is .Err(HostError { status: 421 })
+}
+
+priv layer WildcardCapture(move urls: Links): http.App {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        register(mut builder, link_table())?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let values = urls.segments(req, "file") ?? return http.Response.status(400)
+        http.Response.text(200, std.json.encode(values))
+    }
+}
+
+test "named wildcard segments use the same decoder in an HTTP application" {
+    provide { WildcardCapture(links(link_table())?) } {
+        let response = http.call(.Get, "/assets/Fran%C3%A7ais/a+b/%2520/")
+        assert response.status == 200
+        assert std.bytes.to_str(response.body.as_bytes())? == r#"["Français","a+b","%20",""]"#
+        assert http.call(.Get, "/assets/%FF").status == 400
+        assert http.call(.Get, "/books/1").status == 400
+    }
+}
+
+test "one compiled matcher supports owned resolution, declaration lookup and complete inventory" {
+    let book = matcher(fixtures())?
+    assert book.inventory() == inventory(book.declarations())?
+    assert book.declarations().len() == 3 && book.declarations()[0].id == 90
+    let found = resolve(book.router(), .Get, "/a/one/two?y=ignored")
+    let .Matched { id, params } = found else { assert false; return () }
+    assert params == ["one", "two"]
+    let route = book.declaration(id) ?? fail std.NotFound {}
+    assert route.handler == "pair" && route.pattern == "/a/{x}/{y}"
+    assert book.declaration(4_000_000_000).is_none()
+}

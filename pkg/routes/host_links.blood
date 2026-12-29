@@ -1,0 +1,148 @@
+namespace routes
+
+/// A configured outbound origin. The host pattern is the expected site in
+/// the inbound router. Write "" explicitly to authorize a fallback site.
+pub struct SiteOrigin {
+    pub name: str,
+    pub origin: Origin,
+    pub host_pattern: str,
+    pub directory: Directory = Directory {},
+}
+
+@derive(Copy, Eq, Show)
+pub enum OriginError {
+    Empty,
+    InvalidName { index: u64 },
+    DuplicateName { index: u64 },
+    UnmatchedHost { index: u64 },
+    WrongSite { index: u64 },
+    UnknownName,
+}
+
+priv struct BoundOrigin {
+    base: Base,
+    slot: u64,
+}
+
+/// Keep only explicitly configured destinations. A wildcard site may serve
+/// thousands of hosts, but only the named origins can receive links.
+pub struct HostedLinks {
+    priv origins: Map<str, BoundOrigin>,
+    priv tables: Vec<Links>,
+}
+
+pub fn Hosts.links(sites: Hosts, allowed: [SiteOrigin]) -> HostedLinks fails {
+    OriginError, http.RouteConflict
+} {
+    if allowed.is_empty() { fail OriginError.Empty }
+    let bound = HostedLinks { origins: Map.new(), tables: [] }
+    let compiled = Vec.filled<u64>(sites.sites.len(), std.u64.MAX)
+    for i in 0..allowed.len() {
+        let entry = allowed[i]
+        if entry.name.is_empty() || entry.name.trim() != entry.name { fail OriginError.InvalidName { index: i } }
+        if bound.origins.contains_str(entry.name) { fail OriginError.DuplicateName { index: i } }
+        let raw = entry.origin.text
+        let start: u64 = if raw.starts_with("https://") { 8 } else { 7 }
+        let selected = sites.matched_host(raw[start..raw.len()]) ?? fail OriginError.UnmatchedHost { index: i }
+        let slot = selected.site
+        let site = sites.sites[slot.to_u64()]
+        if entry.host_pattern != selected.pattern { fail OriginError.WrongSite { index: i } }
+        if compiled[slot.to_u64()] == std.u64.MAX {
+            let table = routes.links(site.table)?
+            compiled[slot.to_u64()] = bound.tables.len()
+            bound.tables.push(move table)
+        }
+        let text = raw.clone()
+        if !entry.directory.text.is_empty() { text.push(entry.directory.text) }
+        bound.origins.insert(entry.name.clone(), BoundOrigin {
+            base: Base { text, prefix_at: raw.len() }, slot: compiled[slot.to_u64()],
+        })
+    }
+    bound
+}
+
+pub fn HostedLinks.path(
+    urls: HostedLinks, name: str, id: u32,
+    params: Vec<(str, str)> = [], query: Vec<(str, str)> = [], fragment: str = "",
+) -> str fails { OriginError, LinkError } {
+    let target = urls.origins.get_view_str(name) ?? fail OriginError.UnknownName
+    let prefix: view str = target.base.text[target.base.prefix_at..]
+    let path = render(urls.tables[target.slot], id, params, prefix, trailer_space(query, fragment))?
+    finish_path(move path, query, fragment)
+}
+
+/// Look up an origin by name. A path on another site is never substituted.
+pub fn HostedLinks.url(
+    urls: HostedLinks, name: str, id: u32,
+    params: Vec<(str, str)> = [], query: Vec<(str, str)> = [], fragment: str = "",
+) -> str fails { OriginError, LinkError } {
+    let target = urls.origins.get_view_str(name) ?? fail OriginError.UnknownName
+    let url = render(urls.tables[target.slot], id, params, target.base.text, trailer_space(query, fragment))?
+    finish_path(move url, query, fragment)
+}
+
+pub fn HostedLinks.url_with<Q: http.Query>(
+    urls: HostedLinks, name: str, id: u32,
+    params: [(str, str)], query: Q, fragment: str = "",
+) -> str fails { OriginError, LinkError } {
+    let target = urls.origins.get_view_str(name) ?? fail OriginError.UnknownName
+    let url = render(urls.tables[target.slot], id, params, target.base.text, 16)?
+    finish_query<Q>(move url, query, fragment)
+}
+
+/// Check that the named site owns this complete path pattern at the ID.
+pub fn HostedLinks.check_path<T: Path>(
+    urls: HostedLinks, name: str, id: u32,
+) fails { OriginError, LinkError } {
+    let site = urls.origins.get_view_str(name) ?? fail OriginError.UnknownName
+    urls.tables[site.slot].check_path<T>(id)?
+}
+
+/// Apply the named site's configured public directory and verify the
+/// typed local destination against the router belonging to that site.
+pub fn HostedLinks.typed_path<T: Path>(
+    urls: HostedLinks, name: str, id: u32, value: T, query: Vec<(str, str)> = [], fragment: str = "",
+) -> str fails { OriginError, LinkError } {
+    let site = urls.origins.get_view_str(name) ?? fail OriginError.UnknownName
+    let prefix: view str = site.base.text[site.base.prefix_at..]
+    let (_, path) = render_typed<T>(urls.tables[site.slot], id, value, prefix)?
+    finish_path(move path, query, fragment)
+}
+
+/// The caller selects an allowlisted origin by name. A matching pattern
+/// elsewhere cannot substitute for a declaration missing from this site.
+pub fn HostedLinks.typed_url<T: Path>(
+    urls: HostedLinks, name: str, id: u32, value: T, query: Vec<(str, str)> = [], fragment: str = "",
+) -> str fails { OriginError, LinkError } {
+    let site = urls.origins.get_view_str(name) ?? fail OriginError.UnknownName
+    let (_, url) = render_typed<T>(urls.tables[site.slot], id, value, site.base.text)?
+    finish_path(move url, query, fragment)
+}
+
+pub fn HostedLinks.typed_url_with<T: Path, Q: http.Query>(
+    urls: HostedLinks, name: str, id: u32, value: T, query: Q, fragment: str = "",
+) -> str fails { OriginError, LinkError } {
+    let site = urls.origins.get_view_str(name) ?? fail OriginError.UnknownName
+    let (_, url) = render_typed<T>(urls.tables[site.slot], id, value, site.base.text)?
+    finish_query<Q>(move url, query, fragment)
+}
+
+/// Check a service-generated local target against the named site's router.
+/// Apply its public directory only after the ID matches.
+pub fn HostedLinks.verify_path(
+    urls: HostedLinks, name: str, id: u32, move target: str, fragment: str = "",
+) -> str fails { OriginError, LinkError } {
+    let site = urls.origins.get_view_str(name) ?? fail OriginError.UnknownName
+    let checked = urls.tables[site.slot].from_target(id, move target)?
+    checked.path([], fragment, .Path(site.base))
+}
+
+/// Use the same configured site for target verification and publication.
+/// No host, scheme or directory can be supplied in place of its binding.
+pub fn HostedLinks.verify_url(
+    urls: HostedLinks, name: str, id: u32, move target: str, fragment: str = "",
+) -> str fails { OriginError, LinkError } {
+    let site = urls.origins.get_view_str(name) ?? fail OriginError.UnknownName
+    let checked = urls.tables[site.slot].from_target(id, move target)?
+    checked.path([], fragment, .Url(site.base))
+}

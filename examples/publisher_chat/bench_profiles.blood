@@ -1,0 +1,203 @@
+namespace publisher_chat
+
+priv layer BenchReaders: channels.SocketHandler {
+    fn connect(req: channels.Connect) -> Option<str> { .Some(req.target.clone()) }
+    fn join(_id: u64, identity: str, _message: channels.Message) -> channels.Join {
+        channels.Join { accept: true, presence: .Some(channels.Tracking { key: identity.clone() }) }
+    }
+    fn handle(_id: u64, _identity: str, m: channels.Message) -> channels.Action {
+        if m.event != "reading" { return channels.Action {} }
+        let patch = channels.PresencePatch {}
+        patch.put.insert("reading", .Bool { value: true })
+        channels.Action { tracking: .Patch(move patch) }
+    }
+    fn leave(_id: u64, _identity: str, _topic: str) {}
+}
+
+priv layer BenchActivity: channels.PresenceHandler {
+    fn handle_metas(_event: channels.PresenceEvent, groups: Map<str, presence.Group>) {
+        let _ = groups.len().black_box()
+    }
+    fn resync(_topic: str, groups: Option<Map<str, presence.Group>>) {
+        let _ = groups.is_some().black_box()
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Projection { Plain, Observe, Idle, Refresh, Owned, Unchanged }
+
+priv fn watch(mut hub: channels.Hub, mode: Projection) -> bool {
+    if mode == .Plain { return true }
+    let config = channels.PresenceWatch { topics: ["room:books"] }
+    if mode != .Observe { config.profiles = .Some(channels.ProfileLimits {}) }
+    hub.watch_presence(config)
+}
+
+// Count ticket creation, map construction, validation and commit. No
+// application I/O, thread wakeup or sleeps in these owner fixtures.
+priv fn project(mut hub: channels.Hub, label: str, expected: u64) -> bool {
+    let work = hub.profile_ticket("room:books") ?? return false
+    let profiles = Map.with_capacity<str, presence.Profile>(work.keys().len())
+    for key in work.keys() {
+        let row = presence.Profile { fields: Map.with_capacity<str, std.json.Value>(1) }
+        row.fields.insert("label", .Str { value: "${label} ${key}" })
+        profiles.insert(key.clone(), move row)
+    }
+    let change = work.resolve(move profiles) ?? return false
+    let receipt = hub.apply_profiles(move change) ?? return false
+    receipt.delivered == expected && receipt.refused == 0
+}
+
+priv const ENTER: str = r#"["1","1","room:books","phx_join",{}]"#
+priv const READING: str = r#"["1","2","room:books","reading",{}]"#
+priv const EXIT: str = r#"["1","2","room:books","phx_leave",{}]"#
+
+priv fn cycle(mut b: std.perf.Bencher, mode: Projection) -> u64 {
+    let total = 0u64
+    provide { BenchReaders, BenchActivity } {
+        let hub = channels.Hub.new(channels.Limits {})
+        if !watch(mut hub, mode) { return 0 }
+        let id = hub.connect(channels.Connect { target: "reader" }) ?? return 0
+        while b.step() {
+            if hub.receive(id, ENTER, false) != .Accepted { return 0 }
+            if hub.has_presence_events() { hub.flush_presence() }
+            if mode == .Refresh && !project(mut hub, "Reader", 1) { return 0 }
+            if hub.receive(id, EXIT, false) != .Accepted { return 0 }
+            if hub.has_presence_events() { hub.flush_presence() }
+            let count = 0u64
+            while hub.pop(id) is .Some(frame) {
+                count += 1
+                total = total.wrapping_add(frame.bytes.len().black_box())
+            }
+            if count != (if mode == .Refresh { 5u64 } else { 4u64 }) { return 0 }
+            hub.acknowledge()
+        }
+    }
+    total
+}
+
+priv fn count_frame(mut total: u64, frame: channels.Packet) {
+    total = total.wrapping_add(frame.bytes.len().black_box())
+}
+
+priv fn wide(mut b: std.perf.Bencher, mode: Projection) -> u64 {
+    let total = 0u64
+    provide { BenchReaders, BenchActivity } {
+        let hub = channels.Hub.new(channels.Limits {})
+        if !watch(mut hub, mode) { return 0 }
+        let clients: Vec<u64> = []
+        for i in 0..64 {
+            let id = hub.connect(channels.Connect { target: "user:${i}" }) ?? return 0
+            if hub.receive(id, ENTER, false) != .Accepted { return 0 }
+            clients.push(id)
+        }
+        if hub.has_presence_events() { hub.flush_presence() }
+        if mode != .Plain && !project(mut hub, "Reader", 64) { return 0 }
+        for id in clients {
+            while hub.pop(id).is_some() { let _ = id.black_box() }
+            if hub.full(id) { return 0 }
+        }
+        hub.acknowledge()
+        let toggle = false
+        let refresh = mode == .Refresh || mode == .Owned
+        while b.step() {
+            if refresh || mode == .Unchanged {
+                let label = if refresh && !toggle { "Writer" } else { "Reader" }
+                toggle = !toggle
+                let count = if refresh { 64u64 } else { 0u64 }
+                if !project(mut hub, label, count) { return 0 }
+                if refresh {
+                    for id in clients {
+                        if mode == .Owned {
+                            let frame = hub.pop(id) ?? return 0
+                            count_frame(mut total, frame)
+                        } else if !hub.write_next<u64>(id, mut total, count_frame) { return 0 }
+                    }
+                    hub.acknowledge()
+                } else { total = total.wrapping_add(clients.len().black_box()) }
+            } else {
+                let text = hub.presence_json("room:books", 65_536) ?? return 0
+                total = total.wrapping_add(text.len().black_box())
+            }
+        }
+    }
+    total
+}
+
+// The same lookup overlaps one committed status change. No public
+// fields change, so both modes write exactly one device diff.
+priv fn overlapping_edit(mut b: std.perf.Bencher, follow: bool) -> u64 {
+    let total = 0u64
+    provide { BenchReaders, BenchActivity } {
+        let hub = channels.Hub.new(channels.Limits {})
+        if !hub.watch_presence(channels.PresenceWatch {
+            topics: ["room:books"], profiles: .Some(channels.ProfileLimits { follow_metadata: follow }),
+        }) { return 0 }
+        let id = hub.connect(channels.Connect { target: "reader" }) ?? return 0
+        if hub.receive(id, ENTER, false) != .Accepted { return 0 }
+        hub.flush_presence()
+        let _ = hub.pop(id)
+        let _ = hub.pop(id)
+        hub.acknowledge()
+        while b.step() {
+            let work = hub.profile_ticket("room:books") ?? return 0
+            if hub.receive(id, READING, false) != .Accepted { return 0 }
+            hub.flush_presence()
+            let update = work.resolve(Map.new()) ?? return 0
+            let applied = try hub.apply_profiles(move update)
+            if follow {
+                if !applied.is_ok() { return 0 }
+            } else if applied.err() != .Some(.Stale) { return 0 }
+            if !hub.write_next<u64>(id, mut total, count_frame) || hub.pop(id).is_some() { return 0 }
+            hub.acknowledge()
+        }
+    }
+    total
+}
+
+// Park 255 distinct public names without adding socket recipients.
+// A status edit changes one of 256 cached devices and writes one diff.
+priv fn cached_edit(mut b: std.perf.Bencher, follow: bool) -> u64 {
+    let total = 0u64
+    provide { BenchReaders, BenchActivity } {
+        let hub = channels.Hub.new(channels.Limits {})
+        if !hub.watch_presence(channels.PresenceWatch {
+            topics: ["room:books"], profiles: .Some(channels.ProfileLimits { follow_metadata: follow }),
+        }) { return 0 }
+        if !hub.enable_leases(channels.LeaseIssuer { first: 11, second: 17 },
+            channels.LeaseLimits { entries: 255 }) { return 0 }
+        for i in 0..255 {
+            let entry = channels.Tracking { key: "task:${i}" }
+            let _ = hub.lease(.Track { topic: "room:books", entry, ttl_ms: 10000 }, 0) ?? return 0
+            if i % 32 == 31 { hub.flush_presence() }
+        }
+        let id = hub.connect(channels.Connect { target: "reader" }) ?? return 0
+        if hub.receive(id, ENTER, false) != .Accepted { return 0 }
+        hub.flush_presence()
+        if !project(mut hub, "Reader", 1) { return 0 }
+        while hub.pop(id).is_some() { let _ = id.black_box() }
+        if hub.full(id) { return 0 }
+        hub.acknowledge()
+        while b.step() {
+            if hub.receive(id, READING, false) != .Accepted { return 0 }
+            hub.flush_presence()
+            if !hub.write_next<u64>(id, mut total, count_frame) || hub.pop(id).is_some() { return 0 }
+            hub.acknowledge()
+        }
+    }
+    total
+}
+
+pub fn bench_profile_cached_edit_default_256(mut b: std.perf.Bencher) -> u64 { cached_edit(mut b, false) }
+pub fn bench_profile_cached_edit_follow_256(mut b: std.perf.Bencher) -> u64 { cached_edit(mut b, true) }
+pub fn bench_profile_edit_default(mut b: std.perf.Bencher) -> u64 { overlapping_edit(mut b, false) }
+pub fn bench_profile_edit_follow(mut b: std.perf.Bencher) -> u64 { overlapping_edit(mut b, true) }
+pub fn bench_profile_cycle_default(mut b: std.perf.Bencher) -> u64 { cycle(mut b, .Plain) }
+pub fn bench_profile_cycle_observe(mut b: std.perf.Bencher) -> u64 { cycle(mut b, .Observe) }
+pub fn bench_profile_cycle_idle(mut b: std.perf.Bencher) -> u64 { cycle(mut b, .Idle) }
+pub fn bench_profile_cycle_refresh(mut b: std.perf.Bencher) -> u64 { cycle(mut b, .Refresh) }
+pub fn bench_profile_snapshot_default_64(mut b: std.perf.Bencher) -> u64 { wide(mut b, .Plain) }
+pub fn bench_profile_snapshot_cached_64(mut b: std.perf.Bencher) -> u64 { wide(mut b, .Idle) }
+pub fn bench_profile_refresh_64(mut b: std.perf.Bencher) -> u64 { wide(mut b, .Refresh) }
+pub fn bench_profile_refresh_owned_64(mut b: std.perf.Bencher) -> u64 { wide(mut b, .Owned) }
+pub fn bench_profile_unchanged_64(mut b: std.perf.Bencher) -> u64 { wide(mut b, .Unchanged) }

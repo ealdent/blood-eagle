@@ -1,0 +1,141 @@
+namespace controller
+
+/// Each route can offer its own concrete media types. Values are borrowed
+/// while rendering, so an entry may hold a view, a renderer or a document.
+pub struct Offers<T> {
+    pub policy: AcceptPolicy = .ServerOrder,
+    priv choices: Vec<Offer<T>>,
+}
+
+pub struct Offer<T> {
+    pub name: str,
+    pub media: str,
+    pub value: T,
+    priv family: str,
+}
+
+pub fn Offers.new<T>() -> Offers<T> {
+    Offers { choices: [] }
+}
+
+pub fn Offers.entries<T>(options: Offers<T>) -> [Offer<T>] {
+    options.choices.view_of()
+}
+
+priv fn concrete(part: [u8]) -> bool {
+    if part.is_empty() || part.len() > 127 { return false }
+    for i in 0..part.len() {
+        let ch = part[i]
+        if !http.is_tchar(ch) || ch == '*' { return false }
+    }
+    true
+}
+
+/// Validate media types once at configuration time. A shadowed name or
+/// duplicate type is a configuration error, never a client error.
+pub fn Offers.add<T>(mut options: Offers<T>, name: str, media: str, move value: T) fails { Error } {
+    if options.choices.len() >= 32 || !concrete(name) || media.len() > 255 { fail .InvalidMedia }
+    let slash = media.find("/") ?? fail Error.InvalidMedia
+    if !concrete(media[0..slash]) || !concrete(media[slash + 1..]) { fail .InvalidMedia }
+    for item in options.choices {
+        if item.name == name || item.media.eq_ignore_ascii_case(media) { fail .InvalidMedia }
+    }
+    options.choices.push(Offer<T> {
+        name: name.clone(), media: media.clone(), family: "${media[0..slash]}/*", value,
+    })
+}
+
+priv fn custom_rank<T>(range: [u8], choice: Offer<T>) -> u8 {
+    if std.bytes.eq(range, b"*/*") { return 1 }
+    if same_media(range, choice.media) { return 3 }
+    if same_media(range, choice.family) { 2 } else { 0 }
+}
+
+/// Index into entries() using explicit names first, otherwise the most
+/// specific matching range and the application's policy. No scratch heap.
+pub fn Offers.negotiate<T>(options: Offers<T>, header: str, requested: Option<str> = .None)
+    -> u64 fails { Error } {
+    if requested is .Some(name) {
+        for i in 0..options.choices.len() { if options.choices[i].name == name { return i } }
+        fail .NotAcceptable
+    }
+    offered_media(options, header)?
+}
+
+priv fn offered_media<T>(options: Offers<T>, header: [u8]) -> u64 fails { Error } {
+    let count = options.choices.len()
+    if count == 0 { fail .NotAcceptable }
+    if header.is_empty() || std.bytes.eq(header, b"*/*") { return 0 }
+    if header.len() > 8192 { fail .TooLarge }
+    let priority: [u8; 32] = [0; 32]
+    let qualities: [u16; 32] = [0; 32]
+    let order = AcceptOrder { policy: options.policy }
+    let start = 0u64
+    let seen = 0u64
+    while start <= header.len() {
+        if seen == ACCEPT_RANGES { fail .TooLarge }
+        seen += 1
+        let end = delimiter(header, start)?
+        let range = trim_media(header[start..end])
+        let q = preference(mut order, range, parameters(header, mut end)?, seen)
+        for i in 0..count {
+            let rank = custom_rank(range, options.choices[i])
+            if rank > priority[i] {
+                priority[i] = rank
+                qualities[i] = q
+            }
+        }
+        start = end + 1
+    }
+    if prefer_html(order) {
+        for i in 0..count {
+            if qualities[i] > 0 && options.choices[i].media.eq_ignore_ascii_case("text/html") { return i }
+        }
+    }
+    let index = 0u64
+    for i in 1..count {
+        if qualities[i] > qualities[index] { index = i }
+    }
+    if qualities[index] == 0 { fail .NotAcceptable }
+    index
+}
+
+priv fn accept_offer<T>(options: Offers<T>, req: http.Request, name: Option<str>) -> u64 fails { Error } {
+    if name.is_some() { return options.negotiate("", name)? }
+    let lines = header_lines(req, "Accept", 8192)? ?? return options.negotiate("")?
+    // Registered media are concrete ASCII and contain no delimiters.
+    // Matching an entire field, ignoring ASCII case, also proves valid UTF-8.
+    if lines.second.is_none() && lines.first.len <= 255 {
+        let bytes = req.rx.view_of()
+        let start = lines.first.off.to_u64()
+        let end = start + lines.first.len.to_u64()
+        for i in 0..options.choices.len() {
+            if std.bytes.eq_ignore_ascii_case(bytes, start, end, options.choices[i].media) { return i }
+        }
+    }
+    if lines.second.is_none() {
+        return offered_media(options, header_bytes(req, lines.first)?)?
+    }
+    let header = header_text(lines, req, "Accept", 8192, true)?
+    offered_media(options, header)?
+}
+
+pub fn Offers.accepts<T>(options: Offers<T>, req: http.Request) -> u64 fails { Error } {
+    accept_offer(options, req, query_field(req, "_format")?)?
+}
+
+/// Reuse a decoded query and its application limits for custom media types.
+pub fn Offers.accepts_query<T>(options: Offers<T>, req: http.Request, params: Params)
+    -> u64 fails { Error } {
+    accept_offer(options, req, params.optional("_format")?)?
+}
+
+/// Only run the selected renderer. The application owns the status, content
+/// type and body. Retain other cache selectors on success and error replies.
+pub fn Offers.respond<T>(options: Offers<T>, req: http.Request,
+    render_choice: (Offer<T>) -> http.Response) -> http.Response {
+    let index = try { options.accepts(req)? } catch {
+        err => return vary_accept(problem(.Text, err.status())),
+    }
+    vary_accept(render_choice(options.choices[index]))
+}

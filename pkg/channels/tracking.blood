@@ -1,0 +1,129 @@
+namespace channels
+
+/// Return only the requested public key across every currently attached
+/// owner. Other devices' metadata is never copied into this result.
+pub fn Hub.presence_by_key(h: Hub, topic: str, key: str) -> presence.Group {
+    let group = h.presence.get_by_key(topic, key)
+    for owner in h.bridge.owners.values_view() { owner.replica.append_key(topic, key, mut group) }
+    group
+}
+
+/// Resolve the optional public profile only for a key with live devices.
+pub fn Hub.presence_details(h: Hub, topic: str, key: str) -> (presence.Group, Option<presence.Profile>) {
+    let group = h.presence_by_key(topic, key)
+    if !group.metas.is_empty() {
+        if h.limits.fetch is .Some(provider) { return (move group, provider.profile(topic, key)) }
+    }
+    (move group, .None)
+}
+
+/// Build one complete state within a serialized data budget. Stop at the
+/// first device that would exceed it, including on a replicated topic.
+/// An optional public key restricts grouping and profile lookup to that
+/// key. A missing key or topic still yields a complete empty object.
+pub fn Hub.presence_json(h: Hub, topic: str, max_bytes: u64, key: Option<str> = .None) -> Option<str> {
+    grouped_room(h, topic, max_bytes, key, true)
+}
+
+priv fn grouped_room(h: Hub, topic: str, max_bytes: u64, key: Option<str>, enrich: bool) -> Option<str> {
+    let writer = presence.StateWriter.new(max_bytes)
+    if !h.presence.write_state(topic, mut writer, key) { return .None }
+    for owner in h.bridge.owners.values_view() {
+        if !owner.replica.write_state(topic, mut writer, key) { return .None }
+    }
+    if enrich && h.limits.fetch is .Some(provider) { return writer.finish_with(topic, provider) }
+    writer.finish()
+}
+
+priv fn send_presence_state(mut h: Hub, id: u64, topic: str) fails { Invalid } {
+    let .Some(peer) = h.mail.peers.get_view(id) else { return }
+    if peer.full { return }
+    if peer.queue.len() >= h.limits.queue_packets { refuse_mailbox(mut h.mail, id); return }
+    let budget = h.limits.queue_bytes - peer.bytes
+    let .Some(text) = h.presence_json(topic, budget) else {
+        refuse_mailbox(mut h.mail, id)
+        return
+    }
+    let snapshot = Push { event: "presence_state", payload: Payload { text: move text } }
+    let _ = h.push(id, topic, snapshot)?
+}
+
+priv fn change_presence(mut tracker: presence.Tracker, id: u64, topic: str, action: Action)
+    -> Option<presence.Diff> fails { Invalid } {
+    if action.update_presence is .Some(meta) {
+        if !(action.tracking is .Keep) { fail .Payload }
+        let diff = tracker.update(topic, id, meta.clone()) ?? fail .Payload
+        return .Some(move diff)
+    }
+    match action.tracking {
+        .Keep => .None,
+        .Untrack => tracker.untrack(topic, id),
+        .Patch(patch) => {
+            if !patch.valid() { fail .Payload }
+            let diff = tracker.update_with(topic, id,
+                { mut fields => apply_fields(patch, mut fields) }, patch.expected_ref) ?? fail .Payload
+            .Some(move diff)
+        },
+        .Track(entry) => {
+            let diff = tracker.track(topic, id, entry.key, entry.meta.clone()) ?? fail .Payload
+            .Some(move diff)
+        },
+    }
+}
+
+/// Replace a local lookup table on the owner. Future client snapshots and
+/// diffs use the new table. Previously queued output stays unchanged.
+pub fn Hub.set_fetch(mut h: Hub, move fetch: Option<presence.Fetch>) {
+    h.metadata.profiles.clear()
+    h.limits.fetch = move fetch
+}
+
+/// During whole-owner shutdown local readers cannot consume a stable
+/// state. Avoid producing one packet for every pair of departing peers.
+/// Peer links and the observer still get the original, unadorned fields.
+priv fn retire_presence(mut h: Hub, topic: str, id: u64) {
+    let relay = exported(h.bridge, topic, false)
+    let watch = h.metadata.rooms.contains(topic)
+    if !relay && !watch {
+        let _ = h.presence.forget(topic, id)
+        return
+    }
+    let .Some(diff) = h.presence.untrack(topic, id) else { return }
+    if relay { record_exported(mut h.bridge, topic, "", Payload.json(diff)) }
+    if watch { queue_event(mut h.metadata, topic, .Local, move diff) }
+}
+
+/// Transfer ownership of the committed delta after delivery. There is no
+/// additional metadata copy or serialization when the journal is disabled.
+priv fn presence_change(mut h: Hub, topic: str, except: Option<u64>, move diff: presence.Diff, local: bool) -> bool {
+    let sent = forward_presence(mut h, topic, except, diff, local)
+    if !h.metadata.rooms.is_empty() {
+        let source: PresenceSource = if local { .Local } else { .Peer }
+        queue_event(mut h.metadata, topic, source, move diff)
+    }
+    sent
+}
+
+/// Relay device metadata only. Provider fields are local to this listener,
+/// even when a public key has devices on several nodes.
+priv fn forward_presence(mut h: Hub, topic: str, except: Option<u64>, diff: presence.Diff, local: bool) -> bool {
+    let export = local && exported(h.bridge, topic, false)
+    let recipients = h.bus.members(topic)
+    if recipients.is_empty() || (recipients.len() == 1 && except == .Some(recipients[0])) {
+        if export { record_exported(mut h.bridge, topic, "", Payload.json(diff)) }
+        return true
+    }
+    let payload = if h.limits.fetch is .Some(provider) {
+        if export { record_exported(mut h.bridge, topic, "", Payload.json(diff)) }
+        let .Some(text) = diff.encode_with(topic, provider, h.limits.queue_bytes) else {
+            for id in recipients { if except != .Some(id) { refuse_mailbox(mut h.mail, id) } }
+            return true
+        }
+        Payload { text: move text }
+    } else {
+        let direct = Payload.json(diff)
+        if export { record_exported(mut h.bridge, topic, "", direct) }
+        move direct
+    }
+    (try deliver(mut h, topic, except, Push { event: "presence_diff", payload })).is_ok()
+}

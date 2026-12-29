@@ -1,0 +1,167 @@
+/// The index has its own navigation, revision and component IDs. Retain
+/// at most one tree per log. A changed source invalidates the entire index.
+namespace phxboard
+
+priv struct OutlineView {
+    session: pulse.Session<pulse.ComponentTree<OutlineItem, bool>>
+    wire: phxview.TreeProjection
+    revision: u64
+    stars: bool
+}
+
+priv fn outline_view(board: Board) -> OutlineView fails { pulse.Error } {
+    let data = outline_source(board)
+    let empty = pulse.ComponentTree.new<OutlineItem, bool>(81, 3)?
+    let root = pulse.Assign<OutlineItem> { key: "index", value: OutlineItem { kind: .Heading } }
+    let plan = empty.plan([root], { level, batch => outline_level(data, level, batch)? },
+        { key, input, state => outline_children(data, key, input, state)? })?
+    let session = pulse.Session.mount<pulse.ComponentTree<OutlineItem, bool>>(move plan.next, outline_frame)?
+    let wire = phxview.TreeProjection.mount(data.log.model.root, session) ?? fail .InvalidPatch
+    OutlineView { session, wire, revision: data.revision, stars: data.log.model.stars }
+}
+
+priv fn outline_current(board: Board) -> bool {
+    let .Some(index) = board.outline else { return false }
+    index.revision == board.items_version && index.stars == board.log.state().model.stars
+}
+
+priv fn outline_document(board: Board, index: OutlineView, mode: Mode) -> html.Html fails { html.Error, phxview.Error } {
+    let token = if mode == .Native { "" } else { board.ticket.clone() }
+    let body = index.wire.fragment(index.session, token)?
+    layout(board, mode, body, "Sighting index")?
+}
+
+priv fn outline_page(board: Board, mode: Mode) -> html.Html fails { pulse.Error, html.Error, phxview.Error } {
+    if outline_current(board) && board.outline is .Some(index) {
+        return outline_document(board, index, mode)?
+    }
+    let index = outline_view(board)?
+    outline_document(board, index, mode)?
+}
+
+priv fn outline_join(mut board: Board, stale: bool) -> channels.Join fails { pulse.Error } {
+    let events: Vec<pulse.Command> = if stale { [pulse.Command.event("field:assets", true)] } else { [] }
+    let response = if outline_current(board) && board.outline is .Some(index) {
+        index.wire.join_payload(index.session, "Sighting index", "", events) ?? fail pulse.Error.InvalidPatch
+    } else {
+        let fresh = outline_view(board)?
+        let payload = fresh.wire.join_payload(fresh.session, "Sighting index", "", events) ?? fail pulse.Error.InvalidPatch
+        board.outline = .Some(move fresh)
+        move payload
+    }
+    board.summary = .None
+    board.document_notice = .None
+    channels.Join { accept: true, response }
+}
+
+priv fn outline_command(
+    board: Board, form: controller.Params, target: Option<str>,
+) -> (str, str) from {} fails { pulse.Error } {
+    let token = form.require("_csrf_token") ?? fail pulse.Error.InvalidToken
+    if !equal_token(board.log.state().model.csrf, token) { fail pulse.Error.InvalidToken }
+    let key = form.require("node") ?? fail pulse.Error.InvalidPatch
+    if target is .Some(address) && address != key { fail pulse.Error.InvalidPatch }
+    let source = form.require("source") ?? fail pulse.Error.InvalidPatch
+    if source != "${board.items_version}" { fail pulse.Error.InvalidPatch }
+    let action = form.require("action") ?? fail pulse.Error.InvalidPatch
+    (move key, move action)
+}
+
+/// Validate both the named form and its current component. Explicit
+/// actions make a repeated "show" unable to toggle a detail closed.
+priv fn outline_update<R>(
+    mut board: Board, form: controller.Params, target: Option<str>,
+    encode: (mut phxview.TreeProjection, pulse.Session<pulse.ComponentTree<OutlineItem, bool>>, pulse.Patch) -> R from {} fails E,
+) -> R fails { pulse.Error, E } {
+    let (key, action) = outline_command(board, form, target)?
+    let index = if outline_current(board) {
+        board.outline.take() ?? fail pulse.Error.NotJoined
+    } else {
+        if target.is_some() { fail pulse.Error.NotJoined }
+        outline_view(board)?
+    }
+    defer { board.outline = .Some(move index) }
+    let data = outline_source(board)
+    change_outline(mut index.session, mut index.wire, data, key, action, encode)?
+}
+
+priv fn change_outline<R>(
+    mut session: pulse.Session<pulse.ComponentTree<OutlineItem, bool>>, mut wire: phxview.TreeProjection,
+    data: OutlineSource, key: str, action: str,
+    encode: (mut phxview.TreeProjection, pulse.Session<pulse.ComponentTree<OutlineItem, bool>>, pulse.Patch) -> R from {} fails E,
+) -> R fails { pulse.Error, E } {
+    let entry = session.state().get(key) ?? fail pulse.Error.MissingKey
+    let kind = entry.assign().kind
+    let version = session.version()
+    let order = action == "reverse-group" || action == "restore-group"
+    if order || action == "show-group" || action == "hide-group" {
+        if kind != .Group || !entry.state().to_owned() { fail pulse.Error.InvalidPatch }
+        // Resolve the current members on the server. The form supplies
+        // only a group key, never the list of children to update.
+        let members = session.state().children(key) ?? fail pulse.Error.MissingKey
+        if members.len() < 2 || members.len() != entry.assign().members.len() { fail pulse.Error.InvalidPatch }
+        if order {
+            let changed = entry.assign().to_owned()
+            let (expected, _) = group_order(changed.members)
+            if action != expected { fail pulse.Error.InvalidPatch }
+            changed.members.reverse()
+            let next = pulse.Assign<OutlineItem> { key: key.clone(), value: move changed }
+            let result = session.assign_node(version, move next,
+                { depth, batch => outline_level(data, depth, batch)? },
+                { id, input, local => outline_children(data, id, input, local)? },
+                { proposed, patch => encode(mut wire, proposed, patch)? })?
+            return move result.output
+        }
+        let keys = members.to_vec()
+        return session.dispatch_leaves_with(version, keys, { batch =>
+            show_details(data, batch, action == "show-group")?
+        }, { next, patch => encode(mut wire, next, patch)? })?
+    }
+    let (expected, _) = outline_action(kind, entry.state().to_owned())
+    if action != expected { fail pulse.Error.InvalidPatch }
+    if kind == .Sighting {
+        return session.dispatch_leaf_with(version, key, { input, local =>
+            outline_card(data, key, input, !local)?
+        }, { next, patch => encode(mut wire, next, patch)? })?
+    }
+    let request = pulse.Message<()> { stage: .Event, name: action.clone(), target: key.clone(), payload: () }
+    let result = session.handle_node(version, request, { _, input, local =>
+        outline_card(data, key, input, !local)?.answer(())
+    }, { depth, batch => outline_level(data, depth, batch)? },
+        { id, input, local => outline_children(data, id, input, local)? },
+        { next, patch, _ => encode(mut wire, next, patch)? })?
+    move result.output
+}
+
+priv fn outline_native(mut board: Board, form: controller.Params) -> http.Response {
+    if sheet_request(form) { return native_sheet(board, form) ?? unavailable() }
+    let update = try outline_update(mut board, form, .None, { mut wire, next, patch =>
+        wire.advance_detached(next, patch) ?? fail pulse.Error.InvalidPatch
+    })
+    match update {
+        .Ok(_) => http.Response.empty(303).with_header("Location", outline_path(board.log.state().model.root)),
+        .Err(.InvalidToken) => http.Response.empty(403),
+        .Err(_) => http.Response.text(409, "The index changed. Reload before trying again."),
+    }
+}
+
+priv fn outline_event(mut board: Board, message: channels.Message, origin: str) -> channels.Payload fails { pulse.Error } {
+    let .Some(index) = board.outline else { fail .NotJoined }
+    let input = index.wire.read(message, origin) ?? fail .InvalidPatch
+    match input {
+        .Acknowledge(reply) => channels.Payload.json(reply),
+        .Patch(location) => {
+            let root = board.log.state().model.root
+            let .Some(.Listing(_)) = route(root, phxview.split_location(location)) else { fail .InvalidPatch }
+            channels.Payload.json(phxview.link_redirect())
+        },
+        .Event(event) => {
+            if event.kind != "form" || event.name != "index-toggle" || event.target.is_none() { fail .InvalidPatch }
+            let fields = controller.parse(event.value.as_str() ?? "", text_limits()) ?? fail .InvalidPatch
+            if sheet_request(fields) { return sheet_reply(board, index, fields, event.target)? }
+            outline_update(mut board, fields, event.target, { mut wire, next, patch =>
+                wire.reply_payload(next, patch) ?? fail pulse.Error.InvalidPatch
+            })?
+        },
+    }
+}

@@ -1,0 +1,74 @@
+namespace reading
+
+priv fn join_message(payload: str) -> channels.Message fails { std.json.Bad } {
+    channels.Message {
+        event: "phx_join", topic: "pulse:shelf", payload: std.json.decode<std.json.Value>(payload)?,
+    }
+}
+
+test "a channel join checks its form token and revision before returning a shelf" {
+    let user = reader(mount(initial("sample", .All)?)?)?
+    let valid = join_message(r#"{"csrf":"sample","version":0}"#)?
+    let invalid = join_message(r#"{"csrf":"other","version":0}"#)?
+    let missing = join_message(r#"{"csrf":"sample"}"#)?
+    assert joined(user, valid).accept
+    assert !joined(user, invalid).accept
+    assert !joined(user, missing).accept
+    let _ = dispatch(mut user.shelf, Event { version: 0, name: "show", value: "finished" })?
+    let catchup = synchronize(user.shelf, 0)?
+    assert catchup.reset && catchup.version == 1
+    assert catchup.commands == destination(.List(.Finished))?.commands(.Replace)
+}
+
+test "the channel accepts only row events addressed to the matching book" {
+    let valid = std.json.decode<std.json.Value>(r#"{"version":7,"name":"pin","value":"2","target":"book-2"}"#)?
+    let different = std.json.decode<std.json.Value>(r#"{"version":7,"name":"pin","value":"2","target":"book-3"}"#)?
+    let missing = std.json.decode<std.json.Value>(r#"{"version":7,"name":"pin","value":"2"}"#)?
+    assert parse_event(valid).is_some()
+    assert parse_event(different).is_none()
+    assert parse_event(missing).is_none()
+}
+
+test "a private room requires its own origin and opaque browser cookie" {
+    let id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let store = pulse.Owners.new<Reader>(2, 20)?
+    defer store.release()
+    let info = channels.Connect { target: "/socket/websocket", origin: "http://127.0.0.1:4100" }
+    info.headers.insert("host", "127.0.0.1:4100")
+    let imports = new_imports()?
+    defer release_imports(move imports)
+    provide { std.sys.Clock.Fixed, Room(store, 4100, imports) } {
+        assert channels.SocketHandler.connect(info).is_none()
+        info.headers.insert("cookie", "reading=$id")
+        assert channels.SocketHandler.connect(info) == .Some(id.clone())
+        info.origin = "http://localhost:4100"
+        assert channels.SocketHandler.connect(info).is_none()
+    }
+}
+
+test "the socket can only mutate its authorized shelf while joined" {
+    let store = pulse.Owners.new<Reader>(1, 20)?
+    defer store.release()
+    store.open("a", 0, reader(mount(initial("known", .All)?)?)?)?
+    let join = join_message(r#"{"csrf":"known","version":0}"#)?
+    let denied = join_message(r#"{"csrf":"wrong","version":0}"#)?
+    let message = channels.Message {
+        topic: "pulse:shelf", event: "event",
+        payload: std.json.decode<std.json.Value>(r#"{"version":0,"name":"add","value":"Owl Moon"}"#)?,
+    }
+    let imports = new_imports()?
+    defer release_imports(move imports)
+    provide { std.sys.Clock.Fixed, Room(store, 4100, imports) } {
+        assert !channels.SocketHandler.join(1, "a", denied).accept
+        assert channels.SocketHandler.handle(1, "a", message).reply is .Error(_)
+        assert channels.SocketHandler.join(1, "a", join).accept
+        assert !channels.SocketHandler.join(1, "a", join).accept
+        assert channels.SocketHandler.handle(2, "a", message).reply is .Error(_)
+        assert channels.SocketHandler.handle(1, "a", message).reply is .Ok(_)
+        channels.SocketHandler.leave(1, "a", "pulse:shelf")
+        assert channels.SocketHandler.handle(1, "a", message).reply is .Error(_)
+        assert channels.SocketHandler.join(3, "a", join).accept
+    }
+    assert store.with("a", 1, { mut user => user.shelf.version() })? == 1
+    assert store.metrics().clients == 1 && store.metrics().joined == 2
+}

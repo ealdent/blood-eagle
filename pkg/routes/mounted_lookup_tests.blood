@@ -1,0 +1,175 @@
+namespace routes
+
+test "mounted matching borrows encoded suffixes across a bare prefix and a second root mount" {
+    let root = matcher(inventory_portal()?)?
+    let middle = matcher(Scope {}.forward(Forward {
+        first_id: 20, path: "/", handler: "records", methods: [.Get, .Post],
+    })?)?
+    let leaf = matcher(child_table())?
+    let chain: [CheckMount; 2] = [
+        CheckMount { first_id: 20, child: middle },
+        CheckMount { first_id: 20, child: leaf },
+    ]
+    for target in ["/tenants/red/admin?next=/logs/a", "/tenants/red/admin/?code=99"] {
+        let .Reached(selected) = root.route_through(.Head, target, chain) else { return assert false }
+        assert selected.depth == 2 && selected.host_pattern.is_empty()
+        let .Matched(hit) = selected.result else { return assert false }
+        assert hit.route.id == 44 && hit.method == .Head && hit.route.method == .Get
+        assert hit.len() == 0 && hit.path == "/"
+    }
+
+    let target = "/tenants/red/admin/logs/a%20b%3Fx?code=ignored&next=/logs/wrong"
+    let .Reached(selected) = root.route_through(.Post, target, chain) else { return assert false }
+    assert selected.depth == 2
+    let .Matched(hit) = selected.result else { return assert false }
+    assert hit.route.id == 45 && hit.method == .Post && hit.route.max_body == .Some(4)
+    assert hit.path == "/logs/a%20b%3Fx" && hit.len() == 1
+    assert hit.field("tenant").is_none() && hit.field("rest").is_none()
+    assert (hit.field("code") ?? fail std.NotFound {}).encoded == "a%20b%3Fx"
+    assert hit.capture<str>("code")? == "a b?x"
+
+    // With a shorter chain the application's selected forward is itself
+    // the result. Its local ID can repeat the root's selection.
+    let .Reached(prefix) = root.route_through(.Post, target, chain[0..1]) else { return assert false }
+    let .Matched(second) = prefix.result else { return assert false }
+    assert prefix.depth == 1 && second.route.id == 23 && second.route.handler == "records"
+    let .Reached(first) = root.route_through(.Post, target, chain[0..0]) else { return assert false }
+    let .Matched(outer) = first.result else { return assert false }
+    assert first.depth == 0 && outer.route.id == 23 && outer.route.handler == "portal"
+}
+
+test "mounted matching selects a parent sibling or a warned child independently from link checks" {
+    let table = inventory_portal()?
+    table.push(Route {
+        id: 45, method: .Post, pattern: "/tenants/{tenant}/admin/logs/pinned", handler: "local",
+    })
+    let root = matcher(table.clone())?
+    let records = child_table()
+    records[1].warn_on_verify = true
+    let leaf = matcher(move records)?
+    let chain: [CheckMount; 1] = [CheckMount { first_id: 20, child: leaf }]
+    let pinned = "/tenants/blue/admin/logs/pinned"
+    let delegated = "/tenants/blue/admin/logs/7?tab=a&tab=b"
+    let .Reached(parent) = root.route_through(.Post, pinned, chain) else { return assert false }
+    let .Matched(local) = parent.result else { return assert false }
+    assert parent.depth == 0 && local.route.id == 45 && local.route.handler == "local"
+    assert local.capture<str>("tenant")? == "blue" && local.field("code").is_none()
+    let .Reached(child) = root.route_through(.Post, delegated, chain) else { return assert false }
+    let .Matched(remote) = child.result else { return assert false }
+    assert child.depth == 1 && remote.route.id == 45 && remote.route.handler == "write"
+    assert remote.capture<u32>("code")? == 7 && remote.route.warn_on_verify
+    let .Reached(rejected) = root.route_through(.Post, delegated, chain) else { return assert false }
+    assert rejected.result.filter({ _ => false }) is .Missing
+    let issues = root.check_links([
+        LinkExample { method: .Post, target: pinned.clone() },
+        LinkExample { method: .Post, target: delegated.clone() },
+    ], chain)
+    assert issues[0].problem == .WrongMount && issues[1].problem == .WarnOnVerify
+    provide { Parent(move table, compile(leaf.declarations())?) } {
+        let left = http.call(.Post, pinned)
+        let right = http.call(.Post, delegated)
+        assert std.bytes.to_str(left.body.as_bytes())? == "parent"
+        assert std.bytes.to_str(right.body.as_bytes())? == "45|/logs/7|tab=a&tab=b||7|"
+    }
+}
+
+test "mounted matching preserves misses, allowed methods, OPTIONS and target failures at the deciding table" {
+    let root = matcher(inventory_portal()?)?
+    let leaf = matcher(child_table())?
+    let chain: [CheckMount; 1] = [CheckMount { first_id: 20, child: leaf }]
+    let post_only = "/tenants/red/admin/logs/1"
+    let .Reached(wrong) = root.route_through(.Get, post_only, chain) else { return assert false }
+    let .WrongMethod { allow } = wrong.result else { return assert false }
+    assert wrong.depth == 1 && allow == "POST"
+    let .Reached(denied) = root.route_through(.Delete, post_only, chain) else { return assert false }
+    assert denied.depth == 0 && denied.result is .WrongMethod { .. }
+    let absent = "/tenants/red/admin/nowhere"
+    let .Reached(missing) = root.route_through(.Get, absent, chain) else { return assert false }
+    assert missing.depth == 1 && missing.result is .Missing
+    let .Reached(away) = root.route_through(.Get, "/outside", chain) else { return assert false }
+    assert away.depth == 0 && away.result is .Missing
+    let .Reached(options) = root.route_through(.Options, "*", chain) else { return assert false }
+    assert options.depth == 0 && options.result is .Options { .. }
+    for malformed in [
+        "/tenants/red/admin//bad", "/tenants/red/admin/logs/%XX", "/tenants/red/admin/logs/%2F",
+        "/tenants/red/admin#section", "/tenants/red/admin?query=#bad",
+    ] {
+        let .Reached(failed) = root.route_through(.Get, malformed, chain) else { return assert false }
+        assert failed.depth == 0 && failed.result is .BadTarget
+    }
+    assert root.check_links([LinkExample { target: "/tenants/red/admin#section" }], chain).is_empty()
+    // Blood's target matcher treats query fields as opaque. Link
+    // verification separately checks the spelling of every escape.
+    let raw = "/tenants/red/admin?query=%XX"
+    assert root.route_info(.Get, raw) is .Matched(_)
+    let .Reached(same) = root.route_through(.Get, raw, chain) else { return assert false }
+    assert same.result is .Matched(_)
+    assert root.check_links([LinkExample { target: raw }], chain)[0].problem == .BadTarget
+}
+
+test "mounted matching validates a selected pair and selects host before any supplied mounts" {
+    let records = child_table()
+    let child = matcher(move records)?
+    let chain: [CheckMount; 1] = [CheckMount { first_id: 20, child }]
+    let table = inventory_portal()?
+    table[1].handler = "different"
+    let malformed = matcher(move table)?
+    let target = "/tenants/red/admin"
+    let broken = malformed.route_through(.Get, target, chain)
+    assert broken is .Invalid(InvalidMount { depth: 0, first_id: 20 })
+
+    // Matching just GET still requires a valid Scope.forward base ID.
+    let truncated = inventory_portal()?
+    truncated[0].id = std.u32.MAX - 2
+    truncated[1].id = std.u32.MAX - 1
+    let bad_ids = matcher(move truncated)?
+    let last: [CheckMount; 1] = [CheckMount { first_id: std.u32.MAX - 2, child }]
+    assert bad_ids.route_through(.Get, "/tenants/red/admin", last) is .Invalid(_)
+    assert bad_ids.check_links([LinkExample { target: "/tenants/red/admin" }], last)[0].problem == .WrongMount
+
+    let sites = hosts([
+        Host { pattern: "*.books.test", aliases: ["*.reader.test"], table: inventory_portal()? },
+        Host { pattern: "local.test", table: child_table() },
+    ])?
+    let alias = "private.reader.test:8443"
+    let .Reached(chosen) = sites.route_through(alias, .Get, target, chain) else { return assert false }
+    assert chosen.depth == 1 && chosen.host_pattern == "*.reader.test"
+    let .Matched(leaf) = chosen.result else { return assert false }
+    assert leaf.route.id == 44 && leaf.host_pattern.is_empty()
+    let stale: [CheckMount; 1] = [CheckMount { first_id: 70, child }]
+    let wrong = sites.route_through("web.books.test", .Get, target, stale)
+    assert wrong is .Invalid(InvalidMount { depth: 0, first_id: 70 })
+    let sni: [u8] = "local.test"
+    let authority = sites.route_through("web.books.test", .Get, "/bad#fragment", stale, .Some(sni))
+    assert authority is .Rejected(HostError { status: 421 })
+}
+
+test "mounted matching keeps repeated field names local and stops at an intermediate sibling" {
+    let root = matcher(Scope { prefix: "/orgs/{id}" }.forward(Forward {
+        first_id: 100, path: "/portal", handler: "index", methods: [.Get],
+    })?)?
+    let scope = Scope { prefix: "/teams/{id}" }
+    let team = scope.forward(Forward {
+        first_id: 100, path: "/books", handler: "index", methods: [.Get],
+    })?
+    team.push(scope.route(Route { id: 8, method: .Get, pattern: "/books/featured", handler: "staff_pick" })?)
+    let middle = matcher(move team)?
+    let books = matcher([Route { id: 101, method: .Get, pattern: "/{id}", handler: "book" }])?
+    let chain: [CheckMount; 2] = [
+        CheckMount { first_id: 100, child: middle },
+        CheckMount { first_id: 100, child: books },
+    ]
+    let target = "/orgs/north/portal/teams/red/books/7?id=3"
+    let .Reached(selected) = root.route_through(.Get, target, chain) else { return assert false }
+    let .Matched(hit) = selected.result else { return assert false }
+    assert selected.depth == 2 && hit.route.id == 101 && hit.route.handler == "book"
+    assert hit.capture<u64>("id")? == 7 && hit.len() == 1
+    let featured = "/orgs/north/portal/teams/red/books/featured"
+    let .Reached(local) = root.route_through(.Get, featured, chain) else { return assert false }
+    let .Matched(staff) = local.result else { return assert false }
+    assert local.depth == 1 && staff.route.id == 8 && staff.capture<str>("id")? == "red"
+    let stale: [CheckMount; 2] = [chain[0], CheckMount { first_id: 120, child: books }]
+    let .Reached(staff_pick) = root.route_through(.Get, featured, stale) else { return assert false }
+    assert staff_pick.depth == 1
+    assert root.route_through(.Get, target, stale) is .Invalid(InvalidMount { depth: 1, first_id: 120 })
+}

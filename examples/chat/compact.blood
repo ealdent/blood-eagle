@@ -1,0 +1,101 @@
+namespace chat
+
+/// One optional application protocol. A text frame is a compact object.
+/// "p" is a JSON object or a base64 string for binary data. The transport
+/// still controls authentication, message size and batch admission.
+priv fn compact_read(bytes: [u8], binary: bool, _budget: channels.CodecBudget, mut frame: channels.Incoming)
+    -> Result<(), channels.Invalid> {
+    if binary { return .Err(.Shape) }
+    let input = std.json.Cursor.new(bytes)
+    let header = channels.Header { topic: "", event: "" }
+    let payload = channels.Packet { binary: false, bytes: [] }
+    let joined = false
+    let replied = false
+    let topic = false
+    let event = false
+    let content = false
+    loop {
+        let .Some(field) = input.next_field() ?? return .Err(.Shape) else { break }
+        if field.key_eq("j") && !joined {
+            joined = true
+            header.join_ref = field.value.decode<Option<str>>() ?? return .Err(.Metadata)
+        } else if field.key_eq("r") && !replied {
+            replied = true
+            header.reply_ref = field.value.decode<Option<str>>() ?? return .Err(.Metadata)
+        } else if field.key_eq("t") && !topic {
+            topic = true
+            header.topic = field.value.as_str() ?? return .Err(.Metadata)
+        } else if field.key_eq("e") && !event {
+            event = true
+            header.event = field.value.as_str() ?? return .Err(.Metadata)
+        } else if field.key_eq("p") && !content {
+            content = true
+            let raw = field.value.raw() ?? return .Err(.Payload)
+            if raw[0] == '"' {
+                let data = field.value.as_str() ?? return .Err(.Payload)
+                payload.binary = true
+                payload.bytes = std.enc.base64_decode_vec(data, .Standard) ?? return .Err(.Payload)
+            } else { payload.bytes = raw.to_vec() }
+        } else { return .Err(.Shape) }
+    }
+    if !input.at_end() || !joined || !replied || !topic || !event || !content { return .Err(.Shape) }
+    frame = channels.Incoming { header, payload }
+    .Ok(())
+}
+
+priv fn compact_ref(mut output: std.bytes.Bytes, reference: Option<str>) {
+    if reference is .Some(value) { std.json.push_str(mut output, value) }
+    else { output.push_str("null") }
+}
+
+/// Share the body supplied by the channel. No object is decoded or
+/// reserialized to produce a broadcast. A reply includes its status.
+priv fn compact_write(kind: channels.FrameKind, header: channels.Header, body: channels.Payload, limit: u64,
+    mut packet: channels.Packet) -> Result<(), channels.Invalid> {
+    if body.size() > limit { return .Err(.TooLarge) }
+    let output = std.bytes.Bytes.with_capacity(std.num.min(80 + body.size(), limit))
+    output.push_str(r#"{"j":"#)
+    compact_ref(mut output, header.join_ref)
+    output.push_str(r#","r":"#)
+    compact_ref(mut output, header.reply_ref)
+    output.push_str(r#","t":"#)
+    std.json.push_str(mut output, header.topic)
+    output.push_str(r#","e":"#)
+    std.json.push_str(mut output, header.event)
+    if kind is .Reply(ok) { output.push_str(if ok { r#","s":"ok""# } else { r#","s":"error""# }) }
+    output.push_str(r#","p":"#)
+    if body.is_binary() {
+        let data = body.binary_body()
+        if output.len() + 3 + std.enc.base64_encoded_len(data.len(), .Standard) > limit { return .Err(.TooLarge) }
+        std.json.push_str(mut output, std.enc.base64_str(data, .Standard))
+    } else {
+        if output.len() + 1 + body.size() > limit { return .Err(.TooLarge) }
+        output.push_str(body.json_body())
+    }
+    output.push_byte('}')
+    packet = channels.Packet { binary: false, bytes: output.into_vec() }
+    .Ok(())
+}
+
+priv fn compact() -> channels.Codec {
+    channels.Codec {
+        version: "3.0.0", poll: .Text, json_text: true,
+        decode: compact_read, encode: compact_write,
+    }
+}
+
+/// A compact broadcast subscriber can opt in to a 4 KiB binary body
+/// ceiling. Direct replies, Presence and targeted pushes keep their own
+/// normal packet limits. A V2 reader has no such serializer restriction.
+priv fn limited_write(kind: channels.FrameKind, header: channels.Header, body: channels.Payload, limit: u64,
+    mut packet: channels.Packet) -> Result<(), channels.Invalid> {
+    if kind == .Broadcast && body.is_binary() && body.size() > 4096 { return .Err(.TooLarge) }
+    compact_write(kind, header, body, limit, mut packet)
+}
+
+priv fn limited_compact() -> channels.Codec {
+    let codec = compact()
+    codec.encode = limited_write
+    codec.on_broadcast_failure = .Rejoin
+    move codec
+}

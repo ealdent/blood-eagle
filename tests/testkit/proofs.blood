@@ -1,0 +1,90 @@
+/// A preview of the submitted parcel documents. Request bytes, file names
+/// and media types stay out of the response and session.
+namespace postage
+
+priv const PROOFS_PAGE: u32 = 55
+priv const PROOFS_FORM: u32 = 56
+priv const PROOFS_MAX_BODY: u64 = 2048
+
+priv struct ProofSummary {
+    label: Option<u64> = .None,
+    sizes: Vec<u64> = [],
+    total: u64 = 0,
+}
+
+priv fn proof_summary(data: controller.MultipartIndex) -> ProofSummary fails { controller.Error } {
+    let label = data.file("parcel[label]")?
+    let proofs = data.file_list("parcel[proofs]")?
+    if !proofs.present() || data.fields.pairs.len() != 1 || data.fields.pairs[0].0 != "_csrf_token" {
+        fail controller.Error.BadInput
+    }
+    for part in data.files {
+        if part.field != "parcel[label]" && part.field != "parcel[proofs][]" { fail controller.Error.BadInput }
+    }
+    let report = ProofSummary {}
+    if label is .Some(file) {
+        report.label = .Some(file.size())
+        report.total = file.size()
+    }
+    proofs.for_each({ part =>
+        report.total += part.size()
+        report.sizes.push(part.size())
+    })
+    move report
+}
+
+priv fn proof_page(site: Catalog, state: session.Session, summary: Option<ProofSummary>)
+    -> http.Response fails { views.Error, html.Error, routes.LinkError } {
+    let config = views.Form {
+        id: "envelope", action: site.shops.path(PROOFS_FORM)?, method: .Post, csrf: state.csrf(), multipart: true,
+    }
+    let root = config.path("parcel")?
+    let label = views.Field { path: root.child("label")?, label: "Optional shipping label" }.input(.File)?
+    let detached = config.detached_path("parcel")?
+    let field = views.Field {
+        path: detached.child("proofs")?, label: "Parcel proofs",
+        hint: "Choose one to three proofs. Each file may be up to 192 bytes.",
+    }
+    let status = 200u16
+    let result = html.Html.empty()
+    if summary is .Some(report) {
+        if report.sizes.is_empty() || report.sizes.len() > 3 {
+            field.errors.push("Choose one to three proofs and select any label again.")
+            status = 422
+        } else {
+            let caption = if report.label is .Some(n) { html.strict"<p>Label of $n bytes</p>"? }
+                else { html.strict"<p>No label</p>"? }
+            let lengths = html.each<u64>(report.sizes, { size => html.strict"<li>$size bytes</li>"? })?
+            result = html.strict"<section><h2>Packet</h2>$caption<ol>$lengths</ol><output>Total of ${report.total} bytes</output></section>"?
+        }
+    }
+    let outside = field.multiple_files()?
+    let form = views.form(config, html.strict"$label<button type=\"submit\">Measure packet</button>"?)?
+    let page = html.strict"""
+        <main><h1>Parcel documents</h1><p>Preview only. No files are saved.</p>
+        $form<aside>$outside</aside>$result</main>
+        """?
+    controller.browser_headers(http.Response.html(status, move page))
+}
+
+priv fn proof_preview(site: Catalog, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Random }
+    fails { session.Error, views.Error, html.Error, routes.LinkError } {
+    let now = seconds()?
+    let config = cookies()
+    if req.route_id == PROOFS_PAGE {
+        let state = session.load(req, config, site.keys, now)?
+        let page = proof_page(site, state, .None)?
+        return state.commit(config, site.keys, now, move page)?
+    }
+    let saved = session.existing(config, site.keys, req.header("Cookie") ?? "", now)?
+    let state = saved ?? return http.Response.empty(403)
+    let data = try {
+        controller.form_data(req, controller.Limits {
+            bytes: PROOFS_MAX_BODY, fields: 3, files: 4, file_bytes: 192, field_bytes: 128,
+        })?
+    } catch { err => return http.Response.empty(err.status()) }
+    let csrf = data.csrf_field() ?? return http.Response.empty(400)
+    state.protect(config, req, csrf) ?? return http.Response.empty(403)
+    let report = proof_summary(data) ?? return http.Response.empty(400)
+    proof_page(site, state, .Some(report))?
+}

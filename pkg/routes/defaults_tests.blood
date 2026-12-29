@@ -1,0 +1,108 @@
+namespace routes
+
+priv struct PageRules {
+    heading: str,
+    limit: u64,
+    index: str = "internal-catalog-index",
+}
+
+priv layer Catalog(book: Matcher, rules: Defaults<PageRules>): http.App {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        register(mut builder, book.declarations())?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(reply) { return move reply }
+        let settings = rules.get(req.route_id) ?? return http.Response.status(500)
+        let title = settings.heading.clone()
+        if req.param(0) is .Some(key) { title.push(" $key") }
+        http.Response.text(200, "$title (${settings.limit})")
+    }
+}
+
+test "resource defaults and action overrides stay out of public declarations and request inputs" {
+    let root = Scope { prefix: "/shop", metadata: Metadata.new([("team", "library")])? }
+    let books = Resource { first_id: 20, path: "/books", param: "book", controller: "Books",
+        only: .Some([.Index, .Show, .Update]) }
+    let chapters = Resource { first_id: 100, path: "/chapters", controller: "Chapters",
+        only: .Some([.Index, .Show]) }
+    let base = PageRules { heading: "Catalogue", limit: 40 }
+    let item = base.clone()
+    item.heading = "Book"
+    let nested = base.clone()
+    nested.heading = "Chapters"
+    nested.limit = 10
+    let show = books.actions()?.id(.Show) ?? fail std.NotFound {}
+    let (table, rules) = with_defaults<PageRules>([
+        Group { table: root.resources(books)?, defaults: base, overrides: [(show, move item)] },
+        Group { table: root.member(books)?.resources(chapters)?, defaults: nested },
+    ])?
+    assert table.len() == 6 && rules.values.len() == 3
+    assert table[0].id == 20 && table[1].id == show && table[5].id == 103
+    assert rules.get(21).is_none() && rules.get(http.NO_ROUTE).is_none()
+    let selected = rules.get(show) ?? fail std.NotFound {}
+    assert selected.heading == "Book" && selected.limit == 40 && selected.index == "internal-catalog-index"
+    let urls = links(table)?
+    let page = urls.path(show, [("book", "7")], [("heading", "attacker"), ("limit", "5")])?
+    let book = matcher(move table)?
+    let inventory = book.inventory()
+    assert inventory.contains("library") && !inventory.contains("internal-catalog-index")
+    assert !inventory.contains("Catalogue") && !book.inspect(.Get, page).contains("attacker")
+    let .Matched(head) = book.route_info(.Head, page) else { assert false; return () }
+    let settings = rules.get(head.route.id) ?? fail std.NotFound {}
+    assert settings.heading == "Book"
+    provide { Catalog(book, rules) } {
+        let response = http.call(.Get, page, "Limit: 999\r\n")
+        assert std.bytes.eq(response.body.as_bytes(), "Book 7 (40)")
+        let list = http.call(.Get, "/shop/books")
+        assert std.bytes.eq(list.body.as_bytes(), "Catalogue (40)")
+        let child = http.call(.Get, "/shop/books/8/chapters")
+        assert std.bytes.eq(child.body.as_bytes(), "Chapters 8 (10)")
+        let second = http.call(.Get, "/shop/books/9")
+        assert std.bytes.eq(second.body.as_bytes(), "Book 9 (40)")
+        assert http.call(.Get, "/other").status == 404
+    }
+}
+
+priv fn rules_row(id: u32, pattern: str) -> Route {
+    Route { id, method: .Get, pattern: pattern.clone(), handler: "read" }
+}
+
+test "dense and sparse IDs have the same private lookup, including zero and empty selections" {
+    let (empty, none) = with_defaults<u64>([Group { table: [], defaults: 1 }])?
+    assert empty.is_empty() && none.get(0).is_none() && none.values.is_empty()
+    for last in [2u32, 4_000_000_000u32] {
+        let (rows, numbers) = with_defaults<u64>([
+            Group { table: [rules_row(last, "/last"), rules_row(0, "/first")], defaults: 5, overrides: [(0, 7)] },
+        ])?
+        assert rows[0].id == last && rows[1].id == 0
+        assert numbers.get(0) is .Some(first) && first == 7
+        assert numbers.get(last) is .Some(next) && next == 5
+        assert numbers.get(1).is_none() && numbers.get(http.NO_ROUTE).is_none()
+    }
+}
+
+priv fn bad_group(ids: [u32], overrides: [u32]) -> Group<str> {
+    let table: Vec<Route> = []
+    let rules: Vec<(u32, str)> = []
+    for id in ids { table.push(rules_row(id, "/row")) }
+    for id in overrides { rules.push((id, "private-override")) }
+    Group { table, defaults: "private-base", overrides: rules }
+}
+
+test "configuration errors identify conflicting IDs or groups without revealing application data" {
+    let cases: Vec<(str, Vec<Group<str>>)> = [
+        ("empty group", [bad_group([], [1])]),
+        ("unknown route ID 8", [bad_group([7], [8])]),
+        ("duplicate route ID 7", [bad_group([7, 7], [])]),
+        ("duplicate route ID 7", [bad_group([7], []), bad_group([7], [])]),
+        ("reserved route ID", [bad_group([http.NO_ROUTE], [])]),
+        ("repeated override", [bad_group([7], [7, 7])]),
+        ("unknown route ID 9", [bad_group([7], [9]), bad_group([9], [])]),
+        ("another defaults group", [bad_group([7], [7]), bad_group([9], [7])]),
+    ]
+    for (reason, groups) in move cases {
+        let .Err(err) = try with_defaults<str>(move groups) else { assert false; return () }
+        assert err.reason.contains(reason) && !err.reason.contains("private-") && !err.path.contains("private-")
+    }
+}

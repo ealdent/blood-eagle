@@ -1,0 +1,115 @@
+namespace publisher
+
+priv struct DirectSink {
+    routes: pubsub.PeerRoutes = pubsub.PeerRoutes.unrestricted()
+    broadcasts: u64 = 0
+    targets: Vec<pubsub.Origin> = []
+}
+
+impl pubsub.Routed for DirectSink {
+    fn routes(sink: Self) -> pubsub.PeerRoutes { sink.routes.clone() }
+}
+
+impl pubsub.Backend for DirectSink {
+    fn profile(sink: Self) -> pubsub.Profile {
+        pubsub.Profile {
+            source: pubsub.Origin { node: 1, incarnation: 2 }, authenticated: true,
+            frame_bytes: 4096, snapshot: pubsub.BufferLimits {}, routed: sink.routes.restricted(),
+        }
+    }
+    fn publish(mut sink: Self, move _packet: pubsub.Publication) { sink.broadcasts += 1 }
+    fn initialize(mut _sink: Self, _remote: pubsub.Origin, _packets: [pubsub.Publication]) -> bool { true }
+    fn reject(mut _sink: Self, _remote: pubsub.Origin) {}
+    fn reset(mut _sink: Self) {}
+}
+
+impl pubsub.Directed for DirectSink {
+    fn publish_to(mut sink: Self, remote: pubsub.Origin, move _packet: pubsub.Publication) -> bool {
+        sink.targets.push(remote)
+        true
+    }
+}
+
+test "directional admission requires a compatible adapter and a current peer on dispatch" {
+    provide { std.tasks.PoolTasks, Public, channels.Guard.Allow, channels.Inbox.Ignore, channels.Calls.Ignore } {
+        let plain = Publisher.new()?
+        defer plain.release()
+        let remote = pubsub.Origin { node: 3, incarnation: 4 }
+        assert start(plain, Owner { first: 1 }, true, .None)
+        assert plain.broadcast_to(remote, "room", event("one")) == .Unavailable
+        assert plain.destinations() is .Rejected(.Unavailable)
+        assert plain.pending() == 0
+        let sink = DirectSink {}
+        let hub = channels.Hub.new(channels.Limits {})
+        assert channels.Hub.use_direct_backend<DirectSink>(mut hub, sink)
+        assert hub.attach(3, 4)
+        let p = Publisher.new(Config { messages: 4, bytes: 50, response_bytes: 16 })?
+        defer p.release()
+        assert start(p, Owner { first: 2 }, true, .None, false, hub.directed())
+        assert p.broadcast_to(remote, "", event("one")) == .Invalid
+        assert p.broadcast_to(remote, "room", event("phx_close")) == .Invalid
+        assert p.destinations(0) is .Rejected(.Invalid)
+        scope {
+            let targets = fork { p.destinations(5000) }
+            wait_for(p, 1)
+            let presence = fork { p.presence("room", .None, 5000) }
+            wait_for(p, 2)
+            drain(p, mut hub)
+            let result = std.tasks.Task.join_ok<Destinations>(move targets)
+            assert std.tasks.Task.join_ok<PresenceResult>(move presence) is .State("{}")
+            assert result is .Peers(items) && items.len() == 1 && items[0] == remote
+        }
+        assert p.broadcast_to(remote, "room", event("one")) == .Queued(3)
+        assert p.broadcast_to(remote, "room", event("two")) == .Queued(4)
+        assert p.stats().bytes == 50
+        assert p.broadcast_to(remote, "room", event("three")) == .Full
+        assert hub.detach(3, 4) && hub.attach(3, 5)
+        drain(p, mut hub)
+        assert p.stats().stale == 2 && !hub.has_publications()
+        let peer = pubsub.Origin { node: 3, incarnation: 5 }
+        assert p.broadcast_to(peer, "room", event("fresh")) == .Queued(5)
+        drain(p, mut hub)
+        assert channels.Hub.flush_direct_backend<DirectSink>(mut hub, mut sink)
+        assert sink.targets.len() == 1 && sink.targets[0] == peer && sink.broadcasts == 0
+        assert hub.attach(5, 6)
+        scope {
+            let over = fork { p.destinations(5000) }
+            wait_for(p, 1)
+            drain(p, mut hub)
+            assert std.tasks.Task.join_ok<Destinations>(move over) is .Failed(.TooLarge)
+        }
+        assert p.answers.len() == 0 && p.stats().delivered == 0 && p.stats().failed == 1
+    }
+}
+
+test "a scoped publisher refuses unlisted destinations before consuming any bytes or answer ports" {
+    provide { std.tasks.PoolTasks, Public, channels.Guard.Allow, channels.Inbox.Ignore, channels.Calls.Ignore } {
+        let sink = DirectSink { routes: pubsub.PeerRoutes.only([
+            pubsub.PeerRoute { node: 2, topics: [.Prefix("room:")] },
+            pubsub.PeerRoute { node: 3, topics: [.Exact("alerts")] },
+        ])? }
+        let hub = channels.Hub.new(channels.Limits {})
+        assert channels.Hub.use_routed_backend<DirectSink>(mut hub, sink)
+        assert hub.attach(2, 22) && hub.attach(3, 33)
+        let p = Publisher.new(Config { messages: 4, bytes: 256, response_bytes: 16 })?
+        defer p.release()
+        assert start(p, Owner { first: 2 }, true, .None, false, hub.directed(), hub.peer_routes())
+        let allowed = pubsub.Origin { node: 2, incarnation: 22 }
+        let hidden = pubsub.Origin { node: 3, incarnation: 33 }
+        assert p.destinations_for("") is .Rejected(.Invalid)
+        assert p.broadcast_to(hidden, "room:x", event("one")) == .Unavailable
+        assert p.stats().bytes == 0 && p.stats().accepted == 0 && p.answers.len() == 0
+        scope {
+            let filtered = fork { p.destinations_for("room:x", 5000) }
+            wait_for(p, 1)
+            assert p.stats().bytes == 6
+            drain(p, mut hub)
+            let result = std.tasks.Task.join_ok<Destinations>(move filtered)
+            assert result is .Peers(items) && items.len() == 1 && items[0] == allowed
+        }
+        assert p.broadcast_to(allowed, "room:x", event("two")) == .Queued(2)
+        drain(p, mut hub)
+        assert channels.Hub.flush_direct_backend<DirectSink>(mut hub, mut sink)
+        assert sink.targets.len() == 1 && sink.targets[0] == allowed && p.answers.len() == 0
+    }
+}

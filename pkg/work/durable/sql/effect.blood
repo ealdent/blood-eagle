@@ -1,0 +1,53 @@
+namespace outbox
+
+priv fn begin_effect_at(queue: Queue, lease: durable.Lease, at: Option<u64>)
+    needs { sql.Db, std.sys.Clock } fails { durable.Error, sql.Error } {
+    sql.tx_write<()>({ mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            let job = lock_job(queue, lease.id, .Stale)?
+            job.begin_effect(lease, clock(at)?)?
+            change(queue, job)?
+        }
+    })?
+}
+
+/// Run on a consumer outside any surrounding transaction. The state
+/// change must have committed before starting the external operation.
+pub fn Queue.begin_effect(queue: Queue, lease: durable.Lease, now: u64)
+    needs { sql.Db, std.sys.Clock } fails { durable.Error, sql.Error } {
+    begin_effect_at(queue, lease, .Some(now))?
+}
+
+pub fn Queue.resolve(queue: Queue, item: durable.Review, resolution: durable.Resolution, now: u64)
+    -> durable.State needs { sql.Db } fails { durable.Error, sql.Error } {
+    check_time(now)?
+    sql.tx_write<durable.State>({ mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            let job = lock_job(queue, item.id, .Stale)?
+            let state = job.resolve(item, resolution, now)?
+            change(queue, job)?
+            state
+        }
+    })?
+}
+
+@derive(sql.Row, Copy)
+priv struct Held { id: i64, attempts: i64 }
+
+/// Keep private job inputs out of administrative listings. A concurrent
+/// decision can make any of these references stale before resolution.
+pub fn Queue.reviews(queue: Queue, after_id: u64 = 0, limit: u64 = 64) -> Vec<durable.Review>
+    needs { sql.Db } fails { durable.Error, sql.Error } {
+    if limit == 0 || limit > 4096 || after_id > 9223372036854775807u64 { fail durable.Error.Invalid }
+    let rows = sql"""
+        SELECT id, attempts FROM eagle_outbox_jobs
+        WHERE namespace=${queue.name} AND active=0 AND due=$NEVER AND status LIKE 'review:%' AND id > ${after_id.to_i64()}
+        ORDER BY id LIMIT ${limit.to_i64()}
+        """.query_as<Held>()?
+    let items: Vec<durable.Review> = Vec.with_capacity(rows.len())
+    for row in rows {
+        if row.id <= 0 || row.attempts <= 0 || row.attempts > 1000000 { fail durable.Error.Storage }
+        items.push(durable.Review { id: row.id.to_u64(), attempt: row.attempts.to_u64() })
+    }
+    move items
+}

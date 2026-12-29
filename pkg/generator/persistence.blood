@@ -1,0 +1,286 @@
+namespace generator
+
+priv fn owner_source(p: Project, observed: Vec<str>) -> str {
+    if !contains_kind(p, "context") { return "" }
+    let private_models = scoped_models(p)
+    let commands = ""
+    let replies = ""
+    let dispatch = ""
+    for f in p.features {
+        if f.kind != "context" { continue }
+        let name = f.model
+        let key = snake(name)
+        replies.push("    $name(${name}Reply),\n")
+        let watched = observed.contains(f.model)
+        let scoped = private_models.contains(f.model)
+        if watched { dispatch.push(observed_dispatch(f, scoped)) }
+        if scoped {
+            commands.push("    $name { subject: str, cmd: ${name}Command },\n")
+            if !watched { dispatch.push("        .$name { subject, cmd } => .$name(execute_$key(subject, cmd@sequence@)?),\n") }
+        } else {
+            commands.push("    $name(${name}Command),\n")
+            if !watched { dispatch.push("        .$name(cmd) => .$name(execute_$key(cmd@sequence@)?),\n") }
+        }
+    }
+    let owner = r#"@failures@
+
+priv enum Command {
+@commands@}
+
+priv enum Reply {
+@replies@}
+
+priv fn execute(request: Command@sequence_arg@) -> Reply needs { @owner_services@ } fails { Failure } {
+    match request {
+@dispatch@    }
+}
+
+priv fn @owner_entry@(queue: repo.Queue<Command, Result<Reply, Failure>>) needs { @owner_services@ } {
+@sequence_setup@    repo.run<Command, Result<Reply, Failure>>(queue, { cmd => try execute(cmd@sequence@) })
+}
+
+priv fn submit(sender: repo.Sender<Command, Result<Reply, Failure>>, move cmd: Command) -> Reply fails { Failure } {
+    let reply = repo.call<Command, Result<Reply, Failure>>(sender, move cmd) ?? fail Failure.Unavailable
+    match move reply {
+        .Ok(result) => move result,
+        .Err(err) => fail err,
+    }
+}
+
+"#
+    let failures = if mapped_constraints(p) {
+        r#"@derive(Eq, Show)
+priv enum Failure { Missing, Stale, Referenced, Invalid(changes.Issue), Unavailable }"#
+    } else {
+        r#"@derive(Copy, Eq, Show)
+priv enum Failure { Missing, Stale, Unavailable }"#
+    }
+    let sequence = if binary_ids(p) {
+        r#"    // Only this task generates IDs. The inline mutex lets the callback
+    // borrow the sequence. It never covers SQL or waiting for a job.
+    let ids = std.sync.Mutex.new(std.uuid.Sequence {})
+    defer { let _ = ids.into_inner() }
+"#
+    } else { "" }
+    if p.database_wait_ms is .Some(wait) {
+        owner = if p.linked_reads == .Some(true) { linked_submission(owner, wait) } else { timed_submission(owner, wait) }
+        failures = failures.replace(" Unavailable }", " Unavailable, Withdrawn, Unconfirmed }")
+    }
+    if !observed.is_empty() { owner = "${change_service()}${plain_database_owner(p)}$owner" }
+    owner = owner.replace("@owner_entry@", if observed.is_empty() { "database_owner" } else { "observed_database_owner" })
+    owner.replace("@failures@", failures).replace("@commands@", commands)
+        .replace("@replies@", replies).replace("@dispatch@", dispatch)
+        .replace("@sequence_setup@", sequence).replace("@sequence_arg@", sequence_parameter(p))
+        .replace("@sequence@", if binary_ids(p) { ", ids" } else { "" })
+        .replace("@owner_services@", observed_services(p, observed))
+}
+
+priv fn database_source(p: Project) -> str {
+    let release = release_command(p)
+    release.push(socket_command(p))
+    let tasks = if p.runtime >= 1 { "std.tasks.Tasks, " } else { "" }
+    if p.runtime >= 1 { release.push("    if mode == \"config.explain\" { return runtime_report() }\n") }
+    if !contains_kind(p, "schema") {
+        if !release.is_empty() {
+            let body = r#"priv fn extra_command(mode: str) -> u8 needs { @tasks@std.sys.Stdio, std.sys.Env@storage@ } {
+@release@    usage()
+}
+"#
+            return body.replace("@tasks@", tasks).replace("@release@", release).replace("@storage@", if persistent_accounts(p) || (contains_kind(p, "https") && contains_kind(p, "release")) { ", std.sys.Fs" } else { "" })
+        }
+        return "priv fn extra_command(_mode: str) -> u8 needs { std.sys.Stdio } { usage() }\n"
+    }
+    let source = r#"@keys@@owner@@checks@priv fn migrate() -> u64 needs { sql.Db } fails { sql.Error } {
+    @migrations@
+}
+
+priv fn database_path() -> str needs { std.sys.Env } {
+    std.sys.Env.var("BLOOD_DB_PATH") ?? "@app@.sqlite3"
+}
+
+priv fn extra_command(mode: str) -> u8 needs { @tasks@std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+@release@    if mode != "migrate" { return usage() }
+    let path = database_path()
+    if path.is_empty() { return startup_failed("empty BLOOD_DB_PATH") }
+    try {
+        provide { sql.sqlite.Open(path, busy_ms: 2000) } {
+@preflight@            let count = migrate()?
+            std.sys.Stdio.write_out("Applied $count migrations.\n")?
+            0
+        }
+    } catch {
+        std.sys.IoError { .. } => startup_failed("cannot report migration result"),
+        sql.Error.MigrationMismatch { version } => startup_failed("migration $version has changed"),
+        _ => @database_error@,
+    }
+}
+"#
+    if split_layout(p) { source = source.replace("@owner@", "") }
+    if contains_kind(p, "migration_status") { source = migration_commands(p, source) }
+    if postgres(p) { source = postgres_source(p, source) }
+    source.replace("@keys@", key_parser(p)).replace("@app@", p.name).replace("@owner@", owner_source(p, push_models(p)))
+        .replace("@tasks@", tasks).replace("@release@", release).replace("@migrations@", migration_body(p))
+        .replace("@checks@", storage_checks(p)).replace("@preflight@", storage_preflight(p))
+}
+
+priv fn providers(p: Project) -> str {
+    let private_models = scoped_models(p)
+    let names: Vec<str> = []
+    let clients = if linked_web(p) { ", sender, clients" } else { "" }
+    for f in p.features {
+        if f.kind == "context" && p.linked_reads != .Some(true) && !private_models.contains(f.model) { names.push("${domain_prefix(p)}${f.model}Repository(sender)") }
+        if f.kind == "auth" {
+            names.push(if persistent_accounts(p) { "auth.Persistent(accounts)" } else { "auth.Memory(accounts)" })
+            if socket_session_grants(p) { names.push("SocketAccounts(socket_reads)") }
+            if uses_mailer(p, f) {
+                names.push("${f.context}${f.model}Preview(mailbox)")
+                names.push("${f.context}${f.model}Mailer(mailer.Mailbox { address: \"noreply@example.test\" })")
+            } else {
+                names.push("${f.context}${f.model}Outbox(mailbox)")
+            }
+        }
+    }
+    if browser_enabled(p) {
+        let params = if scoped_socket(p) {
+            names.push(if socket_session_reads(p) { "SocketLookup(accounts, socket_reads)" } else { "SocketLookup(accounts)" })
+            names.push("SocketRegistry(config, keys)")
+            names.push("SocketGuard(config, keys)")
+            "move links, config.clone(), keys.clone()"
+        } else { "move links, move config, move keys" }
+        if account_deadline(p) { params.push(", cfg.response_ms") }
+        for f in p.features {
+            if f.kind == "pulse" { params.push(", ${ui_stem(p)}_${snake(f.model)}") }
+        }
+        if !clients.is_empty() { params.push(clients) }
+        else if scoped_web(p) { params.push(", sender") }
+        if contains_kind(p, "assets") { params.push(", move public_site") }
+        if contains_kind(p, "vitals") { params.push(", meter, move operator_email") }
+        if contains_kind(p, "socket_vitals") { params.push(", socket_meter") }
+        if phoenix_pages(p) { names.push(phoenix_binding(p)) }
+        names.push("Installed($params)")
+    }
+    else if contains_kind(p, "assets") {
+        if web_enabled(p) { names.push("Installed(move links$clients, move public_site)") }
+        else { names.push("Installed(move public_site)") }
+    }
+    else if web_enabled(p) { names.push("Installed(move links$clients)") }
+    else { names.push("Installed") }
+    names.push(site_layer(p))
+    if !contains_kind(p, "logger") { names.push("endpoint.Silent") }
+    std.text.join(names, ", ")
+}
+
+priv fn database_startup(p: Project) -> str {
+    let body = if contains_kind(p, "context") {
+        r#"            let queue = repo.Queue.new<Command, Result<Reply, Failure>>(16) ?? return startup_failed("cannot allocate database queue")
+            defer queue.release()
+            let sender = queue.sender()
+            defer sender.release()
+            scope {
+                let owner = fork { database_owner(queue) }
+                defer { queue.close(); std.tasks.Task.join_ok<()>(move owner) }
+                provide { @providers@ } {
+                    serve_http(cfg@meter_arg@, move table, signals@bind_arg@)
+                }
+            }"#
+    } else {
+        r#"            provide { @providers@ } {
+                serve_http(cfg@meter_arg@, move table, signals@bind_arg@)
+            }"#
+    }
+    if pooled_database(p) { body = pooled_owners(body) }
+    if split_layout(p) {
+        body = body.replace("repo.Queue.new<Command, Result<Reply, Failure>>", "${domain_prefix(p)}Owner.new")
+            .replace("database_owner(queue)", "queue.run()")
+    }
+    let setup = app_setup(p)
+    if linked_web(p) {
+        setup.push("    let clients = endpoint.Links.new()\n    defer clients.release()\n")
+        body = body.replace("signals@bind_arg@", "signals, clients@bind_arg@")
+    }
+    if pushes_updates(p) {
+        setup.push(r#"    let bus = publisher.Publisher.new(publisher.Config { messages: 128, bytes: 65536 }) ?? return startup_failed("invalid update limits")
+    defer bus.release()
+"#)
+        let call = if split_layout(p) { "queue.run()" } else { "database_owner(queue)" }
+        body = body.replace(call, "run_observed_owner(bus, queue)")
+            .replace("@bind_arg@", ", bus@bind_arg@")
+    }
+    let startup = r#"priv fn @server_entry@(cfg: Config, move table: Vec<routes.Route>@entry_bind@) -> u8 needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks,
+    std.sys.Stdio, std.sys.Env, std.sys.Fs@random@@storage@
+} {
+@bind_check@    let path = database_path()
+    if path.is_empty() { return startup_failed("empty BLOOD_DB_PATH") }
+@setup@    let signals = std.sys.Signals.open([.Int, .Term]) ?? return startup_failed("cannot watch shutdown signals")
+    defer signals.close() ?? ()
+    try {
+        provide { sql.sqlite.Open(path, busy_ms: 2000) } {
+@preflight@            let _ = migrate()?
+@body@
+        }
+    } catch {
+        sql.Error.MigrationMismatch { version } => startup_failed("migration $version has changed"),
+        _ => @database_error@,
+    }
+}
+
+@http@"#
+    if pushes_updates(p) { startup = "${observed_owner(p)}$startup" }
+    if postgres(p) { startup = postgres_provider(p, startup) }
+    if pooled_database(p) { startup = pooled_startup(p, startup) }
+    startup.replace("@preflight@", storage_preflight(p))
+        .replace("@http@", transport_source(p)).replace("@body@", body).replace("@providers@", providers(p)).replace("@setup@", setup)
+        .replace("@random@", if browser_enabled(p) || contains_kind(p, "socket") || contains_kind(p, "https") ||
+            (binary_ids(p) && contains_kind(p, "context")) { ", std.sys.Random" } else { "" })
+}
+
+priv fn transport_source(p: Project) -> str {
+    if contains_kind(p, "socket") { return socket_startup(p) }
+    if contains_kind(p, "https") { return https_startup(p) }
+    let body = r#"    try {
+@start@
+        0
+    } catch {
+        std.sys.IoError { kind, path } => startup_failed("$path ${kind.message()}"),
+        http.WorkerLimitExceeded { .. } => startup_failed("too many workers"),
+        endpoint.InvalidLimits {} => startup_failed("invalid capacity"),
+        err => startup_failed(std.text.show(err)),
+    }
+"#
+    if linked_web(p) {
+        return linked_entry(p, body.replace("@start@", if explicit_lane(p) { route_listener(p) } else { linked_listener(p) }), "")
+    }
+    transport_entry(p, body.replace("@start@", if explicit_lane(p) { route_listener(p) } else { deployment_run(p) }), "")
+}
+
+priv fn standalone_startup(p: Project) -> str {
+    let source = r#"priv fn @server_entry@(cfg: Config, move table: Vec<routes.Route>@entry_bind@) -> u8 needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks,
+    std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random@storage@
+} {
+@bind_check@@setup@    let signals = std.sys.Signals.open([.Int, .Term]) ?? return startup_failed("cannot watch shutdown signals")
+    defer signals.close() ?? ()
+    provide { @providers@ } {
+        serve_http(cfg@meter_arg@, move table, signals@bind_arg@)
+    }
+}
+
+@http@"#
+    source.replace("@providers@", providers(p)).replace("@http@", transport_source(p)).replace("@setup@", app_setup(p))
+}
+
+priv fn app_setup(p: Project) -> str {
+    let setup = if web_enabled(p) {
+        r#"    let links = routes.links(table) ?? return startup_failed("cannot build verified links")
+"#
+    } else { "" }
+    setup.push(prepare_site(p))
+    setup.push(browser_startup(p))
+    setup.push(auth_setup(p))
+    if contains_kind(p, "vitals") { setup.push(vitals_setup(p)) }
+    if contains_kind(p, "socket_vitals") { setup.push(socket_vitals_setup()) }
+    setup.push(pulse_store_setup(p))
+    setup.push(static_setup(p))
+    setup
+}

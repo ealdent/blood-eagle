@@ -1,0 +1,63 @@
+namespace http2
+
+test "the pending body limit permits any one legal buffered request" {
+    validate(Options {})?
+    validate(Options { body_bytes: 8, pending_body_bytes: 8 })?
+    assert (try validate(Options { body_bytes: 8, pending_body_bytes: 7 })).is_err()
+    validate(Options { pending_body_bytes: std.u64.MAX })?
+}
+
+test "two peers share one pending limit across turns and recover on removal" {
+    let tickets = Tickets {}
+    let first = Inputs {}
+    let second = Inputs {}
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("abcde")
+    begin_input_turn(mut first, mut tickets, 8)
+    retain(mut first, 1, buffered_input(10))
+    assert stage_data(mut first, 1, .Received { start: 0, stop: 5 }, false, rx, 1, 12) == .Grant(5)
+    end_input_turn(first, mut tickets)
+    assert tickets.pending_bytes == 5
+
+    // The second peer reuses stream 1. It cannot borrow the first peer's
+    // remaining capacity by spreading requests across streams.
+    begin_input_turn(mut second, mut tickets, 8)
+    retain(mut second, 1, buffered_input(10))
+    retain(mut second, 3, buffered_input(10))
+    assert fits_listener(second, 3) && !fits_listener(second, 4)
+    assert stage_data(mut second, 1, .Owned([1, 2, 3]), false, rx, 1, 12) == .Grant(3)
+    assert stage_data(mut second, 3, .Owned([1]), true, rx, 2, 12) == .Busy(1)
+    let denied = take_body(mut second, 3) ?? fail std.NotFound {}
+    assert denied.seen == 0 && denied.finished
+    end_input_turn(second, mut tickets)
+    assert tickets.pending_bytes == 8
+
+    begin_input_turn(mut first, mut tickets, 8)
+    assert tickets.pending_bytes == 3 && !fits_listener(first, 1)
+    assert stage_data(mut first, 1, .Owned([]), true, rx, 3, 12) == .Dispatch(.Owned([]))
+    let _ = take_body(mut first, 1)
+    assert fits_listener(first, 5)
+    end_input_turn(first, mut tickets)
+    assert tickets.pending_bytes == 3
+    provide { socket.Ingress.Buffered } { cancel_all_inputs(second, mut tickets) }
+    assert tickets.pending_bytes == 0
+}
+
+test "stream deadlines and size errors take priority over pressure on other peers" {
+    let t = Tickets { pending_bytes: 7 }
+    let p = Inputs {}
+    let rx = std.bytes.Bytes.new()
+    begin_input_turn(mut p, mut t, 8)
+    retain(mut p, 1, buffered_input(3, 1))
+    retain(mut p, 3, buffered_input(3))
+    retain(mut p, 5, Body { limit: 32, until: 8, head: false, ticket: 6 })
+    assert stage_data(mut p, 1, .Owned([1, 2]), false, rx, 1, 8) == .Refuse(413)
+    assert stage_data(mut p, 3, .Owned([1, 2]), false, rx, 3, 8) == .Refuse(408)
+    assert stage_data(mut p, 5, .Owned([42]), false, rx, 4, 8) == .Queued
+    assert stage_data(mut p, 5, .Owned([1]), false, rx, 5, 8) == .Busy(1)
+    assert p.held == 1
+    let old = take_body(mut p, 5) ?? fail std.NotFound {}
+    assert old.seen == 1 && fits_listener(p, 1)
+    end_input_turn(p, mut t)
+    assert t.pending_bytes == 7
+}

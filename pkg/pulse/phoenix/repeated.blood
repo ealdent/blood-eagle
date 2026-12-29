@@ -1,0 +1,219 @@
+/// LiveView 1.2 ordinary keyed comprehensions. Entries move by old
+/// zero-based position. Keys and retained hints never go to the browser.
+namespace phxview
+
+priv fn repeated(x: Fields, index: u64) -> Option<view pulse.Repeated> {
+    let groups = x.groups?
+    for group in groups {
+        if group.field == index { return .Some(group) }
+    }
+    .None
+}
+
+/// An unchanged string can have new internal boundaries. When another
+/// field changes on the same render, never remember a split the client
+/// didn't receive. This also detects tracking being switched on or off.
+priv fn same_repeat(x: Fields, old: Fields, index: u64) -> bool {
+    let .Some(a) = repeated(x, index) else { return repeated(old, index).is_none() }
+    let .Some(b) = repeated(old, index) else { return false }
+    if a.rows().len() != b.rows().len() { return false }
+    for i in 0..a.rows().len() {
+        let left: view pulse.RowSpan = a.rows()[i]
+        let right: view pulse.RowSpan = b.rows()[i]
+        if a.keys()[i] != b.keys()[i] || left.end != right.end || left.slots().len() != right.slots().len() {
+            return false
+        }
+        for j in 0..left.slots().len() {
+            if left.slots()[j] != right.slots()[j] { return false }
+        }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct RowList {
+    body: view str
+    group: view pulse.Repeated
+    spans: [pulse.RowSpan]
+    shared: bool = false
+}
+
+priv fn row_at(rows: RowList, i: u64) -> Fields from { rows } {
+    let span: view pulse.RowSpan = rows.spans[i]
+    Fields { body: rows.body[span.start.to_u64()..span.end.to_u64()], slots: span.slots() }
+}
+
+/// The row template depends on literal fragments alone. Avoid slicing
+/// and comparing every dynamic value while checking compatibility.
+priv fn same_template(row: Fields, first: Fields) -> bool {
+    if row.slots.len() != first.slots.len() { return false }
+    for i in 0..(row.slots.len() + 1) {
+        if literal(row, i) != literal(first, i) { return false }
+    }
+    true
+}
+
+/// Share the exact static fragments once for every row. A heterogeneous
+/// list still gets keyed updates, with one string per changed row.
+priv fn row_list(x: Fields, group: pulse.Repeated) -> RowList {
+    let rows = RowList { body: field_value(x, group.field), group, spans: group.rows() }
+    if group.rows().is_empty() { return rows }
+    let first = row_at(rows, 0)
+    if first.slots.is_empty() { return rows }
+    for i in 1..group.rows().len() {
+        if !same_template(row_at(rows, i), first) { return rows }
+    }
+    rows.shared = true
+    rows
+}
+
+priv fn row_base(x: Fields, rows: RowList, full: bool) -> Option<RowList> {
+    if full { return .None }
+    let prior = x.prior?
+    let previous = fields(prior)
+    let group = repeated(previous, rows.group.field)?
+    let old = row_list(previous, group)
+    if rows.group.rows().is_empty() { return .Some(old) }
+    if old.group.rows().is_empty() || old.shared != rows.shared { return .None }
+    if rows.shared && !same_template(row_at(rows, 0), row_at(old, 0)) { return .None }
+    .Some(old)
+}
+
+priv fn repeat_statics(rows: RowList, emit: (u64, u64) -> () from {}) {
+    if !rows.shared {
+        emit(0, 0)
+        emit(0, 0)
+        return
+    }
+    let first = row_at(rows, 0)
+    let start = 0u64
+    for slot in first.slots {
+        emit(start, slot.start.to_u64())
+        start = slot.end.to_u64()
+    }
+    emit(start, first.body.len())
+}
+
+@derive(Copy)
+priv struct RowEdit {
+    next: u64
+    origin: Option<u64> = .None
+    selection: Selection = Selection {}
+}
+
+priv fn repeat_edits(
+    rows: RowList, base: Option<RowList>, emit: RowEdit -> () from {},
+) {
+    let keys = rows.group.keys()
+    for index in 0..keys.len() {
+        let edit = RowEdit { next: index }
+        if base is .Some(old) && old.group.position(keys[index]) is .Some(pos) {
+            if pos != index { edit.origin = .Some(pos) }
+            let current = row_at(rows, index)
+            let before = row_at(old, pos)
+            if current.body == before.body {
+                if pos == index { continue }
+                edit.selection = Selection { full: false }
+            } else if rows.shared {
+                edit.selection = compare_fields(current, before)
+            }
+        }
+        emit(edit)
+    }
+}
+
+priv fn repeat_values(rows: RowList, edit: RowEdit, emit: (u64, u64, u64) -> () from {}) {
+    let item: view pulse.RowSpan = rows.spans[edit.next]
+    let from_row = item.start.to_u64()
+    if !rows.shared {
+        emit(0, from_row, item.end.to_u64())
+        return
+    }
+    for i in 0..item.slots().len() {
+        let field = item.slots()[i]
+        if changed(edit.selection, i) {
+            emit(i, from_row + field.start.to_u64(), from_row + field.end.to_u64())
+        }
+    }
+}
+
+priv fn repeated_body(x: Fields, group: pulse.Repeated, full: bool) -> std.json.Value {
+    let rows = row_list(x, group)
+    let base = row_base(x, rows, full)
+    let out = std.json.object()
+    if base.is_none() {
+        let parts = std.buf.new<std.json.Value>()
+        repeat_statics(rows, { start, stop =>
+            let part: view str = rows.body[start..stop]
+            parts.push(.Str { value: part.to_owned() })
+        })
+        put(mut out, "s", .List { items: parts })
+    }
+    let keyed = std.json.object()
+    put(mut keyed, "kc", std.json.Value.from_u64(group.rows().len()))
+    repeat_edits(rows, base, { edit =>
+        let id = edit.next
+        if !edit.selection.full && edit.selection.mask == 0 {
+            if edit.origin is .Some(pos) { put(mut keyed, "$id", std.json.Value.from_u64(pos)) }
+            return
+        }
+        let values = std.json.object()
+        repeat_values(rows, edit, { index, start, stop =>
+            let part: view str = rows.body[start..stop]
+            put(mut values, "$index", .Str { value: part.to_owned() })
+        })
+        if edit.origin is .Some(pos) {
+            let pair = std.buf.new<std.json.Value>()
+            pair.push(std.json.Value.from_u64(pos))
+            pair.push(values.finish())
+            put(mut keyed, "$id", .List { items: pair })
+        } else { put(mut keyed, "$id", values.finish()) }
+    })
+    put(mut out, "k", keyed.finish())
+    out.finish()
+}
+
+priv fn write_repeated(
+    x: Fields, group: pulse.Repeated, full: bool, mut out: [u8], mut at: u64,
+) {
+    let rows = row_list(x, group)
+    let base = row_base(x, rows, full)
+    std.json.put(mut out, mut at, "{")
+    if base.is_none() {
+        std.json.put(mut out, mut at, r#""s":["#)
+        let comma = false
+        repeat_statics(rows, { start, stop =>
+            if comma { std.json.put(mut out, mut at, ",") }
+            std.json.put_str(mut out, mut at, rows.body[start..stop])
+            comma = true
+        })
+        std.json.put(mut out, mut at, "],")
+    }
+    std.json.put(mut out, mut at, r#""k":{"kc":"#)
+    std.Json.to_json(group.rows().len(), mut out, mut at)
+    repeat_edits(rows, base, { edit =>
+        std.json.put(mut out, mut at, ",\"")
+        std.Json.to_json(edit.next, mut out, mut at)
+        std.json.put(mut out, mut at, "\":")
+        if edit.origin is .Some(pos) {
+            if !edit.selection.full && edit.selection.mask == 0 {
+                std.Json.to_json(pos, mut out, mut at)
+                return
+            }
+            std.json.put(mut out, mut at, "[")
+            std.Json.to_json(pos, mut out, mut at)
+            std.json.put(mut out, mut at, ",")
+        }
+        std.json.put(mut out, mut at, "{")
+        let comma = false
+        repeat_values(rows, edit, { index, start, stop =>
+            std.json.put(mut out, mut at, if comma { ",\"" } else { "\"" })
+            std.Json.to_json(index, mut out, mut at)
+            std.json.put(mut out, mut at, "\":")
+            std.json.put_str(mut out, mut at, rows.body[start..stop])
+            comma = true
+        })
+        std.json.put(mut out, mut at, if edit.origin.is_some() { "}]" } else { "}" })
+    })
+    std.json.put(mut out, mut at, "}}")
+}

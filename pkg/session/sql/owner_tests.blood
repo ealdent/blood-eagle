@@ -1,0 +1,74 @@
+namespace sessiondb
+
+priv fn record(id: str, revision: u64, expires_at: u64, count: u64) -> session.Record {
+    session.Record {
+        version: session.Version { id: id.clone(), revision },
+        expires_at, value: std.text.repeat("a", count),
+    }
+}
+
+test "application-owned mailbox serializes replacement and discard with explicit key rotation" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        install()?
+        install()?
+        let server = Server.new(session.Limits { sessions: 1 }, 4)?
+        defer server.release()
+        let client = server.client()
+        defer client.release()
+        scope {
+            let owner = fork { server.run() }
+            defer { server.close(); std.tasks.Task.join_ok<()>(move owner) }
+            provide { Shared(client) } {
+                session.Store.save(.None, record("a", 1, 30, 10), 10)?
+                let .Some(first) = session.Store.fetch("a", 10)? else { assert false; return }
+                assert (try session.Store.save(.None, record("b", 1, 50, 14), 10)) is .Err(.Capacity)
+                session.Store.save(.Some(first.version.clone()), record("b", 2, 44, 30), 11)?
+                assert (try session.Store.save(.Some(first.version.clone()), record("c", 2, 40, 5), 11)) is .Err(.Conflict)
+                assert session.Store.fetch("a", 11)?.is_none()
+                let .Some(current) = session.Store.fetch("b", 12)? else { assert false; return }
+                assert current.version.revision == 2 && current.value.len() == 30
+                session.Store.remove("b")?
+                session.Store.remove("b")?
+                assert (try session.Store.save(.Some(current.version.clone()), record("b", 3, 45, 15), 15)) is .Err(.Conflict)
+                assert session.Store.fetch("b", 15)?.is_none()
+            }
+        }
+        assert sql"SELECT total_bytes FROM eagle_session_usage".scalar<i64>()? == 0
+        assert sql"SELECT total_rows FROM eagle_session_usage".scalar<i64>()? == 0
+    }
+}
+
+priv fn insert(row: session.Record, now: u64, limits: session.Limits) -> Result<Option<session.Record>, session.StoreError>
+    needs { sql.Db } {
+    try perform(.Save { previous: .None, next: row.clone(), now }, limits)
+}
+
+test "byte limits and reclaim do not evict active data or leak quota after a failed rotation" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        install()?
+        let limits = session.Limits { sessions: 4, record_bytes: 12, total_bytes: 13 }
+        assert insert(record("x", 1, 100, 5), 1, limits).is_ok()
+        assert insert(record("y", 1, 12, 8), 1, limits).is_ok()
+        assert insert(record("z", 1, 14, 2), 2, limits) is .Err(.Capacity)
+        let previous = session.Version { id: "x", revision: 1 }
+        let clash = Command.Save { previous: .Some(previous), next: record("y", 2, 45, 1), now: 3 }
+        assert (try perform(clash, limits)) is .Err(.Conflict)
+        assert sql"SELECT total_bytes FROM eagle_session_usage".scalar<i64>()? == 13
+        assert fetch("x", 12, limits)?.is_some() && fetch("y", 12, limits)?.is_none()
+        assert insert(record("z", 1, 30, 2), 12, limits).is_ok()
+        assert sql"SELECT total_bytes FROM eagle_session_usage".scalar<i64>()? == 7
+        assert sql"SELECT total_rows FROM eagle_session_usage".scalar<i64>()? == 2
+    }
+}
+
+test "closed owner fails explicitly even when the caller would otherwise be anonymous" {
+    let server = Server.new()?
+    defer server.release()
+    let client = server.client()
+    defer client.release()
+    server.close()
+    provide { Shared(client) } {
+        assert (try session.Store.fetch("missing", 1)) is .Err(.Unavailable)
+        assert (try session.Store.remove("missing")) is .Err(.Unavailable)
+    }
+}

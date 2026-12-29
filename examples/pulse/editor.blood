@@ -1,0 +1,252 @@
+/// A deliberately script-free batch editor for the Pulse shelf. Uncommitted
+/// drafts travel with each form post. Only Save changes the session.
+namespace reading
+
+priv struct Editable {
+    book: Book
+    title_errors: Vec<str> = []
+    author_errors: Vec<str> = []
+    focus: Option<EditColumn> = .None
+}
+
+@derive(Copy, Eq)
+priv enum EditColumn { Position, Title, Author, Finished }
+
+priv fn edit_cell(
+    root: views.Path, item: Editable, column: EditColumn, index: u64, count: u64,
+) -> html.Html fails { views.Error, html.Error } {
+    let number = index + 1
+    let id = item.book.id
+    let path = root.at(id)
+    match column {
+        .Position => {
+            let marker = root.row_marker(id)?
+            let action = html.Url.parse_local("/edit#position-$id")?
+            let first = html.flag("disabled", index == 0)
+            let last = html.flag("disabled", number == count)
+            html.strict"""
+                $marker
+                <div class="position" id="position-$id">
+                  <span>$number</span>
+                  <button formaction="$action" name="intent" value="up:$id" aria-label="Move book $number up" $first>↑</button>
+                  <button formaction="$action" name="intent" value="down:$id" aria-label="Move book $number down" $last>↓</button>
+                </div>
+                """?
+        },
+        .Title => {
+            let field = views.Field {
+                path: path.child("title")?, label: "Title of book $number",
+                value: item.book.title.clone(), errors: item.title_errors.clone(), required: true,
+                rest: views.Globals {
+                    attrs: [("autocomplete", "off"), ("placeholder", "Book title")],
+                    flags: if item.focus == .Some(.Title) { ["autofocus"] } else { [] },
+                },
+            }
+            field.input(.Text)?
+        },
+        .Author => {
+            let field = views.Field {
+                path: path.child("author")?, label: "Author of book $number",
+                value: item.book.author.clone(), errors: item.author_errors.clone(),
+                rest: views.Globals {
+                    attrs: [("autocomplete", "off"), ("placeholder", "Optional author")],
+                    flags: if item.focus == .Some(.Author) { ["autofocus"] } else { [] },
+                },
+            }
+            field.input(.Text)?
+        },
+        .Finished => {
+            let field = views.Field {
+                path: path.child("finished")?, label: "Finished book $number",
+                value: if item.book.finished { "yes" } else { "no" },
+            }
+            field.checkbox("yes", .Some("no"))?
+        },
+    }
+}
+
+priv fn edit_page(
+    session: pulse.Session<Shelf>, rows: Vec<Editable>, warning: str,
+) -> html.Html fails { views.Error, views.SlotError, html.Error } {
+    let root = views.Path.root("books")?
+    let config = views.Grid<EditColumn> {
+        caption: "All books in reading order",
+        columns: [
+            views.column<EditColumn>("position", "Order", .Position, true),
+            views.column<EditColumn>("title", "Title", .Title),
+            views.column<EditColumn>("author", "Author", .Author),
+            views.column<EditColumn>("finished", "Finished", .Finished),
+        ],
+        empty: html.strict"<p>Add a book to your reading list to start editing.</p>"?,
+        rest: views.Globals { attrs: [("class", "books")] },
+    }
+    let controls = views.grid<Editable, EditColumn>(move config, rows, { item, column, index =>
+        edit_cell(root, item, column, index, rows.len())?
+    })?
+    let notice = if warning.is_empty() { html.Html.empty() } else { views.notice(.Warning, warning)? }
+    let return_to = html.Url.parse_local(filter_path(session.state().filter))?
+    let disabled = html.flag("disabled", rows.is_empty())
+    let content = html.strict"""
+        <input type="hidden" name="version" value="${session.version()}">
+        <div class="edit-actions">
+          <button type="submit" name="intent" value="save" $disabled>Save changes</button>
+          <a href="$return_to">Cancel</a>
+        </div>
+        $controls
+        """?
+    let form = views.form(views.Form {
+        action: "/edit", method: .Post, csrf: session.state().csrf.clone(), id: "editor",
+        rest: views.Globals { flags: ["novalidate"] },
+    }, content)?
+    let logo = brand()?
+    let body = html.strict"""
+        <header>$logo<a class="edit-link" href="$return_to">Back to list</a></header>
+        <main>
+          <h1>Edit books</h1>
+          <p>Update titles, authors and reading order. Changes stay on this page until you save.</p>
+          $notice$form
+        </main>
+        """?
+    let head = html.strict"<link rel=\"stylesheet\" href=\"/reading.css\">"?
+    views.document(views.Page { title: "Edit books · Folio", head }, body)?
+}
+
+priv fn edit_response(
+    session: pulse.Session<Shelf>, rows: Vec<Editable>, status: u16 = 200, warning: str = "",
+) -> http.Response {
+    let body = edit_page(session, rows, warning) ?? return unavailable()
+    http.Response.html(status, move body)
+}
+
+priv fn edit_current(session: pulse.Session<Shelf>, stale: bool = false) -> http.Response {
+    let rows: Vec<Editable> = []
+    session.state().books.for_each { _, book => rows.push(Editable { book: book.clone() }) }
+    if stale {
+        return edit_response(session, rows, 409, "The shelf changed. Review the latest values before editing.")
+    }
+    edit_response(session, rows)
+}
+
+priv fn drafts(
+    shelf: Shelf, form: controller.Params,
+) -> Vec<Editable> fails { views.Error, views.NestedError } {
+    let root = views.Path.root("books")?
+    let ids: Vec<u64> = []
+    shelf.books.for_each { _, book => ids.push(book.id) }
+    let submitted = root.read_for(ids, [
+        views.FieldRule { name: "title" },
+        views.FieldRule { name: "author" },
+        views.FieldRule { name: "finished", values: .Checkbox { on: "yes", off: "no" } },
+    ], form.pairs)?
+    let rows: Vec<Editable> = []
+    for item in submitted {
+        let book = Book {
+            id: item.key, title: item.require("title")?, author: item.require("author")?,
+            finished: item.require("finished")? == "yes",
+        }
+        rows.push(Editable { book })
+    }
+    rows
+}
+
+priv fn reorder(mut rows: Vec<Editable>, intent: str) -> bool {
+    let parts = intent.split(":")
+    if parts.len() != 2 { return false }
+    let key = std.num.parse_u64(parts[1]) ?? return false
+    for i in 0..rows.len() {
+        if rows[i].book.id != key { continue }
+        if parts[0] == "up" && i > 0 {
+            rows.swap(i, i - 1)
+        } else if parts[0] == "down" && i + 1 < rows.len() {
+            rows.swap(i, i + 1)
+        } else {
+            return false
+        }
+        return true
+    }
+    false
+}
+
+priv fn validate_edits(mut rows: Vec<Editable>) -> bool {
+    let valid = true
+    for i in 0..rows.len() {
+        let title = rows[i].book.title.trim()
+        let author = rows[i].book.author.trim()
+        if title.is_empty() || !within_limit(title, 120) || !plain_text(title) {
+            if valid { rows[i].focus = .Some(.Title) }
+            rows[i].title_errors.push("Enter a title of 1 to 120 characters on one line.")
+            valid = false
+        }
+        if !within_limit(author, 80) || !plain_text(author) {
+            if valid { rows[i].focus = .Some(.Author) }
+            rows[i].author_errors.push("Use at most 80 characters on one line.")
+            valid = false
+        }
+    }
+    valid
+}
+
+priv fn commit_edits(
+    mut session: pulse.Session<Shelf>, version: u64, rows: Vec<Editable>,
+) -> pulse.Patch fails { pulse.Error, html.Error, views.Error } {
+    change(mut session, version, "edit", { before =>
+        let snapshot: Vec<(str, Book)> = []
+        for item in rows {
+            let book = Book {
+                id: item.book.id, title: item.book.title.trim(), author: item.book.author.trim(),
+                finished: item.book.finished,
+            }
+            snapshot.push(("book-${book.id}", move book))
+        }
+        let next = before.clone()
+        let _ = next.books.reset(move snapshot)?
+        next.draft = ""
+        next.issue = ""
+        next.note = "Changes saved."
+        next
+    })?
+}
+
+priv fn edit_submission(
+    mut session: pulse.Session<Shelf>, form: controller.Params, version: u64, intent: str,
+) -> http.Response {
+    if version != session.version() { return edit_current(session, true) }
+    let rows = drafts(session.state(), form) ?? return bad_request()
+    if intent != "save" {
+        if !reorder(mut rows, intent) { return bad_request() }
+        return edit_response(session, rows)
+    }
+    if !validate_edits(mut rows) {
+        return edit_response(session, rows, 422, "Correct the highlighted books before saving.")
+    }
+    let _ = commit_edits(mut session, version, rows) ?? return unavailable()
+    http.Response.empty(303).with_header("Location", filter_path(session.state().filter))
+}
+
+priv fn edit_form(
+    store: view pulse.Owners<Reader>, req: http.Request,
+) -> http.Response needs { std.sys.Clock } {
+    let token = session_token(req.header("cookie") ?? "") ?? return expired()
+    let form = try {
+        controller.form(req, controller.Limits { bytes: 131072, fields: 203, name_bytes: 64 })?
+    } catch {
+        reason => return http.Response.text(reason.status(), "Invalid form"),
+    }
+    for (name, _) in form.pairs {
+        if name != "_csrf_token" && name != "version" && name != "intent" && !name.starts_with("books[") {
+            return bad_request()
+        }
+    }
+    let csrf = form.require("_csrf_token") ?? return bad_request()
+    let version = std.num.parse_u64(form.require("version") ?? return bad_request()) ?? return bad_request()
+    let intent = form.require("intent") ?? return bad_request()
+    let now = now_ms()
+    try {
+        store.with(token, now, { mut user =>
+            if !token_matches(user.shelf.state(), csrf) { fail pulse.Error.InvalidToken }
+            edit_submission(mut user.shelf, form, version, intent)
+        })?
+    } catch {
+        reason => registry_error(reason),
+    }
+}

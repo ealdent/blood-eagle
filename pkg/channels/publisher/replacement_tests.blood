@@ -1,0 +1,180 @@
+namespace publisher
+
+test "replace timer changes only the event and deadline of its original membership" {
+    provide { Public, channels.Guard.Allow, Timed } {
+        let p = Publisher.new(Config { timers: 1 })?
+        defer p.release()
+        let h = channels.Hub.new(channels.Limits {})
+        let id = room(mut h)
+        assert start(p, Owner { first: 12 }, false, .None)
+        let .Some(to) = p.target(id, call_target()) else { assert false; return }
+        let .Armed(first) = schedule(p, to, event("old"), 100, 0) else { assert false; return }
+        deliver_timers(p, mut h, 1)
+        assert !cleanup_due(p, h) && p.timer_stats().pending == 1
+        let reference = call_target()
+        reference.event = "subsequent"
+        reference.reply_ref = .Some("a different authorized request")
+        let .Some(same) = p.target(id, reference) else { assert false; return }
+        let .Armed(next) = replace_at(p, first, same, event("early"), 1, 3) else { assert false; return }
+        assert next.slot == first.slot && first.ticket() < next.ticket()
+        assert until_timer(p, 4) == 999_999 && !p.cancel_timer(first)
+        assert replace_at(p, first, to, event("old"), 1, 4) == .Invalid
+        let .Armed(last) = replace_at(p, next, to, event("final"), 150, 10) else { assert false; return }
+        assert p.timer_stats().bytes == size(to) + event("final").size()
+        assert !p.cancel_timer(next) && until_timer(p, 10) == 150_000_000
+        deliver_timers(p, mut h, 150_000_009)
+        assert h.pop(id).is_none()
+        deliver_timers(p, mut h, 150_000_010)
+        assert text(mut h, id) == r#"["1",null,"room","final",{}]"#
+        assert !p.cancel_timer(last) && replace_at(p, last, to, event("late"), 1, 0) == .Invalid
+        assert h.pop(id).is_none() && until_timer(p, 0) == std.u64.MAX
+        let final = p.timer_stats()
+        assert final.armed == 3 && final.replaced == 2 && final.notified == 1
+        assert final.peak == 1 && final.pending == 0 && final.bytes == 0 && final.cancelled == 0
+    }
+}
+
+test "replace timer keeps the original when owner, event, deadline or byte checks fail" {
+    let p = Publisher.new(Config { timers: 2, timer_bytes: 36 })?
+    defer p.release()
+    let other = Publisher.new(Config { timers: 2 })?
+    defer other.release()
+    let off = Publisher.new()?
+    defer off.release()
+    assert start(p, Owner { first: 1 }, false, .None)
+    assert start(other, Owner { first: 2 }, false, .None)
+    assert start(off, Owner { first: 3 }, false, .None)
+    let .Some(to) = p.target(1, call_target()) else { assert false; return }
+    let .Some(wrong) = p.target(2, call_target()) else { assert false; return }
+    let .Some(foreign) = other.target(1, call_target()) else { assert false; return }
+    let .Armed(first) = schedule(p, to, event("a"), 50, 1) else { assert false; return }
+    let .Armed(second) = schedule(p, to, event("b"), 60, 2) else { assert false; return }
+    let .Armed(there) = schedule(other, foreign, event("a"), 50, 1) else { assert false; return }
+    assert first.slot == there.slot && first.ticket() == there.ticket()
+    assert replace_at(off, first, to, event("ok"), 1, 0) == .Disabled
+    assert replace_at(other, first, foreign, event("ok"), 1, 0) == .Invalid
+    assert replace_at(p, first, foreign, event("ok"), 1, 0) == .Invalid
+    assert replace_at(p, first, wrong, event("ok"), 1, 0) == .Invalid
+    assert replace_at(p, first, to, event("phx_leave"), 1, 0) == .Invalid
+    assert replace_at(p, first, to, event("ok"), 0, 0) == .Invalid
+    assert replace_at(p, first, to, event("ok"), std.u64.MAX, 1) == .Invalid
+    assert replace_at(p, first, to, event("ok"), 1, std.u64.MAX) == .Invalid
+    assert replace_at(p, first, to, event("too_many_bytes_for_this_slot"), 1, 0) == .TooLarge
+    assert replace_at(p, first, to, event("larger"), 1, 0) == .Full
+    assert p.timer_stats().replaced == 0 && p.timer_stats().bytes == 32
+    assert until_timer(p, 1) == 50_000_000
+    // An exact byte fit still works when no extra slot is available.
+    let .Armed(newer) = replace_at(p, second, to, event("exact"), 60, 1) else { assert false; return }
+    assert p.timer_stats().bytes == 36 && p.timer_stats().peak == 2
+    assert !p.cancel_timer(second) && p.cancel_timer(newer)
+    let .Some(item) = claim_timer(p, 50_000_001) else { assert false; return }
+    assert item.event.event == "a" && item.serial == first.ticket()
+    assert p.timer_stats().bytes == 0 && other.cancel_timer(there)
+    p.close()
+    assert replace_at(p, first, to, event("x"), 1, 0) == .Closed
+}
+
+test "replace timer cannot redirect an old handle to a replacement with the same client tag" {
+    provide { Public, channels.Guard.Allow, Timed } {
+        let p = Publisher.new(Config { timers: 1 })?
+        defer p.release()
+        let h = channels.Hub.new(channels.Limits {})
+        let id = room(mut h)
+        assert start(p, Owner { first: 1 }, false, .None)
+        let .Some(to) = p.target(id, call_target()) else { assert false; return }
+        let .Armed(first) = schedule(p, to, event("old"), 1, 0) else { assert false; return }
+        assert h.receive(id, r#"["1","2","room","phx_join",{}]"#, false) == .Accepted
+        assert text(mut h, id).contains("phx_close") && text(mut h, id).contains("ok")
+        let .Some(ref) = h.member_reference(id, "room") else { assert false; return }
+        let .Some(newcomer) = p.target(id, ref) else { assert false; return }
+        assert replace_at(p, first, newcomer, event("wrong"), 1, 0) == .Invalid
+        // The producer cannot inspect the hub. The owner still rechecks
+        // the original generation when accepting that old target again.
+        assert replace_at(p, first, to, event("old-again"), 1, 0) is .Armed(_)
+        deliver_timers(p, mut h, 1_000_000)
+        assert h.pop(id).is_none() && p.timer_stats().stale == 1
+        let .Armed(last) = schedule(p, newcomer, event("new"), 1, 0) else { assert false; return }
+        assert last.slot == first.slot && !p.cancel_timer(first)
+        deliver_timers(p, mut h, 1_000_000)
+        assert text(mut h, id).contains("new") && p.timer_stats().notified == 1
+    }
+}
+
+priv fn try_replace(p: Publisher, timer: Timer, to: Target, label: str) -> u64 {
+    if replace_at(p, timer, to, event(label), 1, 0) is .Armed(_) { 1 } else { 0 }
+}
+
+test "replace timer offers the original slot to exactly one concurrent producer" {
+    provide { std.tasks.PoolTasks } {
+        let p = Publisher.new(Config { timers: 1 })?
+        defer p.release()
+        assert start(p, Owner { first: 1 }, false, .None)
+        let .Some(to) = p.target(1, call_target()) else { assert false; return }
+        let .Armed(first) = schedule(p, to, event("old"), 1, 0) else { assert false; return }
+        scope {
+            let a = fork { try_replace(p, first, to, "a") }
+            let b = fork { try_replace(p, first, to, "b") }
+            let c = fork { try_replace(p, first, to, "c") }
+            let count = std.tasks.Task.join_ok<u64>(move a) + std.tasks.Task.join_ok<u64>(move b)
+            assert count + std.tasks.Task.join_ok<u64>(move c) == 1
+        }
+        let stats = p.timer_stats()
+        assert stats.pending == 1 && stats.peak == 1 && stats.armed == 2
+        assert stats.replaced == 1 && stats.rejected == 2 && !p.cancel_timer(first)
+        p.close()
+        assert p.timer_stats().discarded == 1 && p.timer_stats().bytes == 0
+    }
+}
+
+priv fn reschedule_cost(p: Publisher, to: Target, mut timer: Timer, replace: bool) -> u64 {
+    let start = std.perf.heap_bytes()
+    for i in 1..65 {
+        if !replace { assert p.cancel_timer(timer) }
+        let result = if replace { replace_at(p, timer, to, event("last"), i, 0) }
+            else { schedule(p, to, event("last"), i, 0) }
+        let .Armed(next) = result else { assert false; return 0 }
+        timer = next
+    }
+    std.perf.heap_bytes() - start
+}
+
+test "replace timer preserves a long address without allocating it again on each edit" {
+    let p = Publisher.new(Config { timers: 1 })?
+    defer p.release()
+    assert start(p, Owner { first: 1 }, false, .None)
+    let target = call_target()
+    target.topic = std.text.repeat("x", 220)
+    let .Some(to) = p.target(1, target) else { assert false; return }
+    let .Armed(timer) = schedule(p, to, event("first"), 1, 0) else { assert false; return }
+    let kept = reschedule_cost(p, to, mut timer, true)
+    let fresh = reschedule_cost(p, to, mut timer, false)
+    assert kept + 64 * 200 < fresh
+    assert p.cancel_timer(timer) && p.timer_stats().replaced == 64
+}
+
+test "replace timer wakes an idle owner for an earlier deadline and skips redundant wakes" {
+    provide { std.sys.Poll.Test, Public, channels.Guard.Allow, Timed } {
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let p = Publisher.new(Config { timers: 1 })?
+        defer p.release()
+        let wake = poll.waker(std.sys.WAKE_TOKEN)?
+        let h = channels.Hub.new(channels.Limits {})
+        let id = room(mut h)
+        assert start(p, Owner { first: 7 }, false, .Some(move wake))
+        let .Some(to) = p.target(id, call_target()) else { assert false; return }
+        let .Armed(head) = schedule(p, to, event("first"), 1000, 0) else { assert false; return }
+        let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+        assert std.sys.Poll.wait(mut poll, mut ready, .Some(0))? == 1
+        deliver_timers(p, mut h, 0)
+        assert !cleanup_due(p, h)
+        let .Armed(later) = replace_at(p, head, to, event("later"), 2000, 0) else { assert false; return }
+        assert replace_at(p, head, to, event("stale"), 1, 0) == .Invalid
+        assert std.sys.Poll.wait(mut poll, mut ready, .Some(0))? == 0
+        assert replace_at(p, later, to, event("now"), 5, 0) is .Armed(_)
+        assert std.sys.Poll.wait(mut poll, mut ready, .Some(0))? == 1
+        assert ready[0].token == std.sys.WAKE_TOKEN && until_timer(p, 0) == 5_000_000
+        deliver_timers(p, mut h, 5_000_000)
+        assert text(mut h, id).contains("now") && h.pop(id).is_none()
+    }
+}

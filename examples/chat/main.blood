@@ -1,0 +1,179 @@
+namespace chat
+
+@derive(std.Json)
+priv struct Room { name: str, topic: str }
+
+pub layer Pages(delay_ms: u64): socket.Requests needs { std.tasks.Tasks } {
+    let lookups: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 1)?
+        b.add(.Get, "/", 2)?
+        b.add(.Get, "/rooms/{name}", 3)?
+        b.add(.Post, "/echo", 4)?
+    }
+    fn reply(req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(response) { return move response }
+        if req.route_id == 1 {
+            return http.Response.text(200, "ok").with_header("X-Room-Lookups", "${lookups.load(.Acquire)}")
+        }
+        if req.route_id == 4 {
+            return http.Response.bytes(200, req.body_bytes().to_vec())
+                .with_header("X-Trailer-Bytes", "${req.trailers.len}")
+        }
+        if req.route_id == 3 {
+            let name = req.param(0) ?? ""
+            if !valid_name(name) { return http.Response.empty(400) }
+            let _ = lookups.fetch_add(1, .AcqRel)
+            defer { let _ = lookups.fetch_sub(1, .AcqRel) }
+            if delay_ms > 0 { std.tasks.sleep(std.time.millis(delay_ms.to_i64())) ?? return http.Response.empty(503) }
+            return http.Response.json(200, Room { name: name.clone(), topic: "room:$name" })
+        }
+        http.Response.text(200, "Join a room at /socket/websocket?vsn=2.0.0&name=reader or /socket/longpoll?vsn=2.0.0&name=reader\n")
+    }
+}
+
+@derive(Copy)
+priv struct Invalid {}
+
+priv fn number(key: str, fallback: u64, min: u64, max: u64) -> u64
+    needs { std.sys.Env, std.sys.Stdio } fails { Invalid }
+{
+    let .Some(value) = std.sys.Env.var(key) else { return fallback }
+    let n = std.num.parse_u64(value) ?? std.u64.MAX
+    if n < min || n > max {
+        std.sys.Stdio.eprintln("$key must be an integer from $min to $max")
+        fail Invalid {}
+    }
+    n
+}
+
+/// Demo settings shared by the cleartext and TLS listeners.
+pub fn configure_drain(mut options: socket.Options) -> bool needs { std.sys.Env, std.sys.Stdio } {
+    let budget = number("BLOOD_DRAIN_MS", options.drain_ms, 1, 120000) ?? return false
+    let size = number("BLOOD_WS_DRAIN_BATCH", 0, 0, 65536) ?? return false
+    let interval_ms = number("BLOOD_WS_DRAIN_INTERVAL_MS", 200, 1, 120000) ?? return false
+    options.drain_ms = budget
+    if size != 0 { options.websocket_drain = .Some(socket.DrainBatches { size, interval_ms }) }
+    true
+}
+
+/// Keep control hooks and active probes independently selectable.
+pub fn configure_controls(mut options: socket.Options) -> bool needs { std.sys.Env, std.sys.Stdio } {
+    let controls = number("BLOOD_WS_CONTROLS", 0, 0, 1) ?? return false
+    let after_ms = number("BLOOD_WS_PING_MS", 0, 0, 60000) ?? return false
+    let timeout_ms = number("BLOOD_WS_PONG_MS", 10000, 1, 60000) ?? return false
+    options.websocket_controls = controls == 1
+    if after_ms > 0 { options.websocket_probe = .Some(socket.Probe { after_ms, timeout_ms }) }
+    true
+}
+
+/// When an explicit list is supplied the examples require Origin
+/// and never add a request Host implicitly.
+pub fn configure_origins(mut options: socket.Options) needs { std.sys.Env } {
+    if std.sys.Env.var("BLOOD_SOCKET_ORIGIN") is .Some(value) {
+        options.allowed_origins.push(move value)
+    }
+    if std.sys.Env.var("BLOOD_SOCKET_SUBDOMAINS") is .Some(value) {
+        options.allowed_subdomains.push(move value)
+    }
+    if !options.allowed_origins.is_empty() || !options.allowed_subdomains.is_empty() {
+        options.origin_policy = .Listed
+        options.require_origin = true
+    }
+}
+
+pub fn configure_poll_input(mut options: socket.Options) -> bool needs { std.sys.Env } {
+    let bytes = std.sys.Env.var("BLOOD_POLL_PENDING_BYTES")
+    let values = std.sys.Env.var("BLOOD_POLL_PENDING_JSON_VALUES")
+    if std.sys.Env.var("BLOOD_POLL_DISPATCH") is .Some(value) {
+        let packets = std.num.parse_u64(value) ?? return false
+        let work = socket.PollDispatch { packets }
+        if bytes is .Some(limit) { work.pending_bytes = std.num.parse_u64(limit) ?? return false }
+        if values is .Some(limit) { work.pending_json_values = std.num.parse_u64(limit) ?? return false }
+        options.poll_dispatch = .Some(work)
+    } else if bytes.is_some() || values.is_some() { return false }
+    configure_poll_idle(mut options)
+}
+
+pub fn configure_poll_idle(mut options: socket.Options) -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("BLOOD_POLL_RECEIVE_IDLE_MS") is .Some(value) {
+        let limit = std.num.parse_u64(value) ?? return false
+        options.poll_receive_idle_ms = .Some(limit)
+    }
+    true
+}
+
+pub fn configure_poll_output(mut options: socket.Options) -> bool needs { std.sys.Env, std.sys.Stdio } {
+    if !configure_poll_input(mut options) { return false }
+    let packets = number("BLOOD_POLL_REPLY_PACKETS", std.u64.MAX, 1, 65536) ?? return false
+    let bytes = number("BLOOD_POLL_REPLY_BYTES", std.u64.MAX, 128, 16_777_216) ?? return false
+    options.poll_shared_bytes = number("BLOOD_POLL_SHARED_BYTES", 0, 0, 1_048_576) ?? return false
+    if options.poll_shared_bytes != 0 && options.poll_shared_bytes < 256 {
+        std.sys.Stdio.eprintln("BLOOD_POLL_SHARED_BYTES must be zero or at least 256")
+        return false
+    }
+    options.poll_output = socket.PollOutput { packets, bytes }
+    true
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict, socket.Configuration, http.WorkerLimitExceeded } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if std.sys.Env.var("BLOOD_CHAT_PROFILE") == .Some("1") { return profile()? }
+        let port = number("BLOOD_PORT", 4130, 1, 65535) ?? return 2
+        let delay = number("BLOOD_DELAY_MS", 0, 0, 10000) ?? return 2
+        let response_ms = number("BLOOD_RESPONSE_MS", 15000, 1, 60000) ?? return 2
+        let capacity = number("BLOOD_MAX_IN_FLIGHT", 32, 1, 65536) ?? return 2
+        let http_requests = number("BLOOD_HTTP_REQUESTS", 1000, 1, 1000000) ?? return 2
+        let http_keepalive_ms = number("BLOOD_HTTP_KEEPALIVE_MS", 15000, 1, 120000) ?? return 2
+        let http_body_ms = number("BLOOD_HTTP_BODY_MS", 15000, 1, 120000) ?? return 2
+        let websocket_frame_bytes = number("BLOOD_WS_FRAME_BYTES", std.u64.MAX, 1, 65536) ?? return 2
+        let fragments = number("BLOOD_FRAGMENTS", 128, 1, 65536) ?? return 2
+        let fragment_ms = number("BLOOD_FRAGMENT_MS", 15000, 1, 120000) ?? return 2
+        let poll_sessions = number("BLOOD_POLL_SESSIONS", 1024, 1, 1024) ?? return 2
+        let websocket_batch = number("BLOOD_WEBSOCKET_BATCH", 8, 1, 64) ?? return 2
+        let poll_batch = number("BLOOD_POLL_BATCH", 100, 1, 1024) ?? return 2
+        let json_values = number("BLOOD_JSON_VALUES", std.u64.MAX, 0, 16_777_216) ?? return 2
+        let poll_json_values = number("BLOOD_POLL_JSON_VALUES", std.u64.MAX, 0, 16_777_216) ?? return 2
+        let compression = number("BLOOD_DEFLATE", 0, 0, 3) ?? return 2
+        let metadata = number("BLOOD_CONNECT_INFO", 0, 0, 2) ?? return 2
+        let mounts = number("BLOOD_NAMED_SOCKETS", 0, 0, 1) ?? return 2
+        let reader_origin = std.sys.Env.var("BLOOD_READER_ORIGIN")
+        if mounts == 0 && reader_origin.is_some() { return 2 }
+        let legacy = number("BLOOD_LEGACY_JSON", 0, 0, 2) ?? return 2
+        let custom = number("BLOOD_CHAT_CODEC", 0, 0, 2) ?? return 2
+        let required = std.sys.Env.var("BLOOD_SOCKET_TOKEN") ?? ""
+        let workers = http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: capacity } }
+        provide { Pages(delay), Rooms(required) } {
+            let options = socket.Options {
+                mounts: if mounts == 1 { .Some(paths(reader_origin)?) } else { .None },
+                channels: channels.Limits { json_values },
+                poll_json_values,
+                deflate: match compression {
+                    1 => .Some(socket.Deflate {}),
+                    2 => .Some(socket.Deflate { outbound_bytes: 0 }),
+                    3 => .Some(socket.Deflate { shared_bytes: 0 }),
+                    _ => .None,
+                },
+                poll_ms: 1000, response_ms, http_requests, http_keepalive_ms, http_body_ms,
+                poll_sessions, poll_batch, websocket_batch, websocket_frame_bytes,
+                fragments, fragment_ms, legacy_json: legacy != 0,
+            }
+            if legacy == 2 { options.channels.legacy_binary_broadcasts = .Rejoin }
+            if custom == 1 { options.channels.codec = .Some(compact()) }
+            if custom == 2 { options.channels.codec = .Some(limited_compact()) }
+            configure_versions(mut options)?
+            if !configure_controls(mut options) { return 2 }
+            configure_origins(mut options)
+            if !configure_drain(mut options) || !configure_poll_output(mut options) { return 2 }
+            if metadata != 0 {
+                options.subprotocols = ["books.v2", "phoenix"]
+                options.require_subprotocol = metadata == 2
+                options.connect_headers = ["x-reader", "traceparent", "tracestate"]
+                options.connect_header_bytes = 128
+            }
+            socket.serve_bounded(port.to_u16(), options, workers)?
+        }
+        0
+    }
+}

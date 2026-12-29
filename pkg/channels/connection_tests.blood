@@ -1,0 +1,114 @@
+namespace channels
+
+@derive(Copy, Eq, Show)
+priv enum Boundary {
+    Open(u64), Cancel(u64), End(u64), Left(u64),
+    Closed { id: u64, reason: Disconnection },
+}
+
+priv fn remember(events: std.sync.Mutex<Vec<Boundary>>, item: Boundary) {
+    std.sync.Mutex.with<Vec<Boundary>, ()>(events, { mut history => history.push(item) })
+}
+
+priv fn check_socket(c: Connection) {
+    assert c.id != 0
+    if c.identity == "lookup" {
+        assert c.serializer == .V1 && c.transport == .LongPoll
+    } else {
+        assert c.serializer == .V2 && c.transport == .WebSocket
+    }
+    if c.identity == "plain" { assert c.socket_assigns.is_empty() }
+    else { assert c.socket_assigns.read<str>() == .Some(c.identity.clone()) }
+}
+
+priv layer Boundaries(events: std.sync.Mutex<Vec<Boundary>>): SocketHandler {
+    fn start_connect(request: Connect, _ticket: u64) -> ConnectStart {
+        if request.target == "lookup" { .Deferred } else { .Local }
+    }
+    fn connect(request: Connect) -> Option<str> {
+        if request.target == "denied" { return .None }
+        .Some(request.target.clone())
+    }
+    fn assign_socket(_request: Connect, identity: str, mut setup: SocketSetup) {
+        if identity == "plain" { return }
+        setup.assign<str>(identity)
+        if identity == "invalid" { setup.assign<str>("extra") }
+    }
+    fn after_connect(c: Connection) {
+        check_socket(c)
+        remember(events, .Open(c.id))
+    }
+    fn disconnected(c: Connection, reason: Disconnection) {
+        check_socket(c)
+        remember(events, .Closed { id: c.id, reason })
+    }
+    fn start_join(_id: u64, _identity: str, m: Message, _ticket: u64) -> JoinStart {
+        if m.topic == "pending" { .Deferred } else { .Local }
+    }
+    fn cancel_join(id: u64, topic: str, _ticket: u64) {
+        assert topic == "pending"
+        remember(events, .Cancel(id))
+    }
+    fn join(_id: u64, _identity: str, _message: Message) -> Join { Join { accept: true } }
+    fn handle(_id: u64, _identity: str, _message: Message) -> Action { Action {} }
+    fn terminate(id: u64, identity: str, _topic: str, last: Departure) {
+        assert last.socket_assigns.read<str>() == .Some(identity.clone())
+        assert last.reason == .Disconnect(.Shutdown)
+        remember(events, .End(id))
+    }
+    fn leave(id: u64, _identity: str, _topic: str) { remember(events, .Left(id)) }
+}
+
+priv fn admitted_sockets(events: std.sync.Mutex<Vec<Boundary>>) fails { Access } {
+    provide { Boundaries(events) } {
+        let h = Hub.new(Limits { peers: 2 })
+        let a = h.connect(Connect { target: "accepted", transport: .WebSocket })?
+        let b = h.connect(Connect { target: "plain", transport: .WebSocket })?
+        assert (try h.connect(Connect { target: "extra" })).err() == .Some(.Capacity)
+        assert h.receive(a, r#"["1","1","joined","phx_join",{}]"#, false) == .Accepted
+        assert h.receive(a, r#"["2","2","pending","phx_join",{}]"#, false) == .Accepted
+        assert h.joining(a, "pending") && h.joined(a, "joined")
+        assert h.retire(a) && !h.disconnect(a)
+        assert h.disconnect(b, .Requested) && !h.retire(b)
+        assert h.count() == 0 && h.pending_joins() == 0 && h.connection_data.is_empty()
+    }
+}
+
+test "each admitted socket closes once after its pending joins and channel lifetimes" {
+    let events = std.sync.Mutex.new<Vec<Boundary>>([])
+    let result = try admitted_sockets(events)
+    let history = std.sync.Mutex.into_inner<Vec<Boundary>>(move events)
+    assert result.is_ok()
+    assert history.len() == 7
+    assert history[0] == .Open(1) && history[1] == .Open(2)
+    assert history[2] == .Cancel(1) && history[3] == .End(1) && history[4] == .Left(1)
+    assert history[5] == .Closed { id: 1, reason: .Shutdown }
+    assert history[6] == .Closed { id: 2, reason: .Requested }
+}
+
+priv fn denied_sockets(events: std.sync.Mutex<Vec<Boundary>>) fails { Access } {
+    provide { Boundaries(events) } {
+        let h = Hub.new(Limits {})
+        assert (try h.connect(Connect { target: "denied" })).err() == .Some(.Denied)
+        assert (try h.connect(Connect { target: "invalid" })).err() == .Some(.Capacity)
+        let req = Connect { target: "lookup", serializer: .V1, transport: .LongPoll }
+        assert h.begin_connect(req.clone())? == .Pending(1)
+        assert h.complete_connect(1, .Continue(Map.new())) && h.abort_connect(1)
+        assert h.begin_connect(req.clone())? == .Pending(2)
+        assert h.complete_connect(2, .Reject)
+        assert (try h.take_connect(2)).err() == .Some(.Denied)
+        assert h.begin_connect(move req)? == .Pending(3)
+        assert h.complete_connect(3, .Continue(Map.new()))
+        assert h.take_connect(3)? == .Some(1) && h.disconnect(1, .Expired)
+        assert !h.disconnect(1, .Transport) && h.mail.alternatives.is_empty()
+    }
+}
+
+test "denials, invalid setup and cancelled or rejected admissions never open a lifecycle" {
+    let events = std.sync.Mutex.new<Vec<Boundary>>([])
+    let result = try denied_sockets(events)
+    let history = std.sync.Mutex.into_inner<Vec<Boundary>>(move events)
+    assert result.is_ok()
+    assert history.len() == 2 && history[0] == .Open(1)
+    assert history[1] == .Closed { id: 1, reason: .Expired }
+}

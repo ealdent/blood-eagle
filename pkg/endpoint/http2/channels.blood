@@ -1,0 +1,303 @@
+namespace http2
+
+priv struct StreamsState {
+    clients: Map<u64, Peer> = Map.new()
+    chunks: Map<u64, Sources> = Map.new()
+    tasks: Tickets = Tickets { serial: socket.STREAM_TICKETS }
+}
+
+/// Multiplex callbacks are serial on the listener. Keep the borrow local to
+/// the callback so the mutex never spans application, hub or wire calls.
+priv fn borrow_state(state: std.sync.Mutex<StreamsState>) -> StreamsState {
+    std.sync.Mutex.with<StreamsState, StreamsState>(state, { mut s =>
+        std.mem.replace<StreamsState>(mut s, StreamsState {})
+    })
+}
+
+priv fn restore_state(state: std.sync.Mutex<StreamsState>, move streams: StreamsState) {
+    std.sync.Mutex.with<StreamsState, ()>(state, { mut s => s = move streams })
+}
+
+/// The socket server owns each descriptor and the TLS state. This layer
+/// supplies stream framing only for connections that actually negotiated h2.
+priv layer Streams(options: Options, state: std.sync.Mutex<StreamsState>): socket.Multiplex needs {
+    socket.Ingress, socket.Wire, endpoint.Application, http.Exchange, http.SseHub, http.WorkerLane, std.sys.Poll, std.sys.Random, channels.SocketHandler, channels.Guard,
+} {
+    fn attach(mut poll: std.sys.Poller) -> Option<u64> fails { std.sys.IoError } {
+        if !http.SseHub.is_active() { return .None }
+        let bytes = std.sys.Random.bytes(8) ?? fail std.sys.io(.Invalid, "cannot allocate event owner")
+        let id = std.bytes.load_u64_be(bytes, 0) | 1u64
+        let wake = http.OffloadWake.from_waker(poll.waker(std.sys.WAKE_TOKEN)?)
+        if !http.SseHub.claim_reactor(id, move wake) { fail std.sys.io(.Invalid, "cannot attach the event hub") }
+        .Some(id)
+    }
+
+    fn detach(owner: u64) { http.SseHub.release_reactor(owner) }
+
+    fn wake(mut awake: Set<u64>, now: http.Now) {
+        let streams = borrow_state(state)
+        defer restore_state(state, move streams)
+        let events = http.SseHub.drain_pending()
+        for item in move events {
+            let target = streams.tasks.feeds.get_cloned(item.conn.raw()) ?? continue
+            if target.stream == CHUNKED {
+                let i = streams.chunks.index_of_opt(target.peer) ?? continue
+                let lists = streams.chunks.values_view_mut()
+                if !append_event(mut lists[i], CHUNKED, move item.frame, now.ms, options) {
+                    close_stream(mut lists[i], mut streams.tasks, CHUNKED, .Overflow)
+                }
+                let _ = awake.insert(target.peer)
+            } else {
+                deliver_peer(mut streams.tasks, mut streams.clients, mut awake, target, move item.frame, now, options)
+            }
+        }
+    }
+
+    fn watches(method: http.Method) -> bool { endpoint.Application.watches(method) }
+
+    fn abandoned(connection: u64, request: u64) {
+        endpoint.Application.abandoned(endpoint.Client.new(connection, request))
+    }
+
+    fn ordinary(router: http.Router, move req: http.Request) -> socket.Ordinary {
+        if req.head.is_upgrade() || req.method() == .Connect { return .Reply(http.Response.status(501)) }
+        match endpoint.buffered_request(router, move req) {
+            .Stream(request) => .Stream(move request),
+            .Early(response) => .Reply(move response),
+            .Inline(request) => .Reply(endpoint.Application.reply(request)),
+            .Worker(request) => .Worker(move request),
+        }
+    }
+
+    fn begin(token: u64, move req: http.Request, mut tx: std.bytes.Bytes, keep: bool, now: http.Now)
+        -> socket.ChunkProgress {
+        let streams = borrow_state(state)
+        defer restore_state(state, move streams)
+        let sources = Sources {}
+        begin_chunks(mut sources, mut streams.tasks, token, mut tx, move req, keep, now, options)
+        if sources.open.is_empty() { return .End }
+        streams.chunks.insert(token, move sources)
+        .Pending { again: true, until_ms: std.u64.MAX }
+    }
+
+    fn pump(token: u64, mut tx: std.bytes.Bytes, now: http.Now, stopping: bool, blocked: bool)
+        -> socket.ChunkProgress {
+        let streams = borrow_state(state)
+        defer restore_state(state, move streams)
+        let i = streams.chunks.index_of_opt(token) ?? return .Abort
+        let lists = streams.chunks.values_view_mut()
+        let result = pull_chunks(mut lists[i], mut streams.tasks, mut tx, now.ms, options, stopping, blocked)
+        if !(result is .Pending { .. }) { let _ = streams.chunks.remove(token) }
+        result
+    }
+
+    fn step(mut server: socket.Server, token: u64, slot: u64, fd: i32, read: bool, mut poll: std.sys.Poller,
+        router: http.Router, now: http.Now, stopping: bool) -> Option<socket.Progress> {
+        let streams = borrow_state(state)
+        defer restore_state(state, move streams)
+        if !streams.clients.contains(token) {
+            if stopping { return .None }
+            let key = std.crypto.SipKey.random() ?? return .None
+            let tx = std.bytes.Bytes.new()
+            let conn = http.H2Conn.open_with_key(.Server, config(options), key, mut tx)
+            streams.clients.insert(token, Peer {
+                token, slot, fd, stage: .Open, conn, tx, selected: true, readable: true,
+                idle: now.ms + options.handshake_ms,
+            })
+        }
+        let i = streams.clients.index_of_opt(token) ?? return .None
+        let peers = streams.clients.values_view_mut()
+        if read { peers[i].read = true }
+        turn(mut peers[i], mut poll, mut streams.tasks, router, now, options, stopping, true, server.paths())
+        if peers[i].dead { return .None }
+        let issued = answer_polls(mut peers[i], mut server, now, options)
+        if peers[i].dead { return .None }
+        let produce = peers[i].sources.ready && !peers[i].pending_write && peers[i].offset == peers[i].tx.len()
+        .Some(socket.Progress {
+            until_ms: wake_deadline(peers[i]), readable: peers[i].readable, writable: peers[i].writable,
+            again: issued || (!peers[i].closing && (produce || peers[i].again ||
+                (wants_input(peers[i]) && (peers[i].buffered || peers[i].read)))),
+        })
+    }
+
+    fn completed(move result: http.OffloadResult<http.Outcome>, now: http.Now) -> Option<u64> {
+        std.sync.Mutex.with<StreamsState, Option<u64>>(state, { mut streams =>
+            complete(mut streams.tasks, mut streams.clients, move result, now, options)
+        })
+    }
+
+    fn closed(mut server: socket.Server, token: u64) {
+        let streams = borrow_state(state)
+        defer restore_state(state, move streams)
+        if streams.chunks.remove(token) is .Some(list) {
+            close_streams(mut list, mut streams.tasks, .PeerClosed)
+        }
+        if streams.clients.remove(token) is .Some(peer) {
+            let reason: http.StreamCloseReason = if peer.draining { .Shutdown } else { .PeerClosed }
+            cancel_all_inputs(peer.inputs, mut streams.tasks)
+            abandon_all(peer)
+            close_streams(mut peer.sources, mut streams.tasks, reason)
+            close_polls(mut server, move peer.polls)
+        }
+    }
+}
+
+priv layer Pages: http.App needs { endpoint.Application } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { endpoint.Application.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response { endpoint.Application.reply(req) }
+}
+
+/// Supply an encrypted Wire selecting h2 or http/1.1 and one application.
+/// The HTTP/1 listener also owns channel upgrades and session deadlines.
+/// The smaller connection and body limits win. The endpoint controls drain.
+pub fn serve_channels_using_on(listener: std.os.Fd, signals: std.sys.SignalWatcher, options: Options,
+    sockets: socket.Options, limits: endpoint.Limits) needs {
+    socket.Wire, socket.Attachment, channels.Guard, channels.SocketHandler, endpoint.Application,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict, socket.Configuration, endpoint.InvalidLimits, http.WorkerLimitExceeded } {
+    provide { NoStreams, http.SseHub.None } {
+        serve_channels_streams_using_on(listener, signals, options, sockets, limits)?
+    }
+}
+
+/// Register incremental routes on the same listener as buffered pages and channels.
+/// The exchange and event hub belong to this listener.
+pub fn serve_channels_streams_using_on(listener: std.os.Fd, signals: std.sys.SignalWatcher, options: Options,
+    sockets: socket.Options, limits: endpoint.Limits) needs {
+    socket.Wire, socket.Attachment, channels.Guard, channels.SocketHandler, endpoint.Application, http.Exchange, http.SseHub,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict, socket.Configuration, endpoint.InvalidLimits, http.WorkerLimitExceeded } {
+    provide { socket.Ingress.Buffered } {
+        serve_channels_incoming_using_on(listener, signals, options, sockets, limits)?
+    }
+}
+
+/// One sink serves opt-in HTTP/1 and HTTP/2 request bodies. The listener
+/// retains its ordinary routes, pull responses, event feeds and sockets.
+pub fn serve_channels_incoming_using_on(listener: std.os.Fd, signals: std.sys.SignalWatcher, options: Options,
+    sockets: socket.Options, limits: endpoint.Limits) needs {
+    socket.Ingress, socket.Wire, socket.Attachment, channels.Guard, channels.SocketHandler, endpoint.Application, http.Exchange, http.SseHub,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict, socket.Configuration, endpoint.InvalidLimits, http.WorkerLimitExceeded } {
+    let pool = endpoint.worker_pool(channel_limits(options, limits))?
+    defer pool.release()
+    provide { http.WorkerLane.FromPool(pool) } {
+        serve_channels_pools_on(listener, signals, options, sockets, limits, endpoint.share_pool(pool))?
+    }
+}
+
+/// Select admission independently of the encrypted socket listener.
+/// Allocate the pools from channel_limits so both protocols observe
+/// the same cap on buffered replies.
+pub fn serve_channels_pools_on(listener: std.os.Fd, signals: std.sys.SignalWatcher, options: Options,
+    sockets: socket.Options, limits: endpoint.Limits, move pools: Vec<http.WorkerPool>) needs {
+    socket.Ingress, socket.Wire, socket.Attachment, channels.Guard, channels.SocketHandler,
+    endpoint.Application, http.WorkerLane, http.Exchange, http.SseHub,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict, socket.Configuration, endpoint.InvalidLimits } {
+    defer { for pool in move pools { pool.release() } }
+    let bounded = channel_limits(options, limits)
+    provide { endpoint.CheckedWorker(bounded) } {
+        joint(listener, signals, options, sockets, bounded, pools.view_linear(), .None)?
+    }
+}
+
+/// One cancellation registry for the buffered jobs on both protocols.
+/// WebSocket and long-poll ownership stays with the socket listener.
+pub fn serve_channels_linked_using_on(listener: std.os.Fd, signals: std.sys.SignalWatcher, options: Options,
+    sockets: socket.Options, limits: endpoint.Limits, move records: Vec<routes.Route>, links: endpoint.Links) needs {
+    socket.Wire, socket.Attachment, channels.Guard, channels.SocketHandler, endpoint.Site, endpoint.Observer,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict, socket.Configuration, endpoint.InvalidLimits, http.WorkerLimitExceeded } {
+    let site = endpoint.LinkedSite.new(move records)
+    provide { socket.Ingress.Buffered, NoStreams, http.SseHub.None } {
+        serve_channels_linked_incoming_on(listener, signals, options, sockets, limits, site, links)?
+    }
+}
+
+/// Add the application's own request sinks and response streams.
+pub fn serve_channels_linked_incoming_on(listener: std.os.Fd, signals: std.sys.SignalWatcher, options: Options,
+    sockets: socket.Options, limits: endpoint.Limits, site: endpoint.LinkedSite, links: endpoint.Links) needs {
+    socket.Ingress, socket.Wire, socket.Attachment, channels.Guard, channels.SocketHandler,
+    endpoint.Site, endpoint.Observer, http.Exchange, http.SseHub,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict, socket.Configuration, endpoint.InvalidLimits, http.WorkerLimitExceeded } {
+    let pool = endpoint.worker_pool(channel_limits(options, limits))?
+    defer pool.release()
+    provide { http.WorkerLane.FromPool(pool) } {
+        serve_channels_linked_pools_on(listener, signals, options, sockets, limits, site, links, endpoint.share_pool(pool))?
+    }
+}
+
+/// Preserve the same opt-in client policy across all pools and both
+/// HTTP versions, with socket sessions outside HTTP worker admission.
+pub fn serve_channels_linked_pools_on(listener: std.os.Fd, signals: std.sys.SignalWatcher, options: Options,
+    sockets: socket.Options, limits: endpoint.Limits, site: endpoint.LinkedSite, links: endpoint.Links,
+    move pools: Vec<http.WorkerPool>) needs {
+    socket.Ingress, socket.Wire, socket.Attachment, channels.Guard, channels.SocketHandler,
+    endpoint.Site, endpoint.Observer, http.WorkerLane, http.Exchange, http.SseHub,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict, socket.Configuration, endpoint.InvalidLimits } {
+    defer { for pool in move pools { pool.release() } }
+    let bounded = channel_limits(options, limits)
+    provide { endpoint.LinkedApplication(site, links), endpoint.LinkedWorker(site, links, bounded),
+        endpoint.Track(links, bounded) } {
+        joint(listener, signals, options, sockets, bounded, pools.view_linear(), Option<view endpoint.Links>.Some(links))?
+    }
+}
+
+pub fn channel_limits(options: Options, limits: endpoint.Limits) -> endpoint.Limits {
+    // This pool serves two protocols. Share the smaller budget with
+    // HTTP/1 workers and the socket reactor's ordinary inline replies.
+    let bounded = limits
+    let cap = if limits.max_response_bytes == 0 { http.DEFAULT_WORKER_MAX_RESPONSE_BYTES } else { limits.max_response_bytes }
+    bounded.max_response_bytes = std.num.min(options.response_bytes, cap)
+    bounded
+}
+
+priv fn joint(listener: std.os.Fd, signals: std.sys.SignalWatcher, options: Options,
+    sockets: socket.Options, limits: endpoint.Limits, pools: [http.WorkerPool],
+    links: Option<view endpoint.Links>) needs {
+    socket.Ingress, socket.Wire, socket.Attachment, channels.Guard, channels.SocketHandler,
+    endpoint.Application, http.Exchange, http.SseHub, http.WorkerHandler, http.WorkerLane,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict, socket.Configuration, endpoint.InvalidLimits } {
+    validate(options)?
+    endpoint.validate_pools(pools, limits)?
+    if http.WorkerLane.max_response_bytes() > limits.max_response_bytes { fail endpoint.InvalidLimits {} }
+    if !options.negotiate { fail endpoint.InvalidLimits {} }
+    sockets.validate()?
+    let builder = http.RouterBuilder.new()
+    endpoint.Application.routes(mut builder)?
+    http.Exchange.routes(mut builder)?
+    let router = builder.compile()?
+    let effective = options.clone()
+    effective.response_bytes = std.num.min(options.response_bytes, http.WorkerLane.max_response_bytes())
+    effective.body_bytes = std.num.min(options.body_bytes, sockets.http_body_bytes)
+    validate(effective)?
+    let shared = sockets.clone()
+    shared.connections = std.num.min(sockets.connections, options.connections.to_u64())
+    shared.http_body_bytes = effective.body_bytes
+    shared.http_requests = std.num.min(sockets.http_requests, options.http1_requests.to_u64())
+    shared.http_body_ms = std.num.min(sockets.http_body_ms, options.http1_body_ms)
+    shared.http_write_ms = std.num.min(sockets.http_write_ms, options.write_ms)
+    shared.handshake_ms = std.num.min(sockets.handshake_ms, options.handshake_ms)
+    shared.response_ms = options.response_ms
+    shared.drain_ms = limits.drain_ms
+    let state = std.sync.Mutex.new<StreamsState>(StreamsState {})
+    defer { let _ = std.sync.Mutex.into_inner<StreamsState>(move state) }
+    endpoint.with_group(pools, limits, links, || -> () {
+        with_state(state, listener, signals, effective, shared, router)?
+    })?
+}
+
+priv fn with_state(state: std.sync.Mutex<StreamsState>, listener: std.os.Fd, signals: std.sys.SignalWatcher,
+    effective: Options, shared: socket.Options, router: http.Router) needs {
+    socket.Ingress, socket.Wire, socket.Attachment, channels.Guard, channels.SocketHandler,
+    endpoint.Application, http.Exchange, http.SseHub, http.WorkerLane,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals,
+} fails { std.sys.IoError, socket.Configuration } {
+    provide { Pages, Streams(effective, state) } {
+        socket.serve_duplex_on(listener, signals, shared, router, true)?
+    }
+}

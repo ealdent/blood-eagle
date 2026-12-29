@@ -1,0 +1,94 @@
+namespace routes
+
+priv fn site_fixtures() -> Vec<Host> {
+    [
+        Host { pattern: "*.example.org", table: fixtures() },
+        Host { pattern: "staff.example.org", table: child_table() },
+        Host { pattern: "[::1]", table: [Route { id: 111, method: .Get, pattern: "/", handler: "loopback" }] },
+    ]
+}
+
+test "host precedence, port, TLS name agreement and explicit fallback" {
+    let site = hosts(site_fixtures())?
+    assert site.select("abc.example.org:443")? == 0
+    assert site.select("Staff.Example.org.:443", .Some(b"staff.example.org"))? == 1
+    assert site.select("[::1]:8080")? == 2
+    assert site.resolve("staff.example.org", .Get, "/")? == .Matched { id: 44, params: [] }
+    assert site.resolve("staff.example.org", .Get, "/books/1")? == .Missing
+    assert site.resolve("books.example.org", .Get, "/books/42?v=2")? == .Matched { id: 90, params: ["42"] }
+    assert site.resolve("books.example.org", .Post, "/books/42")? == .WrongMethod { allow: "GET, HEAD" }
+    assert (try site.select("books.example.org:0")) == .Err(HostError { status: 400 })
+    assert (try site.select("a.b.example.org")) == .Err(HostError { status: 404 })
+    assert (try site.select("a.example.org", .Some(b"b.example.org"))) == .Err(HostError { status: 421 })
+    let declarations = site_fixtures()
+    declarations.push(Host { pattern: "", table: [Route { id: 201, method: .Get, pattern: "/", handler: "fallback" }] })
+    let fallback = hosts(move declarations)?
+    assert fallback.resolve("a.b.example.org", .Get, "/")? == .Matched { id: 201, params: [] }
+    assert fallback.resolve("staff.example.org", .Get, "/")? == .Matched { id: 44, params: [] }
+    assert (try fallback.select("invalid host")) == .Err(HostError { status: 400 })
+}
+
+test "host compilation catches duplicate hosts, default and cross-host ID collisions" {
+    let duplicate = site_fixtures()
+    duplicate.push(Host { pattern: "STAFF.example.org", table: [] })
+    let repeated = try {
+        let _ = hosts(move duplicate)?
+        false
+    } catch { http.HostConflict.DuplicateHost { .. } => true, err => fail err }
+    assert repeated
+    let defaults = try {
+        let _ = hosts([Host { pattern: "", table: [] }, Host { pattern: "", table: [] }])?
+        false
+    } catch { http.HostConflict.DuplicateDefault => true, err => fail err }
+    assert defaults
+    let duplicate_id = site_fixtures()
+    duplicate_id.push(Host { pattern: "", table: fixtures() })
+    let conflict = try {
+        let _ = hosts(move duplicate_id)?
+        false
+    } catch { http.RouteConflict.DuplicateRouteId { id: 90 } => true, err => fail err }
+    assert conflict
+    let malformed = try {
+        let _ = hosts([Host { pattern: "api.*", table: [] }])?
+        false
+    } catch { http.HostConflict.InvalidHost { .. } => true, err => fail err }
+    assert malformed
+}
+
+test "host diagnostics and inventory use only public declaration patterns" {
+    let site = hosts(site_fixtures())?
+    let data = site.inspect("private.example.org", .Get, "/books/secret?key=value")
+    let row = std.json.decode<Inspection>(data)?
+    assert row.host_pattern == "*.example.org" && row.pattern == "/books/{id}"
+    assert !data.contains("private") && !data.contains("secret") && !data.contains("key=value")
+    let mismatch = site.inspect("a.example.org", .Get, "/books/secret", .Some(b"b.example.org"))
+    assert std.json.decode<Inspection>(mismatch)?.status == 421
+    assert !mismatch.contains("example.org")
+    let rows = std.json.decode<Vec<Inspection>>(site.inventory())?
+    assert rows.len() == 6 && rows[0].host_pattern == "*.example.org" && rows[3].host_pattern == "staff.example.org"
+    let plain = std.json.decode<Vec<Inspection>>(inventory(fixtures())?)?
+    assert plain.len() == 3 && plain[0].id == .Some(90) && plain[1].id == .Some(7)
+}
+
+priv layer Gateway(move sites: Hosts): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/*rest", 1)?
+        b.add(.Post, "/*rest", 2)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        provide { Child } { sites.dispatch(mut req) }
+    }
+}
+
+test "HTTP host dispatch routes the selected app and checks its body limit" {
+    let sites = hosts(site_fixtures())?
+    provide { Gateway(move sites) } {
+        let response = http.call(.Get, "/", "Host: staff.example.org")
+        assert response.status == 200 && std.bytes.to_str(response.body.as_bytes())? == "44|/||||"
+        assert http.call(.Get, "/", "Host: customer.example.org").status == 404
+        assert http.call(.Get, "/", "Host: unregistered.example").status == 404
+        let book = http.call(.Get, "/books/42?t=1", "Host: customer.example.org")
+        assert std.bytes.to_str(book.body.as_bytes())? == "90|/books/42|t=1||42|"
+        assert http.call(.Post, "/logs/foo", "Host: staff.example.org", "oversize").status == 413
+    }
+}

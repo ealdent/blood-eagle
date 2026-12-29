@@ -1,0 +1,158 @@
+namespace keyed
+
+priv fn submit(id: u64, move job: Job) -> Result<(), (http.Overloaded, http.Request)> needs { http.WorkerLane } {
+    let Job { conn, meta, req, body, .. } = move job
+    http.WorkerLane.try_submit(id, conn, meta, move req, move body)
+}
+
+priv fn advance(mut s: Schedule, id: u64, conn: http.ConnId, mut out: Vec<http.OffloadResult<http.Outcome>>,
+    mut turn: Turn) needs { http.WorkerLane, Partition } {
+    let done = conn
+    while collect(mut s, done) is .Some(next) {
+        done = next.conn
+        if turn.skipped.len() < MAX_SKIPPED && next.req.rx.len() <= turn.remaining {
+            if Partition.expiration(next.meta.start_ns) is .Some(age) {
+                turn.remaining -= next.req.rx.len()
+                let method = next.req.method()
+                next.req.rx.zeroize()
+                turn.skipped.push(Expired { conn: done, client: endpoint.Client.from_http(next.meta),
+                    method, pattern: move next.req.pattern, age })
+                continue
+            }
+        }
+        match submit(id, move next) {
+            .Ok(_) => return,
+            .Err((reason, req)) => {
+                // The owner can close the pool while a job waits. A job that
+                // was admitted still needs a completion for its connection.
+                req.rx.zeroize()
+                out.push(http.OffloadResult<http.Outcome> { conn: done, value: .Reply(reason.to_response()) })
+            },
+        }
+    }
+}
+
+priv fn full(limits: endpoint.Limits, count: u64, maximum: u64, move req: http.Request)
+    -> Result<(), (http.Overloaded, http.Request)> {
+    .Err((http.Overloaded {
+        in_flight: count, max_in_flight: maximum, retry_after_secs: .Some(limits.retry_after_secs),
+    }, move req))
+}
+
+priv fn release(move table: std.sync.Mutex<Schedule>) {
+    wipe(std.sync.Mutex.into_inner<Schedule>(move table))
+}
+
+// Both the ordinary lane and the reserved lane bind the same scheduler to
+// a single reactor. The enclosing lane decides which pools to attach.
+priv fn claim(table: std.sync.Mutex<Schedule>, id: u64, move wake: http.OffloadWake) -> bool
+    needs { http.WorkerLane } {
+    // This lane belongs to the calling reactor. The pool may release
+    // the supplied waker on refusal, which must happen outside our lock.
+    let busy = std.sync.Mutex.with<Schedule, bool>(table, { s => s.owner.is_some() })
+    if busy { wake.release(); return false }
+    let accepted = http.WorkerLane.claim_reactor(id, move wake)
+    if accepted { std.sync.Mutex.with<Schedule, ()>(table, { mut s => s.owner = .Some(id) }) }
+    accepted
+}
+
+priv fn detach(table: std.sync.Mutex<Schedule>, id: u64) needs { http.WorkerLane } {
+    let previous = std.sync.Mutex.with<Schedule, Option<Schedule>>(table, { mut s =>
+        if s.owner != .Some(id) { return .None }
+        .Some(std.mem.replace<Schedule>(mut s, Schedule {}))
+    })
+    if previous is .Some(old) {
+        http.WorkerLane.release_reactor(id)
+        wipe(move old)
+    }
+}
+
+priv fn enqueue(table: std.sync.Mutex<Schedule>, limits: endpoint.Limits, policy: Policy,
+    id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move body: http.CompletedBody)
+    -> Result<(), (http.Overloaded, http.Request)> needs { Partition, http.WorkerLane } {
+    let key = Partition.key(meta.route_id, req)
+    let client = endpoint.Client.from_http(meta)
+    std.sync.Mutex.with<Schedule, Result<(), (http.Overloaded, http.Request)>>(table, { mut s =>
+        if s.owner != .Some(id) || body is .Spooled { .. } || http.WorkerLane.is_closed() {
+            return full(limits, used(s), limits.max_in_flight, move req)
+        }
+        let job = Job { conn, meta, req, body }
+        match put(mut s, key, move job, policy, limits.max_in_flight) {
+            .Err(request) => {
+                if key is .Some(k) {
+                    if s.lines.get_cloned(k) is .Some(line) {
+                        if line.count >= policy.max_in_flight {
+                            return full(limits, line.count, policy.max_in_flight, move request)
+                        }
+                    }
+                }
+                full(limits, used(s), limits.max_in_flight, move request)
+            },
+            .Ok(.None) => { Partition.parked(client); .Ok(()) },
+            .Ok(.Some(ready)) => {
+                let result = submit(id, move ready)
+                // Immediate admissions have no queued jobs behind them.
+                if result.is_err() { let _ = collect(mut s, conn) }
+                move result
+            },
+        }
+    })
+}
+
+priv fn drain(table: std.sync.Mutex<Schedule>, id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64
+    needs { http.WorkerLane, Partition } {
+    let start = out.len()
+    let count = http.WorkerLane.drain_into(id, mut out)
+    if count == 0 && !Partition.watching() { return 0 }
+    let turn = Turn {}
+    std.sync.Mutex.with<Schedule, ()>(table, { mut s =>
+        // Retire cancellations before any worker completion can promote
+        // a parked job. Return each freed ticket to its listener once.
+        if s.owner != .Some(id) { return }
+        while Partition.withdrawn() is .Some((key, client)) {
+            if withdraw(mut s, key, client) is .Some(conn) {
+                out.push(http.OffloadResult<http.Outcome> { conn, value: .Abort })
+            }
+        }
+        for i in start..(start + count) {
+            let conn = out[i].conn
+            advance(mut s, id, conn, mut out, mut turn)
+        }
+    })
+    finish_expired(turn, mut out)
+    out.len() - start
+}
+
+pub layer Lane(pool: http.WorkerPool, limits: endpoint.Limits, policy: Policy): http.WorkerLane
+    needs { Partition, http.SseHub } {
+    let table: std.sync.Mutex<Schedule> = std.sync.Mutex.new<Schedule>(Schedule {})
+    defer release(move table)
+
+    fn is_active() -> bool { true }
+    fn is_closed() -> bool {
+        provide { http.WorkerLane.FromPool(pool) } { http.WorkerLane.is_closed() }
+    }
+    fn max_response_bytes() -> u64 {
+        provide { http.WorkerLane.FromPool(pool) } { http.WorkerLane.max_response_bytes() }
+    }
+    fn claim_reactor(id: u64, move wake: http.OffloadWake) -> bool {
+        if (try policy.validate(limits)).is_err() { wake.release(); return false }
+        provide { http.WorkerLane.FromPool(pool) } { claim(table, id, move wake) }
+    }
+    fn release_reactor(id: u64) {
+        provide { http.WorkerLane.FromPool(pool) } { detach(table, id) }
+    }
+    fn try_submit(id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request,
+        move body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        provide { http.WorkerLane.FromPool(pool) } {
+            enqueue(table, limits, policy, id, conn, meta, move req, move body)
+        }
+    }
+    fn drain_into(id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        provide { http.WorkerLane.FromPool(pool) } { drain(table, id, mut out) }
+    }
+    fn in_flight() -> u64 {
+        let waiting = std.sync.Mutex.with<Schedule, u64>(table, { s => s.waiting.len() })
+        pool.in_flight() + waiting
+    }
+}

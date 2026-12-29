@@ -1,0 +1,85 @@
+namespace phxview
+
+priv fn private_question(name: str) -> channels.Message {
+    channels.Message { topic: "lv:counter", generation: 47, join_ref: .Some("11"), event: name.clone() }
+}
+
+test "private actions keep the answer separate from optional browser changes" {
+    let page = sample_session()?
+    let wire = Projection.mount("counter", page)?
+    let client = TestClient.new("counter")?
+    let _ = client.accept(channels.Join { accept: true, response: wire.join_payload(page)? })?
+    let read = wire.handle_call(mut page, private_question("read"), 1, { packet, current, frame =>
+        assert packet.event == "read" && frame.body("value").is_some()
+        Call<u64>.Reply(std.json.Value.from_u64(current))
+    })?
+    assert read.value.as_u64() == .Some(1) && read.action.pushes.is_empty()
+    assert read.action.reply is .None && page.version() == 0 && wire.version() == 0
+    let change = wire.handle_call(mut page, private_question("increment"), 64, { packet, n, _ =>
+        assert packet.event == "increment"
+        Call<u64>.Update { value: .Str { value: "private success" }, change: sample_change(n + 1)? }
+    })?
+    assert change.value.as_str() == .Some("private success") && change.action.reply is .None
+    assert change.action.pushes.len() == 1 && page.version() == 1 && wire.version() == 1
+    let pushed = client.push(change.action.pushes[0])?
+    assert !pushed.encode().contains("private") && client.markup("value") == .Some("<output>2</output>")
+}
+
+test "private actions reject oversized escaped answers and invalid pushes before installing an edit" {
+    let page = sample_session()?
+    let wire = Projection.mount("counter", page)?
+    let request = private_question("increment")
+    let large = try {
+        let _ = wire.handle_call(mut page, request, 4, { _, n, _ =>
+            Call<u64>.Update { value: .Str { value: "a\n" }, change: sample_change(n + 1)? }
+        })?
+        false
+    } catch { channels.CallError.TooLarge => true, _ => ? }
+    assert large && wire.version() == 0 && page.state() == 1
+    let invalid = try {
+        let _ = wire.handle_call(mut page, request, 5, { _, n, _ =>
+            let draft = sample_change(n + 1)?.send(pulse.Command { kind: "invalid", value: "x" })
+            Call<u64>.Update { value: .Str { value: "a\n" }, change: move draft }
+        })?
+        false
+    } catch { Error.InvalidCommand => true, _ => ? }
+    assert invalid && page.version() == 0 && wire.version() == 0
+    let fit = wire.handle_call(mut page, request, 5, { _, _, _ => Call<u64>.Reply(.Str { value: "a\n" }) })?
+    assert fit.value.as_str() == .Some("a\n")
+}
+
+test "private actions handle one-way messages with navigation and ignore stale frames" {
+    let page = sample_session()?
+    let wire = Projection.mount("counter", page)?
+    let packet = private_question("complete")
+    let ignored = wire.notify(mut page, packet, { _, _, _ => .None })?
+    assert ignored.is_none() && wire.version() == 0 && page.version() == 0
+    let update = wire.notify(mut page, packet, { message, n, _ =>
+        assert message.generation == 47 && message.event == "complete"
+        .Some(sample_change(n + 1)?.send(pulse.Command.navigate("/answered")?))
+    })?
+    let .Some(action) = move update else { fail Error.InvalidMessage }
+    assert action.reply is .None && action.pushes.len() == 2
+    assert action.pushes[0].event == "live_patch" && action.pushes[1].event == "diff"
+    assert wire.version() == 1 && page.version() == 1
+    packet.topic = "lv:other"
+    let wrong = try {
+        let _ = wire.handle_call(mut page, packet, 16, { _, _, _ => fail Error.Unsupported })?
+        false
+    } catch { Error.NotJoined => true, _ => ? }
+    assert wrong && page.version() == 1
+    packet.topic = "lv:counter"
+    packet.reply_ref = .Some("3")
+    let browser = try {
+        let _ = wire.notify(mut page, packet, { _, _, _ => fail Error.Unsupported })?
+        false
+    } catch { Error.InvalidMessage => true, _ => ? }
+    assert browser
+    packet.reply_ref = .None
+    let _ = page.dispatch(1, { n => sample_change(n + 1)? })?
+    let stale = try {
+        let _ = wire.notify(mut page, packet, { _, _, _ => fail Error.Unsupported })?
+        false
+    } catch { Error.OutOfSync => true, _ => ? }
+    assert stale && page.version() == 2 && wire.version() == 1
+}

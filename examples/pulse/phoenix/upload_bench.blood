@@ -1,0 +1,75 @@
+/// Group admission, preflight reply encoding, three transfers
+/// finishing in reverse order, and the importer's final validation.
+/// Fixtures are predecoded. No network I/O or form rendering is timed.
+namespace phxboard
+
+priv fn timed_uploads(mut b: std.perf.Bencher, external: bool) -> u64 {
+    let board = mount("sample", "csrf", "token", external, true, external) ?? return 0
+    let cid = board.wire.id("upload") ?? return 0
+    let select = phxview.Event {
+        name: "select", kind: "form", target: .Some("upload"), meta: .Null,
+        value: .Str { value: "_csrf_token=csrf&next=4" },
+        uploads: std.json.Value.parse(r#"{"sightings":[{"ref":"0","name":"a.txt","size":5,"type":"text/plain"},{"ref":"1","name":"b.txt","size":5,"type":"text/plain"},{"ref":"2","name":"c.txt","size":5,"type":"text/plain"}]}"#) ?? return 0,
+    }
+    let config = std.json.object()
+    config.push("ref", .Str { value: "sightings" })
+    config.push("cid", std.json.Value.from_u64(cid))
+    config.push("entries", select.uploads.get("sightings") ?? return 0)
+    let preflight = channels.Message { topic: "lv:sample", event: "allow_upload", payload: config.finish() }
+    let empty = std.json.Value.parse(r#"{"diff":{}}"#) ?? return 0
+    let tickets: Vec<str> = []
+    let joins: Vec<channels.Message> = []
+    let chunks: Vec<channels.Message> = []
+    let reports: Vec<channels.Message> = []
+    let content: [str; 3] = ["Heron", "Finch", "Raven"]
+    for i in 0..3 {
+        let token = std.json.object()
+        token.push("token", .Str { value: "ticket-$i" })
+        tickets.push("ticket-$i")
+        joins.push(channels.Message { topic: "lvu:$i", event: "phx_join", payload: token.finish() })
+        let bytes: [u8] = content[i]
+        chunks.push(channels.Message { topic: "lvu:$i", event: "chunk", binary: .Some(bytes.to_vec()) })
+        let progress = std.json.object()
+        progress.push("ref", .Str { value: "sightings" })
+        progress.push("cid", std.json.Value.from_u64(cid))
+        progress.push("entry_ref", .Str { value: "$i" })
+        progress.push("progress", std.json.Value.from_u64(100))
+        reports.push(channels.Message { topic: "lv:sample", event: "progress", payload: progress.finish() })
+    }
+    let destination = phxview.Destination { uploader: "FieldLog" }
+    let total = 0u64
+    while b.step() {
+        board.transfer.select(board.wire, 1, select, 0) ?? return 0
+        let response = if external {
+            let grant = board.transfer.allow_external(board.wire, 1, preflight, tickets.view_of(), 1, destination,
+                { _, _, permit => file_destination("/log/sample/upload", permit) }) ?? return 0
+            grant.into_reply(empty) ?? return 0
+        } else {
+            let grant = board.transfer.allow(board.wire, 1, preflight, tickets.view_of(), 1) ?? return 0
+            grant.reply(empty) ?? return 0
+        }
+        let payload = channels.Payload.json(response)
+        for i in 0..3 {
+            let at = 2 - i
+            if external {
+                if !stage_external(mut board.transfer, mut board.writer, board.wire,
+                    "$at", tickets[at], "text/plain", content[at], 3) { return 0 }
+            } else {
+                board.transfer.join(board.wire, 1, joins[at], 2) ?? return 0
+                let _ = board.transfer.chunk(board.wire, 1, chunks[at], 3) ?? return 0
+            }
+            board.transfer.progress(board.wire, 1, reports[at], 4) ?? return 0
+        }
+        let names = if external {
+            let rows = take_external(mut board.transfer, board.writer, board.wire, 1, 5, 40) ?? return 0
+            board.writer.files.clear()
+            rows
+        } else { take_list(mut board.transfer, board.wire, 1, 5, 40) ?? return 0 }
+        if names.len() != 3 || names[0] != "Heron" || board.transfer.reserved() != 0 { return 0 }
+        total = total.wrapping_add(payload.size().black_box() + names.len().black_box())
+    }
+    total
+}
+
+pub fn bench_upload_component_three(mut b: std.perf.Bencher) -> u64 { timed_uploads(mut b, false) }
+pub fn bench_upload_external_three(mut b: std.perf.Bencher) -> u64 { timed_uploads(mut b, true) }

@@ -1,0 +1,91 @@
+namespace socket
+
+/// Limit one GET by packet count and the complete serialized JSON body.
+/// Bytes include the token, envelope, separators, escapes and base64.
+@derive(Copy)
+pub struct PollOutput {
+    pub packets: u64 = std.u64.MAX
+    pub bytes: u64 = std.u64.MAX
+}
+
+priv fn poll_envelope(token_bytes: u64) -> u64 {
+    let shell = r#"{"status":200,"token":"","messages":[]}"#
+    shell.len() + token_bytes
+}
+
+priv fn legacy_packet_size(packet: channels.Packet) -> u64 { packet.bytes.len() }
+
+priv fn poll_packet_size(packet: channels.Packet) -> u64 {
+    if packet.binary {
+        let wrapper = r#"{"binary":""}"#
+        return wrapper.len() + std.enc.base64_encoded_len(packet.bytes.len(), .Standard)
+    }
+    std.json.bytes_encoded_len(packet.bytes)
+}
+
+/// Consume the largest complete FIFO prefix within a page. None means
+/// that the envelope or the first packet would not fit. The caller can
+/// retry with a larger limit or retire that session without data loss
+/// on other readers. An empty mailbox still returns a logical 204.
+pub fn drain_poll_page(mut hub: channels.Hub, id: u64, token: str, limit: PollOutput) -> Option<Vec<u8>> {
+    if limit.packets == 0 { return .None }
+    if limit.packets == std.u64.MAX && limit.bytes == std.u64.MAX {
+        return .Some(drain_poll(mut hub, id, token))
+    }
+    let empty = PollCache {}
+    encode_page(mut hub, id, token, limit, mut empty, 0)
+}
+
+priv fn encode_page(mut hub: channels.Hub, id: u64, token: str, limit: PollOutput,
+    mut cache: PollCache, budget: u64) -> Option<Vec<u8>> {
+    let live = hub.connected(id) && !hub.full(id)
+    let bounded = limit.bytes != std.u64.MAX
+    let key_bytes = if bounded && live { std.json.str_encoded_len(token) - 2 } else { 0u64 }
+    let envelope = poll_envelope(key_bytes)
+    if envelope > limit.bytes { return .None }
+    let bytes = hub.queued_bytes(id)
+    if !live || bytes == 0 { return .Some(drain_poll(mut hub, id, token)) }
+    // Skip the sizing pass for ordinary small replies. Every Phoenix
+    // packet has at least one byte. A byte needs at most six escaped
+    // characters plus two quotes and a comma, or four base64 characters
+    // plus the 13-byte binary wrapper and a comma.
+    let measure = bounded && bytes > (limit.bytes - envelope) / 18
+    // A packet-only cap can still leave a large backlog. Avoid reserving
+    // the entire queue for what might be a single small reply.
+    let reserve = if limit.packets == std.u64.MAX { bytes } else { std.num.min(bytes, 16_384u64) }
+    let body = poll_start(token, 200, reserve, limit.bytes)
+    let legacy = hub.serializer(id) == .V1
+    // V1 objects already copy directly. Skip the additional shared
+    // packet lookup when the entire mailbox is small.
+    let share = !legacy && budget != 0 && bytes >= MIN_POLL_FRAGMENT
+    let count = 0u64
+    while count < limit.packets {
+        let first = count == 0
+        let suffix = if first { 2u64 } else { 3u64 }
+        let key = if share { hub.shared_packet_key(id) ?? 0 } else { 0u64 }
+        if key != 0 {
+            let slot = find_poll(cache, key)
+            if slot < cache.parts.len() {
+                let fragment = cache.parts[slot].data.view_of()
+                if bounded && fragment.len() + suffix > limit.bytes - body.len() { break }
+                if !copy_poll(mut hub, id, mut body, fragment, first) { break }
+                count += 1
+                continue
+            }
+        }
+        if measure {
+            let length = if legacy { hub.measure_next(id, legacy_packet_size) } else { hub.measure_next(id, poll_packet_size) }
+            let .Some(size) = length else { break }
+            if size + suffix > limit.bytes - body.len() { break }
+        }
+        // Skip the preceding comma. Token, headers, delimiters and
+        // neighboring private packets always belong to this reader.
+        let at = body.len() + (if first { 0u64 } else { 1u64 })
+        if !write_poll_packet(mut hub, id, mut body, legacy, first) { break }
+        if key != 0 { remember_poll(mut cache, budget, key, body.view_range(at, body.len())) }
+        count += 1
+    }
+    if count == 0 { return .None }
+    body.push_str("]}")
+    .Some(body.into_vec())
+}

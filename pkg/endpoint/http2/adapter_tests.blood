@@ -1,0 +1,156 @@
+namespace http2
+
+priv fn example(method: str, target: str) -> http.H2Message {
+    http.H2Message { headers: [
+        http.H2Field.new(":method", method),
+        http.H2Field.new(":scheme", "https"),
+        http.H2Field.new(":authority", "books.local"),
+        http.H2Field.new(":path", target),
+    ] }
+}
+
+priv fn field(msg: http.H2Message, name: str) -> Option<str> {
+    for item in msg.headers { if item.named(name) { return .Some(std.bytes.to_str(item.value.view_of()) ?? return .None) } }
+    .None
+}
+
+priv fn opened(msg: http.H2Message, secure: bool = true) -> InputBuffer fails { Refusal } {
+    let (req, at) = parse_headers(msg.headers.view_of(), secure, false)?
+    let length = req.head().content_length
+    let method = req.method()
+    let data = open_buffer(req.into_rx(), at, length, method)
+    append_bytes(mut data, msg.body.view_of())
+    data
+}
+
+priv fn decode(msg: http.H2Message, secure: bool, tail: [u8] = b"") -> http.Request fails { Refusal } {
+    if msg.body.is_empty() && msg.trailers.is_empty() && tail.is_empty() {
+        let (req, _) = parse_headers(msg.headers.view_of(), secure, true)?
+        return move req
+    }
+    let data = opened(msg, secure)?
+    finish_buffer(move data, tail, msg.trailers.view_of())?
+}
+
+priv fn route_message(router: http.Router, msg: http.H2Message, secure: bool, tail: [u8] = b"") -> endpoint.Routed {
+    let data = opened(msg, secure) catch {
+        Refusal { code } => return .Early(http.Response.status(code)),
+    }
+    route(router, move data, tail, msg.trailers.view_of(), socket.Paths.empty())
+}
+
+test "transport scheme and effective authority must agree" {
+    let msg = example("GET", "/library")
+    assert (try decode(msg, false)) is .Err(Refusal { code: 400 })
+    msg.headers.push(http.H2Field.new("host", "books.local"))
+    let req = decode(msg, true)?
+    assert req.header("Host") == .Some("books.local")
+    msg.headers[4] = http.H2Field.new("host", "other.local")
+    assert (try decode(msg, true)) is .Err(Refusal { code: 400 })
+    assert (try decode(example("CONNECT", "/"), true)) is .Err(Refusal { code: 501 })
+}
+
+test "cookie fragments, query and trailers survive conversion without merging fields" {
+    let msg = example("POST", "/books/71?title=two%20words")
+    msg.headers.push(http.H2Field.new("cookie", "a=1"))
+    msg.headers.push(http.H2Field.new("cookie", "b=2"))
+    msg.body = [0, 255, 13, 10]
+    msg.trailers.push(http.H2Field.new("x-summary", "ok"))
+    let req = decode(msg, true)?
+    assert req.method() == .Post
+    assert std.bytes.eq(req.query(), "title=two%20words")
+    assert req.header("cookie") == .Some("a=1; b=2")
+    assert req.header("Content-Length") == .Some("4")
+    assert req.header("x-summary").is_none()
+    assert req.body_bytes()[1] == 255
+    assert std.bytes.eq(req.rx.view_span(req.trailers), "x-summary: ok\r\n")
+}
+
+test "the request owns the last borrowed bytes and keeps trailers out of the entity" {
+    let msg = example("GET", "/files/77")
+    msg.trailers.push(http.H2Field.new("x-summary", "ok"))
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(".a.")
+    let req = decode(msg, true, rx.view_range(1, 2))?
+    rx.set(1, 'x')
+    assert req.header("Content-Length") == .Some("1")
+    assert std.bytes.eq(req.body_bytes(), "a")
+    assert std.bytes.eq(req.rx.view_span(req.trailers), "x-summary: ok\r\n")
+    let b = http.RouterBuilder.new()
+    b.add_with_plan(.Get, "/files/{id}", 8, .Buffer { max_bytes: .Some(2) })?
+    let router = b.compile()?
+    msg.body = [1, 2]
+    let reply = route_message(router, msg, true, b"3")
+    assert reply is .Early(http.Response { status: 413, .. })
+}
+
+test "use compiled route identity, method fallback and body policy" {
+    let b = http.RouterBuilder.new()
+    b.add_with_plan(.Get, "/books/{id}", 52, .Worker {})?
+    b.add_with_plan(.Post, "/send", 61, .Buffer { max_bytes: .Some(2) })?
+    b.add_with_plan(.Get, "/health", 9, .Discard)?
+    b.add_with_plan(.Post, "/file", 7, .Spool { max_bytes: 1024 })?
+    let router = b.compile()?
+    let head = route_message(router, example("HEAD", "/books/42"), true)
+    assert head is .Worker(_)
+    if head is .Worker(req) {
+        assert req.route_id == 52
+        assert req.pattern == "/books/{id}"
+        assert req.param(0) == .Some("42")
+        assert req.method() == .Head
+    }
+    let msg = example("POST", "/send")
+    msg.body = [11, 22]
+    assert route_message(router, msg, true) is .Inline(_)
+    msg.body.push(33)
+    assert route_message(router, msg, true) is .Early(http.Response { status: 413, .. })
+    assert route_message(router, example("GET", "/health"), true) is .Inline(_)
+    assert route_message(router, example("POST", "/file"), true) is .Early(http.Response { status: 501, .. })
+}
+
+test "reply metadata preserves representation length and excludes transport fields" {
+    let response = http.Response.ok("books").with_added_header("Connection", "close")
+        .with_added_header("Set-Cookie", "a=1").with_added_header("Set-Cookie", "b=2")
+    let message = encode(move response, true, b"", 2048)
+    assert field(message, ":status") == .Some("200")
+    assert field(message, "content-length") == .Some("5")
+    assert field(message, "connection").is_none()
+    assert message.body.is_empty()
+    let count = 0u64
+    for item in message.headers { if item.named("set-cookie") { count += 1 } }
+    assert count == 2
+    for status in [204u16, 205u16, 304u16] {
+        let empty = encode(http.Response.text(status, "ignored"), false, b"", 2048)
+        assert empty.body.is_empty()
+        assert field(empty, ":status") == .Some("$status")
+    }
+}
+
+test "reject unsupported replies and incompatible resource budgets" {
+    assert field(encode(http.Response.status(101), false, b"", 2048), ":status") == .Some("500")
+    assert field(encode(http.Response.ok("books"), false, b"", 3), ":status") == .Some("500")
+    validate(Options {})?
+    assert (try validate(Options { streams: 0 })) is .Err(_)
+    assert (try validate(Options { handshake_ms: 0 })) is .Err(_)
+    assert (try validate(Options { buffered_bytes: 64 })) is .Err(_)
+}
+
+test "text response encoding preserves full UTF-8 bytes and owned buffers" {
+    for count in [0u64, 1, 8, 2048] {
+        let value = std.text.join(Vec.filled<str>(count, "Ω🪶"), "")
+        let expected = value.clone()
+        let message = encode(http.Response.ok(move value), false, b"", 65536)
+        assert field(message, ":status") == .Some("200")
+        assert std.bytes.eq(message.body, expected)
+    }
+}
+
+test "a small response cap allows one streaming frame inside the peer budget" {
+    let opt = Options { response_bytes: 4096 }
+    assert config(opt).max_send_body == 16384
+    opt.buffered_bytes = 8192
+    opt.body_bytes = 8192
+    validate(opt)?
+    assert config(opt).max_send_body == 8192
+    assert config(Options {}).max_send_body == 1048576
+}

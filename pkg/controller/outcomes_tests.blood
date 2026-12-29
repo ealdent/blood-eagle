@@ -1,0 +1,185 @@
+namespace controller
+
+// An exact template contributes no Vary header. Measure dispatching
+// inline values with no payload allocation on either outcome.
+@budget(max_heap_allocs: 0)
+priv fn entry_status(pages: Rendering<Card, Frame>, req: http.Request, id: u64) -> u16 {
+    let reply = pages.run_action(req, .Named("Library.Cards.show.json"),
+        { => try catalog_entry(id) },
+        { _, _ => http.Response.empty(204) },
+        { _, _ => http.Response.empty(404) })
+    reply.response.status
+}
+
+test "negotiated action with a fixed template needs no heap for inline results" {
+    let pages = registered_cards()?
+    let req = action_request("application/json")?
+    assert entry_status(pages, req, 1) == 204 && entry_status(pages, req, 0) == 404
+}
+
+priv enum CatalogFailure { Missing(str), TooMany }
+
+priv fn catalog_entry(key: u64) -> str fails { CatalogFailure } {
+    if key == 0 { fail .Missing("private explanation") }
+    if key > 20 { fail .TooMany }
+    "card-$key"
+}
+
+priv fn action_request(accept: str, path: str = "/card") -> http.Request fails { std.NotFound } {
+    let input = std.bytes.Bytes.new()
+    input.push_str("GET $path HTTP/1.1\r\nHost: example.test\r\nAccept: $accept\r\n\r\n")
+    let at = 0u64
+    let .Whole { req } = http.next_request(input.view_of(), mut at, 16384) else { fail std.NotFound {} }
+    http.Request.from_wire(req, move input)
+}
+
+priv fn show_entry(selected: SelectedView<Card, Frame>, name: str) -> http.Response {
+    if selected.format == .Json { return http.Response.json(200, name) }
+    http.Response.text(200, name.clone()).with_header("X-Page", selected.name.to_owned())
+}
+
+priv fn no_entry(selected: SelectedView<Card, Frame>, failure: CatalogFailure) -> http.Response {
+    let status: u16 = if failure is .Missing(_) { 404 } else { 422 }
+    problem(selected.format, status).with_header("Vary", "Accept-Language")
+}
+
+test "negotiated action resolves the view before running one operation and one renderer" {
+    let pages = registered_cards()?
+    let req = action_request("application/json")?
+    let runs = 0u64
+    let draws = 0u64
+    let errors = 0u64
+    for key in [0u64, 1u64, 30u64] {
+        let output = pages.run_action(req, .Action("Library.Cards.show"),
+            { => runs += 1; try catalog_entry(key) },
+            { chosen, value =>
+                draws += 1
+                show_entry(chosen, value)
+            },
+            { chosen, err =>
+                errors += 1
+                no_entry(chosen, err)
+            },
+        )
+        let response = output.response
+        assert response.content_type == "application/json"
+        assert response.headers.contains("Vary: Accept\r\n")
+        if key == 1 {
+            assert output.origin == .Success && response.status == 200
+            assert std.bytes.to_str(response.body.as_bytes())? == "\"card-1\""
+        } else {
+            assert output.origin == .Fallback
+            assert response.headers.contains("Vary: Accept-Language\r\n")
+            assert response.status == (if key == 0 { 404u16 } else { 422u16 })
+            assert !std.bytes.to_str(response.body.as_bytes())?.contains("private explanation")
+        }
+    }
+    assert runs == 3 && draws == 1 && errors == 2
+}
+
+test "negotiated action rejects unavailable targets without running a write or fallback" {
+    let pages = registered_cards()?
+    let req = action_request("image/png")?
+    let starts = 0u64
+    let draws = 0u64
+    let errors = 0u64
+    for target in [RenderTarget.Action("snippet"), .Action("unknown"), .Named("unknown.html")] {
+        let reply = pages.run_action(req, target,
+            { => starts += 1; try catalog_entry(0) },
+            { chosen, data => draws += 1; show_entry(chosen, data) },
+            { chosen, err => errors += 1; no_entry(chosen, err) },
+        )
+        let .SelectionError(err) = reply.origin else { fail std.NotFound {} }
+        assert reply.response.status == err.status()
+        if target is .Named(_) {
+            assert err == .UnknownTemplate && reply.response.header("Vary").is_none()
+        } else {
+            assert reply.response.header("Vary") == .Some("Accept")
+            assert err == .Request(.NotAcceptable) || err == .UnknownAction
+        }
+    }
+    let duplicate = action_request("application/json", "/card?_format=json&_format=json")?
+    let reply = pages.run_action(duplicate, .Action("Library.Cards.show"),
+        { => starts += 1; try catalog_entry(1) }, show_entry, no_entry)
+    assert reply.origin == .SelectionError(.Request(.Duplicate))
+    assert reply.response.status == 400 && starts == 0 && draws == 0 && errors == 0
+}
+
+test "negotiated action distinguishes an ordinary 404 from a redirecting fallback" {
+    let pages = registered_cards()?
+    let req = action_request("image/png")?
+    let runs = 0u64
+    for key in [1u64, 0u64] {
+        let reply = pages.run_action(req, .Named("Library.Cards.show.json"),
+            { => runs += 1; try catalog_entry(key) },
+            { selected, _ =>
+                assert selected.format == .Json
+                http.Response.empty(404)
+            },
+            { selected, _ =>
+                assert selected.format == .Json
+                http.Response.empty(303).with_header("Location", "/cards")
+            },
+        )
+        assert reply.response.header("Vary").is_none()
+        if key == 0 {
+            assert reply.response.status == 303 && reply.origin == .Fallback
+            assert reply.response.header("Location") == .Some("/cards")
+        } else {
+            assert reply.response.status == 404 && reply.origin == .Success
+        }
+    }
+    assert runs == 2
+}
+
+test "negotiated action keeps application media on both paths and reuses decoded fields" {
+    let pages = story_views()?
+    let req = action_request("text/html", "/story?_format=html")?
+    let params = Params { pairs: [("_format", "json-api")] }
+    for key in [0u64, 1u64] {
+        let reply = pages.run_action(req, .Query("Stories.show", params),
+            { => try catalog_entry(key) },
+            { chosen, name => http.Response.json(200, name).with_content_type(chosen.media.to_owned()) },
+            { chosen, _ =>
+                assert chosen.format == "json-api" && chosen.name == "Stories.show.json-api"
+                http.Response.json(404, "missing").with_content_type(chosen.media.to_owned())
+            },
+        )
+        assert reply.response.content_type == "application/vnd.api+json"
+        assert reply.response.header("Vary") == .Some("Accept")
+        if key == 0 {
+            assert reply.origin == .Fallback && reply.response.status == 404
+        } else {
+            assert reply.origin == .Success && reply.response.status == 200
+        }
+    }
+}
+
+test "negotiated action reuses merged parameter precedence and exact media preferences" {
+    let pages = story_views()?
+    let req = action_request("text/html", "/story?_format=html")?
+    let fields = ActionParams.new(req, Params { pairs: [("_format", "json-api")] })?
+    let runs = 0u64
+    let a = pages.run_action(req, .Merged("Stories.show", fields),
+        { => runs += 1; try catalog_entry(1) },
+        { chosen, _ =>
+            assert chosen.name == "Stories.show.json-api"
+            http.Response.empty(204).with_header("Vary", "*")
+        },
+        { _, _ => http.Response.empty(500) },
+    )
+    assert a.origin == .Success && a.response.status == 204 && a.response.header("Vary") == .Some("*")
+    assert !a.response.headers.contains("Accept")
+    let b = pages.run_action(req, .Named("Stories.show.json-api"),
+        { => runs += 1; try catalog_entry(0) },
+        { _, _ => http.Response.empty(500) },
+        { chosen, _ =>
+            http.Response.json(404, "missing").with_content_type(chosen.media.to_owned())
+                .with_header("Vary", "Accept-Language")
+        },
+    )
+    assert b.origin == .Fallback && b.response.status == 404
+    assert b.response.content_type == "application/vnd.api+json" && b.response.header("Vary") == .Some("Accept-Language")
+    assert !b.response.headers.contains("Vary: Accept\r\n")
+    assert runs == 2
+}

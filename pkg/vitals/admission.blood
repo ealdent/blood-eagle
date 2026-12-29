@@ -1,0 +1,91 @@
+namespace vitals
+
+/// The budget reported by the lane on its most recent refusal. This
+/// can be a route limit or a shared limit. Shutdown can refuse work
+/// even with spare capacity.
+@derive(std.Json, Copy)
+pub struct Budget {
+    pub in_flight: u64
+    pub max_in_flight: u64
+    pub retry_after_secs: Option<u64>
+}
+
+@derive(std.Json, Copy)
+pub struct Admission {
+    pub refused: u64 = 0
+    pub unlabelled: u64 = 0
+    pub last: Option<Budget> = .None
+}
+
+priv fn refused(mut r: Registry, method: str, route: str, reason: http.Overloaded) {
+    let stats = r.sample.admission ?? Admission {}
+    stats.refused = stats.refused.saturating_add(1)
+    stats.last = .Some(Budget {
+        in_flight: reason.in_flight, max_in_flight: reason.max_in_flight,
+        retry_after_secs: reason.retry_after_secs,
+    })
+    if slot(mut r, method, route) is .Some(i) {
+        r.sample.routes[i].refused = .Some((r.sample.routes[i].refused ?? 0).saturating_add(1))
+    } else {
+        stats.unlabelled = stats.unlabelled.saturating_add(1)
+    }
+    r.sample.admission = .Some(stats)
+}
+
+/// Install outside the final lane, after any queue or reservation.
+/// The accepted path takes no meter lock. Forward the original request
+/// and retry policy to the listener on refusal.
+pub layer ObserveAdmission(meter: Meter): http.WorkerLane needs { http.WorkerLane } {
+    let owner: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let held: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    defer detach(meter, held)
+
+    fn claim_reactor(id: u64, move wake: http.OffloadWake) -> bool {
+        if !http.WorkerLane.claim_reactor(id, move wake) { return false }
+        if !http.WorkerLane.is_active() { return true }
+        owner.store(id, .Relaxed)
+        meter.data.with_mutex { mut r =>
+            if r.sample.admission.is_none() { r.sample.admission = .Some(Admission {}) }
+        }
+        true
+    }
+
+    fn release_reactor(id: u64) {
+        http.WorkerLane.release_reactor(id)
+        if id == owner.load(.Relaxed) { detach(meter, held) }
+    }
+
+    fn drain_into(id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        let count = http.WorkerLane.drain_into(id, mut out)
+        if count != 0 && id == owner.load(.Relaxed) {
+            if meter.tickets is .Some(t) {
+                // Bound subtraction even if a replacement lane returned
+                // outcomes it accepted before this observer was attached.
+                let prior = held.load(.Relaxed)
+                held.store(prior.saturating_sub(count), .Relaxed)
+                give_back(t, std.num.min(count, prior))
+            }
+        }
+        count
+    }
+
+    fn try_submit(id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request,
+        move body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        match http.WorkerLane.try_submit(id, conn, meta, move req, move body) {
+            .Ok(()) => {
+                if meter.tickets is .Some(t) {
+                    let _ = held.fetch_add(1, .Relaxed)
+                    take_ticket(t)
+                }
+                .Ok(())
+            },
+            .Err((reason, original)) => {
+                meter.data.with_mutex { mut r =>
+                    refused(mut r, http.method_name(original.method()), original.pattern, reason)
+                }
+                .Err((reason, move original))
+            },
+        }
+    }
+    ..
+}

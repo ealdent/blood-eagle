@@ -1,0 +1,147 @@
+namespace repo
+
+test "withdrawal before execution prevents side effects and keeps the queue bounded" {
+    provide { std.tasks.PoolTasks } {
+        let queue = Queue.new<u64, u64>(1)?
+        defer queue.release()
+        let sender = queue.sender()
+        defer sender.release()
+        assert (try call_for<u64, u64>(sender, 1, 0)) == .Err(.Expired)
+        assert queue.pending() == 0
+        assert (try call_for<u64, u64>(sender, 2, 1000000)) == .Err(.Expired)
+        assert queue.pending() == 1
+        assert (try call_for<u64, u64>(sender, 3, 1000000)) == .Err(.Busy)
+        queue.close()
+        let seen: u64 = 0
+        run<u64, u64>(queue, { n => seen += n; n })
+        assert seen == 0 && queue.pending() == 0
+        assert (try call_for<u64, u64>(sender, 4, 1000000)) == .Err(.Closed)
+    }
+}
+
+@timeout(ms: 12000)
+test "a caller leaving after execution starts cannot claim rollback or stall the owner" {
+    provide { std.tasks.PoolTasks } {
+        let queue = Queue.new<u64, u64>(2)?
+        defer queue.release()
+        let sender = queue.sender()
+        defer sender.release()
+        let gate = std.sync.Channel.new<u64>(1)
+        defer gate.release()
+        scope {
+            let owner = fork {
+                run<u64, u64>(queue, { n =>
+                    if n == 0 { let _ = gate.recv() ?? 0 }
+                    n * 10
+                })
+            }
+            let ready = try call_for<u64, u64>(sender, 1, 3000000000)
+            let blocked = try call_for<u64, u64>(sender, 0, 500000000)
+            gate.close()
+            let later = try call_for<u64, u64>(sender, 2, 3000000000)
+            queue.close()
+            std.tasks.Task.join_ok<()>(move owner)
+            assert ready == .Ok(10)
+            assert blocked == .Err(.Unconfirmed)
+            assert later == .Ok(20)
+        }
+    }
+}
+
+@timeout(ms: 12000)
+test "two compatible owners take independent calls from one bounded queue" {
+    provide { std.tasks.PoolTasks } {
+        let queue = Queue.new<u64, u64>(4)?
+        defer queue.release()
+        let sender = queue.sender()
+        defer sender.release()
+        let gate = std.sync.Channel.new<u64>(1)
+        let started = std.sync.Channel.new<u64>(1)
+        defer gate.release()
+        defer started.release()
+        scope {
+            let owners = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            for _ in 0..2 {
+                let task = fork {
+                    run<u64, u64>(queue, { n =>
+                        if n == 0 {
+                            let _ = started.try_send(1)
+                            let _ = gate.recv() ?? 0
+                        }
+                        n * 3
+                    })
+                }
+                owners.push_linear(move task)
+            }
+            let first = fork { call<u64, u64>(sender, 0)? }
+            let confirmed = started.recv_timeout(3000000000)
+            let second = try call_for<u64, u64>(sender, 5, 3000000000)
+            gate.close()
+            let completed = std.tasks.Task.join(move first)
+            queue.close()
+            for owner in move owners { std.tasks.Task.join_ok<()>(move owner) }
+            assert confirmed == .Ok(1)
+            assert second == .Ok(15)
+            assert completed == .Ok(0)
+        }
+    }
+}
+
+test "remaining budget controls one admission, never a sequence of retries" {
+    let queue = Queue.new<u64, u64>(1)?
+    defer queue.release()
+    let sender = queue.sender()
+    defer sender.release()
+    assert (try call_while<u64, u64>(sender, 4, { => 0u64 })) == .Err(.Expired)
+    assert queue.pending() == 0
+    let checks = 0u64
+    let answer = try call_while<u64, u64>(sender, 4, { =>
+        checks += 1
+        if checks < 4 { 1000000u64 } else { 0u64 }
+    })
+    assert answer == .Err(.Expired) && checks == 4 && queue.pending() == 1
+    assert (try call_while<u64, u64>(sender, 5, { => 1000u64 })) == .Err(.Busy)
+    queue.close()
+    let hits = 0u64
+    run<u64, u64>(queue, { n => hits += 1; n })
+    assert hits == 0 && queue.pending() == 0
+    assert (try call_while<u64, u64>(sender, 6, { => 1000u64 })) == .Err(.Closed)
+}
+
+@timeout(ms: 12000)
+test "losing a client after an owner claim cannot roll back or duplicate work" {
+    provide { std.tasks.PoolTasks } {
+        let queue = Queue.new<u64, u64>(2)?
+        defer queue.release()
+        let sender = queue.sender()
+        defer sender.release()
+        let gate = std.sync.Channel.new<u64>(1)
+        defer gate.release()
+        let began = std.sync.Atomic.new<u64>(0)
+        scope {
+            let owner = fork {
+                run<u64, u64>(queue, { n =>
+                    if n == 0 {
+                        let _ = began.fetch_add(1, .Release)
+                        let _ = gate.recv() ?? 0
+                    }
+                    n + 1
+                })
+            }
+            let warm = try call_while<u64, u64>(sender, 2, { => 2000000000u64 })
+            let attempts = 0u64
+            let lost = try call_while<u64, u64>(sender, 0, { =>
+                attempts += 1
+                if began.load(.Acquire) > 0 || attempts > 100 { 0u64 } else { 10000000u64 }
+            })
+            gate.close()
+            let last = try call_for<u64, u64>(sender, 6, 3000000000)
+            queue.close()
+            std.tasks.Task.join_ok<()>(move owner)
+            assert warm == .Ok(3)
+            assert lost == .Err(.Unconfirmed) && attempts > 1 && attempts <= 100
+            assert last == .Ok(7)
+            assert began.load(.Acquire) == 1
+        }
+    }
+}

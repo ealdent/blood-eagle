@@ -1,0 +1,95 @@
+namespace controller
+
+// Selection for small application identifiers should require no scratch
+// storage, including when several scopes choose different fields.
+@budget(max_heap_allocs: 0)
+priv fn select_books(base: Template<Books, Layout>, format: Format,
+    rules: [ViewRule<Books, Layout>]) -> Template<Books, Layout> {
+    base.with_rules(format, rules)
+}
+
+test "view, inner and root choices inherit independently in explicit priority order" {
+    let base = Template<Books, Layout> { view: .Show, layout: .Some(.Site), root: .Some(.Root) }
+    let rules: [ViewRule<Books, Layout>; 5] = [
+        ViewRule { format: .Json, view: .Some(.JsonData), layout: .Disable, root: .Disable },
+        ViewRule { format: .Html, layout: .Disable },
+        ViewRule { format: .Html, view: .Some(.Index), layout: .Use(.Site) },
+        ViewRule { format: .Html, view: .Some(.Show), root: .Use(.Site) },
+        ViewRule { format: .Html, root: .Disable },
+    ]
+    let page = select_books(base, .Html, rules)
+    assert page.view == .Index && page.layout.is_none() && page.root == .Some(.Site)
+    let json = select_books(base, .Json, rules)
+    assert json.view == .JsonData && json.layout.is_none() && json.root.is_none()
+    let other = select_books(base, .Csv, rules)
+    assert other.view == .Show && other.layout == .Some(.Site) && other.root == .Some(.Root)
+    let fragment = select_books(base, .Html, [ViewRule { format: .Html, root: .Disable }])
+    assert fragment.view == .Show && fragment.layout == .Some(.Site) && fragment.root.is_none()
+    let original = select_books(base, .Html, [])
+    assert original.view == .Show && original.layout == .Some(.Site) && original.root == .Some(.Root)
+}
+
+test "derived tables keep the same formats, priority and unmodified controller defaults" {
+    let original = representations()
+    let rules: [ViewRule<Books, Layout>; 3] = [
+        ViewRule { format: .Csv, view: .Some(.JsonData) },
+        ViewRule { format: .Html, view: .Some(.Index) },
+        ViewRule { format: .Html, layout: .Disable },
+    ]
+    let site = original.with_rules(rules)
+    assert site.formats().len() == 2 && site.formats()[0] == .Html && site.formats()[1] == .Json
+    assert site.lookup(.Csv).is_none()
+    let page = site.lookup(.Html) ?? fail Error.Missing
+    assert page.view == .Index && page.layout.is_none() && page.root == .Some(.Root)
+    let local = page.with_rules(.Html, [ViewRule { format: .Html, layout: .Use(.Root) }])
+    assert local.layout == .Some(.Root)
+    let data = site.lookup(.Json) ?? fail Error.Missing
+    assert data.view == .JsonData && data.layout.is_none() && data.root.is_none()
+    let unchanged = original.lookup(.Html) ?? fail Error.Missing
+    assert unchanged.view == .Show && unchanged.layout == .Some(.Site)
+    assert site.lookup(.Html) is .Some(saved) && saved.layout.is_none()
+}
+
+test "owned identifiers survive independently of borrowed rules and inherited defaults" {
+    let base = Template<str, str> { view: "chapter", layout: .Some("book"), root: .Some("site") }
+    let rules: Vec<ViewRule<str, str>> = [
+        ViewRule { format: .Html, view: .Some("chapter card"), root: .Disable },
+    ]
+    let chosen = base.with_rules(.Html, rules)
+    rules[0].view = .Some("note")
+    base.layout = .None
+    assert chosen.view == "chapter card" && chosen.layout == .Some("book") && chosen.root.is_none()
+}
+
+priv layer RuleRequest: http.App {
+    let base: Variants<Books, Layout> = representations()
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/page", 1)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let inputs = ActionParams.new(req, Params {}) ?? return http.Response.status(400)
+        base.respond_params(req, inputs, { format, plan =>
+            let rules: [ViewRule<Books, Layout>; 1] = [
+                ViewRule { format: .Html, layout: .Disable },
+            ]
+            let page = plan.with_rules(format, rules)
+            if page.layout.is_some() { return http.Response.status(500) }
+            if page.view == .JsonData && page.root.is_none() { return http.Response.json(200, "json") }
+            if page.view == .Show && page.root == .Some(.Root) { return http.Response.ok("html") }
+            http.Response.status(500)
+        })
+    }
+}
+
+test "render-time choices honor merged action formats and preserve cache variation" {
+    provide { RuleRequest } {
+        let header = "Accept: text/html\r\nContent-Type: application/json"
+        let json = http.call(.Post, "/page?_format=html", header, r#"{"_format":"json"}"#)
+        assert json.status == 200 && json.content_type == "application/json"
+        let page = http.call(.Post, "/page?_format=json", header, r#"{"_format":"html"}"#)
+        assert page.status == 200 && std.bytes.eq(page.body.as_bytes(), "html")
+        assert page.header("Vary") == .Some("Accept")
+        let refused = http.call(.Post, "/page", header, r#"{"_format":"csv"}"#)
+        assert refused.status == 406 && refused.header("Vary") == .Some("Accept")
+    }
+}

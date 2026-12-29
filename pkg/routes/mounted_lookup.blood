@@ -1,0 +1,173 @@
+namespace routes
+
+/// Forwarded lookups select each child matcher by its parent's first ID.
+/// Separate prefixes can share a handler name and still select different children.
+@derive(Copy)
+pub struct CheckMount {
+    pub first_id: u32,
+    pub child: view Matcher,
+}
+
+/// The selected forward and its prefix/wildcard pair do not agree with
+/// the supplied mount. Inventory also checks the pairs for other methods.
+@derive(Copy, Eq, Show)
+pub struct InvalidMount {
+    pub depth: u64,
+    pub first_id: u32,
+}
+
+// The compiled lookup and its metadata must belong to the same site.
+// Mounted lookups, inventories and link checks share this borrowed table.
+@derive(Copy)
+priv struct CheckTable {
+    router: view http.Router,
+    table: [Route],
+    slots: view Index,
+    host: view str,
+}
+
+priv fn local_check_table(compiled: Matcher) -> CheckTable from { compiled } {
+    CheckTable { router: compiled.router, table: compiled.declarations(), slots: compiled.slots, host: "" }
+}
+
+priv fn hosted_check_table(
+    sites: Hosts, host: str, sni: Option<[u8]>,
+) -> CheckTable from { sites } fails { HostError } {
+    let selected = sites.matched_host(host, sni)?
+    let router = sites.router.router(selected.site) ?? fail HostError { status: 404 }
+    let table = sites.sites[selected.site.to_u64()].table
+    CheckTable { router, table: table.view_of(), slots: sites.slots, host: selected.pattern }
+}
+
+priv fn level_table(
+    root: CheckTable, through: [CheckMount], depth: u64,
+) -> CheckTable from { root, through } {
+    if depth == 0 { return root }
+    local_check_table(through[depth - 1].child)
+}
+
+// Every forwarded path ends at the same offset in the raw target.
+// A bare prefix has no slash to borrow there, so use the static root.
+@budget(max_heap_allocs: 0)
+priv fn suffix_lookup(
+    child: Matcher, method: http.Method, target: str, stop: u64, size: u64,
+) -> RouteLookup from { child, target } {
+    if size == 1 { return child.route_info(method, "/") }
+    child.route_info(method, target[stop - size..stop])
+}
+
+@derive(Copy)
+priv enum ChildPath {
+    Path(u64),
+    WrongMount,
+    BadTarget,
+}
+
+// Route.forwarded keeps a slash plus the terminal wildcard. Validate the
+// selected method slot and the complete pair before looking into a child.
+@budget(max_heap_allocs: 0)
+priv fn child_path(parent: CheckTable, info: RouteInfo, first_id: u32) -> ChildPath {
+    let route = info.route
+    if route.forward_prefix.is_empty()
+        || first_id.to_u64() + 2 * FORWARD_METHODS.len() > std.u32.MAX.to_u64() { return .WrongMount }
+    for i in 0..FORWARD_METHODS.len() {
+        if FORWARD_METHODS[i] != route.method { continue }
+        let id = first_id.to_u64() + 2 * i
+        let root = parent.slots.find(id.to_u32()) ?? return .WrongMount
+        if root >= parent.table.len() || parent.table[root].id.to_u64() != id
+            || !forwarding_pair(parent.table[root], parent.table, parent.slots) {
+            return .WrongMount
+        }
+        if route.pattern == route.forward_prefix {
+            if route.id.to_u64() == id { return .Path(1) }
+            return .WrongMount
+        }
+        if route.id.to_u64() != id + 1 || info.count == 0 || info.count > 16 { return .WrongMount }
+        // The validated pair ends in /*rest. Like the HTTP rewrite, use
+        // its final span directly without scanning the pattern again.
+        let length = info.spans[info.count.to_u64() - 1].len.to_u64() + 1
+        if length > info.path.len() { return .BadTarget }
+        let slash = info.path.len() - length
+        if info.path.byte(slash) != '/' || (length > 1 && info.path.byte(slash + 1) == '/') {
+            return .BadTarget
+        }
+        return .Path(length)
+    }
+    .WrongMount
+}
+
+/// A selection in one specific table. A local ID can repeat in another
+/// table, so dispatch on depth and ID together. Only the selected table's
+/// path fields are visible. The site name is the configured root pattern.
+pub struct MountedLookup {
+    pub depth: u64,
+    pub host_pattern: view str,
+    pub result: RouteLookup,
+}
+
+/// A terminal routing result, a bad application binding or a rejected
+/// authority. Only the virtual-host entry point can reject an authority.
+pub enum MountSelection {
+    Reached(MountedLookup),
+    Invalid(InvalidMount),
+    Rejected(HostError),
+}
+
+@budget(max_heap_allocs: 0)
+priv fn follow_mounts(
+    router: http.Router, table: [Route], slots: Index, host: view str,
+    method: http.Method, target: str, through: [CheckMount],
+) -> MountSelection from { router, table, host, target, through } {
+    // Borrow the returned selection directly from its caller's router.
+    // The temporary table view is only needed for validating pairs.
+    let root = CheckTable { router, table, slots, host }
+    let depth = 0u64
+    let stop = 0u64
+    let size = 0u64
+    loop {
+        let found = if depth == 0 {
+            recognize(router, table, slots, method, target, host)
+        } else {
+            suffix_lookup(through[depth - 1].child, method, target, stop, size)
+        }
+        if depth < through.len() && found is .Matched(hit) && !hit.route.forward_prefix.is_empty() {
+            let level = level_table(root, through, depth)
+            let first_id = through[depth].first_id
+            match child_path(level, hit, first_id) {
+                .WrongMount => return .Invalid(InvalidMount { depth, first_id }),
+                .BadTarget => return .Reached(MountedLookup { depth, host_pattern: host, result: .BadTarget }),
+                .Path(length) => {
+                    if depth == 0 { stop = hit.path.len() }
+                    size = length
+                    depth += 1
+                    continue
+                },
+            }
+        }
+        return .Reached(MountedLookup { depth, host_pattern: host, result: move found })
+    }
+}
+
+/// Follow only a selected forward with a supplied child. A more specific
+/// sibling stops at its own table. No pipeline, custom rule or handler runs.
+@budget(max_heap_allocs: 0)
+pub fn Matcher.route_through(
+    compiled: Matcher, method: http.Method, target: str, through: [CheckMount],
+) -> MountSelection from { compiled, target, through } {
+    follow_mounts(compiled.router, compiled.declarations(), compiled.slots, "", method, target, through)
+}
+
+/// As for Matcher.route_through, after checking the host and optional TLS
+/// name. Neither raw value is retained by the selection.
+@budget(max_heap_allocs: 0)
+pub fn Hosts.route_through(
+    sites: Hosts, host: str, method: http.Method, target: str,
+    through: [CheckMount], sni: Option<[u8]> = .None,
+) -> MountSelection from { sites, target, through } {
+    let selected = sites.matched_host(host, sni) catch {
+        HostError { status } => return .Rejected(HostError { status }),
+    }
+    let router = sites.router.router(selected.site) ?? return .Rejected(HostError { status: 404 })
+    let site = sites.sites[selected.site.to_u64()]
+    follow_mounts(router, site.table, sites.slots, selected.pattern, method, target, through)
+}

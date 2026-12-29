@@ -1,0 +1,69 @@
+namespace endpoint
+
+/// Reject stale work when a worker takes it. A missing timestamp or a
+/// clock behind the timestamp cannot establish an expired request.
+priv fn expired(limit_ms: u64, received_ns: u64, now_ns: u64) -> bool {
+    limit_ms != 0 && received_ns != 0 && now_ns >= received_ns &&
+        (now_ns - received_ns) / 1000000 >= limit_ms
+}
+
+/// An admitted job waited too long to dispatch. Delay starts
+/// at the transport timestamp, which can precede body buffering.
+@derive(std.Json, Copy)
+pub struct Expiry {
+    pub delay_ms: u64
+    pub limit_ms: u64
+    pub retry_after_secs: u64
+}
+
+pub fn Expiry.reply(age: Expiry) -> http.Response {
+    let reply = http.Response.status(503)
+    // The default pair is constant across expired requests. This branch
+    // cannot contain a user value. Keep the header API for other delays.
+    if age.retry_after_secs == 1 {
+        reply.headers = "Retry-After: 1\r\nCache-Control: no-store\r\n"
+        return move reply
+    }
+    reply.with_added_header("Retry-After", "${age.retry_after_secs}").with_added_header("Cache-Control", "no-store")
+}
+
+/// No clock read when the limit or transport timestamp is absent.
+pub fn expiration(limits: Limits, received_ns: u64) -> Option<Expiry> needs { std.sys.Clock } {
+    if limits.max_worker_delay_ms == 0 || received_ns == 0 { return .None }
+    let now = std.sys.Clock.now()
+    if !expired(limits.max_worker_delay_ms, received_ns, now) { return .None }
+    .Some(Expiry { delay_ms: (now - received_ns) / 1000000, limit_ms: limits.max_worker_delay_ms,
+        retry_after_secs: limits.retry_after_secs })
+}
+
+pub fn stale_reply(limits: Limits, received_ns: u64) -> Option<http.Response> needs { std.sys.Clock } {
+    let age = expiration(limits, received_ns) ?? return .None
+    .Some(age.reply())
+}
+
+/// Standard and compact buffered workers share this decision. Send the
+/// public method and route pattern only on expiry. Normal dispatch still
+/// measures worker delay from the original transport timestamp.
+pub fn checked_dispatch(limits: Limits, req: http.Request, received_ns: u64) -> http.Response
+    needs { Application, std.sys.Clock } {
+    if expiration(limits, received_ns) is .Some(age) {
+        Application.expired(http.method_name(req.method()), req.pattern, age)
+        return age.reply()
+    }
+    dispatch_worker(req, received_ns)
+}
+
+pub layer CheckedWorker(limits: Limits): http.WorkerHandler needs { Application, std.sys.Clock } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(checked_dispatch(limits, req, meta.start_ns))
+    }
+}
+
+/// Wrap any HTTP worker handler. The exact same handler receives every
+/// admitted request. An expired request never enters application code.
+pub layer CheckAge(limits: Limits): http.WorkerHandler needs { http.WorkerHandler, std.sys.Clock } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if stale_reply(limits, meta.start_ns) is .Some(reply) { return .Reply(move reply) }
+        http.WorkerHandler.handle(meta, mut req, body)
+    }
+}

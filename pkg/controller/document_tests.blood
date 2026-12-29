@@ -1,0 +1,90 @@
+namespace controller
+
+priv layer Published(move doc: Document): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 1)?
+        b.add(.Post, "/", 2)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response { doc.reply(req) }
+}
+
+test "prepared HTML replies select a coding before evaluating its validator" {
+    let page = views.welcome(views.Welcome { name: "nordmark" })?
+    provide { Published(Document.html(page.clone())) } {
+        let identity = http.call(.Get, "/")
+        assert identity.status == 200 && identity.header("Content-Encoding").is_none()
+        assert identity.content_type == "text/html; charset=utf-8"
+        assert std.bytes.to_str(identity.body.as_bytes())? == page.as_str()
+        assert identity.header("Vary") == .Some("Accept-Encoding")
+        assert identity.header("Cache-Control") == .Some("no-cache")
+        let plain = identity.header("ETag") ?? ""
+        assert !plain.is_empty()
+        let encoded = http.call(.Get, "/", "Accept-Encoding: gzip\r\nIf-None-Match: $plain")
+        assert encoded.status == 200 && encoded.content_type == identity.content_type
+        assert encoded.header("Content-Encoding") == .Some("gzip")
+        assert encoded.body.len() < identity.body.len()
+        let expanded = std.compress.gzip.decompress(encoded.body.as_bytes(), identity.body.len())?
+        assert std.bytes.eq(expanded, identity.body.as_bytes())
+        let zipped = encoded.header("ETag") ?? ""
+        assert !zipped.is_empty() && zipped != plain
+        let again = http.call(.Get, "/", "Accept-Encoding: x-gzip\r\nIf-None-Match: W/$zipped")
+        assert again.status == 304 && again.body.is_empty()
+        assert again.header("ETag") == .Some(zipped.clone())
+        assert again.header("Vary") == .Some("Accept-Encoding")
+        assert again.header("Cache-Control") == .Some("no-cache")
+        let head = http.call(.Head, "/", "Accept-Encoding: gzip")
+        assert head.status == 200 && head.body.len() == encoded.body.len()
+        assert head.body.as_bytes().len == 0 && head.header("ETag") == .Some(zipped.clone())
+        assert head.header("Content-Encoding") == .Some("gzip")
+        assert http.call(.Get, "/", "If-Match: $zipped").status == 412
+        assert http.call(.Get, "/", "If-None-Match: $plain").status == 304
+        assert http.call(.Head, "/", "If-Match: W/$plain").status == 412
+        assert http.call(.Get, "/", "If-Match: bad").status == 400
+        assert http.call(.Post, "/", "If-None-Match: *").status == 405
+        let refused = http.call(.Get, "/", "Accept-Encoding: identity;q=0, *;q=0\r\nIf-None-Match: *")
+        assert refused.status == 406 && refused.body.is_empty()
+        assert refused.header("Vary") == .Some("Accept-Encoding")
+    }
+}
+
+test "small or disabled variants never pretend to have a compressed representation" {
+    provide { Published(Document.json("short")) } {
+        let tiny = http.call(.Get, "/", "Accept-Encoding: gzip")
+        assert tiny.content_type == "application/json" && tiny.header("Content-Encoding").is_none()
+        assert std.bytes.to_str(tiny.body.as_bytes())? == "\"short\""
+        assert http.call(.Get, "/", "Accept-Encoding: identity;q=0, gzip").status == 406
+    }
+    let text = ""
+    for _ in 0..512 { text.push("book") }
+    provide { Published(Document.text(move text, false)) } {
+        let plain = http.call(.Get, "/", "Accept-Encoding: gzip")
+        assert plain.status == 200 && plain.body.len() == 2048
+        assert plain.header("Content-Encoding").is_none()
+        assert http.call(.Get, "/", "Accept-Encoding: *;q=0, gzip").status == 406
+    }
+}
+
+priv layer Encoded: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let prefs = contentcoding.headers(req.rx.view_of(), req.head.headers)
+        if prefs.prefers_gzip() { return http.Response.ok("gzip") }
+        if prefs.accepts_identity() { return http.Response.ok("identity") }
+        http.Response.empty(406)
+    }
+}
+
+test "coding selection reads all field lines and an alias cannot override a veto" {
+    provide { Encoded } {
+        let veto = http.call(.Get, "/", "Accept-Encoding: x-Gzip\r\nACCEPT-ENCODING: gzip;q=0\r\nX-Final: other")
+        assert std.bytes.to_str(veto.body.as_bytes())? == "identity"
+        let best = http.call(.Get, "/", "Accept-Encoding: br\r\nAccept-Encoding: GZIP ; Q=0.1")
+        assert std.bytes.to_str(best.body.as_bytes())? == "gzip"
+        let forbidden = http.call(.Get, "/", "Accept-Encoding: *;q=0\r\nAccept-Encoding: identity;q=0")
+        assert forbidden.status == 406
+    }
+}

@@ -1,0 +1,54 @@
+namespace socket
+
+test "socket writes collect independent FIFO frames without adding a wait" {
+    provide { Accepted } {
+        let server = start(Options { websocket_batch: 2 })
+        let peer = server.hub.connect(channels.Connect { target: "/", transport: .WebSocket })?
+        let c = Client { fd: 2, token: 2, timer: 1, until_ms: 100, peer, mode: .WebSocket }
+        for i in 1..4 {
+            let beat = "[null,\"$i\",\"phoenix\",\"heartbeat\",{}]"
+            assert server.hub.receive(peer, beat, false) == .Accepted
+        }
+        prepare_websocket(mut server, mut c, tick(1))
+        let remaining = server.hub.queued_bytes(peer)
+        assert remaining > 0 && c.tx.len() <= WRITE_BATCH_BYTES
+        let at = 0u64
+        for i in 1..3 {
+            let .Frame { frame, consumed } = http.ws_decode_frame(c.tx.view_range(at, c.tx.len()), 1024)
+                else { assert false; return }
+            assert frame.fin && !frame.masked && frame.opcode == http.WS_OPCODE_TEXT
+            assert std.bytes.to_str(frame.payload)?.starts_with("[null,\"$i\",\"phoenix\",")
+            at += consumed
+        }
+        assert at == c.tx.len()
+        prepare_websocket(mut server, mut c, tick(2))
+        assert server.hub.queued_bytes(peer) == remaining && c.tx.len() == at
+        c.tx.clear()
+        prepare_websocket(mut server, mut c, tick(3))
+        assert server.hub.queued_bytes(peer) == 0
+        let .Frame { frame, consumed } = http.ws_decode_frame(c.tx, 1024) else { assert false; return }
+        assert consumed == c.tx.len() && std.bytes.to_str(frame.payload)?.contains("\"3\"")
+    }
+}
+
+test "a large packet waits for its own write and retains its place in the queue" {
+    provide { Accepted } {
+        let server = start(Options {})
+        let peer = server.hub.connect(channels.Connect { target: "/", transport: .WebSocket })?
+        let c = Client { fd: 2, token: 2, timer: 1, until_ms: 100, peer, mode: .WebSocket }
+        assert server.hub.receive(peer, r#"["1","1","room","phx_join",{}]"#, false) == .Accepted
+        let bytes = Vec.filled<u8>(WRITE_BATCH_BYTES + 1, 7)
+        assert server.hub.push(peer, "room", channels.Push { event: "large", payload: channels.Payload.binary(move bytes) })?
+        assert server.hub.push(peer, "room", channels.Push { event: "small" })?
+        prepare_websocket(mut server, mut c, tick(1))
+        assert c.tx.len() < WRITE_BATCH_BYTES && server.hub.queued_bytes(peer) > WRITE_BATCH_BYTES
+        c.tx.clear()
+        prepare_websocket(mut server, mut c, tick(2))
+        let .Frame { frame, consumed } = http.ws_decode_frame(c.tx, 32768) else { assert false; return }
+        assert frame.opcode == http.WS_OPCODE_BINARY && frame.payload.len() > WRITE_BATCH_BYTES
+        assert consumed == c.tx.len() && server.hub.queued_bytes(peer) > 0
+        c.tx.clear()
+        prepare_websocket(mut server, mut c, tick(3))
+        assert c.tx.len() < WRITE_BATCH_BYTES && server.hub.queued_bytes(peer) == 0
+    }
+}

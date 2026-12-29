@@ -1,0 +1,93 @@
+namespace secure
+
+priv fn outcome(flow: tls.io.Flow) -> http.Flow {
+    match flow {
+        .Moved { n } => .Moved { n },
+        .Blocked => .Blocked,
+        .Ended => .Ended,
+        .Failed { .. } => .Failed,
+    }
+}
+
+priv fn flush_result(result: tls.io.Flush) -> socket.Drain {
+    match result {
+        .Done => .Sent,
+        .Pending => .Waiting,
+        .Failed { .. } => .Failed,
+    }
+}
+
+priv fn flush_slot(owner: Owner, slot: u64) -> socket.Drain needs { std.sys.Net } {
+    match swap(owner, slot, .Empty) {
+        .Active(stream) => {
+            let result = flush_result(stream.flush())
+            put(owner, slot, .Active(move stream))
+            result
+        },
+        .Ending(wire) => {
+            let result = flush_result(wire.flush())
+            if result == .Sent { wire.half_close() ?? { result = .Failed } }
+            put(owner, slot, .Ending(move wire))
+            result
+        },
+        other => { put(owner, slot, move other); .Failed },
+    }
+}
+
+/// Nonblocking TLS 1.3. Keep the descriptor owned by the linear slot until
+/// the poller deregisters it. A successful write can leave ciphertext pending.
+pub layer Encrypted(owner: Owner): socket.Wire needs { std.sys.Net, std.sys.Random } {
+    fn open(slot: u64, move stream: std.os.Fd) -> socket.Stage {
+        start(owner, slot, move stream)
+    }
+    fn negotiate(slot: u64) -> socket.Stage { advance(owner, slot) }
+    fn protocol(slot: u64) -> socket.Protocol { selected(owner, slot) }
+
+    fn read(slot: u64, _fd: i32, mut rx: std.bytes.Bytes) -> socket.Transfer {
+        match swap(owner, slot, .Empty) {
+            .Active(stream) => {
+                let (next, result) = stream.read(mut rx)
+                let transfer = socket.Transfer {
+                    flow: outcome(result), buffered: !next.needs_recv(), pending: next.wants_write(),
+                }
+                put(owner, slot, .Active(move next))
+                transfer
+            },
+            other => {
+                put(owner, slot, move other)
+                socket.Transfer { flow: .Failed }
+            },
+        }
+    }
+
+    fn write(slot: u64, _fd: i32, tx: std.bytes.Bytes, from: u64) -> socket.Transfer {
+        match swap(owner, slot, .Empty) {
+            .Active(stream) => {
+                // Limit sealing work and pending ciphertext to one record.
+                let end = std.num.min(from + 16_384, tx.len())
+                let (next, result) = stream.write(tx.view_range(from, end))
+                let transfer = socket.Transfer { flow: outcome(result), pending: next.wants_write() }
+                put(owner, slot, .Active(move next))
+                transfer
+            },
+            other => {
+                put(owner, slot, move other)
+                socket.Transfer { flow: .Failed }
+            },
+        }
+    }
+
+    fn flush(slot: u64) -> socket.Drain { flush_slot(owner, slot) }
+
+    fn shutdown(slot: u64, _fd: i32) -> socket.Drain {
+        match swap(owner, slot, .Empty) {
+            .Active(stream) => {
+                put(owner, slot, .Ending(stream.close_notify()))
+                flush_slot(owner, slot)
+            },
+            other => { put(owner, slot, move other); .Failed },
+        }
+    }
+
+    fn close(slot: u64, _fd: i32) { close_peer(swap(owner, slot, .Empty)) }
+}

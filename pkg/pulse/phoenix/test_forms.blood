@@ -1,0 +1,321 @@
+/// Helpers for ordinary forms and stock phx-change / phx-submit
+/// bindings. Each action reads the current controls and destinations.
+namespace phxview
+
+/// The effective method, action attribute, encoding and text fields
+/// of the corresponding HTTP request. The caller chooses the endpoint.
+/// `triggered` records the presence of phx-trigger-action on the form.
+pub struct FormSubmission {
+    pub method: str
+    pub action: str
+    pub encoding: str
+    pub fields: Vec<(str, str)>
+    pub triggered: bool
+}
+
+/// An HTTP URL-encoded form uses CRLF line endings. LiveSocket uses
+/// URLSearchParams and keeps the input's own LF instead.
+pub fn FormSubmission.encoded(submission: FormSubmission) -> str fails { TestFormError } {
+    if submission.encoding != "application/x-www-form-urlencoded" { fail .UnsupportedControl }
+    let body = ""
+    for (key, value) in submission.fields {
+        if !body.is_empty() { body.push("&") }
+        std.url.encode_form(mut body, std.text.replace(form_lines(key), "\n", "\r\n"))
+        body.push("=")
+        std.url.encode_form(mut body, std.text.replace(form_lines(value), "\n", "\r\n"))
+    }
+    body
+}
+
+priv fn form_submission(scan: FormScan, button_overrides: bool = true) -> FormSubmission fails { TestFormError } {
+    let .Some(form) = scan.form else { fail .MissingForm }
+    let method = form_attr(form, "method").to_owned()
+    let action = form_attr(form, "action").to_owned()
+    let encoding = form_attr(form, "enctype").to_owned()
+    if button_overrides {
+        for input in scan.inputs {
+            if input.kind != .Submit || !input.choices[0].selected { continue }
+            if has_attr(input.tag, "formmethod") { method = form_attr(input.tag, "formmethod").to_owned() }
+            if has_attr(input.tag, "formaction") { action = form_attr(input.tag, "formaction").to_owned() }
+            if has_attr(input.tag, "formenctype") { encoding = form_attr(input.tag, "formenctype").to_owned() }
+        }
+    }
+    let verb = if method.eq_ignore_ascii_case("post") { "POST" }
+        else if method.eq_ignore_ascii_case("dialog") { fail TestFormError.UnsupportedControl }
+        else { "GET" }
+    let mime = if encoding.is_empty() { "application/x-www-form-urlencoded" } else { std.text.lower(encoding) }
+    let fields = successful(scan, Set.new<str>(), "", .Native)
+    FormSubmission { method: verb, action, encoding: mime, fields, triggered: has_attr(form, "phx-trigger-action") }
+}
+
+/// Assemble the textual controls of an ordinary, disconnected page.
+pub fn read_form(
+    page: html.Html, id: str, edits: FormFill = FormFill {},
+) -> FormSubmission fails { TestFormError } {
+    if id.is_empty() { fail .MissingForm }
+    read_selection(page, id, edits, .None)?
+}
+
+priv fn read_selection(
+    page: html.Html, id: str, edits: FormFill, move position: Option<FormPosition>,
+) -> FormSubmission fails { TestFormError } {
+    let scan = FormScan { id: id.clone(), live: false, position }
+    scan_form(mut scan, page.as_str(), "", submitter_query(edits, false)?)?
+    fill_controls(mut scan, edits)?
+    form_submission(scan)?
+}
+
+priv fn scan_client(
+    client: TestClient, id: str, lookup: ScanFor, query: Option<view ElementQuery> = .None,
+    move position: Option<FormPosition> = .None,
+) -> FormScan fails { Error, TestFormError } {
+    if !client.mounted { fail Error.NotJoined }
+    let index = index_only(lookup)
+    if id.is_empty() && lookup != .Element && !index && position.is_none() { fail TestFormError.MissingForm }
+    let scan = FormScan { id: id.clone(), live: true, lookup, position }
+    record_id(mut scan, client.root, "")
+    for i in 0..client.parts.len() {
+        let key = client.parts.keys_view()[i]
+        let part: view TestPart = client.parts.values_view()[i]
+        scan.current_cid = part.cid
+        // A count, observation or form lookup never dispatches. Skip
+        // unrelated fragments and leave routing to the event pass.
+        if index && query is .Some(filter) {
+            if !filter.component.is_empty() && filter.component != key { continue }
+            if !filter.row.is_empty() {
+                if part.rows is .Some(list) && list.rows.get(filter.row) is .Some(body) {
+                    scan_form(mut scan, body, key, query, filter.row)?
+                }
+                continue
+            }
+        }
+        if !index { record_id(mut scan, "${client.root}-$key", key) }
+        if part.rows is .Some(list) {
+            record_id(mut scan, list.id, key)
+            list.rows.for_each { row, body =>
+                if !index { record_id(mut scan, "${list.id}-$row", key) }
+                scan_form(mut scan, body, key, query, row)?
+            }?
+        } else {
+            scan_form(mut scan, part.html_text, key, query)?
+        }
+    }
+    scan
+}
+
+priv fn live_form(
+    client: TestClient, id: str, edits: FormFill, move position: Option<FormPosition> = .None,
+) -> FormScan fails { Error, TestFormError } {
+    let scan = scan_client(client, id, .Form, submitter_query(edits, true)?, move position)?
+    fill_controls(mut scan, edits)?
+    scan
+}
+
+/// Inspect ordinary button submission from the current connected render.
+/// For a phx-trigger-action reply, use follow_trigger_action instead.
+pub fn TestClient.native_form(
+    client: TestClient, id: str, edits: FormFill = FormFill {},
+) -> FormSubmission fails { Error, TestFormError } {
+    let scan = live_form(client, id, edits)?
+    form_submission(scan)?
+}
+
+/// LiveSocket reads phx-value-* from the form, including on an
+/// individual input change. A replay uses the original form's values.
+priv fn form_meta(scan: FormScan, changed: str) -> std.json.Value fails { Error } {
+    let .Some(form) = scan.form else { fail .InvalidCommand }
+    let meta = std.json.object()
+    if !changed.is_empty() && !has_attr(form, "phx-value-_target") {
+        put(mut meta, "_target", string(changed))
+    }
+    let prefix = "phx-value-"
+    for (key, value) in form.attributes {
+        if !key.starts_with(prefix) || key == "phx-value-__proto__" { continue }
+        put(mut meta, key[prefix.len()..].clone(), .Str { value: value.clone() })
+    }
+    meta.finish()
+}
+
+priv fn form_owner(scan: FormScan, id: str) -> str fails { Error, TestFormError } {
+    if id.is_empty() { return "" }
+    let key = scan.owners.get_view_str(id) ?? fail Error.UnknownTarget
+    if key == "!" { fail TestFormError.DuplicateId }
+    if key == OTHER_ROOT { fail Error.UnknownTarget }
+    key.to_owned()
+}
+
+/// Use the rendered submit event and component target. Fields include
+/// the chosen button at its actual position among the other controls.
+pub fn TestClient.submit_form(
+    client: TestClient, id: str, edits: FormFill = FormFill {},
+) -> channels.Message fails { Error, TestFormError } {
+    submit_selected(client, live_form(client, id, edits)?)?
+}
+
+priv fn submit_selected(
+    client: TestClient, scan: FormScan,
+) -> channels.Message fails { Error, TestFormError } {
+    let .Some(form) = scan.form else { fail Error.InvalidCommand }
+    let push = control_push(form_attr(form, "phx-submit").to_owned(), form)?
+    let key = submit_owner(client, scan, form, push)?
+    let fields = successful(scan, Set.new<str>())
+    test_event(client, "form", push.event, key, encoded_fields(fields), "", .Null, form_meta(scan, "")?, push.value)?
+}
+
+// LiveView 1.2 passes the resolved context, without the JS.push
+// options. A direct ID survives even when the form has no phx-target.
+// An element context uses the form's own numeric binding if present.
+priv fn submit_owner(
+    client: TestClient, scan: FormScan, form: FormTag, push: TestPush,
+) -> str fails { Error, TestFormError } {
+    let owner = target_owner(client, scan, push.target)?
+    if push.target is .Component(_) { return owner }
+    if !has_attr(form, "phx-target") { return "" }
+    if push.targeted && current_form_cid(client, form)? is .Some(cid) { return component_key(client, cid)? }
+    owner
+}
+
+/// Use the changed input's binding when present, otherwise the form's.
+/// Derive unused markers and meta._target from the supplied interaction.
+pub fn TestClient.change_form(
+    client: TestClient, id: str, changed: str, edits: FormFill = FormFill {},
+) -> channels.Message fails { Error, TestFormError } {
+    if has_submitter(edits) { fail TestFormError.InvalidSubmitter }
+    change_selected(client, live_form(client, id, edits)?, changed, edits)?
+}
+
+priv fn change_selected(
+    client: TestClient, scan: FormScan, changed: str, edits: FormFill,
+) -> channels.Message fails { Error, TestFormError } {
+    let field = touchable(scan, changed)?
+    if scan.inputs[field].kind == .Radio {
+        for i in field..scan.inputs.len() {
+            let input: view FormControl = scan.inputs[i]
+            if input.name == changed && input.kind == .Radio && input.choices[0].selected {
+                return change_from(client, scan, i, edits)?
+            }
+        }
+        fail TestFormError.InvalidChoice { name: changed.clone() }
+    }
+    change_from(client, scan, field, edits)?
+}
+
+priv fn change_from(
+    client: TestClient, scan: FormScan, field: u64, edits: FormFill,
+) -> channels.Message fails { Error, TestFormError } {
+    let binding = change_binding(client, scan, scan.inputs[field].tag, scan.inputs[field].name, scan.inputs[field].cid)?
+    let data = successful(scan, unused_controls(scan, edits, scan.inputs[field].name), binding.only)
+    test_event(client, "form", binding.name, binding.key, encoded_fields(data), "", std.json.object().finish(),
+        form_meta(scan, scan.inputs[field].name)?, binding.value)?
+}
+
+priv struct ChangeBinding {
+    name: str
+    key: str
+    only: str
+    direct: bool
+    value: std.json.Value
+}
+
+priv fn change_binding(
+    client: TestClient, scan: FormScan, tag: FormTag, changed: str, source: u64 = 0,
+) -> ChangeBinding fails { Error, TestFormError } {
+    let .Some(form) = scan.form else { fail Error.InvalidCommand }
+    let single = !form_attr(tag, "phx-change").is_empty()
+    let push = if single {
+        control_push(form_attr(tag, "phx-change").to_owned(), tag)?
+    } else {
+        control_push(form_attr(form, "phx-change").to_owned(), form)?
+    }
+    let direct = push.target is .Component(_)
+    let key = target_owner(client, scan, push.target)?
+    if single && !direct && !push.targeted {
+        // JS.exec resolves the input target or the input itself. Then
+        // pushInput checks the form against that already selected context.
+        if !has_attr(form, "phx-target") { key = "" }
+        else if current_form_cid(client, form)? is .Some(cid) { key = component_key(client, cid)? }
+        else if push.target is .Root {
+            // File pickers already require a unique ID. Text fields,
+            // selects and checkbox groups may have no ID at all.
+            key = if source != 0 { component_key(client, source)? }
+                else { form_owner(scan, form_attr(tag, "id").to_owned())? }
+        }
+    }
+    let only = if single { changed.clone() } else { "" }
+    let TestPush { event, value, .. } = move push
+    ChangeBinding { name: move event, key, only, direct, value }
+}
+
+/// Original form fields and metadata retained across one rejoin.
+/// A test can deliver the resulting message twice to check stale writes.
+pub struct TestDraft {
+    priv root: str
+    priv generation: u64
+    priv id: str
+    priv change: str
+    priv targeted: bool
+    priv prior_cid: Option<u64>
+    priv meta: std.json.Value
+    priv fields: Vec<(str, str)>
+}
+
+/// Freeze the old form's values, including its hidden sequence, before
+/// the same view rejoins. File references never survive a reconnect.
+pub fn TestClient.capture_form(
+    client: TestClient, id: str, edits: FormFill = FormFill {},
+) -> TestDraft fails { Error, TestFormError } {
+    if has_submitter(edits) { fail TestFormError.InvalidSubmitter }
+    let scan = live_form(client, id, edits)?
+    let .Some(form) = scan.form else { fail Error.InvalidCommand }
+    let change = form_attr(form, "phx-change").to_owned()
+    let _ = control_push(change, form)?
+    if form_attr(form, "phx-auto-recover") == "ignore" { fail Error.InvalidCommand }
+    let source = ""
+    let visible = false
+    for pass in 0..2 {
+        for input in scan.inputs {
+            if input.kind == .Submit || has_attr(input.tag, "phx-change") || has_attr(input.tag, "form") != (pass == 1) { continue }
+            if source.is_empty() || input.kind != .Hidden { source = input.name.clone() }
+            if input.kind != .Hidden {
+                visible = true
+                break
+            }
+        }
+        if visible { break }
+    }
+    if source.is_empty() { fail Error.InvalidCommand }
+    let fields = successful(scan, unused_controls(scan, edits, ""), "", .Recovery)
+    TestDraft { root: client.root.clone(), generation: client.generation, id: id.clone(),
+        change, targeted: has_attr(form, "phx-target"), prior_cid: current_form_cid(client, form)?,
+        meta: form_meta(scan, source)?, fields }
+}
+
+/// Resolve the recovery binding and target against the new view. Only
+/// a matching form ID and unchanged phx-change are eligible for replay.
+pub fn TestClient.recover_form(
+    client: TestClient, draft: TestDraft,
+) -> channels.Message fails { Error, TestFormError } {
+    if !client.mounted { fail Error.NotJoined }
+    if client.root != draft.root || client.generation <= draft.generation ||
+        client.generation - draft.generation != 1 { fail TestFormError.StaleDraft }
+    let scan = live_form(client, draft.id, FormFill {})?
+    let .Some(form) = scan.form else { fail Error.InvalidCommand }
+    if form_attr(form, "phx-change") != draft.change { fail TestFormError.StaleDraft }
+    let replay = form_attr(form, "phx-auto-recover")
+    if replay == "ignore" { fail Error.InvalidCommand }
+    let name = if replay.is_empty() { draft.change.clone() } else { replay.to_owned() }
+    let push = control_push(name, form)?
+    // Recovery already resolved the new target in the rejoin fragment.
+    // JS.exec receives that context, so it does not query the old DOM.
+    let destination = binding_target(form)?
+    let key = target_owner(client, scan, destination)?
+    if key.is_empty() {
+        // With no forced CID, pushInput reads the cloned form's old
+        // binding. The supplied context still points at the new DOM.
+        if push.targeted && push.target is .Component(cid) { key = component_key(client, cid)? }
+        else if !push.targeted && draft.prior_cid is .Some(prior) { key = component_key(client, prior)? }
+        else if destination is .Root && (push.targeted || draft.targeted) { key = form_owner(scan, draft.id)? }
+    }
+    test_event(client, "form", push.event, key, encoded_fields(draft.fields), "",
+        std.json.object().finish(), draft.meta, push.value)?
+}

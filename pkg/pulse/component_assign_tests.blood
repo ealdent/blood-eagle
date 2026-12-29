@@ -1,0 +1,119 @@
+namespace pulse
+
+test "assign batch gives one loader both new and prior child inputs including an unchanged value" {
+    let page = Session.mount<ComponentPage<str, str, u64>>(album()?, { data => cards(data.components)? })?
+    let browser = TestClient.mount(page)?
+    let title = "A longer label with <markup> & more"
+    let calls = 0u64
+    let patch = page.assign_children(0, [card("b", title), card("a", "One")], { batch =>
+        calls += 1
+        assert batch.len() == 2 && batch.key(0) == "b" && batch.key(1) == "a"
+        let old = batch.prior(0) ?? fail Error.MissingKey
+        assert old.assign() == "Two" && old.state() == 1
+        assert batch.assign(0) == title && batch.assign(1) == "One"
+        batch_likes(batch, 0)?
+    }, [Command.title("Revised")])?
+    assert calls == 1 && patch.version == 1 && patch.commands == [Command.title("Revised")]
+    assert patch.changes.write.len() == 1 && patch.changes.write[0].key == "b"
+    browser.apply(patch)?
+    assert browser.markup("b") == .Some("<button>A longer label with &lt;markup&gt; &amp; more (1)</button>")
+    assert page.state().model == "album" && page.state().components.keys()[0] == "a"
+    let next = page.dispatch_child(1, "b", { input, count =>
+        assert input == title
+        likes(input, count + 1)?
+    })?
+    browser.apply(next)?
+    let row = page.state().components.get("b") ?? fail Error.MissingKey
+    assert row.assign() == title && row.state() == 2
+    assert diff(page.frame(), cards(page.state().components)?).is_empty()
+}
+
+test "assign batch rolls back a state-only change as well as a body with new field boundaries" {
+    let page = Session.mount<ComponentPage<str, str, u64>>(album()?, { data => cards(data.components)? })?
+    let initial = page.snapshot()
+    let bytes = page.frame().bytes()
+    let values: Vec<Assign<str>> = [card("b", "Not visible"), card("a", "Replacement")]
+    let reply: Result<str, Error> = try page.assign_children_with(0, move values, { batch =>
+        let hidden = likes("Two", 1) ?? fail Error.InvalidPatch
+        let named = Component.rendered<u64>(99, { n => pulse.rendered"<p>$n</p>"? }) ?? fail Error.InvalidPatch
+        [batch.replace(0, move hidden), batch.replace(1, move named)]
+    }, { next, patch =>
+        let model = next.state().components
+        assert (model.get("a") ?? fail Error.MissingKey).state() == 99
+        assert (model.get("b") ?? fail Error.MissingKey).assign() == "Not visible"
+        assert patch.version == 1 && patch.changes.write.len() == 1 && patch.changes.write[0].key == "a"
+        assert next.frame().slots("a").is_some() && next.frame().bytes() < bytes
+        fail Error.InvalidToken
+    })
+    assert reply is .Err(.InvalidToken) && page.snapshot() == initial && page.frame().bytes() == bytes
+    assert !page.frame().has_slots()
+    let first = page.state().components.get("a") ?? fail Error.MissingKey
+    let second = page.state().components.get("b") ?? fail Error.MissingKey
+    assert first.assign() == "One" && first.state() == 1 && second.assign() == "Two"
+    let result = page.assign_children_with(0, [card("a", "Not displayed")], { batch =>
+        [batch.replace(0, likes("One", 1)?)]
+    }, { next, patch =>
+        assert next.version() == 1 && patch.changes.is_empty()
+        let row = next.state().components.get("a") ?? fail Error.MissingKey
+        row.assign().to_owned()
+    })?
+    assert result == "Not displayed" && page.version() == 1 && page.frame().bytes() == bytes
+}
+
+test "assign batch checks all leaf targets and limits before installing any replacements" {
+    let tree = coast_tree()?
+    let limit = coast_frame(tree)?.bytes()
+    let page = Session.mount<ComponentTree<str, u64>>(move tree, { state =>
+        let frame = Frame.new(Limits { max_bytes: limit })
+        state.render(mut frame)?
+        frame
+    })?
+    let before = page.snapshot()
+    let calls = 0u64
+    let repeated = try page.assign_leaves(0, [card("gull", "A"), card("gull", "B")], { _ => calls += 1; [] })
+    let stale = try page.assign_leaves(1, [card("gull", "A")], { _ => calls += 1; [] })
+    let missing = try page.assign_leaves(0, [card("crane", "B"), card("ghost", "A")], { _ => calls += 1; [] })
+    let parent = try page.assign_leaves(0, [card("gull", "A"), card("pier", "Dock")], { _ => calls += 1; [] })
+    let empty = try page.assign_leaves(0, [], { _ => calls += 1; [] })
+    assert repeated is .Err(.DuplicateKey("gull")) && stale is .Err(.Stale(0)) && parent is .Err(.InvalidPatch)
+    assert missing is .Err(.MissingKey) && empty is .Err(.MissingKey) && calls == 0
+    let large = try page.assign_leaves(0, [card("gull", "Black-headed gull")], { batch =>
+        batch_likes(batch, 0) ?? fail Error.InvalidPatch
+    })
+    let invalid = try page.assign_leaves(0, [card("gull", "A"), card("crane", "B")], { batch =>
+        let edits = batch_likes(batch, 0) ?? fail Error.InvalidPatch
+        edits.reverse()
+        move edits
+    })
+    assert large is .Err(.FrameTooLarge) && invalid is .Err(.InvalidPatch)
+    assert page.snapshot() == before && (page.state().get("gull") ?? fail Error.MissingKey).assign() == "Gull"
+    let patch = page.assign_leaves(0, [card("gull", "Kittiwake"), card("east-shore", "")], { batch =>
+        batch_likes(batch, 1)?
+    })?
+    assert patch.changes.write.len() == 2 && page.frame().bytes() == limit
+    assert page.state().parent("gull") == .Some("pier") && page.state().parent("east-shore") == .Some("east")
+    assert (page.state().get("gull") ?? fail Error.MissingKey).assign() == "Kittiwake"
+    assert diff(page.frame(), coast_frame(page.state())?).is_empty()
+}
+
+test "assign batch can retry the same leaf update after a rejected response" {
+    let page = Session.mount<ComponentTree<str, u64>>(coast_tree()?, coast_frame)?
+    let failure: Result<str, Error> = try page.assign_leaves_with(0, [card("gull", "Young gull")], { batch =>
+        batch_likes(batch, 1) ?? fail Error.InvalidPatch
+    }, { next, _ =>
+        let child = next.state().get("gull") ?? fail Error.MissingKey
+        assert child.assign() == "Young gull" && child.state() == 2
+        fail Error.Busy
+    })
+    assert failure is .Err(.Busy) && page.version() == 0
+    let encoded = page.assign_leaves_with(0, [card("gull", "Young gull")], { batch =>
+        let old = batch.prior(0) ?? fail Error.MissingKey
+        assert old.assign() == "Gull" && old.state() == 1
+        batch_likes(batch, 1)?
+    }, { next, patch =>
+        assert next.version() == 1 && patch.changes.write.len() == 1
+        std.json.encode(patch)
+    })?
+    assert encoded.contains("Young gull") && page.version() == 1
+    assert (page.state().get("gull") ?? fail Error.MissingKey).state() == 2
+}

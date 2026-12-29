@@ -1,0 +1,122 @@
+namespace channels
+
+/// The serialized cost of an entire key, measured with that key removed.
+/// Include a comma exactly when other keys survive in the same object.
+priv fn key_charge(room: TrackedRoom, key: str, group: presence.Group) -> u64 {
+    let separator = if room.groups.is_empty() { 1u64 } else { 2u64 }
+    std.json.str_encoded_len(key) + separator + wire_size(group)
+}
+
+priv fn device_ref(meta: Map<str, std.json.Value>) -> str from { meta } {
+    let .Some(value) = meta.get_view("phx_ref") else { return "" }
+    let .Str { value: reference } = value else { return "" }
+    reference
+}
+
+/// Match stored metadata by reference. A peer's leave may omit the device
+/// fields that were present at join time. Never charge by the leave body.
+priv fn remove_devices(mut room: TrackedRoom, key: str, leaves: presence.Group) -> bool {
+    let .Some(old) = room.groups.remove(key) else { return false }
+    room.used -= key_charge(room, key, old)
+    if old.metas.len() == 1 && leaves.metas.len() == 1 {
+        return device_ref(old.metas[0]) == device_ref(leaves.metas[0])
+    }
+    let removed: Set<str> = Set.new()
+    for meta in leaves.metas { let _ = removed.insert(device_ref(meta).clone()) }
+    let kept = presence.Group {}
+    for meta in move old.metas {
+        if !removed.remove(device_ref(meta)) { kept.metas.push(move meta) }
+    }
+    if !removed.is_empty() { return false }
+    if !kept.metas.is_empty() {
+        room.used += key_charge(room, key, kept)
+        room.groups.insert(key.clone(), move kept)
+    }
+    true
+}
+
+priv fn add_devices(mut room: TrackedRoom, key: str, joins: presence.Group, limit: u64) -> bool {
+    if room.groups.index_of_opt(key) is .Some(index) {
+        // Replace the surrounding [] of this non-empty vector by a comma.
+        let charge = wire_size(joins.metas) - 1
+        if charge > limit - room.used { return false }
+        room.used += charge
+        room.groups.with_value_mut(index, { mut existing =>
+            for meta in joins.metas { existing.metas.push(meta.clone()) }
+        })
+    } else {
+        let charge = key_charge(room, key, joins)
+        if charge > limit - room.used { return false }
+        room.used += charge
+        room.groups.insert(key.clone(), joins.clone())
+    }
+    true
+}
+
+/// Only committed changes enter the journal. Remove superseded references
+/// first, so one metadata replacement needs room for one device.
+priv fn apply_event(mut room: TrackedRoom, diff: presence.Diff, limit: u64) -> bool {
+    let left = diff.leaves.keys_view()
+    for i in 0..left.len() {
+        if !remove_devices(mut room, left[i], diff.leaves.values_view()[i]) { return false }
+    }
+    let joined = diff.joins.keys_view()
+    for i in 0..joined.len() {
+        if !add_devices(mut room, joined[i], diff.joins.values_view()[i], limit) { return false }
+    }
+    true
+}
+
+/// Before copying any state, preflight the complete raw snapshot against
+/// this topic's budget. No remote or subscriber profile data is added.
+priv fn restore_room(mut h: Hub, topic: str) needs { PresenceHandler } {
+    if !h.metadata.profiles.is_empty() { mark_profiles_dirty(mut h.metadata.profiles[0], topic) }
+    let snapshot = grouped_room(h, topic, h.metadata.state_bytes, .None, false)
+    let used = if snapshot is .Some(body) { body.len() } else { 2u64 }
+    let current: Option<Map<str, presence.Group>> = if snapshot.is_some() { .Some(h.presence_state(topic)) } else { .None }
+    PresenceHandler.resync(topic, current)
+    let next = match move current {
+        .Some(groups) => TrackedRoom { used, groups },
+        .None => TrackedRoom { unavailable: true },
+    }
+    h.metadata.rooms.insert(topic.clone(), move next)
+}
+
+// A diff can only add names via joins. If every joined name was present
+// before this diff, the new set is a subset of the old one. Equal counts
+// then prove equality. Check every diff so a leave followed by a separate
+// rejoin cannot revive a superseded lookup.
+priv fn introduces_name(room: TrackedRoom, diff: presence.Diff) -> bool {
+    for key in diff.joins.keys_view() {
+        if !room.groups.contains(key) { return true }
+    }
+    false
+}
+
+/// Deliver changes in commit order. A gap discards only the affected
+/// topic's pending deltas and emits one authoritative resync after the
+/// intact events. An unavailable topic retries on its next change.
+pub fn Hub.flush_presence(mut h: Hub) needs { PresenceHandler } {
+    h.metadata.used = 0
+    let follow = !h.metadata.profiles.is_empty() && h.metadata.profiles[0].limits.follow_public_keys
+    loop {
+        let .Some(event) = h.metadata.events.pop_front() else { break }
+        if h.metadata.gaps.contains(event.topic) { continue }
+        let .Some(room) = h.metadata.rooms.remove(event.topic) else { continue }
+        let before = room.groups.len()
+        let added = follow && introduces_name(room, event.diff)
+        if apply_event(mut room, event.diff, h.metadata.state_bytes) {
+            if follow && (added || room.groups.len() != before) {
+                mark_profiles_dirty(mut h.metadata.profiles[0], event.topic)
+            }
+            PresenceHandler.handle_metas(event, room.groups)
+        } else {
+            let _ = h.metadata.gaps.insert(event.topic.clone())
+            room = TrackedRoom {}
+        }
+        h.metadata.rooms.insert(move event.topic, move room)
+    }
+    let gaps = std.mem.replace<Set<str>>(mut h.metadata.gaps, Set.new())
+    for topic in gaps.items_view() { restore_room(mut h, topic) }
+    if !h.metadata.profiles.is_empty() { settle_profiles(mut h) }
+}

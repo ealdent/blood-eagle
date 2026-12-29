@@ -1,0 +1,109 @@
+namespace socket
+
+priv fn request(mut server: Server, mut c: Client, move req: http.Request, router: http.Router, now: http.Now)
+    needs { channels.SocketHandler, channels.Guard, http.App, http.WorkerLane, Multiplex, std.sys.Random }
+{
+    let .Some(route) = match_path(server.routes, req.path()) else {
+        if http.WorkerLane.is_active() {
+            match Multiplex.ordinary(router, move req) {
+                .Reply(response) => bounded_reply(mut c, move response, now, http.WorkerLane.max_response_bytes()),
+                .Stream(job) => {
+                    let initial = Multiplex.begin(c.token, move job, mut c.tx, c.keep, now)
+                    apply_chunks(mut c, initial, now)
+                },
+                .Worker(job) => submit_http(mut c, move job, now, server.options),
+            }
+            return
+        }
+        let mode: http.BodyMode = if req.method() == .Head { .HeadOnly } else { .Full }
+        answer(mut c, http.dispatch(router, mut req), now, mode)
+        return
+    }
+    channel_request(mut server, mut c, req, route, now)
+}
+
+/// Both HTTP versions use the same origin checks, parameter parsing,
+/// session authorization and channel callbacks.
+priv fn channel_request(mut server: Server, mut c: Client, req: http.Request, route: PathMatch, now: http.Now,
+    response_bytes: u64 = std.u64.MAX)
+    needs { channels.SocketHandler, channels.Guard, std.sys.Random }
+{
+    // Readiness events and new HTTP/2 streams can share a poll turn
+    // with shutdown. None may start a fresh channel session during drain.
+    if server.stopping { reject(mut c, 503, now); return }
+    let transport = route.transport
+    let websocket = transport == .WebSocket
+    if !socket_headers(req, websocket) {
+        server.hub.refusal(transport, .Invalid)
+        reject(mut c, 400, now)
+        return
+    }
+    if !origin_allowed(req, server, route) {
+        server.hub.refusal(transport, .Origin)
+        reject(mut c, 403, now)
+        return
+    }
+    let raw = std.bytes.to_str(req.query()) ?? {
+        server.hub.refusal(transport, .Invalid)
+        reject(mut c, 400, now)
+        return
+    }
+    let fields = http.Form.parse(raw)
+    if !unique_fields(fields) {
+        server.hub.refusal(transport, .Invalid)
+        reject(mut c, 400, now)
+        return
+    }
+    let serializer: channels.Serializer = .V2
+    if http.Form.get_view(fields, "vsn") is .Some(version) {
+        serializer = server.options.serializer_for(version, transport, route.require_v2) ?? {
+            server.hub.refusal(transport, .Invalid)
+            reject(mut c, 400, now)
+            return
+        }
+    }
+    if websocket {
+        upgrade(mut server, mut c, req, now, route, serializer)
+        if c.mode == .WebSocket {
+            // The receive buffer already starts at the first pipelined frame.
+            websocket_frames(mut server, mut c, now)
+        }
+    }
+    else { longpoll(mut server, mut c, req, fields, now, route, serializer, response_bytes) }
+}
+
+priv fn parse_http(mut server: Server, mut c: Client, router: http.Router, now: http.Now)
+    needs { channels.SocketHandler, channels.Guard, http.App, http.WorkerLane, Multiplex, Ingress, std.sys.Random }
+{
+    let first = c.reader.head.is_none()
+    c.again = false
+    if c.reader.input.active { return }
+    if first {
+        match prepare(mut c.reader, c.rx, server.options) {
+            .More => return,
+            .Refused { status, .. } => { reject(mut c, status, now); return },
+            .Whole { head, .. } => {
+                if (head.chunked || head.content_length > 0 || Ingress.enabled()) &&
+                    start_input(mut c, router, server.options, now, head, server.stopping, server.paths()) { return }
+            },
+        }
+    }
+    match framed(mut c.reader, mut c.rx, server.options) {
+        .More => {
+            if first && c.reader.head is .Some(head) {
+                c.until_ms = now.ms + server.options.http_body_ms
+                if head.expect_continue && head.minor >= 1 {
+                    c.tx.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+                }
+            }
+        },
+        .Refused { status, .. } => reject(mut c, status, now),
+        .Whole { req } => {
+            c.requests += 1
+            c.keep = req.head.keep_alive && !req.head.is_upgrade() && c.requests < server.options.http_requests
+            c.body_mode = if req.head.method == .Head { .HeadOnly } else { .Full }
+            let request_data = take_request(mut c, req)
+            request(mut server, mut c, move request_data, router, now)
+        },
+    }
+}

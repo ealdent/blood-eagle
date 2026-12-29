@@ -1,0 +1,79 @@
+namespace channels
+
+@derive(Copy, Eq, Show)
+pub enum Direct { Queued, Invalid, Stale, Unavailable, Full, TooLarge }
+
+/// Only authenticated, opt-in adapters can receive addressed packets.
+pub fn Hub.use_direct_backend<B: pubsub.Backend + pubsub.Directed + ?Discard>(
+    mut h: Hub, backend: B, config: Replication = Replication {},
+) -> bool {
+    if !pubsub.Backend.profile(backend).authenticated || !Hub.use_backend<B>(mut h, backend, config) { return false }
+    h.bridge.directed = true
+    true
+}
+
+/// Install a backend whose immutable route table belongs to this exact
+/// incarnation. The transport must enforce the same routes on every send.
+pub fn Hub.use_routed_backend<B: pubsub.Backend + pubsub.Directed + pubsub.Routed + ?Discard>(
+    mut h: Hub, backend: B, config: Replication = Replication {},
+) -> bool {
+    let profile = pubsub.Backend.profile(backend)
+    if !profile.routed || !profile.authenticated { return false }
+    let routes = pubsub.Routed.routes(backend)
+    if !routes.restricted() || routes.len() > config.nodes { return false }
+    if !install_backend(mut h, profile, config) { return false }
+    h.bridge.routes = move routes
+    h.bridge.directed = true
+    true
+}
+
+pub fn Hub.directed(h: Hub) -> bool { h.bridge.directed }
+
+pub fn Hub.flush_direct_backend<B: pubsub.Backend + pubsub.Directed + ?Discard>(mut h: Hub, mut backend: B) -> bool {
+    if !h.bridge.outbox.directed() { return Hub.flush_backend<B>(mut h, mut backend) }
+    if !h.bridge.directed || !same_backend(h, pubsub.Backend.profile(backend)) { return false }
+    pubsub.Outbox.flush_directed<B>(mut h.bridge.outbox, mut backend)
+}
+
+/// Snapshot only public node IDs and their current lifetimes. No keys,
+/// connection addresses or transport credentials are exposed.
+pub fn Hub.destinations(h: Hub, topic: str = "") -> Vec<pubsub.Origin> {
+    h.destinations_at_most(std.u64.MAX, topic) ?? []
+}
+
+pub fn Hub.destinations_at_most(h: Hub, limit: u64, topic: str = "") -> Option<Vec<pubsub.Origin>> {
+    let result: Vec<pubsub.Origin> = []
+    if !h.bridge.directed { return .Some(move result) }
+    if (topic.is_empty() || !h.bridge.routes.restricted()) && h.remote_count() > limit { return .None }
+    let owners = h.bridge.owners.values_view()
+    let nodes = h.bridge.owners.keys_view()
+    for i in 0..nodes.len() {
+        if !topic.is_empty() && !h.bridge.routes.allows(nodes[i], topic) { continue }
+        if result.len() == limit { return .None }
+        result.push(pubsub.Origin { node: nodes[i], incarnation: owners[i].incarnation })
+    }
+    .Some(move result)
+}
+
+/// The table is fixed for the lifetime of this owner. A producer can
+/// copy it at startup to reject excluded direct requests before admission.
+pub fn Hub.peer_routes(h: Hub) -> pubsub.PeerRoutes { h.bridge.routes.clone() }
+
+/// One application event for one connected incarnation. The source hub
+/// performs no local fan-out, interception or server-side capture.
+pub fn Hub.broadcast_to(mut h: Hub, remote: pubsub.Origin, topic: str, event: Push) -> Direct {
+    if !h.bridge.directed { return .Unavailable }
+    if remote.node == 0 || remote.incarnation == 0 || !valid_name(topic) ||
+        topic.len() > h.limits.membership.topic_bytes || !event.application() { return .Invalid }
+    let .Some(owner) = h.bridge.owners.get_view(remote.node) else { return .Stale }
+    if remote.incarnation != owner.incarnation { return .Stale }
+    if !h.bridge.routes.allows(remote.node, topic) { return .Unavailable }
+    let size = topic.len().saturating_add(event.size())
+    if size > h.bridge.config.max_publication_bytes { return .TooLarge }
+    if !h.bridge.outbox.accepts(size) { return .Full }
+    let binary = event.payload.bytes.is_some()
+    let body = if event.payload.bytes is .Some(data) { data.clone() } else { std.bytes.of_str(event.payload.text) }
+    let packet = pubsub.Publication { topic: topic.clone(), event: event.event.clone(), binary, body }
+    if !h.bridge.outbox.offer_to(remote, move packet) { return .Full }
+    .Queued
+}

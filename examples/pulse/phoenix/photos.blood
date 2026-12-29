@@ -1,0 +1,162 @@
+/// /photos inspects the size recorded in PNG headers. Both HTTP and
+/// LiveSocket discard the bytes after reporting. No image decoder runs
+/// on the server and no upload becomes a public URL.
+namespace phxboard
+
+priv fn photo_limits() -> pulse.UploadLimits {
+    pulse.UploadLimits {
+        files: IMPORT_FILES, total_bytes: 8192, file_bytes: 8192, chunk_bytes: 1024, idle_ms: 30000,
+        file_types: [pulse.UploadType { media: "image/png", extensions: [".png"] }],
+    }
+}
+
+// Accept an absent browser type when the extension matches. A declared
+// conflicting type should never reach the image preview.
+priv fn photo_media(media: str) -> bool {
+    media.is_empty() || std.text.eq_ignore_ascii_case(media, "image/png")
+}
+
+priv fn photo_problem() -> str {
+    "Choose up to three PNGs with readable headers and dimensions, 8 KiB total."
+}
+
+priv fn photo_help() -> str {
+    "Choose up to three small PNG files, 8 KiB total. Check reads the dimensions from each header and discards the files."
+}
+
+priv fn photo_box(notice: str = "", issue: str = "") -> ImportBox {
+    ImportBox {
+        state: phxview.FileSetState { reference: "photos" }, notice: notice.clone(), issue: issue.clone(),
+    }
+}
+
+priv fn photo_form(log: Log) -> pulse.Rendered fails { html.Error, pulse.Error } {
+    let action = html.Url.parse_local("/log/${log.root}/import")?
+    let box = log.import_box
+    let attrs = box.state.attrs_for(photo_limits(), log.automatic) ?? fail pulse.Error.InvalidLimits
+    let field = attrs.flag("required", box.state.entries.is_empty())
+    let destination = "#${log.root}-upload"
+    let rows = pulse.KeyedRows.new(box.state.entries.len())
+    for item in box.state.entries {
+        let .Some(file) = item.file else { fail pulse.Error.InvalidPatch }
+        let preview = item.preview_attrs() ?? fail pulse.Error.InvalidPatch
+        rows.add(item.entry, pulse.rendered"""
+            <div class="transfer" id="transfer-${item.entry}">
+              <img $preview alt="Preview of ${file.name}" width="72" height="72">
+              <span>${file.name} · ${item.received} of ${file.size} bytes</span>
+              <button type="button" aria-label="Cancel ${file.name}" phx-click="cancel-upload"
+                phx-target="$destination" phx-value-entry="${item.entry}">Cancel upload</button>
+            </div>
+            """?)?
+    }
+    let summary = if box.issue.is_empty() { box.notice.clone() } else { box.issue.clone() }
+    let invalid = if box.issue.is_empty() { "false" } else { "true" }
+    let help = if log.automatic { immediate_help() } else { photo_help() }
+    let submit = if log.automatic { html.Attrs.new().set("class", "native-mark") } else { html.Attrs.new() }
+    let results = if log.automatic { check_results(box.checks.view_of())? } else { html.Html.empty() }
+    let panel = pulse.rendered"""
+        <form id="import" method="post" action="$action" enctype="multipart/form-data"
+            phx-change="select" phx-submit="import" phx-target="$destination" phx-auto-recover="ignore">
+          <input type="hidden" name="_csrf_token" value="${log.csrf}">
+          <input type="hidden" name="next" value="${log.next}">
+          <label for="photos">Check image dimensions</label>
+          <p id="file-help">$help</p>
+          <div class="pick">
+            <input type="file" name="photos" $field aria-describedby="file-help import-note" aria-invalid="$invalid">
+            <button type="submit" phx-disable-with="Checking…" $submit>Check</button>
+          </div>
+          $rows
+          <p id="import-note" role="status">$summary</p>
+          $results
+        </form>
+        """?
+    if rows.len() == 0 || !log.track_fields { return pulse.Rendered.split(panel.into_html(), "", []) }
+    let _ = panel.take_rows(move rows)
+    panel
+}
+
+// Inspect only the signature and IHDR. Reading a size neither authenticates
+// the file nor guarantees that the remaining bytes are a decodable image.
+priv fn append_header(mut result: str, bytes: [u8]) fails { ImportError } {
+    if bytes.len() < 33 || !std.bytes.starts_with(bytes, b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR") { fail .Invalid }
+    let width = std.bytes.load_u32_be(bytes, 16)
+    let height = std.bytes.load_u32_be(bytes, 20)
+    if width == 0 || height == 0 || width > 2147483647 || height > 2147483647 { fail .Invalid }
+    if result.is_empty() { result.push("PNG dimensions") }
+    result.push(" · $width × $height px")
+}
+
+priv fn photo_errors(issues: [pulse.UploadIssue]) -> str {
+    let messages: Vec<str> = []
+    for issue in issues {
+        let message = match issue {
+            .NoFiles => "Choose a PNG file.",
+            .TooManyFiles => "Choose up to three PNG files.",
+            .TooManyBytes => "The selected files exceed 8 KiB combined.",
+            .Entry { index, name, reason, .. } => match reason {
+                .InvalidName => "Rename file ${index + 1} and try again.",
+                .TooLarge => "$name exceeds 8 KiB.",
+                .InvalidType => "Choose a PNG instead of $name.",
+                _ => "Check file ${index + 1} and try again.",
+            },
+        }
+        messages.push(move message)
+    }
+    std.text.join(messages, " ")
+}
+
+// Keep earlier reservations, together with their local previews. Only the
+// rejected additions need feedback. A malformed event still stops the picker.
+priv fn decline_photos(
+    mut board: Board, id: u64, event: phxview.Event,
+) -> std.json.Value fails { pulse.Error } {
+    let errors = board.transfer.upload_errors(board.wire, id, event) ?? return stop_file(mut board, id, photo_problem())?
+    let message = if errors.is_empty() { photo_problem() } else { photo_errors(errors.view_of()) }
+    if board.transfer.len() > 0 { message.push(" Your earlier selection is unchanged.") }
+    show_file(mut board, message)?
+}
+
+priv fn native_photos(
+    files: [controller.Upload], immediate: bool = false, previous: [str] = [],
+) -> ImportBox from {} {
+    let box = photo_box("", photo_problem())
+    if immediate { box.checks = previous.to_vec() }
+    let offered: Vec<(str, pulse.File)> = []
+    for i in 0..files.len() {
+        let file = files[i]
+        if file.field != "photos" { return box }
+        let meta = pulse.File { name: file.filename.clone(), media: file.content_type.clone(), size: file.data.len() }
+        offered.push(("photos-$i", move meta))
+    }
+    let validation = pulse.Uploads.new(photo_limits()) ?? return box
+    // This multipart request already owns all the bytes. No transfer
+    // reservation is needed to apply the same metadata rules.
+    let errors = validation.upload_errors(offered.view_of())
+    if !errors.is_empty() {
+        box.issue = photo_errors(errors.view_of())
+        return box
+    }
+    for file in files { if !photo_media(file.content_type) { return box } }
+    if immediate {
+        box.issue = ""
+        for file in files {
+            let result = image_result(file.filename, file.data.view_of())
+            add_result(mut box.checks, move result)
+        }
+        return box
+    }
+    let report = ""
+    for file in files {
+        append_header(mut report, file.data.view_of()) ?? return box
+    }
+    photo_box(report)
+}
+
+priv fn finish_photos(mut board: Board, id: u64, now: u64) -> std.json.Value fails { pulse.Error } {
+    let report = board.transfer.consume(board.wire, id, now, { files =>
+        let text = ""
+        files.for_each { _, _, bytes => append_header(mut text, bytes)? }?
+        text
+    }) ?? return stop_file(mut board, id, photo_problem())?
+    apply(mut board, .Selection(photo_box(report))) ?? fail .InvalidPatch
+}

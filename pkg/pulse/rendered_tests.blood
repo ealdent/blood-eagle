@@ -1,0 +1,157 @@
+namespace pulse
+
+priv fn segments(output: Rendered) -> Vec<str> {
+    let body = output.html().as_str()
+    let values: Vec<str> = []
+    for slot in output.slots() { values.push(body[slot.start.to_u64()..slot.end.to_u64()].clone()) }
+    values
+}
+
+test "structured interpolation uses the strict HTML renderer across contexts" {
+    let message = "Mêlée & <friends>"
+    let path = html.Url.parse_local("/desk?a=1&b=2")?
+    let tag = html.strict"<b>$message</b>"?
+    let rest = html.Attrs.new().flag("hidden", true)
+    let ordinary = html.strict"<a $rest title=\"$message\" href=\"$path\">$tag</a>"?
+    let rendered = pulse.rendered"<a $rest title=\"$message\" href=\"$path\">$tag</a>"?
+    assert rendered.html() == ordinary
+    let dynamic = segments(rendered)
+    assert dynamic.len() == 4 && dynamic[1] == "Mêlée &amp; &lt;friends&gt;"
+    assert dynamic[3] == tag.as_str()
+    let bad = try pulse.rendered"<$message>"
+    assert bad.is_err()
+}
+
+test "literal boundaries cover adjacent, empty and repeated values without exposing raw markup" {
+    let start = "a"
+    let next = "b"
+    let empty = ""
+    let pair = pulse.rendered"$start$next and $empty"?
+    assert pair.html().as_str() == "ab and "
+    assert segments(pair) == ["ab", ""]
+    let same = "first and second"
+    let repeated = pulse.rendered"$same and $start"?
+    let pieces = segments(repeated)
+    assert pieces.len() == 2
+    assert "${pieces[0]} and ${pieces[1]}" == repeated.html().as_str()
+    let invalid = Rendered.split(html.strict"test"?, "changed", [7])
+    assert invalid.slots().is_empty()
+    let static_body = pulse.rendered"<p>constant</p>"?
+    assert static_body.slots().is_empty()
+    let too_many = Vec.filled<u64>(MAX_SLOTS + 1, 0)
+    assert Rendered.split(html.strict"test"?, "", too_many).slots().is_empty()
+    assert Rendered.split(html.strict"été"?, "é", [1]).slots().is_empty()
+    assert Rendered.split(html.strict"test"?, "test", [3, 1]).slots().is_empty()
+    assert Rendered.split(html.strict"test"?, "test", [5]).slots().is_empty()
+}
+
+test "targeted updates, reuse and fallback carry byte ranges only for structured bodies" {
+    let page = Session.mount<u64>(4, { state =>
+        let frame = Frame.new(Limits { max_bytes: 22 })
+        frame.add_rendered("count", pulse.rendered"<b>$state</b>"?)?
+        frame
+    })?
+    let next = Frame.new()
+    assert next.reuse(page.frame(), "count")?
+    assert next.has_slots() && (next.slots("count") ?? fail Error.MissingKey)[0] == Slot { start: 3, end: 4 }
+    let update = page.dispatch_region(0, "count", { _ =>
+        Component.rendered<u64>(15, { state => pulse.rendered"<b>$state</b>"? })?
+    })?
+    assert update.changes.write[0].markup == "<b>15</b>"
+    assert (page.frame().slots("count") ?? fail Error.MissingKey)[0] == Slot { start: 3, end: 5 }
+    let too_long = try page.dispatch_region(1, "count", { _ =>
+        Component.rendered<u64>(31, { state =>
+            pulse.rendered"<section>$state</section>" ?? fail Error.InvalidKey
+        }) ?? fail Error.InvalidKey
+    })
+    assert too_long == .Err(.FrameTooLarge)
+    assert page.version() == 1 && page.state() == 15 && (page.frame().slots("count") ?? fail Error.MissingKey)[0].end == 5
+    let _ = page.dispatch_region(1, "count", { _ =>
+        Component.render<u64>(101, { state => html.strict"<b>$state</b>"? })?
+    })?
+    assert !page.frame().has_slots() && page.frame().slots("count").is_none()
+}
+
+test "the frame can lower or disable its slot bound without changing output" {
+    let body = "Hi"
+    let first = Frame.new()
+    first.add_rendered("greeting", pulse.rendered"<span title=\"$body\">$body</span>"?)?
+    assert first.has_slots()
+    let limited = Frame.new(Limits { max_slots_per_region: 1 })
+    assert limited.reuse(first, "greeting")?
+    assert !limited.has_slots() && limited.bodies()[0] == first.bodies()[0]
+    let page = Session.mount<u64>(0, { n =>
+        let frame = Frame.new(Limits { max_slots_per_region: 0 })
+        frame.add_rendered("info", pulse.rendered"<p>$n</p>"?)?
+        frame
+    })?
+    assert !page.frame().has_slots()
+    let patch = page.dispatch_region(0, "info", { old =>
+        Component.rendered<u64>(old + 1, { n => pulse.rendered"<p>$n</p>"? })?
+    })?
+    assert !page.frame().has_slots() && patch.changes.write[0].markup == "<p>1</p>"
+}
+
+priv fn structured_likes(title: str, count: u64) -> Component<u64> from {} fails { html.Error } {
+    Component.rendered<u64>(count, { n => pulse.rendered"<button>$title ($n)</button>"? })?
+}
+
+test "component and batch edits commit field metadata together with the cached body" {
+    let data = album()?
+    let _ = data.components.event("a", { title, n => structured_likes(title, n)? })?
+    let limit = cards(data.components)?.bytes()
+    let session = Session.mount<ComponentPage<str, str, u64>>(move data, { page =>
+        let frame = Frame.new(Limits { max_bytes: limit })
+        page.components.render(mut frame)?
+        frame
+    })?
+    assert (session.frame().slots("a") ?? fail Error.MissingKey).len() == 2
+    let plain = session.dispatch_child(0, "a", { title, n => likes(title, n)? })?
+    assert plain.changes.is_empty() && !session.frame().has_slots()
+    let too_big = try session.dispatch_children(1, ["b", "a"], { batch =>
+        [
+            batch.replace(0, structured_likes("Two", 2) ?? fail Error.InvalidKey),
+            batch.replace(1, structured_likes("One", 10) ?? fail Error.InvalidKey),
+        ]
+    })
+    assert too_big == .Err(.FrameTooLarge) && !session.frame().has_slots()
+    let patch = session.dispatch_children(1, ["b", "a"], { batch =>
+        [batch.replace(0, structured_likes("Two", 2)?), batch.replace(1, structured_likes("One", 2)?)]
+    })?
+    assert patch.changes.write.len() == 2
+    let rebuilt = cards(session.state().components)?
+    for key in session.frame().keys() {
+        let current = session.frame().slots(key) ?? fail Error.MissingKey
+        let reference = rebuilt.slots(key) ?? fail Error.MissingKey
+        assert current.len() == 2 && current[0] == reference[0] && current[1] == reference[1]
+    }
+}
+
+test "bounded literal scratch and the larger text buffer reproduce every escaped field" {
+    for size in [1023u64, 1024, 1025, 65536, 65537] {
+        let repeated = std.text.with_capacity(size)
+        for _ in 0..(size - 4) { repeated.push("x") }
+        let out = pulse.rendered.begin(2, size)
+        out.lit(repeated)
+        out.val("a & b")
+        out.lit("雪 ")
+        out.val("été")
+        let body = out.finish()?
+        assert body.html().as_str() == "${repeated}a &amp; b雪 été"
+        if size > 65536 { assert body.slots().is_empty() }
+        else { assert segments(body) == ["a &amp; b", "été"] }
+    }
+}
+
+test "byte hints cannot cut UTF-8 or change content when the interpolation budget is exceeded" {
+    let text = html.strict"café"?
+    assert Rendered.split_bytes(text.clone(), [0xc3u8], [1]).slots().is_empty()
+    assert Rendered.split_bytes(text.clone(), "café", [4]).slots().is_empty()
+    let out = pulse.rendered.begin(1, 1)
+    out.lit("x")
+    for _ in 0..(MAX_SLOTS + 1) { out.val("y") }
+    let complete = out.finish()?
+    assert complete.html().as_str().len() == MAX_SLOTS + 2 && complete.slots().is_empty()
+    let missing = Rendered.split_bytes(text.clone(), "ca☀é", [2, 5])
+    assert missing.html() == text && missing.slots().is_empty()
+}

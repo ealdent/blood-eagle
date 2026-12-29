@@ -1,0 +1,187 @@
+/// Match current server markup by HTML semantics that are meaningful
+/// without a browser. No CSS, layout or JavaScript evaluation is needed.
+namespace phxview
+
+/// A tag is required. Each populated filter must match. Attribute names
+/// and the tag use lowercase HTML spelling. Text matches a substring of
+/// the element's normalized descendant text unless exact is requested.
+pub struct ElementQuery {
+    pub tag: str
+    pub class_name: str = ""
+    pub attrs: Vec<(str, str)> = []
+    pub present: Vec<str> = []
+    pub text: Option<str> = .None
+    pub exact: bool = false
+    pub component: str = ""
+    pub row: str = ""
+}
+
+/// An owned observation only. Pass the query again to dispatch so the
+/// request uses the current element and its current component target.
+pub struct MatchedElement {
+    pub tag: str
+    pub attributes: Map<str, str>
+    pub text: str
+    pub disabled: bool
+    pub component: str
+    pub row: str
+}
+
+pub fn MatchedElement.attr(element: MatchedElement, name: str) -> Option<view str> from { element } {
+    element.attributes.get_view_str(name)
+}
+
+priv fn single_token(token: str) -> bool {
+    if token.is_empty() { return false }
+    for i in 0..token.len() { if form_space(token.byte(i)) { return false } }
+    true
+}
+
+priv fn check_query(query: ElementQuery) fails { Error } {
+    if !single_token(query.tag) || (query.exact && query.text.is_none()) ||
+        (!query.class_name.is_empty() && !single_token(query.class_name)) {
+        fail .InvalidCommand
+    }
+    for name in query.present { if !single_token(name) { fail .InvalidCommand } }
+    for (name, _) in query.attrs { if !single_token(name) { fail .InvalidCommand } }
+}
+
+priv fn class_token(classes: str, wanted: str) -> bool {
+    let at = 0u64
+    while at < classes.len() {
+        skip_space(classes, mut at)
+        let start = at
+        while at < classes.len() && !form_space(classes.byte(at)) { at += 1 }
+        if classes[start..at] == wanted { return true }
+    }
+    false
+}
+
+priv fn match_element(
+    mut scan: FormScan, query: ElementQuery, tag: FormTag, text: view str, start: u64, at: u64,
+    groups: [FormGroup], owner: view str, row: view str,
+) -> bool fails { TestFormError } {
+    if tag.name != query.tag || (!query.component.is_empty() && query.component != owner) ||
+        (!query.row.is_empty() && query.row != row) { return false }
+    if !query.class_name.is_empty() && !class_token(form_attr(tag, "class"), query.class_name) { return false }
+    for name in query.present { if !has_attr(tag, name) { return false } }
+    for (name, value) in query.attrs {
+        if !has_attr(tag, name) || form_attr(tag, name) != value { return false }
+    }
+    let capture = (scan.lookup == .Element || scan.lookup == .Inspect) && scan.matches == 0
+    let describe = capture && scan.lookup == .Inspect
+    let source = scan.lookup == .Source && scan.matches == 0
+    let end = at
+    let label = if source { element_contents(text, mut end, tag.name, scan.live, query.text.is_some())? }
+        else if describe || query.text.is_some() { element_caption(text, at, tag.name, scan.live)? }
+        else { "" }
+    if query.text is .Some(wanted) {
+        if query.exact {
+            if label != wanted { return false }
+        } else if !label.contains(wanted) { return false }
+    }
+    scan.matches += 1
+    if source {
+        let matched: view str = text[start..end]
+        scan.source = matched.to_owned()
+    }
+    if scan.lookup == .Position && scan.matches == 1 {
+        // This pass finds the form. Only the submission pass needs
+        // component owners, fields and externally associated controls.
+        scan.id = form_attr(tag, "id").to_owned()
+        if scan.id.is_empty() {
+            scan.position = .Some(FormPosition { owner: owner.to_owned(), row: row.to_owned(), after: at })
+        }
+    }
+    if !capture { return true }
+    let disabled = disabled_control(tag, groups)
+    if describe {
+        // Observations need an owned attribute map. Copy into it directly
+        // without cloning the parser's temporary key index and controls.
+        let attrs = Map.with_capacity<str, str>(tag.attributes.len())
+        for i in 0..tag.attributes.len() {
+            attrs.insert_str_view(tag.attributes[i].0, tag.attributes[i].1.clone())
+        }
+        scan.observed = .Some(MatchedElement {
+            tag: tag.name.clone(), attributes: move attrs, text: move label, disabled,
+            component: owner.to_owned(), row: row.to_owned(),
+        })
+    } else {
+        scan.id = form_attr(tag, "id").to_owned()
+        scan.element = .Some(test_element(tag, text, at, disabled)?)
+    }
+    true
+}
+
+priv fn unique_match(scan: FormScan) fails { Error } {
+    if scan.matches == 0 { fail .UnknownTarget }
+    if scan.matches > 1 { fail .DuplicateItem }
+}
+
+priv fn scan_elements(client: TestClient, query: ElementQuery, lookup: ScanFor) -> FormScan fails { Error } {
+    if !client.mounted { fail .NotJoined }
+    check_query(query)?
+    scan_client(client, "", lookup, .Some(query)) ?? fail Error.InvalidMessage
+}
+
+priv fn match_live(client: TestClient, query: ElementQuery, lookup: ScanFor = .Element) -> FormScan fails { Error } {
+    let scan = scan_elements(client, query, lookup)?
+    unique_match(scan)?
+    scan
+}
+
+priv fn match_document(document: html.Html, query: ElementQuery, lookup: ScanFor = .Element) -> FormScan fails { Error } {
+    check_query(query)?
+    if !query.component.is_empty() || !query.row.is_empty() { fail .Unsupported }
+    let scan = FormScan { id: "", live: false, lookup }
+    scan_form(mut scan, document.as_str(), "", .Some(query)) ?? fail Error.InvalidMessage
+    unique_match(scan)?
+    scan
+}
+
+pub fn TestClient.count_elements(client: TestClient, query: ElementQuery) -> u64 fails { Error } {
+    let result = scan_elements(client, query, .Count)?
+    result.matches
+}
+
+pub fn TestClient.has_element(client: TestClient, query: ElementQuery) -> bool fails { Error } {
+    client.count_elements(query)? > 0
+}
+
+pub fn TestClient.element(client: TestClient, query: ElementQuery) -> MatchedElement fails { Error } {
+    let scan = match_live(client, query, .Inspect)?
+    scan.observed.take() ?? fail Error.UnknownTarget
+}
+
+pub fn read_element(document: html.Html, query: ElementQuery) -> MatchedElement fails { Error } {
+    let scan = match_document(document, query, .Inspect)?
+    scan.observed.take() ?? fail Error.UnknownTarget
+}
+
+/// Return the current element, including its tags and child markup,
+/// as plain source text. Attribute spelling and escaping stay intact.
+pub fn TestClient.render_element(client: TestClient, query: ElementQuery) -> str fails { Error } {
+    let scan = match_live(client, query, .Source)?
+    move scan.source
+}
+
+/// Inspect an element of the disconnected document with the same query.
+pub fn read_element_source(document: html.Html, query: ElementQuery) -> str fails { Error } {
+    let scan = match_document(document, query, .Source)?
+    move scan.source
+}
+
+pub fn TestClient.trigger_element(
+    client: TestClient, query: ElementQuery, trigger: ControlEvent = .Click, input: ControlInput = ControlInput {},
+) -> channels.Message fails { Error } {
+    let scan = match_live(client, query)?
+    trigger_control(client, scan, trigger, input)?
+}
+
+pub fn TestClient.link_element(client: TestClient, query: ElementQuery) -> TestVisit fails { Error } {
+    test_link(match_live(client, query)?)?
+}
+
+pub fn read_link_element(document: html.Html, query: ElementQuery) -> TestVisit fails { Error } {
+    test_link(match_document(document, query)?)?
+}

@@ -1,0 +1,200 @@
+namespace controller
+
+// A required group is a single decoded parameter, independent of URL,
+// path and other form fields. Preserve the position of every empty item.
+priv const SCRUB_DEPTH: u64 = 16
+
+priv fn only_spaces(text: str) -> bool {
+    for i in 0..text.len() {
+        if text.byte(i) != ' ' { return false }
+    }
+    true
+}
+
+priv fn required_value(move item: std.json.Value) -> std.json.Value fails { Error } {
+    if item.is_null() || item.as_bool() == .Some(false) { fail Error.Missing }
+    move item
+}
+
+priv fn field_text(text: str, scrub: bool) -> std.json.Value {
+    if scrub && only_spaces(text) { .Null } else { .Str { value: text.clone() } }
+}
+
+// Partition indexes into the original form, preserving first occurrence
+// order. No decoded field name is reparsed as a query string.
+@derive(Copy)
+priv struct Part { index: u64, offset: u64 }
+
+priv fn tail(params: Params, part: Part) -> view str from { params } {
+    let key = params.pairs[part.index].0
+    key[part.offset..]
+}
+
+// Most control names appear once. Store that first path directly and
+// grow a list only when a name repeats or introduces more nested fields.
+priv struct Branch {
+    first: Part,
+    rest: Vec<Part> = [],
+}
+
+priv fn group_fields(
+    params: Params, head: Part, rest: [Part], depth: u64, scrub: bool,
+) -> std.json.Value fails { Error } {
+    let first = tail(params, head)
+    if first.is_empty() {
+        if !rest.is_empty() { fail Error.Duplicate }
+        return field_text(params.pairs[head.index].1, scrub)
+    }
+    if depth >= SCRUB_DEPTH { fail Error.TooLarge }
+    if first == "[]" {
+        let items = std.buf.new<std.json.Value>()
+        std.buf.reserve(mut items, rest.len() + 1)
+        items.push(field_text(params.pairs[head.index].1, scrub))
+        for part in rest {
+            if tail(params, part) != "[]" { fail Error.BadInput }
+            items.push(field_text(params.pairs[part.index].1, scrub))
+        }
+        return .List { items }
+    }
+
+    // Search the output keys directly on small objects. On wide input use
+    // the hash index so unrelated field names cannot cause quadratic work.
+    let indexed = rest.len() >= 8
+    let slots: Map<str, u64> = Map.new()
+    let names = std.buf.new<str>()
+    let groups: Vec<Branch> = []
+    for at in 0..rest.len() + 1 {
+        let part = if at == 0 { head } else { rest[at - 1] }
+        let raw = tail(params, part)
+        if !raw.starts_with("[") { fail Error.BadInput }
+        let end = raw.find("]") ?? fail Error.BadInput
+        if end <= 1 { fail Error.BadInput }
+        let key: view str = raw[1..end]
+        if key.contains("[") { fail Error.BadInput }
+        let next = Part { index: part.index, offset: part.offset + end + 1 }
+        let index = groups.len()
+        if indexed {
+            index = slots.get_str(key) ?? groups.len()
+        } else {
+            for i in 0..names.len() {
+                if names[i] == key { index = i; break }
+            }
+        }
+        if index < groups.len() {
+            groups[index].rest.push(next)
+        } else {
+            if indexed { slots.insert(key.to_owned(), names.len()) }
+            names.push(key.to_owned())
+            groups.push(Branch { first: next })
+        }
+    }
+    let values = std.buf.new<std.json.Value>()
+    std.buf.reserve(mut values, groups.len())
+    for group in groups {
+        values.push(group_fields(params, group.first, group.rest, depth + 1, scrub)?)
+    }
+    .Object { keys: names, values }
+}
+
+/// Select a required form, query or multipart text-field group. Named
+/// brackets introduce object keys. Terminal [] appends an ordered list.
+pub fn Params.scrub_group(
+    params: Params, key: str, limits: Limits = Limits {},
+) -> std.json.Value fails { Error } {
+    let value = select_group(params, key, limits, true)? ?? fail Error.Missing
+    required_value(move value)?
+}
+
+/// Select a top-level field without changing blank or absent values.
+pub fn Params.group(
+    params: Params, key: str, limits: Limits = Limits {},
+) -> Option<std.json.Value> fails { Error } {
+    select_group(params, key, limits, false)?
+}
+
+priv fn select_group(
+    params: Params, key: str, limits: Limits, scrub: bool,
+) -> Option<std.json.Value> fails { Error } {
+    if key.is_empty() || key.contains("[") || key.contains("]") { fail Error.BadInput }
+    if params.pairs.len() > limits.fields { fail Error.TooLarge }
+    let prefix = "$key["
+    let parts: Vec<Part> = []
+    let remaining = limits.bytes
+    for i in 0..params.pairs.len() {
+        let (name, text) = params.pairs[i]
+        if name != key && !name.starts_with(prefix) { continue }
+        if text.len() > limits.field_bytes || name.len() > limits.name_bytes ||
+            name.len() > remaining || text.len() > remaining - name.len() { fail Error.TooLarge }
+        remaining -= name.len() + text.len()
+        parts.push(Part { index: i, offset: key.len() })
+    }
+    if parts.is_empty() { return .None }
+    .Some(group_fields(params, parts[0], parts[1..], 0, scrub)?)
+}
+
+// Validate an owned tree. Optionally replace blank leaves, keeping exact
+// JSON numbers, member order, empty containers and nested false values.
+priv fn checked_tree(
+    move node: std.json.Value, limits: Limits, mut remaining: u64, depth: u64, scrub: bool,
+) -> std.json.Value fails { Error } {
+    if node.is_array() || node.is_object() {
+        if depth >= SCRUB_DEPTH { fail Error.TooLarge }
+    }
+    if node.len() == 0 || (!node.is_array() && !node.is_object()) {
+        if remaining == 0 { fail Error.TooLarge }
+        remaining -= 1
+    }
+    match move node {
+        .Object { keys, values } => {
+            let names: Set<str> = Set.new()
+            for i in 0..keys.len() {
+                if keys[i].len() > limits.name_bytes { fail Error.TooLarge }
+                if !names.insert(keys[i].clone()) { fail Error.Duplicate }
+                let child = std.mem.replace<std.json.Value>(mut values[i], .Null)
+                values[i] = checked_tree(move child, limits, mut remaining, depth + 1, scrub)?
+            }
+            .Object { keys, values }
+        },
+        .List { items } => {
+            for i in 0..items.len() {
+                let child = std.mem.replace<std.json.Value>(mut items[i], .Null)
+                items[i] = checked_tree(move child, limits, mut remaining, depth + 1, scrub)?
+            }
+            .List { items }
+        },
+        .Str { value } => {
+            if value.len() > limits.field_bytes { fail Error.TooLarge }
+            if scrub && only_spaces(value) { .Null } else { .Str { value } }
+        },
+        other => move other,
+    }
+}
+
+priv fn scrub_json(move body: std.json.Value, key: str, limits: Limits) -> std.json.Value fails { Error } {
+    let .Object { keys, values } = move body else { fail Error.BadInput }
+    let found: Option<u64> = .None
+    for i in 0..keys.len() {
+        if keys[i] != key { continue }
+        if found.is_some() { fail Error.Duplicate }
+        found = .Some(i)
+    }
+    let index = found ?? fail Error.Missing
+    let selected = std.mem.replace<std.json.Value>(mut values[index], .Null)
+    let remaining = limits.fields
+    required_value(checked_tree(move selected, limits, mut remaining, 0, true)?)?
+}
+
+/// Read one required top-level member from JSON or a URL-encoded form.
+/// No query fallback. For multipart, keep the uploads separately and call
+/// Params.scrub_group on the text fields.
+pub fn scrub_params(
+    req: http.Request, key: str, limits: Limits = Limits {},
+) -> std.json.Value fails { Error } {
+    if media_type(req) == "application/x-www-form-urlencoded" {
+        return form(req, limits)?.scrub_group(key, limits)?
+    }
+    if key.is_empty() { fail Error.BadInput }
+    if key.len() > limits.name_bytes { fail Error.TooLarge }
+    let body = json_body<std.json.Value>(req, limits.bytes)?
+    scrub_json(move body, key, limits)?
+}

@@ -1,0 +1,183 @@
+namespace pulse
+
+test "cancelling a queued input releases capacity without waiting for its wake-up" {
+    let jobs = Jobs.new<str, str>(1, 60000)?
+    defer jobs.release()
+    let prior = jobs.start("initial", 1)?
+    for i in 2..514 {
+        assert jobs.cancel(prior)
+        assert jobs.len() == 0 && jobs.state(prior) == .Gone
+        prior = jobs.start("query $i", i)?
+        assert jobs.len() == 1 && jobs.state(prior) == .Queued
+    }
+    assert jobs.step({ ticket, input =>
+        assert ticket == prior && input == "query 513"
+        input.clone()
+    })
+    assert !jobs.step({ _, _ => "extra" })
+    assert jobs.take(prior, 514)? == .Some("query 513")
+}
+
+test "prune, take, consume and pressure reclaim expired slots in a full sleeping queue" {
+    let jobs = Jobs.new<u64, u64>(4, 10)?
+    defer jobs.release()
+    let first = jobs.start(1, 1)?
+    let second = jobs.start(2, 2)?
+    let third = jobs.start(3, 3)?
+    let fourth = jobs.start(4, 4)?
+    assert jobs.prune(11) == 1 && jobs.state(first) == .Gone
+    assert (try jobs.take(second, 12)) is .Err(.Gone)
+    assert jobs.consume(third, 13, { _ => 0u64 }) is .Gone
+    let a = jobs.start(10, 13)?
+    let b = jobs.start(20, 13)?
+    let c = jobs.start(30, 13)?
+    let d = jobs.start(40, 14)?
+    assert jobs.state(fourth) == .Gone && jobs.len() == 4
+    assert (try jobs.start(50, 15)) is .Err(.Full)
+    jobs.close()
+    jobs.run({ _, value => value + 1 })
+    assert jobs.take(a, 16)? == .Some(11) && jobs.take(b, 16)? == .Some(21)
+    assert jobs.take(c, 16)? == .Some(31) && jobs.take(d, 16)? == .Some(41)
+}
+
+test "replacing a queued search preserves its position and only runs the newest input" {
+    let jobs = Jobs.new<Vec<str>, str>(2, 60000)?
+    defer jobs.release()
+    let first = jobs.start(["one"], 1)?
+    let other = jobs.start(["two"], 2)?
+    let ticket = jobs.replace(first, ["three"], 3)?
+    assert (try jobs.replace(first, ["stale"], 4)) is .Err(.Gone)
+    for i in 4..36 {
+        let newer = jobs.replace(ticket, ["query $i"], i)?
+        assert ticket != newer && jobs.state(ticket) == .Gone
+        ticket = newer
+    }
+    assert jobs.state(ticket) == .Queued && jobs.state(other) == .Queued && jobs.len() == 2
+    assert jobs.step({ key, input =>
+        assert key == ticket && input[0] == "query 35"
+        input[0].clone()
+    })
+    assert jobs.state(other) == .Queued && jobs.state(ticket) == .Ready
+    let final = jobs.replace(ticket, ["latest"], 36)?
+    assert (try jobs.take(ticket, 36)) is .Err(.Gone)
+    jobs.close()
+    jobs.run({ _, value => value[0].clone() })
+    assert jobs.take(other, 37)? == .Some("two") && jobs.take(final, 37)? == .Some("latest")
+}
+
+test "a running replacement suppresses the earlier callback and publishes only the accepted ticket" {
+    let jobs = Jobs.new<u64, u64>(1, 100)?
+    defer jobs.release()
+    let workers = jobs.workers()
+    defer release_workers(move workers)
+    let prior = jobs.start(1, 0)?
+    let notices = 0u64
+    run_worker_ready(workers, { ticket, value =>
+        if ticket == prior {
+            assert jobs.state(prior) == .Running
+            let fresh = try jobs.replace(prior, 2, 1)
+            assert fresh is .Ok(_)
+            jobs.close()
+        }
+        value + 10
+    }, { ticket, value =>
+        assert ticket != prior && value == 2
+        assert (try jobs.take(ticket, 2)) == .Ok(.Some(12))
+        notices += 1
+    })
+    assert notices == 1 && jobs.len() == 0
+}
+
+test "a replacement can win during delivery without a late callback resurrecting its predecessor" {
+    let jobs = Jobs.new<u64, u64>(1, 100)?
+    defer jobs.release()
+    let old = jobs.start(1, 0)?
+    assert jobs.step({ _, value => value })
+    let replacement = old
+    let delivery = jobs.consume(old, 1, { value =>
+        replacement = jobs.replace(old, 2, 2)?
+        value
+    })?
+    assert delivery is .Gone && jobs.state(replacement) == .Queued
+    assert jobs.step({ _, value => value })
+    assert jobs.take(replacement, 3)? == .Some(2)
+}
+
+test "a failed admission render preserves the old result and successful preparation installs one replacement" {
+    let jobs = Jobs.new<str, str>(1, 20)?
+    defer jobs.release()
+    let old = jobs.start("ready", 0)?
+    assert jobs.step({ _, value => value.clone() })
+    let invalid = try jobs.start_with(.Some(old), "invalid", 1, { ticket =>
+        assert jobs.state(old) == .Ready && jobs.state(ticket) == .Gone
+        fail RenderFailure.Busy
+    })
+    assert invalid is .Err(.Busy) && jobs.state(old) == .Ready
+    let accepted = jobs.start_with(.Some(old), "latest", 2, { ticket =>
+        assert jobs.state(old) == .Ready && jobs.len() == 1
+        (ticket, ["prepared"])
+    })
+    let .Ok((next, payload)) = accepted else { fail RenderFailure.Busy }
+    assert payload[0] == "prepared" && next != old
+    assert jobs.state(next) == .Queued && jobs.state(old) == .Gone
+    assert jobs.step({ _, value => value.clone() })
+    assert jobs.take(next, 3)? == .Some("latest")
+}
+
+test "capacity, cancellation and shutdown can win during admission without publishing the new input" {
+    let jobs = Jobs.new<u64, u64>(1, 10)?
+    defer jobs.release()
+    let occupied = jobs.start(1, 0)?
+    let prepared = false
+    let full = jobs.start_with(.None, 2, 1, { _ => prepared = true; 2u64 })
+    assert full is .Err(.Full) && !prepared
+    let lost = jobs.start_with(.Some(occupied), 3, 2, { _ =>
+        assert jobs.cancel(occupied)
+        3u64
+    })
+    assert lost is .Err(.Gone) && jobs.len() == 0
+    let raced = jobs.start_with(.None, 4, 3, { _ => jobs.start(5, 3)? })?
+    assert raced is .Err(.Full) && jobs.len() == 1
+    assert jobs.step({ ticket, value =>
+        assert value == 5
+        assert jobs.cancel(ticket)
+        value
+    })
+    let stop = jobs.start_with(.None, 6, 4, { ticket => jobs.close(); ticket })
+    assert stop is .Err(.Closed) && jobs.len() == 0
+    assert !jobs.step({ _, _ => 0u64 })
+}
+
+test "a reused position can be replaced, cancelled and reclaimed without touching its neighbors" {
+    let jobs = Jobs.new<u64, u64>(3, 100)?
+    defer jobs.release()
+    let first = jobs.start(1, 1)?
+    let middle = jobs.start(2, 1)?
+    let last = jobs.start(3, 1)?
+    assert jobs.cancel(middle)
+    let next = jobs.start(4, 2)?
+    let newer = jobs.replace(next, 5, 3)?
+    assert jobs.cancel(newer)
+    let current = jobs.start(6, 4)?
+    let fresh = jobs.replace(current, 7, 5)?
+    assert jobs.cancel(first)
+    assert jobs.step({ _, _ => 0u64 }) && jobs.state(fresh) == .Queued
+    assert jobs.step({ key, input => assert key == fresh && input == 7; input })
+    assert jobs.take(fresh, 6)? == .Some(7) && jobs.state(last) == .Queued
+    let added = jobs.start(8, 7)?
+    jobs.close()
+    jobs.run({ _, input => input })
+    assert jobs.take(last, 8)? == .Some(3) && jobs.take(added, 8)? == .Some(8)
+    assert jobs.len() == 0
+}
+
+test "ticket exhaustion leaves the previous queued search and its deadline unchanged" {
+    let jobs = Jobs.new<u64, u64>(1, 12)?
+    defer jobs.release()
+    let active = jobs.start(1, 5)?
+    jobs.inbox.with_mutex { d => d.next = std.u64.MAX }
+    assert (try jobs.replace(active, 2, 7)) is .Err(.Exhausted)
+    assert jobs.start_with(.Some(active), 3, 8, { key => key }) is .Err(.Exhausted)
+    assert jobs.step({ _, input => input }) && jobs.state(active) == .Ready
+    assert jobs.prune(16) == 0 && jobs.prune(17) == 1
+}

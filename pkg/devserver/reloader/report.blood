@@ -1,0 +1,95 @@
+namespace reloader
+
+/// The compiler status and a bounded source location for the local
+/// development UI. No path, code, command arguments or output bytes.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Phase { Waiting, Compiling, Superseded, BuildFailed, Starting, StartupFailed, Serving, Restored, Exited }
+
+@derive(Copy, Eq, std.Json)
+pub struct Location {
+    pub line: u64
+    pub column: u64
+}
+
+@derive(Copy, std.Json)
+pub struct Progress {
+    pub phase: Phase = .Waiting
+    pub attempt: u64 = 0
+    pub serving: bool = false
+    pub location: Option<Location> = .None
+}
+
+// A compact Blood diagnostic writes " --> path:line:column". Scan from
+// the end since colons and non-ASCII bytes may occur in a local path.
+// A missing or unfamiliar location is an ordinary build failure.
+priv fn number(bytes: [u8], end: u64) -> Option<(u64, u64)> {
+    let start = end
+    while start > 0 && bytes[start - 1] >= '0' && bytes[start - 1] <= '9' {
+        start -= 1
+    }
+    if start == end || end - start > 10 || start == 0 || bytes[start - 1] != ':' { return .None }
+    let value = 0u64
+    for i in start..end { value = 10 * value + (bytes[i] - '0').to_u64() }
+    if value == 0 { return .None }
+    .Some((start - 1, value))
+}
+
+priv fn location(bytes: [u8]) -> Option<Location> {
+    let i = 0u64
+    while i < bytes.len() && bytes[i] == ' ' { i += 1 }
+    if i + 4 >= bytes.len() || bytes[i] != '-' || bytes[i + 1] != '-' ||
+        bytes[i + 2] != '>' || bytes[i + 3] != ' ' { return .None }
+    let end = bytes.len()
+    if bytes[end - 1] == '\r' { end -= 1 }
+    let (a, column) = number(bytes, end) ?? return .None
+    let (b, line) = number(bytes, a) ?? return .None
+    if b <= i + 4 { return .None }
+    .Some(Location { line, column })
+}
+
+priv struct Scanner {
+    prefix: std.bytes.Bytes = std.bytes.Bytes.new()
+    overflow: bool = false
+    found: Option<Location> = .None
+    terminal: bool = true
+}
+
+priv fn scan(mut reader: Scanner, bytes: [u8]) {
+    if reader.found.is_some() { return }
+    for byte in bytes {
+        if byte == '\n' {
+            if !reader.overflow {
+                reader.found = location(reader.prefix.view_of())
+                if reader.found.is_some() { return }
+            }
+            reader.prefix.clear()
+            reader.overflow = false
+        } else if reader.prefix.len() < 4096 {
+            reader.prefix.push_byte(byte)
+        } else { reader.overflow = true }
+    }
+}
+
+// Drain a limited number of chunks per pass before checking signals and
+// other children. Only stderr is captured. The developer still receives
+// the original diagnostic stream, including unrecognized messages.
+priv fn drain_diagnostics(mut compiler: std.sys.IoChild, mut reader: Scanner, mut scratch: std.bytes.Bytes)
+    -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for _ in 0..16 {
+        scratch.clear()
+        let n = compiler.read_stderr_within(mut scratch, 0) catch {
+            err => {
+                if err.kind == .TimedOut || err.kind == .WouldBlock { return false }
+                fail err
+            },
+        }
+        if n == 0 { return false }
+        // If a redirected log reader leaves, keep draining the compiler
+        // so neither a full pipe nor a broken terminal stops the build.
+        if reader.terminal && (try std.sys.Stdio.write_err_bytes_no_sigpipe(scratch.view_of())).is_err() {
+            reader.terminal = false
+        }
+        scan(mut reader, scratch.view_of())
+    }
+    true
+}

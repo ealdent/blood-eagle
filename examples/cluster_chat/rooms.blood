@@ -1,0 +1,123 @@
+namespace cluster_chat
+
+@derive(Copy, Eq)
+priv enum Room { Books, Edition, Alerts }
+
+priv fn room_routes() -> topics.Router<Room> fails { topics.Invalid } {
+    topics.Router.new<Room>([
+        topics.Route { pattern: "room:books", target: .Books },
+        topics.Route { pattern: "room:books:*", target: .Edition },
+        topics.Route { pattern: "alerts:books", target: .Alerts },
+    ])?
+}
+
+priv fn public_room(routes: topics.Router<Room>, name: str) -> Option<Room> {
+    let .Some(room) = topics.Router.resolve<Room>(routes, name) else { return .None }
+    if room.target != .Edition { return .Some(room.target) }
+    let .Some(suffix) = room.suffix else { return .None }
+    let edition = std.num.parse_u64(suffix) ?? return .None
+    if edition <= 65_535 { .Some(.Edition) } else { .None }
+}
+
+// The panel follows only these two public events. Messages, private
+// replacements and membership state must never appear on this channel.
+priv fn alert(viewer: channels.Recipient, m: channels.Message) -> channels.Outgoing {
+    if m.topic != "room:books" { return .Suppress }
+    if viewer.assigns.get_view("mode") is .Some(mode) && mode.as_str_view() == .Some("summary") {
+        if m.event == "recommend" { return summarize(viewer, "recommendations") }
+        return .Suppress
+    }
+    if m.event == "recommend" { return .Forward }
+    if m.event == "typing" && !viewer.assigns.contains("recommend_only") { return .Forward }
+    .Suppress
+}
+
+// A reader can only narrow this panel's approved event list. Never copy
+// arbitrary client fields into the policy or accept a client-selected topic.
+priv fn panel_preferences(message: channels.Message) -> channels.Action {
+    let denied = channels.Action { reply: .Error(channels.Payload.empty()) }
+    let fields: Map<str, std.json.Value> = Map.new()
+    if message.event == "preferences" {
+        let value = message.payload.get("delivery") ?? return move denied
+        let mode = value.as_str() ?? return move denied
+        if mode == "summary" { fields.insert("mode", .Str { value: "summary" }) }
+        else if mode != "normal" { return move denied }
+    } else {
+        if message.event != "include_typing" { return move denied }
+        let value = message.payload.get("enabled") ?? return move denied
+        let enabled = value.as_bool() ?? return move denied
+        if !enabled { fields.insert("recommend_only", .Bool { value: true }) }
+    }
+    channels.Action {
+        reply: .Ok(channels.Payload.empty()),
+        update_assigns: .Some(move fields), assign_to: .Subscriptions,
+    }
+}
+
+/// Local demo names are public and self-selected. Only the public presence
+/// key and approved events cross the peer link.
+priv layer Rooms(routes: topics.Router<Room>): channels.SocketHandler {
+    fn connect(req: channels.Connect) -> Option<str> {
+        let start = req.target.find("?") ?? return .None
+        let fields = http.Form.parse(req.target[start + 1..req.target.len()])
+        let .Some(name) = http.Form.get_cloned(fields, "name") else { return .None }
+        if name.is_empty() || name.len() > 32 { return .None }
+        .Some(name.clone())
+    }
+    fn join(_id: u64, identity: str, message: channels.Message) -> channels.Join {
+        let .Some(room) = public_room(routes, message.topic) else { return channels.Join { accept: false } }
+        if room == .Alerts {
+            let rule = channels.Subscriptions { topics: ["room:books"], handle: alert }
+            return channels.Join { accept: true, subscriptions: .Some(move rule) }
+        }
+        let accepted = channels.Join { accept: true, presence: .Some(channels.Tracking { key: identity.clone() }) }
+        if (try message.payload.get("observe")) is .Ok(value) {
+            let .Some(observe) = value.as_bool() else { return channels.Join { accept: false } }
+            if observe {
+                accepted.presence = .None
+                accepted.presence_snapshot = true
+            }
+        }
+        let value = message.payload.get("delivery") ?? return move accepted
+        let .Some(mode) = value.as_str() else { return channels.Join { accept: false } }
+        let .Some(fields) = preferences(identity, mode) else { return channels.Join { accept: false } }
+        accepted.intercept = .Some(channels.Intercept { events: ["message", "chapter_end"], handle: deliver, assigns: fields })
+        move accepted
+    }
+    fn handle(_id: u64, identity: str, message: channels.Message) -> channels.Action {
+        if message.topic == "alerts:books" { return panel_preferences(message) }
+        let ok = channels.Reply.Ok(channels.Payload.empty())
+        match message.event {
+            "message" | "recommend" | "recommend_local" => {
+                let payload = if message.binary is .Some(bytes) {
+                    channels.Payload.binary(bytes.clone())
+                } else { channels.Payload.json(message.payload) }
+                if message.event != "message" {
+                    return channels.Action {
+                        reply: ok, broadcast_sender: .Channel,
+                        broadcast_scope: if message.event == "recommend_local" { .Local } else { .All },
+                        broadcast_from: [channels.Push { event: "recommend", payload }],
+                    }
+                }
+                channels.Action { reply: ok, broadcasts: [channels.Push { event: "message", payload }] }
+            },
+            "finish_chapter" => channels.Action {
+                reply: ok, broadcasts: [channels.Push { event: "chapter_end" }],
+            },
+            "typing" => channels.Action { broadcast_from: [
+                channels.Push { event: "typing", payload: channels.Payload.empty() },
+            ] },
+            "sync" => channels.Action { reply: ok, presence_snapshot: true },
+            "hide" => channels.Action { reply: ok, tracking: .Untrack },
+            "reveal" => channels.Action { reply: ok, tracking: .Track(channels.Tracking { key: identity.clone() }) },
+            "preferences" => preference_change(identity, message),
+            "away" => {
+                let meta: Map<str, std.json.Value> = Map.new()
+                meta.insert("status", .Str { value: "away" })
+                channels.Action { reply: ok, update_presence: .Some(move meta) }
+            },
+            _ => channels.Action { reply: .Error(channels.Payload.empty()) },
+        }
+    }
+    fn leave(_id: u64, _identity: str, _topic: str) {}
+}

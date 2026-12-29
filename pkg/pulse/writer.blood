@@ -1,0 +1,75 @@
+/// A writer is an application callback at the validated chunk boundary.
+/// The framework deliberately owns neither an open file nor a remote client.
+/// An application must clean up its own objects on cancellation and expiry.
+namespace pulse
+
+/// Logical file bytes currently retained by this manager. Writer mode
+/// retains metadata and accepted offsets, with zero buffered file bytes.
+pub fn Uploads.buffered(uploads: Uploads) -> u64 {
+    let total = 0u64
+    for entry in uploads.entries.values_view() { total += entry.data.len() }
+    total
+}
+
+/// A successful return from write acknowledges the whole chunk. A failed
+/// write leaves the accepted offset and deadline unchanged. Roll back any
+/// partial side effects in the callback or cancel the transfer before retry.
+pub fn Uploads.write_chunk(
+    mut uploads: Uploads, key: str, offset: u64, bytes: [u8], now_ms: u64,
+    write: (str, File, u64, [u8]) -> () from {} fails E,
+) -> Progress fails { UploadError, E } {
+    let i = chunk_index(mut uploads, .Writer, key, offset, bytes.len(), now_ms)?
+    write(key, uploads.entries.values_view()[i].file, offset, bytes)?
+    let entries = uploads.entries.values_view_mut()
+    advance_chunk(mut entries[i], bytes.len(), now_ms)
+}
+
+/// Finalize one application-owned file. No bytes are read back. A failed
+/// commit keeps the reservation and allows another attempt before expiry.
+pub fn Uploads.consume_written<R>(
+    mut uploads: Uploads, key: str, now_ms: u64, commit: (str, File) -> R from {} fails E,
+) -> R fails { UploadError, E } {
+    if uploads.limits.storage != .Writer { fail .WrongStorage }
+    let i = transfer_index(mut uploads, key, now_ms)?
+    let entry = uploads.entries.values_view()[i]
+    if entry.received != entry.file.size { fail .Incomplete }
+    let result = commit(key, entry.file)?
+    let _ = uploads.cancel(key)
+    result
+}
+
+/// An ordered view of every completed writer transfer. Only valid within
+/// the consume callback, just like the byte-bearing CompletedFiles view.
+@derive(Copy)
+pub struct WrittenFiles {
+    priv keys: [str]
+    priv entries: [Transfer]
+}
+
+pub fn WrittenFiles.len(files: WrittenFiles) -> u64 { files.entries.len() }
+
+pub fn WrittenFiles.for_each(
+    files: WrittenFiles, visit: (str, File) -> () from {} fails E,
+) fails E {
+    for i in 0..files.entries.len() { visit(files.keys[i], files.entries[i].file)? }
+}
+
+/// Invoke commit once for the complete batch in admission order.
+pub fn Uploads.consume_written_all<R>(
+    mut uploads: Uploads, now_ms: u64, commit: WrittenFiles -> R from {} fails E,
+) -> R fails { UploadError, E } {
+    commit_accepted(mut uploads, .Writer, now_ms, commit)?
+}
+
+priv fn commit_accepted<R>(
+    mut uploads: Uploads, storage: UploadStorage, now_ms: u64, commit: WrittenFiles -> R from {} fails E,
+) -> R fails { UploadError, E } {
+    if uploads.limits.storage != storage { fail .WrongStorage }
+    if uploads.prune(now_ms) != 0 { fail .Expired }
+    if uploads.entries.is_empty() { fail .Missing }
+    let entries = uploads.entries.values_view()
+    for item in entries { if !progress_of(item).complete { fail .Incomplete } }
+    let result = commit(WrittenFiles { keys: uploads.entries.keys_view(), entries })?
+    uploads.clear()
+    result
+}

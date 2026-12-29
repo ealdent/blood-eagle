@@ -1,0 +1,163 @@
+namespace pubsub
+
+test "handoff clears exactly one inbox and its ordered loss while changing routes" {
+    let b = Broker.new(Selection { topics: ["a", "b"] }, 2, BufferLimits { messages: 1 })?
+    defer b.release()
+    for id in 0..2 { assert b.subscribe(id, "a") == .Added }
+    assert b.publish(sample_publication("a", 1)).delivered == 2
+    for _ in 0..3 { assert b.publish(sample_publication("a", 2)).refused == 2 }
+    let .Ready(prior) = b.handoff(0, ["b"])? else { assert false; return }
+    assert !prior.reading && prior.pending == 1 && prior.bytes == 3 && prior.gap == 3
+    assert prior.accepted == 1 && prior.dropped == 3
+    assert b.stats(0) is .Some(s) && s.pending == 0 && s.bytes == 0 && s.gap == 0 &&
+        s.accepted == 0 && s.dropped == 0
+    assert b.receive(0) is .Empty
+    assert b.publish(sample_publication("a", 3)) == Receipt { refused: 1 }
+    assert b.publish(sample_publication("b", 4)) == Receipt { delivered: 1 }
+    assert b.receive(0) is .Message(item) && item.publication.body[0] == 4
+    assert b.receive(1) is .Message(item) && item.publication.body[0] == 1
+    assert b.receive(1) is .Gap(4)
+    assert b.receive(1) is .Empty
+}
+
+test "a rejected handoff or shutdown preserves the old admissions and routes" {
+    let b = Broker.new(Selection { topics: ["a", "b"] })?
+    defer b.release()
+    assert b.subscribe(0, "a") == .Added
+    assert b.publish(sample_publication("a", 1)).delivered == 1
+    assert (try b.handoff(1, [])).err() == .Some(.InvalidReceiver)
+    assert (try b.handoff(0, ["b", "b"])).err() == .Some(.Rejected(.Duplicate))
+    assert (try b.handoff(0, ["b", "x"])).err() == .Some(.Rejected(.InvalidTopic))
+    assert (try b.handoff(0, ["a", "b", "x"])).err() == .Some(.Rejected(.PerSubscriber))
+    assert b.publish(sample_publication("b", 2)).delivered == 0
+    assert b.publish(sample_publication("a", 3)).delivered == 1
+    b.close()
+    assert (try b.handoff(0, [])).err() == .Some(.Closed)
+    for value in [1u8, 3u8] {
+        assert b.receive(0) is .Message(item) && item.publication.body[0] == value
+    }
+    assert b.receive(0) is .Closed
+}
+
+test "retirement clears a gap with no payload and allows an idle slot to rejoin" {
+    let b = Broker.new(Selection { topics: ["a"] }, 1, BufferLimits { bytes: 3 })?
+    defer b.release()
+    assert b.subscribe(0, "a") == .Added
+    let large = Publication { topic: "a", event: "e", body: [1, 2] }
+    assert b.publish(large).refused == 1
+    assert b.disconnect(0) == 1
+    assert b.handoff(0, [])? is .Ready(s) && s.pending == 0 && s.gap == 1 && s.dropped == 1
+    assert b.receive(0) is .Empty
+    assert b.publish(sample_publication("a", 0)) == Receipt {}
+    assert b.handoff(0, ["a"])? is .Ready(s) && s.gap == 0 && s.dropped == 0
+    assert b.publish(sample_publication("a", 4)).delivered == 1
+    assert b.receive(0) is .Message(item) && item.publication.body[0] == 4
+}
+
+test "a borrowed delivery only blocks its own handoff, even during a gap callback" {
+    let b = Broker.new(Selection { topics: ["a"] }, 2, BufferLimits { messages: 1 })?
+    defer b.release()
+    for i in 0..2 { assert b.subscribe(i, "a") == .Added }
+    let event = Publication { topic: "a", event: "x", body: Vec.filled<u8>(4096, 7) }
+    assert b.publish(event).delivered == 2
+    assert b.publish(event).refused == 2
+    let inspected = b.with_delivery<bool>(0, { current =>
+        assert (try b.handoff(0, [])) is .Ok(.Busy)
+        assert (try b.handoff(1, [])) is .Ok(.Ready(old)) && old.pending == 1 && old.gap == 1
+        current is .Message(item) && item.publication.body[4095] == 7
+    })
+    assert inspected && b.receive(1) is .Empty
+    let gap = b.with_delivery<bool>(0, { current =>
+        assert (try b.handoff(0, [])) is .Ok(.Busy)
+        current is .Gap(1)
+    })
+    assert gap && b.publish(event) == Receipt { delivered: 1 }
+    assert b.handoff(0, [])? is .Ready(s) && s.pending == 1 && s.accepted == 2 && s.dropped == 1
+    assert b.publish(event) == Receipt {}
+}
+
+test "retiring a shared payload drops just its reference and the last reader takes ownership" {
+    let b = Broker.new(Selection { topics: ["a"] }, 2)?
+    defer b.release()
+    for i in 0..2 { assert b.subscribe(i, "a") == .Added }
+    let event = Publication { topic: "a", event: "x", body: Vec.filled<u8>(32_768, 7), binary: true }
+    assert b.publish(event).delivered == 2
+    let before = std.perf.heap_bytes()
+    assert b.handoff(0, ["a"])? is .Ready(s) && s.bytes == 32_770
+    let .Message(item) = b.receive(1) else { assert false; return }
+    assert item.publication.body[0] == 7 && item.publication.body[32_767] == 7
+    assert std.perf.heap_bytes() - before < 32_768
+}
+
+test "a parked receive refuses handoff until it has taken its message" {
+    provide { std.tasks.PoolTasks } {
+        let b = Broker.new(Selection { topics: ["a", "b"] })?
+        defer b.release()
+        assert b.subscribe(0, "a") == .Added
+        let wait = std.sync.WaitFlag.new()
+        scope {
+            let reader = fork { b.receive(0, 5000) }
+            for _ in 0..2000 {
+                if b.stats(0) is .Some(s) && s.reading { break }
+                let _ = wait.wait_timeout(1_000_000)
+            }
+            assert (try b.handoff(0, ["b"])) is .Ok(.Busy)
+            assert b.publish(sample_publication("b", 2)).delivered == 0
+            assert b.publish(sample_publication("a", 1)).delivered == 1
+            let result = std.tasks.Task.join_ok<Delivery>(move reader)
+            assert result is .Message(item) && item.publication.body[0] == 1
+        }
+        assert b.handoff(0, ["b"])? is .Ready(s) && s.pending == 0 && s.accepted == 1
+    }
+}
+
+test "a racing publisher sees a single cut between two generations of the same inbox" {
+    provide { std.tasks.PoolTasks } {
+        let b = Broker.new(Selection { topics: ["a"] }, 1, BufferLimits { messages: 256 })?
+        defer b.release()
+        assert b.subscribe(0, "a") == .Added
+        assert b.publish(sample_publication("a", 0)).delivered == 1
+        let start = std.sync.WaitFlag.new()
+        let boundary = 0u64
+        scope {
+            let writer = fork {
+                assert start.wait_timeout(5_000_000_000)
+                for n in 1..255 {
+                    assert b.publish(sample_publication("a", n.to_u8())) == Receipt { delivered: 1 }
+                }
+            }
+            start.notify_all()
+            if (try b.handoff(0, ["a"])) is .Ok(.Ready(prior)) {
+                boundary = prior.accepted
+                assert boundary == prior.pending && prior.gap == 0 && prior.dropped == 0
+            }
+            std.tasks.Task.join_ok<()>(move writer)
+        }
+        assert b.publish(sample_publication("a", 255)).delivered == 1
+        assert boundary >= 1 && boundary <= 255
+        assert b.stats(0) is .Some(s) && s.accepted == 256 - boundary && s.pending == s.accepted
+        for n in boundary..256 {
+            assert b.receive(0) is .Message(item) && item.publication.body[0] == n.to_u8()
+        }
+        assert b.receive(0) is .Empty
+    }
+}
+
+test "the maximum backlog and one extra loss marker drain completely across reuse" {
+    let b = Broker.new(Selection { topics: ["a"] }, 1, BufferLimits { messages: 1024 })?
+    defer b.release()
+    assert b.subscribe(0, "a") == .Added
+    // On the first receive the standard channel may also grow its own
+    // drain buffer. Both passes include one vector of 1,025 descriptors.
+    for allowance in [786_432u64, 196_608u64] {
+        for _ in 0..1024 { assert b.publish(sample_publication("a", 99)).delivered == 1 }
+        assert b.publish(sample_publication("a", 1)).refused == 1
+        let before = std.perf.heap_bytes()
+        let .Ready(old) = b.handoff(0, ["a"])? else { assert false; return }
+        assert old.pending == 1024 && old.gap == 1
+        assert std.perf.heap_bytes() - before < allowance
+        assert b.publish(sample_publication("a", 3)).delivered == 1
+        assert b.receive(0) is .Message(item) && item.publication.body[0] == 3
+        assert b.receive(0) is .Empty
+    }
+}

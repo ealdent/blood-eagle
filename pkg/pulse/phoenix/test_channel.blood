@@ -1,0 +1,125 @@
+/// Native LiveView assertions against actual hub deliveries. A membership
+/// belongs to one root and serializer. The caller supplies each expected
+/// reply reference and owns the mailbox, transport and reconnect policy.
+namespace phxview
+
+priv struct TestMembership {
+    tag: str
+    serializer: channels.Serializer
+}
+
+/// Whether the last accepted view can originate new events.
+pub fn TestClient.connected(client: TestClient) -> bool { client.mounted }
+
+/// Simulate transport loss. Preserve the last visible markup but require
+/// a new join before accepting events, file chunks or private pushes.
+pub fn TestClient.disconnect(mut client: TestClient) {
+    client.mounted = false
+    client.membership = .None
+}
+
+priv fn check_packet(
+    client: TestClient, packet: channels.Message, tag: str, serializer: channels.Serializer,
+) fails { Error } {
+    if packet.binary.is_some() { fail .Unsupported }
+    if packet.topic != "lv:${client.root}" || tag.is_empty() { fail .OutOfSync }
+    if !packet.payload.is_object() { fail .InvalidMessage }
+    if serializer == .V2 {
+        if packet.join_ref != .Some(tag.clone()) { fail .OutOfSync }
+    } else if packet.join_ref.is_some() { fail .OutOfSync }
+}
+
+@derive(Copy)
+priv struct ChannelAnswer {
+    ok: bool
+    response: view std.json.Value
+}
+
+priv fn packet_reply(
+    packet: channels.Message, tag: str,
+) -> ChannelAnswer from { packet } fails { Error } {
+    if packet.event != "phx_reply" || tag.is_empty() || packet.reply_ref != .Some(tag.clone()) {
+        fail .OutOfSync
+    }
+    let status = packet.payload.get_view("status") ?? fail Error.InvalidMessage
+    let ok = match status.as_str_view() ?? "" {
+        "ok" => true, "error" => false, _ => fail Error.InvalidMessage,
+    }
+    let response = packet.payload.get_view("response") ?? fail Error.InvalidMessage
+    if !response.is_object() { fail .InvalidMessage }
+    ChannelAnswer { ok, response }
+}
+
+/// Accept the reply to a specific join, including a refusal. Use a fresh
+/// tag for each attempt. Process the old terminal message or disconnect
+/// before replacing an active membership.
+pub fn TestClient.channel_join(
+    mut client: TestClient, packet: channels.Message, tag: str, serializer: channels.Serializer = .V2,
+) -> TestEffects fails { Error } {
+    if client.membership.is_some() { fail .Occupied }
+    check_packet(client, packet, tag, serializer)?
+    let ChannelAnswer { ok, response } = packet_reply(packet, tag)?
+    if !ok { return denied_effects(response.to_owned())? }
+    let effects = TestEffects {}
+    read_metadata(mut effects, response, true)?
+    let rendered = response.get_view("rendered") ?? fail Error.InvalidMessage
+    client.mount(rendered)?
+    client.membership = .Some(TestMembership { tag: tag.clone(), serializer })
+    effects.reply = .Ok(response.to_owned())
+    effects
+}
+
+/// Match one ordinary event or leave reply. A refused event is available
+/// as TestReply.Error, never interpreted as a successful render.
+pub fn TestClient.channel_reply(
+    mut client: TestClient, packet: channels.Message, tag: str,
+) -> TestEffects fails { Error } {
+    let .Some(active) = client.membership else { fail .NotJoined }
+    check_packet(client, packet, active.tag, active.serializer)?
+    if tag == active.tag { fail .OutOfSync }
+    let ChannelAnswer { ok, response } = packet_reply(packet, tag)?
+    // The departing view may still be awaiting its empty leave reply.
+    if !client.mounted && (!ok || response.len() != 0) { fail .NotJoined }
+    if !ok { return TestEffects { reply: .Error(response.to_owned()) } }
+    let effects = TestEffects {}
+    apply_test_reply(mut client, mut effects, response)?
+    if departing(effects) { client.mounted = false }
+    effects.reply = .Ok(response.to_owned())
+    effects
+}
+
+/// Apply one private push, including a terminal phx_close or phx_error.
+/// Terminal packets name the join even when there is no current event.
+pub fn TestClient.channel_push(
+    mut client: TestClient, packet: channels.Message,
+) -> TestEffects fails { Error } {
+    let .Some(active) = client.membership else { fail .NotJoined }
+    check_packet(client, packet, active.tag, active.serializer)?
+    let event = packet.event
+    if event == "phx_close" || event == "phx_error" {
+        if packet.reply_ref != .Some(active.tag.clone()) { fail .OutOfSync }
+        if event == "phx_error" {
+            let reason = packet.payload.get_view("reason") ?? fail Error.InvalidMessage
+            if reason.as_str_view() != .Some("channel_crash") { fail .InvalidMessage }
+        }
+        client.disconnect()
+        return TestEffects { closed: true, channel_error: event == "phx_error" }
+    }
+    if !client.mounted { fail .NotJoined }
+    if packet.reply_ref.is_some() { fail .OutOfSync }
+    let effects = TestEffects {}
+    match event {
+        "diff" => {
+            let diff = packet.payload
+            if diff.get_view("r").is_some() { fail .InvalidMessage }
+            read_events(mut effects, diff)?
+            client.apply(diff)?
+        },
+        "live_patch" | "live_redirect" | "redirect" => {
+            effects.visit = .Some(read_visit(event, packet.payload)?)
+            if departing(effects) { client.mounted = false }
+        },
+        _ => fail .Unsupported,
+    }
+    effects
+}

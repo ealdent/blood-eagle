@@ -1,0 +1,67 @@
+/// Exclusive, single-process account directory with stable atomic writes.
+namespace accountstore
+
+pub struct Store {
+    priv file: std.sync.Shared<std.sync.Mutex<kv.KvDb>>
+}
+
+pub fn Store.open(path: str) -> Store needs { std.sys.Fs } fails { auth.Error } {
+    let file = kv.KvDb.open(path) ?? fail auth.Error.Storage
+    Store { file: std.sync.Shared.new_mutex(move file) }
+}
+
+pub fn Store.close(move store: Store) needs { std.sys.Fs } fails { auth.Error } {
+    let Store { file } = move store
+    match move std.sync.Shared.try_unwrap_mutex(move file) {
+        .Ok(db) => kv.KvDb.close(move db) ?? fail auth.Error.Storage,
+        .Err(other) => {
+            std.sync.Shared.release_mutex_with(move other) { move db => kv.KvDb.close_quiet(move db) }
+            fail auth.Error.Storage
+        },
+    }
+}
+
+pub fn Store.release(move store: Store) needs { std.sys.Fs } {
+    let Store { file } = move store
+    std.sync.Shared.release_mutex_with(move file) { move db => kv.KvDb.close_quiet(move db) }
+}
+
+priv fn scan(file: kv.KvDb, limit: u64) -> Vec<auth.Row> needs { std.sys.Fs } fails { auth.Error } {
+    let rows: Vec<auth.Row> = []
+    let invalid = false
+    let _ = file.scan_prefix_each_while(b"") { k, v =>
+        if rows.len() >= limit || k.len() > 45 || v.len() > 1048576 {
+            invalid = true
+            return false
+        }
+        let key = std.bytes.to_str(k) ?? { invalid = true; return false }
+        let value = std.bytes.to_str(v) ?? { invalid = true; return false }
+        rows.push(auth.Row { key, value })
+        true
+    } ?? fail auth.Error.Storage
+    if invalid { fail auth.Error.Storage }
+    move rows
+}
+
+pub layer Journal(store: Store): auth.Storage needs { std.sys.Fs } {
+    fn load(limit: u64) -> Vec<auth.Row> fails { auth.Error } {
+        store.file.with_mutex { file => scan(file, limit)? }
+    }
+
+    fn commit(batch: [auth.Mutation]) fails { auth.Error } {
+        if batch.is_empty() { return }
+        let changes = kv.WriteBatch.new()
+        for edit in batch {
+            if edit.key.len() > 45 { fail auth.Error.Storage }
+            if edit.value is .Some(value) {
+                if value.len() > 1048576 { fail auth.Error.Storage }
+                changes.put(edit.key, value)
+            } else {
+                changes.delete(edit.key)
+            }
+        }
+        store.file.with_mutex { mut file =>
+            file.write_batch_with(changes, .Stable) ?? fail auth.Error.Storage
+        }
+    }
+}

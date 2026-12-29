@@ -1,0 +1,79 @@
+namespace vitals
+
+test "activity labels start at dispatch and unwind out of order within one bounded registry" {
+    let meter = Meter.new(2, true)
+    defer meter.release()
+    let pattern = "/objects/{id}"
+    provide { std.sys.Clock.Live, endpoint.Silent, Observe(meter) } {
+        endpoint.Observer.start(1, "GET", pattern)
+        endpoint.Observer.start(2, "PATCH", pattern)
+        endpoint.Observer.start(3, "GET", pattern)
+        endpoint.Observer.start(4, "GET", "/overflow")
+        endpoint.Observer.start(5, "GET", "")
+        let open = meter.snapshot()
+        assert open.active == 5 && open.total.requests == 0
+        assert open.routes.len() == 2 && open.routes[0].counts.requests == 0
+        let .Some(reads) = open.routes[0].activity else { assert false; return }
+        let .Some(writes) = open.routes[1].activity else { assert false; return }
+        let .Some(other) = open.unlabelled_activity else { assert false; return }
+        assert reads.active == 2 && reads.peak == 2 && writes.active == 1 && writes.peak == 1
+        assert other.active == 2 && other.peak == 2
+        let edit = sample_event(pattern, 422, 12)
+        edit.method = "PATCH"
+        endpoint.Observer.finish(edit)
+        endpoint.Observer.finish(sample_event(pattern, 200, 18))
+        endpoint.Observer.finish(sample_event("", 404, 25))
+        let midway = meter.snapshot()
+        assert midway.active == 2 && midway.total.requests == 3 && midway.unlabelled == 1
+        let text = prometheus(midway)
+        assert text.contains("blood_eagle_route_active{method=\"GET\",route=\"/objects/{id}\"} 1\n")
+        assert text.contains("blood_eagle_route_peak_active{method=\"GET\",route=\"/objects/{id}\"} 2\n")
+        assert text.contains("blood_eagle_route_active{method=\"PATCH\",route=\"/objects/{id}\"} 0\n")
+        assert text.contains("blood_eagle_unlabelled_active 1\n")
+        assert text.contains("blood_eagle_unlabelled_peak_active 2\n")
+        assert !text.contains("/overflow")
+        endpoint.Observer.finish(sample_event("/overflow", 200, 35))
+        endpoint.Observer.finish(sample_event(pattern, 200, 41))
+        let done = meter.snapshot()
+        assert done.active == 0 && done.peak == 5 && done.unlabelled == 2 && done.total.requests == 5
+        let .Some(closed) = done.routes[0].activity else { assert false; return }
+        let .Some(extra) = done.unlabelled_activity else { assert false; return }
+        assert closed.active == 0 && closed.peak == 2 && extra.active == 0 && extra.peak == 2
+        assert open.active == 5 && open.total.requests == 0
+    }
+}
+
+test "zero route limit can track aggregate activity and the default omits the new fields" {
+    let aggregate = Meter.new(0, true)
+    defer aggregate.release()
+    aggregate.start("GET", "/zero")
+    let current = aggregate.snapshot()
+    let .Some(other) = current.unlabelled_activity else { assert false; return }
+    assert other.active == 1 && current.routes.is_empty()
+    aggregate.finish(sample_event("/zero", 200, 1))
+    assert prometheus(aggregate.snapshot()).contains("blood_eagle_unlabelled_active 0\n")
+
+    let standard = Meter.new()
+    defer standard.release()
+    standard.start("GET", "/one")
+    let pending = standard.snapshot()
+    assert pending.active == 1 && pending.routes.is_empty()
+    standard.finish(sample_event("/one", 200, 1))
+    let done = standard.snapshot()
+    assert done.routes.len() == 1 && done.routes[0].activity.is_none()
+    assert !std.json.encode(done).contains("activity") && !prometheus(done).contains("route_active")
+}
+
+test "a refusal leaves the in-flight count and peak of the occupied route unchanged" {
+    let meter = Meter.new(1, true)
+    defer meter.release()
+    meter.start("GET", "/wait")
+    provide { http.WorkerLane.None, ObserveAdmission(meter) } { refuse_once("/wait") }
+    let busy = meter.snapshot()
+    let .Some(a) = busy.routes[0].activity else { assert false; return }
+    assert busy.routes[0].refused == .Some(1) && a.active == 1 && a.peak == 1
+    meter.finish(sample_event("/wait", 200, 1))
+    let done = meter.snapshot()
+    let .Some(b) = done.routes[0].activity else { assert false; return }
+    assert b.active == 0 && b.peak == 1 && done.routes[0].counts.requests == 1
+}

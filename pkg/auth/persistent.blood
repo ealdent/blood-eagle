@@ -1,0 +1,137 @@
+namespace auth
+
+priv fn flush(mut db: Durable) needs { Storage } fails { Error } {
+    if db.directory.batch.is_empty() { return }
+    Storage.commit(db.directory.batch) ?? {
+        db.failed = true
+        fail Error.Storage
+    }
+    db.directory.batch.clear()
+}
+
+priv fn commit<R>(mut db: Durable, move result: std.Result<R, Error>) -> R needs { Storage } fails { Error } {
+    // A refused command may still have reclaimed expired rows.
+    flush(mut db)?
+    match move result { .Ok(value) => move value, .Err(err) => fail err }
+}
+
+pub fn Durable.prune(mut db: Durable, now: u64) needs { Storage } fails { Error } {
+    if db.failed { fail Error.Storage }
+    db.directory.prune(now)
+    flush(mut db)?
+}
+
+priv fn reserve(db: std.sync.Shared<std.sync.Mutex<Durable>>) fails { Error } {
+    db.with_mutex { mut state =>
+        if state.failed { fail Error.Storage }
+        if state.directory.password_jobs >= state.directory.config.max_password_jobs { fail Error.Capacity }
+        state.directory.password_jobs += 1
+    }
+}
+
+priv fn release(db: std.sync.Shared<std.sync.Mutex<Durable>>) {
+    db.with_mutex { mut state => state.directory.password_jobs -= 1 }
+}
+
+priv fn revoke_tokens(mut d: Directory, token: str, now: u64) -> u64 fails { Error } {
+    let scope = Directory.resume(d, token, now)?
+    revoke(mut d, scope.user)
+}
+
+/// The storage service bound here must be the same one used to open db.
+/// Commits are serialized. Password work runs independently of that lock.
+pub layer Persistent(db: std.sync.Shared<std.sync.Mutex<Durable>>): Accounts needs { Storage, std.sys.Random } {
+    fn request(email: str, now: u64, register: bool) -> Option<Delivery> fails { Error } {
+        let raw = random_token()?
+        db.with_mutex { mut state =>
+            if state.failed { fail Error.Storage }
+            let result = try directory_request(mut state.directory, email, move raw, now, register)
+            commit(mut state, move result)?
+        }
+    }
+    fn consume(token: str, now: u64) -> Grant fails { Error } {
+        let raw = random_token()?
+        db.with_mutex { mut state =>
+            if state.failed { fail Error.Storage }
+            let result = try directory_consume(mut state.directory, token, move raw, now)
+            commit(mut state, move result)?
+        }
+    }
+    fn resume(token: str, now: u64) -> Scope fails { Error } {
+        db.with_mutex { state => state.resume(token, now)? }
+    }
+    fn renew(token: str, now: u64) -> Grant fails { Error } {
+        let raw = random_token()?
+        db.with_mutex { mut state =>
+            if state.failed { fail Error.Storage }
+            let result = try directory_renew(mut state.directory, token, move raw, now)
+            commit(mut state, move result)?
+        }
+    }
+    fn logout(token: str) -> bool fails { Error } {
+        db.with_mutex { mut state =>
+            if state.failed { fail Error.Storage }
+            let removed = remove_session(mut state.directory, fingerprint(token))
+            flush(mut state)?
+            removed
+        }
+    }
+    fn logout_all(token: str, now: u64) -> u64 fails { Error } {
+        db.with_mutex { mut state =>
+            if state.failed { fail Error.Storage }
+            let result = try revoke_tokens(mut state.directory, token, now)
+            commit(mut state, move result)?
+        }
+    }
+    fn change_email(token: str, email: str, now: u64) -> Delivery fails { Error } {
+        let raw = random_token()?
+        db.with_mutex { mut state =>
+            if state.failed { fail Error.Storage }
+            let result = try directory_change_email(mut state.directory, token, email, move raw, now)
+            commit(mut state, move result)?
+        }
+    }
+    fn confirm_email(token: str, proof: str, now: u64) -> Grant fails { Error } {
+        let raw = random_token()?
+        db.with_mutex { mut state =>
+            if state.failed { fail Error.Storage }
+            let result = try directory_confirm_email(mut state.directory, token, proof, move raw, now)
+            commit(mut state, move result)?
+        }
+    }
+    fn set_password(token: str, password: str, now: u64) -> Grant fails { Error } {
+        let _ = db.with_mutex { state =>
+            if state.failed { fail Error.Storage }
+            recent(state.directory, token, now)?
+        }
+        reserve(db)?
+        defer release(db)
+        let encoded = encode_password(password)?
+        let raw = random_token()?
+        db.with_mutex { mut state =>
+            if state.failed { fail Error.Storage }
+            let result = try replace_password(mut state.directory, token, move encoded, move raw, now)
+            commit(mut state, move result)?
+        }
+    }
+    fn sign_in(email: str, password: str, now: u64) -> Grant fails { Error } {
+        let address = normalize(email) ?? fail Error.InvalidCredentials
+        reserve(db)?
+        defer release(db)
+        let check = db.with_mutex { state => challenge(state.directory, address) }
+        let verified = verify(check, password)?
+        let raw = random_token()?
+        db.with_mutex { mut state =>
+            if state.failed { fail Error.Storage }
+            let result = try finish_login(mut state.directory, address, verified, move raw, now)
+            commit(mut state, move result)?
+        }
+    }
+}
+
+/// Local read only. Reject an uncertain commit even if its old cache still
+/// contains a live token. Suitable inside a try_with_mutex callback.
+pub fn Durable.resume(db: Durable, token: str, now: u64) -> Scope fails { Error } {
+    if db.failed { fail Error.Storage }
+    Directory.resume(db.directory, token, now)?
+}

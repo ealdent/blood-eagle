@@ -1,0 +1,139 @@
+namespace channels
+
+/// Opaque process-local identifiers. Event data never includes raw names,
+/// query parameters, identities, join references or application payloads.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Operation { Connect, Disconnect, Join, Leave, Dispatch, Failure, Overload }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Cause {
+    None, Denied, Invalid, Unmatched, Stale, Application, Capacity, Membership,
+    Metadata, MessageBytes, JsonValues, Mailbox, Origin, Session, Batch, Fragment, Timeout,
+}
+
+@derive(Copy, std.Json)
+pub struct Observation {
+    pub operation: Operation
+    pub transport: Transport
+    pub peer: u64 = 0
+    pub channel: u64 = 0
+    pub cause: Cause = .None
+}
+
+@derive(Copy, std.Json)
+pub struct Counts {
+    pub connects: u64 = 0
+    pub disconnects: u64 = 0
+    pub joins: u64 = 0
+    pub leaves: u64 = 0
+    pub dispatches: u64 = 0
+    pub failures: u64 = 0
+    pub overloads: u64 = 0
+    pub dropped: u64 = 0
+}
+
+pub struct Batch {
+    pub counts: Counts
+    pub dropped: u64
+    pub events: Vec<Observation>
+}
+
+priv struct Watch {
+    limit: u64 = 0
+    serial: u64 = 0
+    memberships: u64 = 0
+    counts: Counts = Counts {}
+    topics: Map<str, u64> = Map.new()
+    // Only selected observers keep a separate identity for each
+    // committed join. A private generation is never an export value.
+    peer_details: bool = false
+    join_ids: Map<u64, u64> = Map.new()
+    owners: Map<u64, Membership> = Map.new()
+    events: Vec<Observation> = []
+    dropped: u64 = 0
+}
+
+pub fn Hub.instrument(mut h: Hub, limit: u64 = 256, peer_details: bool = false) -> bool {
+    if limit == 0 || limit > 4096 || h.serial != 0 || h.mail.watch.limit != 0 { return false }
+    h.mail.watch.limit = limit
+    h.mail.watch.peer_details = peer_details
+    true
+}
+
+pub fn Hub.instrumented(h: Hub) -> bool { h.mail.watch.limit != 0 }
+
+pub fn Hub.has_observations(h: Hub) -> bool { !h.mail.watch.events.is_empty() }
+
+/// Counts are cumulative, including events that exceeded this batch's
+/// capacity. Dropped is the number lost since the previous drain.
+pub fn Hub.observations(mut h: Hub) -> Batch {
+    let dropped = h.mail.watch.dropped
+    h.mail.watch.dropped = 0
+    Batch { counts: h.mail.watch.counts, dropped, events: std.mem.take(mut h.mail.watch.events) }
+}
+
+/// Optionally return a consumed batch to this owner. Keep records
+/// delivered after the drain, even when a consumer returns an older batch.
+pub fn Hub.recycle(mut h: Hub, move batch: Batch) {
+    if !h.instrumented() || h.has_observations() { return }
+    let Batch { events, .. } = move batch
+    if events.cap() > std.num.max(4u64, h.mail.watch.limit * 2) { return }
+    events.clear()
+    h.mail.watch.events = move events
+}
+
+priv fn note(mut watch: Watch, event: Observation) {
+    if watch.limit == 0 { return }
+    match event.operation {
+        .Connect => watch.counts.connects = watch.counts.connects.saturating_add(1),
+        .Disconnect => watch.counts.disconnects = watch.counts.disconnects.saturating_add(1),
+        .Join => watch.counts.joins = watch.counts.joins.saturating_add(1),
+        .Leave => watch.counts.leaves = watch.counts.leaves.saturating_add(1),
+        .Dispatch => watch.counts.dispatches = watch.counts.dispatches.saturating_add(1),
+        .Failure => watch.counts.failures = watch.counts.failures.saturating_add(1),
+        .Overload => watch.counts.overloads = watch.counts.overloads.saturating_add(1),
+    }
+    if watch.events.len() >= watch.limit {
+        watch.dropped = watch.dropped.saturating_add(1)
+        watch.counts.dropped = watch.counts.dropped.saturating_add(1)
+    } else { watch.events.push(event) }
+}
+
+@inline priv fn observe(
+    mut mail: Mailboxes, operation: Operation, id: u64, topic: str = "", cause: Cause = .None,
+) {
+    if mail.watch.limit == 0 { return }
+    let .Some(peer) = mail.peers.get_view(id) else { return }
+    let channel = if topic.is_empty() { 0u64 } else { mail.watch.topics.lookup(topic) ?? 0 }
+    note(mut mail.watch, Observation { operation, peer: id, channel, cause, transport: peer.transport })
+}
+
+/// Record refusals before connection admission or outside channel dispatch.
+pub fn Hub.refusal(mut h: Hub, transport: Transport, cause: Cause, peer: u64 = 0, overload: bool = false) {
+    if !h.instrumented() { return }
+    let operation: Operation = if overload { .Overload } else { .Failure }
+    note(mut h.mail.watch, Observation { operation, transport, cause, peer })
+}
+
+@inline priv fn observe_join(mut mail: Mailboxes, id: u64, topic: str, generation: u64) {
+    if mail.watch.limit == 0 { return }
+    if !mail.watch.topics.contains(topic) && mail.watch.serial != std.u64.MAX {
+        mail.watch.serial += 1
+        mail.watch.topics.insert(topic.clone(), mail.watch.serial)
+    }
+    mail.watch.memberships += 1
+    observe(mut mail, .Join, id, topic)
+    if mail.watch.peer_details {
+        let number = mail.watch.counts.joins
+        mail.watch.join_ids.insert(generation, number)
+        let channel = mail.watch.topics.lookup(topic) ?? 0
+        mail.watch.owners.insert(number, Membership { peer: id, channel })
+    }
+}
+
+priv fn observe_leave(mut mail: Mailboxes, id: u64, topic: str, last: bool) {
+    if mail.watch.limit == 0 { return }
+    observe(mut mail, .Leave, id, topic)
+    if last { let _ = mail.watch.topics.remove(topic) }
+    mail.watch.memberships -= 1
+}

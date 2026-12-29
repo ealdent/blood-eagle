@@ -1,0 +1,117 @@
+namespace auth
+
+priv fn deliver(email: str, now: u64) -> Delivery needs { Accounts } fails { Error } {
+    Accounts.request(email, now, true)? ?? fail Error.InvalidCredentials
+}
+
+priv fn register(email: str, now: u64) -> Grant needs { Accounts } fails { Error } {
+    Accounts.consume(deliver(email, now)?.token, now)?
+}
+
+test "normalized addresses and bounded configuration" {
+    assert normalize("  Sam+Books@EXAMPLE.com ")? == "sam+books@example.com"
+    for bad in ["sam", "", "@example", "sam@", "a b@c", "a..b@c", "a@b.", "a@..c", "a@@b", "a@-xyz", "a@b-.c"] {
+        assert (try normalize(bad)).is_err()
+    }
+    assert (try Directory.new(Config { max_sessions: 0 })).is_err()
+    assert (try Directory.new(Config { login_secs: 1 })).is_err()
+}
+
+test "one-time registration, resend cooldown, sign-in, expiry and revocation" {
+    provide { std.sys.Random.Live } {
+        let db = std.sync.Shared.new_mutex(Directory.new(Config {
+            login_secs: 40, resend_secs: 10, session_secs: 300, recent_secs: 60,
+        })?)
+        defer std.sync.Shared.release_mutex(move db)
+        provide { Memory(db) } {
+            assert Accounts.request("me@example.com", 100, false)?.is_none()
+            let first = deliver("Me@example.com", 100)?
+            assert first.address == "me@example.com"
+            assert Accounts.request(first.address, 109, true)?.is_none()
+            let second = deliver(first.address, 110)?
+            assert (try Accounts.consume(first.token, 111)).is_err()
+            assert (try Accounts.consume(second.token, 150)).err() == .Some(.Expired)
+            assert db.with_mutex({ d => d.count() }) == 0
+            let user = register(first.address, 151)?
+            assert user.scope.user.id == 1
+            assert (try Accounts.consume(user.token, 151)).is_err()
+            assert Accounts.resume(user.token, 151)? == user.scope
+            let next = Accounts.renew(user.token, 170)?
+            assert !Accounts.logout(user.token)?
+            assert next.scope == user.scope && next.token != user.token
+            assert next.scope.recent(210, 60) && !next.scope.recent(211, 60)
+            assert (try Accounts.change_email(next.token, "new@example.com", 211)).err() == .Some(.RecentRequired)
+            assert (try Accounts.resume(next.token, 451)).err() == .Some(.Expired)
+            let link = Accounts.request(first.address, 500, false)? ?? fail Error.InvalidCredentials
+            let again = Accounts.consume(link.token, 501)?
+            assert again.scope.user == user.scope.user
+            assert (try Accounts.consume(link.token, 502)).is_err()
+            assert Accounts.logout(again.token)? && !Accounts.logout(again.token)?
+            assert (try Accounts.resume(again.token, 503)).is_err()
+        }
+    }
+}
+
+test "address confirmation binds a recent account and revokes old tokens" {
+    provide { std.sys.Random.Live } {
+        let db = std.sync.Shared.new_mutex(Directory.new()?)
+        defer std.sync.Shared.release_mutex(move db)
+        provide { Memory(db) } {
+            let a = register("a@example.org", 1)?
+            let other = register("A@example.org", 2)?
+            let b = register("b@example.org", 2)?
+            let pending = deliver("a@example.org", 3)?
+            assert (try Accounts.change_email(a.token, "b@example.org", 3)).err() == .Some(.AddressTaken)
+            let link = Accounts.change_email(a.token, "c@example.org", 3)?
+            assert (try Accounts.consume(link.token, 4)).is_err()
+            assert (try Accounts.confirm_email(b.token, link.token, 4)).is_err()
+            let c = Accounts.confirm_email(a.token, link.token, 4)?
+            assert c.scope.user.id == a.scope.user.id
+            assert c.scope.user.email == "c@example.org"
+            assert (try Accounts.consume(pending.token, 5)).is_err()
+            assert (try Accounts.resume(other.token, 5)).is_err()
+            assert (try Accounts.resume(a.token, 5)).is_err()
+            let _ = register(c.scope.user.email, 6)?
+            assert Accounts.logout_all(c.token, 7)? == 2
+            assert (try Accounts.resume(c.token, 8)).is_err()
+            assert Accounts.resume(b.token, 8)? == b.scope
+        }
+    }
+}
+
+test "bounded sessions evict per user and preserve unconsumed links on refusing new users" {
+    provide { std.sys.Random.Live } {
+        let db = std.sync.Shared.new_mutex(Directory.new(Config {
+            max_links: 1, max_sessions: 1, sessions_per_user: 1,
+        })?)
+        defer std.sync.Shared.release_mutex(move db)
+        provide { Memory(db) } {
+            let first = register("a@local", 1)?
+            let second = register("a@local", 2)?
+            assert (try Accounts.resume(first.token, 3)).is_err()
+            let login = deliver("b@local", 3)?
+            assert (try deliver("c@local", 3)).err() == .Some(.Capacity)
+            assert (try Accounts.consume(login.token, 4)).err() == .Some(.Capacity)
+            assert Accounts.logout(second.token)?
+            assert Accounts.consume(login.token, 5)?.scope.user.id == 2
+        }
+    }
+}
+
+test "two workers cannot redeem one grant" {
+    provide { std.sys.Random.Live, std.tasks.PoolTasks } {
+        let db = std.sync.Shared.new_mutex(Directory.new()?)
+        defer std.sync.Shared.release_mutex(move db)
+        provide { Memory(db) } {
+            let login = deliver("a@test", 1)?
+            scope {
+                let a = fork { (try Accounts.consume(login.token, 2)).is_ok() }
+                let b = fork { (try Accounts.consume(login.token, 2)).is_ok() }
+                let first = std.tasks.Task.join_ok<bool>(move a)
+                let second = std.tasks.Task.join_ok<bool>(move b)
+                assert first != second
+            }
+            assert db.with_mutex({ d => d.count() }) == 1
+        }
+    }
+}

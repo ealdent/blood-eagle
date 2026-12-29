@@ -1,0 +1,91 @@
+namespace publisher
+
+priv layer ObserveProfiles: channels.PresenceHandler {
+    fn handle_metas(_event: channels.PresenceEvent, _current: Map<str, presence.Group>) {}
+    fn resync(_topic: str, _current: Option<Map<str, presence.Group>>) {}
+}
+
+priv fn prepare(mut hub: channels.Hub) -> u64 needs { channels.SocketHandler } {
+    assert hub.watch_presence(channels.PresenceWatch {
+        topics: ["room"], profiles: .Some(channels.ProfileLimits {}),
+    })
+    let id = room(mut hub)
+    let _ = hub.pop(id)
+    provide { ObserveProfiles } { hub.flush_presence() }
+    id
+}
+
+priv fn lookup(p: Publisher, mut hub: channels.Hub) -> ProfileResult
+    needs { std.tasks.Tasks, channels.SocketHandler, channels.Guard, channels.Inbox, channels.Calls } {
+    scope {
+        let pending = fork { p.profile_ticket("room", 5000) }
+        wait_for(p, 1)
+        drain(p, mut hub)
+        std.tasks.Task.join_ok<ProfileResult>(move pending)
+    }
+}
+
+priv fn directory(label: str) -> Map<str, presence.Profile> {
+    let rows: Map<str, presence.Profile> = Map.new()
+    let profile = presence.Profile {}
+    profile.fields.insert("label", .Str { value: label.clone() })
+    rows.insert("reader", move profile)
+    rows
+}
+
+test "background profile workers cannot cross owners or publish out of order" {
+    provide { std.tasks.PoolTasks, Registered, channels.Guard.Allow, channels.Inbox.Ignore, channels.Calls.Ignore } {
+        let p = Publisher.new()?
+        defer p.release()
+        let other = Publisher.new()?
+        defer other.release()
+        let hub = channels.Hub.new(channels.Limits {})
+        let id = prepare(mut hub)
+        assert p.profile_ticket("room") is .Rejected(.Closed)
+        assert start(p, Owner { first: 1 }, false, .None)
+        assert start(other, Owner { first: 2 }, false, .None)
+        assert p.profile_ticket("") is .Rejected(.Invalid)
+        assert p.profile_ticket("room", 0) is .Rejected(.Invalid)
+        let .Ready(wrong) = lookup(p, mut hub) else { assert false; return }
+        assert wrong.topic() == "room" && wrong.keys().len() == 1 && wrong.keys()[0] == "reader"
+        assert other.apply_profiles(move wrong, directory("private")) == .Invalid
+        assert other.pending() == 0
+        let .Ready(first) = lookup(p, mut hub) else { assert false; return }
+        let .Ready(second) = lookup(p, mut hub) else { assert false; return }
+        assert p.apply_profiles(move second, directory("new")) is .Queued(_)
+        assert p.apply_profiles(move first, directory("old")) is .Queued(_)
+        assert p.stats().bytes == 50
+        drain(p, mut hub)
+        let body = text(mut hub, id)
+        assert body.contains("new") && body.contains("phx_ref") && hub.pop(id).is_none()
+        assert p.stats().stale == 1 && p.stats().answered == 3 && p.stats().delivered == 1
+        assert p.stats().bytes == 0 && p.answers.len() == 0
+    }
+}
+
+test "profile requests and commits share publisher admission and close waiting producers" {
+    provide { std.tasks.PoolTasks, Registered, channels.Guard.Allow, channels.Inbox.Ignore, channels.Calls.Ignore } {
+        let p = Publisher.new(Config { messages: 1, bytes: 24 })?
+        defer p.release()
+        let hub = channels.Hub.new(channels.Limits {})
+        let id = prepare(mut hub)
+        assert start(p, Owner { first: 3 }, false, .None)
+        let .Ready(large) = lookup(p, mut hub) else { assert false; return }
+        assert p.apply_profiles(move large, directory("oversize")) == .TooLarge
+        let .Ready(full) = lookup(p, mut hub) else { assert false; return }
+        scope {
+            let pending = fork { p.profile_ticket("room", 5000) }
+            wait_for(p, 1)
+            assert p.profile_ticket("room") is .Rejected(.Full)
+            assert p.apply_profiles(move full, directory("x")) == .Full
+            p.close()
+            assert std.tasks.Task.join_ok<ProfileResult>(move pending) is .Closed
+        }
+        assert p.answers.len() == 0 && p.stats().discarded == 1 && hub.pop(id).is_none()
+        let small = Publisher.new(Config { response_bytes: 9 })?
+        defer small.release()
+        assert start(small, Owner { first: 4 }, false, .None)
+        assert lookup(small, mut hub) is .Failed(.TooLarge)
+        assert small.stats().failed == 1
+    }
+}

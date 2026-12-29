@@ -1,0 +1,115 @@
+namespace presence
+
+test "reference-only records preserve exact snapshots and the first replacement" {
+    let t = Tracker.new(Limits {})
+    assert t.set_origin(std.u64.MAX, std.u64.MAX)
+    let peer = Replica.new(std.u64.MAX, std.u64.MAX)
+    let added = t.track("large", 91, "guest", Map.new())?
+    let first = "18446744073709551615.18446744073709551615.1"
+    let expected = std.json.encode(added)
+    peer.apply_owned("large", move added)?
+    let pages: Vec<str> = []
+    assert !t.snapshot<Vec<str>>("large", expected.len() - 1, mut pages, capture_page)
+    assert pages.is_empty()
+    assert t.snapshot<Vec<str>>("large", expected.len(), mut pages, capture_page)
+    assert pages.len() == 1 && pages[0] == expected
+    verify_keys(t, peer)
+    let start = std.perf.heap_allocs()
+    let fields = t.metadata("large", 91)?
+    let end = std.perf.heap_allocs()
+    assert fields.is_empty()
+    if std.perf.steps() == 0 { assert start == end }
+    let change = t.update_with("large", 91, { mut values =>
+        values.insert("status", .Str { value: "awake" })
+    }, .Some(first.clone()))?
+    let left = change.leaves.get("guest")?
+    let joined = change.joins.get("guest")?
+    assert (reference_of(left.metas[0]) ?? "") == first
+    assert left.metas[0].len() == 1
+    let .Str { value: prior } = joined.metas[0].get("phx_ref_prev")? else { assert false; return }
+    assert prior == first
+    peer.apply("large", change)?
+    assert (try t.metadata("large", 91, .Some(first.clone()))).err() == .Some(.StaleReference)
+    verify_keys(t, peer)
+    peer.apply_owned("large", t.update("large", 91, Map.new())?)?
+    let again = t.get_by_key("large", "guest")
+    assert again.metas[0].len() == 2 && again.metas[0].contains("phx_ref_prev")
+    verify_keys(t, peer)
+    peer.apply_owned("large", t.untrack("large", 91) ?? Diff {})?
+    assert peer.count() == 0
+}
+
+test "compact replica references preserve escapes, byte limits and public departure maps" {
+    let peer = Replica.new(3, 4)
+    let fields: Map<str, std.json.Value> = Map.new()
+    fields.insert("phx_ref", .Str { value: "3.4.a\\b\"c\nd" })
+    let changes = Diff {}
+    changes.joins.insert("guest", Group { metas: [move fields] })
+    peer.apply("room", changes)?
+    let groups: Map<str, Group> = Map.new()
+    peer.append("room", mut groups)
+    assert std.json.encode(groups) == std.json.encode(changes.joins)
+    let expected = std.json.encode(Diff { leaves: move groups })
+    assert peer.departure_json("room", expected.len() - 1).is_none()
+    assert peer.departure_json("room", expected.len()) == .Some(expected.clone())
+    assert (try peer.apply_owned("room", move changes)).err() == .Some(.Conflict)
+    let departed = peer.departures()
+    assert departed.len() == 1
+    assert std.json.encode(departed.get("room")?) == expected
+}
+
+test "reading four reference-only device records stays within the public projection budget" {
+    let t = Tracker.new(Limits {})
+    assert t.set_origin(2, 3)
+    let peer = Replica.new(2, 3)
+    for id in 0..4 { peer.apply_owned("large", t.track("large", id, "guest", Map.new())?)? }
+    let result = Group {}
+    let before = std.perf.heap_bytes()
+    let allocations = std.perf.heap_allocs()
+    peer.append_key("large", "guest", mut result)
+    let used = std.perf.heap_bytes() - before
+    let count = std.perf.heap_allocs() - allocations
+    assert result.metas.len() == 4 && result.metas[3].len() == 1
+    if std.perf.steps() == 0 {
+        assert used <= 2048
+        assert count <= 26
+    }
+}
+
+test "bare local edits emit the latest two references in order and keep the allocation budget" {
+    let t = Tracker.new(Limits {})
+    assert t.set_origin(5, 7)
+    let peer = Replica.new(5, 7)
+    peer.apply_owned("large", t.track("large", 45, "guest", Map.new())?)?
+    for n in 1..4 {
+        let before = std.perf.heap_allocs()
+        let changed = t.update("large", 45, Map.new())?
+        let used = std.perf.heap_allocs() - before
+        if std.perf.steps() == 0 { assert used <= 25 }
+        let prior = "5.7.$n"
+        let next = "5.7.${n + 1}"
+        let left = changed.leaves.get("guest")?
+        assert (reference_of(left.metas[0]) ?? "") == prior
+        let joined = changed.joins.get("guest")?
+        assert joined.metas[0].len() == 2
+        let keys = joined.metas[0].keys_view()
+        assert keys[0] == "phx_ref" && keys[1] == "phx_ref_prev"
+        let .Str { value: previous } = joined.metas[0].get("phx_ref_prev")? else { assert false; return }
+        assert previous == prior
+        assert (reference_of(joined.metas[0]) ?? "") == next
+        let expected = std.json.encode(Diff { joins: changed.joins.clone() })
+        peer.apply_owned("large", move changed)?
+        verify_keys(t, peer)
+        let pages: Vec<str> = []
+        assert t.snapshot<Vec<str>>("large", expected.len(), mut pages, capture_page)
+        assert pages.len() == 1 && pages[0] == expected
+        assert t.metadata("large", 45, .Some(next.clone()))?.is_empty()
+        assert (try t.metadata("large", 45, .Some(prior.clone()))).err() == .Some(.StaleReference)
+    }
+    let last = t.untrack("large", 45) ?? Diff {}
+    let group = last.leaves.get("guest")?
+    let .Str { value: prior } = group.metas[0].get("phx_ref_prev")? else { assert false; return }
+    assert prior == "5.7.3"
+    peer.apply_owned("large", move last)?
+    assert peer.count() == 0
+}

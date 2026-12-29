@@ -1,0 +1,161 @@
+namespace phxview
+
+priv fn form_command(name: str, target: str, data: str) -> str fails { Error, std.json.Bad } {
+    let command = Actions.new()
+    command.push(name, target, std.json.Value.parse(data)?)?
+    command.encode()
+}
+
+test "rendered form commands keep typed metadata separate and override the form target" {
+    let check = form_command("check", "", r#"{"source":"command","count":2}"#)?
+    let move_up = form_command("change", "notice", r#"{"source":"command","flag":true}"#)?
+    let record = form_command("record", "notice", r#"{"draft":2}"#)?
+    let body = html.strict"""
+        <form id="entry" method="post" action="/entry" phx-change="$check" phx-submit="$record"
+            phx-value-source="form" phx-value-area="Coast &amp; marsh">
+          <input type="hidden" name="action" value="record">
+          <input name="species">
+        </form>
+        <form id="activity" method="post" action="/sightings" phx-submit="$move_up" phx-target="#shelf-toolbar"
+            phx-value-key="metadata" phx-value-source="form">
+          <input type="hidden" name="key" value="bird-3">
+          <button name="action" value="first">Move to top</button>
+        </form>
+        """?
+    let client = controls_client(body)?
+    let edit = FormFill { values: [("species", "House sparrow")] }
+    let change = client.change_form("entry", "species", edit)?
+    let meta = change.payload.get("meta")?
+    assert change.payload.get("event")?.as_str() == .Some("check") && change.payload.get_view("cid").is_none()
+    assert meta.len() == 4 && meta.get("_target")?.as_str() == .Some("species")
+    assert meta.get("source")?.as_str() == .Some("command") && meta.get("count")?.as_u64() == .Some(2)
+    assert meta.get("area")?.as_str() == .Some("Coast & marsh")
+    assert change.payload.get("value")?.as_str() == .Some("action=record&species=House+sparrow")
+    let saved = client.submit_form("entry", edit)?
+    assert saved.payload.get("event")?.as_str() == .Some("record") && saved.payload.get_view("cid").is_none()
+    assert saved.payload.get("meta")?.get("draft")?.as_u64() == .Some(2)
+    let query = ElementQuery { tag: "form", attrs: [("action", "/sightings")] }
+    let choice = choose_button("Move to top")
+    let fields = read_form_element(body, query, choice)?.encoded()?
+    assert fields == "key=bird-3&action=first"
+    let submit = client.submit_form_element(query, choice)?
+    assert submit.payload.get("event")?.as_str() == .Some("change")
+    assert submit.payload.get("cid")?.as_u64() == client.id("editor")
+    assert submit.payload.get("value")?.as_str() == .Some(fields)
+    let sent = submit.payload.get("meta")?
+    assert sent.len() == 3 && sent.get("source")?.as_str() == .Some("command")
+    assert sent.get("key")?.as_str() == .Some("metadata") && sent.get("flag")?.as_bool() == .Some(true)
+}
+
+test "rendered form commands on individual fields and file pickers keep the current destination" {
+    let check = form_command("lookup", "notice", r#"{"_target":"lookup","source":"field"}"#)?
+    let offer = form_command("offer", "notice", r#"{"origin":"picker"}"#)?
+    let client = controls_client(html.strict"""
+        <form id="upload" phx-change="all" phx-target="#shelf-toolbar" phx-value-site="one">
+          <input name="token" type="hidden" value="unchanged">
+          <input name="term" phx-change="$check" phx-value-site="input">
+          <input id="subject" type="file" name="notes" phx-change="$offer"
+              data-phx-upload-ref="image" data-phx-active-refs="" data-phx-preflighted-refs="">
+        </form>
+        """?)?
+    let change = client.change_form_element(ElementQuery { tag: "form" }, "term",
+        FormFill { values: [("term", "salt water")] })?
+    assert change.payload.get("event")?.as_str() == .Some("lookup")
+    assert change.payload.get("cid")?.as_u64() == client.id("editor")
+    assert change.payload.get("value")?.as_str() == .Some("term=salt+water")
+    let meta = change.payload.get("meta")?
+    assert meta.get("_target")?.as_str() == .Some("lookup")
+    assert meta.get("site")?.as_str() == .Some("one") && meta.get("source")?.as_str() == .Some("field")
+    let (_, file) = client.select_files("upload", "subject", [(1u64, test_file("one.txt", 1))])?
+    assert file.payload.get("event")?.as_str() == .Some("offer")
+    assert file.payload.get("cid")?.as_u64() == client.id("editor")
+    assert file.payload.get("value")?.as_str() == .Some("")
+    assert file.payload.get("meta")?.get("_target")?.as_str() == .Some("notes")
+    assert file.payload.get("meta")?.get("origin")?.as_str() == .Some("picker")
+    assert file.payload.get("uploads")?.get("image")?.len() == 1
+}
+
+test "rendered form commands apply recovery metadata over old attributes and a new component" {
+    let check = form_command("check", "", r#"{"source":"check","v":1}"#)?
+    let restore = form_command("restore", "shelf-new", r#"{"source":"restore","v":2}"#)?
+    let original = editor_page("first", false, check)?
+    let first = Projection.mount("shelf", original)?
+    let client = TestClient.new("shelf")?
+    client.mount(first.join(original)?.get("rendered")?)?
+    let draft = client.capture_form("book", FormFill { values: [("book[title]", "Local edit")] })?
+    let next = editor_page("next", true, check, restore)?
+    let wire = Projection.mount("shelf", next)?
+    client.mount(wire.join(next)?.get("rendered")?)?
+    let message = client.recover_form(draft)?
+    assert message.payload.get("event")?.as_str() == .Some("restore")
+    assert message.payload.get("cid")?.as_u64() == .Some(2)
+    let fields = message.payload.get("value")?.as_str() ?? fail Error.InvalidMessage
+    assert fields.starts_with("_csrf_token=first&book%5Btitle%5D=Local+edit")
+    let meta = message.payload.get("meta")?
+    assert meta.get("stamp")?.as_str() == .Some("first")
+    assert meta.get("source")?.as_str() == .Some("restore")
+    assert meta.get("v")?.as_u64() == .Some(2)
+    let second = client.capture_form("book")?
+    let auto = editor_page("third", false, check, "")?
+    let last = Projection.mount("shelf", auto)?
+    client.mount(last.join(auto)?.get("rendered")?)?
+    let replay = client.recover_form(second)?
+    assert replay.payload.get("event")?.as_str() == .Some("check")
+    assert replay.payload.get("meta")?.get("source")?.as_str() == .Some("check")
+    let third = client.capture_form("book")?
+    let revised = form_command("check", "", r#"{"source":"check","v":2}"#)?
+    let different = editor_page("fourth", false, revised)?
+    let changed = Projection.mount("shelf", different)?
+    client.mount(changed.join(different)?.get("rendered")?)?
+    let expired = try {
+        let _ = client.recover_form(third)?
+        false
+    } catch { TestFormError.StaleDraft => true, _ => ? }
+    assert expired
+}
+
+test "rendered form commands keep the incoming form context during rejoin" {
+    let recover = form_command("restore", "notice", r#"{"source":"recovery","revision":2}"#)?
+    let body = html.strict"""
+        <form id="book" phx-change="check" phx-auto-recover="$recover" phx-value-source="old">
+          <input name="title">
+        </form>
+        """?
+    let client = controls_client(body)?
+    let draft = client.capture_form("book", FormFill { values: [("title", "Local edit")] })?
+    let next = pulse.Session.mount<u64>(0, { _ =>
+        let frame = pulse.Frame.new()
+        frame.add("editor", html.strict"<p id=\"notice\">Ready</p>"?)?
+        frame.add("toolbar", body.clone())?
+        frame
+    })?
+    let wire = Projection.mount("shelf", next)?
+    client.mount(wire.join(next)?.get("rendered")?)?
+    let message = client.recover_form(draft)?
+    assert message.payload.get("event")?.as_str() == .Some("restore")
+    assert message.payload.get("cid")?.as_u64() == client.id("toolbar")
+    assert message.payload.get("value")?.as_str() == .Some("title=Local+edit")
+    let data = message.payload.get("meta")?
+    assert data.get("_target")?.as_str() == .Some("title") && data.get("source")?.as_str() == .Some("recovery")
+    assert data.get("revision")?.as_u64() == .Some(2)
+}
+
+test "rendered form commands reject multiple pushes and invalid command payloads" {
+    let actions = Actions.new()
+    actions.push("first")?
+    actions.push("second")?
+    let multiple = actions.encode()
+    let malformed = r#"[["push",{"event":"write","value":[1]}]]"#
+    let client = controls_client(html.strict"""
+        <form id="entry" phx-change="$malformed" phx-submit="$multiple"><input name="note"></form>
+        """?)?
+    let repeated = try {
+        let _ = client.submit_form("entry")?
+        false
+    } catch { Error.Unsupported => true, _ => ? }
+    let invalid = try {
+        let _ = client.change_form("entry", "note")?
+        false
+    } catch { Error.InvalidCommand => true, _ => ? }
+    assert repeated && invalid
+}

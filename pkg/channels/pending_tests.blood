@@ -1,0 +1,154 @@
+namespace channels
+
+priv layer Later: SocketHandler {
+    fn connect(request: Connect) -> Option<str> { .Some(request.target.clone()) }
+    fn start_join(_id: u64, identity: str, m: Message, ticket: u64) -> JoinStart {
+        assert ticket != 0 && m.generation == 0
+        if identity == "fast" || m.topic == "local" { return .Local }
+        if m.topic == "busy" { return .Busy }
+        .Deferred
+    }
+    fn cancel_join(_id: u64, _topic: str, ticket: u64) { assert ticket != 0 }
+    fn join(_id: u64, identity: str, m: Message) -> Join {
+        assert m.generation == 0
+        if identity == "fast" || m.topic == "local" { return Join { accept: true } }
+        let .Some(key) = m.state.get_view("profile") else { assert false; return Join { accept: false } }
+        assert key.as_str() == .Some("reader")
+        Join { accept: true, presence: .Some(Tracking { key: identity.clone() }) }
+    }
+    fn after_join(_id: u64, identity: str, m: Message) {
+        assert m.generation != 0 && m.reply_ref.is_none() && m.state.is_empty()
+        if identity == "reader" && m.topic == "pending" {
+            let s = m.payload.get("data") ?? std.json.Value.Null
+            assert s.as_str() == .Some("kept")
+        }
+    }
+    fn handle(_id: u64, _identity: str, _m: Message) -> Action {
+        assert false
+        Action {}
+    }
+    fn leave(_id: u64, _identity: str, _topic: str) {}
+}
+
+priv const PREPARING: str = r#"["1","2","pending","phx_join",{"data":"kept"}]"#
+
+priv fn joining(ticket: u64) -> Message {
+    Message {
+        topic: "pending", event: "phx_join", generation: ticket,
+        join_ref: .Some("1"), reply_ref: .Some("2"),
+    }
+}
+
+test "pending joins consume socket admission but cannot receive messages, run events or publish presence" {
+    provide { Later, Guard.Allow } {
+        let h = Hub.new(Limits { membership: pubsub.Limits { per_subscriber: 2 } })
+        let id = h.connect(Connect { target: "reader" })?
+        assert h.receive(id, PREPARING, false) == .Accepted
+        let first = joining(1)
+        assert h.pending_joins() == 1 && h.waiting_for_join(id, first)
+        assert !h.joined(id, "pending") && !h.current(id, first)
+        assert h.broadcast("pending", .None, Push { event: "test" })?.delivered == 0
+        assert h.pop(id).is_none()
+        assert h.receive(id, r#"["1","3","pending","run",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("unmatched topic")
+        assert h.receive(id, r#"[null,"4","phoenix","heartbeat",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("ok")
+        assert h.receive(id, r#"["5","5","local","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("ok")
+        assert h.receive(id, r#"["6","6","extra","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("capacity")
+        let values: Map<str, std.json.Value> = Map.new()
+        values.insert("profile", .Str { value: "reader" })
+        let plan = JoinDecision.Continue(move values)
+        assert h.complete_join(id, first, move plan) == .Accepted
+        assert next_text(mut h, id).starts_with(r#"["1","2","pending","phx_reply",{"status":"ok""#)
+        assert next_text(mut h, id).contains("presence_state")
+        assert h.pending_joins() == 0 && h.current(id, first)
+        assert h.complete_join(id, first, .Reject(Payload.empty())) == .Ignored
+        assert h.pop(id).is_none()
+    }
+}
+
+test "reuse of a join reference, leave, rejection and disconnect invalidate exactly one request" {
+    provide { Later, Guard.Allow } {
+        let h = Hub.new(Limits {})
+        let id = h.connect(Connect { target: "reader" })?
+        assert h.receive(id, r#"["1","2","busy","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("busy")
+        assert h.receive(id, PREPARING, false) == .Accepted
+        assert h.receive(id, PREPARING, false) == .Accepted
+        assert h.pending_joins() == 1 && h.work_changes() == 1 && h.departures() == 0
+        assert h.complete_join(id, joining(1), .Continue(Map.new())) == .Ignored
+        let wrong = joining(2)
+        wrong.reply_ref = .None
+        assert h.complete_join(id, wrong, .Continue(Map.new())) == .Ignored
+        assert h.receive(id, r#"["old","3","pending","phx_leave",{}]"#, false) == .Ignored
+        assert h.waiting_for_join(id, joining(2)) && h.pop(id).is_none()
+        assert h.receive(id, r#"["1","4","pending","phx_leave",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("ok")
+        assert h.pending_joins() == 0 && h.work_changes() == 2
+        assert h.complete_join(id, joining(2), .Continue(Map.new())) == .Ignored
+        assert h.receive(id, PREPARING, false) == .Accepted
+        assert h.complete_join(id, joining(3), .Reject(Payload.empty())) == .Accepted
+        assert next_text(mut h, id).contains("error") && h.pending_joins() == 0
+        assert h.receive(id, PREPARING, false) == .Accepted
+        assert h.receive(id, r#"["5","5","another","phx_join",{}]"#, false) == .Accepted
+        assert h.pending_joins() == 2 && h.disconnect(id)
+        assert h.work_changes() == 4 && h.pending_joins() == 0 && h.departures() == 0
+        assert h.complete_join(id, joining(4), .Continue(Map.new())) == .Offline
+    }
+}
+
+test "owner drain cancels every pending generation without changing established memberships" {
+    provide { Later, Guard.Allow } {
+        let h = Hub.new(Limits {})
+        let a = h.connect(Connect { target: "a", transport: .WebSocket })?
+        let b = h.connect(Connect { target: "b", transport: .LongPoll })?
+        assert h.receive(a, PREPARING, false) == .Accepted
+        assert h.receive(b, PREPARING, false) == .Accepted
+        assert h.receive(b, r#"["2","3","another","phx_join",{}]"#, false) == .Accepted
+        assert h.receive(a, r#"["3","4","local","phx_join",{}]"#, false) == .Accepted
+        assert h.waiting_for_join(a, joining(1)) && h.waiting_for_join(b, joining(2))
+        assert h.cancel_pending_joins() == 3 && h.cancel_pending_joins() == 0
+        assert h.work_changes() == 3 && h.pending_joins() == 0 && h.departures() == 0
+        assert h.complete_join(a, joining(1), .Continue(Map.new())) == .Ignored
+        assert h.complete_join(b, joining(2), .Reject(Payload.empty())) == .Ignored
+        assert !h.joining(b, "another") && h.members("pending").is_empty()
+        assert h.joined(a, "local") && next_text(mut h, a).contains("ok")
+        assert h.pop(a).is_none() && h.pop(b).is_none()
+        assert h.disconnect(a) && h.disconnect(b)
+        assert h.work_changes() == 4 && h.departures() == 1
+    }
+}
+
+test "membership capacity and authorization are rechecked before async effects" {
+    provide { Later, Guard.Allow } {
+        let h = Hub.new(Limits { membership: pubsub.Limits { per_topic: 1 } })
+        let id = h.connect(Connect { target: "reader" })?
+        let fast = h.connect(Connect { target: "fast" })?
+        assert h.receive(id, PREPARING, false) == .Accepted
+        assert h.receive(fast, PREPARING, false) == .Accepted
+        let values: Map<str, std.json.Value> = Map.new()
+        values.insert("profile", .Str { value: "reader" })
+        let plan = JoinDecision.Continue(move values)
+        assert h.complete_join(id, joining(1), plan.clone()) == .Accepted
+        assert next_text(mut h, id).contains("capacity") && h.pending_joins() == 0
+        assert !h.joined(id, "pending") && h.disconnect(fast)
+        assert h.receive(id, PREPARING, false) == .Accepted
+        h.acknowledge()
+        provide { Revoked } {
+            assert h.complete_join(id, joining(3), move plan) == .Ignored
+        }
+        assert !h.joined(id, "pending") && h.changed().len() == 1
+        assert h.pending_joins() == 0 && h.pop(id).is_none()
+    }
+}
+
+test "join lookup budgets include returned private data and rejection bytes" {
+    let initial: Map<str, std.json.Value> = Map.new()
+    initial.insert("k", .Bool { value: true })
+    let plan = JoinDecision.Continue(move initial)
+    assert plan.fits(10) && !plan.fits(9)
+    let denied = JoinDecision.Reject(Payload.binary([0, 1, 2]))
+    assert denied.fits(3) && !denied.fits(2)
+}

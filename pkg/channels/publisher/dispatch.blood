@@ -1,0 +1,181 @@
+namespace publisher
+
+@derive(Copy)
+priv enum Outcome {
+    Applied(pubsub.Receipt), Notified, Group(pubsub.Receipt, bool), Answered, Deferred, Disconnected(u64), Stale, Failed,
+    Blocked(channels.CallError),
+}
+
+priv fn complete(mut hub: channels.Hub, to: Target, move action: channels.Action)
+    -> Outcome needs { channels.SocketHandler, channels.Guard } {
+    match hub.complete(to.peer, to.message, move action) {
+        .Accepted => .Applied(pubsub.Receipt { delivered: 1 }),
+        .Ignored => .Stale,
+        .Offline => .Stale,
+        _ => .Failed,
+    }
+}
+
+priv fn notification(result: channels.Received) -> Outcome {
+    match result {
+        .Accepted => .Notified,
+        .Ignored | .Offline => .Stale,
+        _ => .Failed,
+    }
+}
+
+priv fn dispatch(mut hub: channels.Hub, move command: Command)
+    -> Outcome needs { channels.SocketHandler, channels.Guard, channels.Inbox } {
+    match move command {
+        .Publish { scope, topic, except, event } => {
+            if scope == .Cluster && !hub.replicating() { return .Failed }
+            let audience: channels.BroadcastScope = if scope == .Local { .Local } else { .All }
+            let receipt = try { hub.publish(topic, except, event, audience)? } catch {
+                channels.Invalid.TooLarge => return .Blocked(.TooLarge),
+                channels.Invalid.Shape => return .Failed,
+                channels.Invalid.Metadata => return .Failed,
+                channels.Invalid.Payload => return .Failed,
+            }
+            .Applied(receipt)
+        },
+        .PublishFrom { scope, sender, topic, event } => {
+            if scope == .Cluster && !hub.replicating() { return .Failed }
+            let audience: channels.BroadcastScope = if scope == .Local { .Local } else { .All }
+            let Sender { peer, generation, topic: source, join_ref, .. } = move sender
+            let reference = channels.Message { generation, topic: source, join_ref, event: "" }
+            let receipt = try {
+                hub.publish_from(peer, reference, topic, event, audience)?
+            } catch {
+                channels.Access.Denied => return .Stale,
+                channels.Access.Capacity => return .Blocked(.Busy),
+                channels.Invalid.TooLarge => return .Blocked(.TooLarge),
+                channels.Invalid.Shape => return .Failed,
+                channels.Invalid.Metadata => return .Failed,
+                channels.Invalid.Payload => return .Failed,
+            }
+            .Applied(receipt)
+        },
+        .PublishTo { remote, topic, event } => match hub.broadcast_to(remote, topic, event) {
+            .Queued => .Applied(pubsub.Receipt {}),
+            .Stale => .Stale,
+            _ => .Failed,
+        },
+        .Destinations(_) => .Failed,
+        .Lease(_) => .Failed,
+        .Call { .. } => .Failed,
+        .Presence { .. } => .Failed,
+        .ProfileKeys(_) => .Failed,
+        .Profiles { change, .. } => {
+            let receipt = try { hub.apply_profiles(move change)? } catch {
+                failure => { if failure == .Stale { return .Stale }; return .Failed },
+            }
+            .Applied(receipt)
+        },
+        .Info { to, event } => notification(hub.info(to.peer, to.message, event)),
+        .Notify { group, event } => .Group(hub.notify_owned(group, move event) ?? return .Failed, true),
+        .Continue(_) => .Failed,
+        .Cast { to, event } => notification(hub.cast(to.peer, to.message, event)),
+        .Disconnect { scope, group } => {
+            if scope == .Cluster && !hub.publish_disconnect(group) { return .Failed }
+            .Disconnected(hub.disconnect_socket(group))
+        },
+        .Send { to, event } => complete(mut hub, to, channels.Action { pushes: [event] }),
+        .Reply { to, ok, payload } => {
+            let reply = if ok { channels.Reply.Ok(move payload) } else { channels.Reply.Error(move payload) }
+            complete(mut hub, to, channels.Action { reply })
+        },
+    }
+}
+
+priv fn take(p: Publisher) -> Option<Envelope> {
+    std.sync.Mutex.with<Mailbox, Option<Envelope>>(p.queue, { mut box =>
+        if box.items.pop_front() is .Some(item) {
+            // Every admitted group has a non-empty name. Keep its slot
+            // and byte credit until the last member, including callbacks.
+            let held = if p.config.notify_batch != 0 &&
+                (item.command is .Notify { .. } || item.command is .Continue(_)) {
+                item.bytes.to_u64()
+            } else {
+                box.stats.pending -= 1
+                box.stats.bytes -= item.bytes.to_u64()
+                0u64
+            }
+            let port: Option<CommandPort> = if item.answer {
+                match p.answers.try_recv() { .Ok(next) => .Some(move next), .Err(_) => .None }
+            } else { .None }
+            .Some(Envelope { command: move item.command, port, held })
+        } else { .None }
+    })
+}
+
+/// Drain only the initial prefix. A callback can enqueue more work safely
+/// because no publisher lock spans message delivery or a session check.
+priv fn drain(p: Publisher, mut hub: channels.Hub, now_ms: u64 = 0)
+    needs { channels.SocketHandler, channels.Guard, channels.Inbox, channels.Calls } {
+    let count = std.num.min(p.config.batch, p.pending())
+    if count == 0 { return }
+    let summary = Stats {}
+    let visits = p.config.notify_batch
+    for _ in 0..count {
+        let .Some(envelope) = take(p) else { break }
+        let Envelope { command, port, held } = move envelope
+        let result = match move port {
+            .Some(ticket) => invoke(mut hub, move command, move ticket, p.config.response_bytes, now_ms),
+            .None => if held == 0 { dispatch(mut hub, move command) }
+                else { visit_group(p, mut hub, move command, held, visits) },
+        }
+        match result {
+            .Applied(receipt) => {
+                summary.applied += 1
+                summary.delivered += receipt.delivered
+                summary.filtered += receipt.filtered
+                summary.refused += receipt.refused
+            },
+            .Answered => {
+                summary.applied += 1
+                summary.answered += 1
+            },
+            .Deferred => {
+                summary.applied += 1
+                summary.deferred_calls += 1
+            },
+            .Notified => {
+                summary.applied += 1
+                summary.notified += 1
+            },
+            .Group(receipt, finished) => {
+                if finished { summary.applied += 1 }
+                if held != 0 { visits -= receipt.delivered + receipt.refused + receipt.filtered }
+                summary.notified += receipt.delivered
+                summary.filtered += receipt.filtered
+                summary.refused += receipt.refused
+            },
+            .Disconnected(n) => {
+                summary.applied += 1
+                summary.disconnected += n
+            },
+            .Stale => { summary.stale += 1 },
+            .Failed | .Blocked(_) => { summary.failed += 1 },
+        }
+        if held != 0 && visits == 0 { break }
+    }
+    std.sync.Mutex.with<Mailbox, ()>(p.queue, { mut box =>
+        box.stats.applied += summary.applied
+        box.stats.notified = box.stats.notified.saturating_add(summary.notified)
+        box.stats.answered += summary.answered
+        box.stats.deferred_calls += summary.deferred_calls
+        box.stats.disconnected = box.stats.disconnected.saturating_add(summary.disconnected)
+        box.stats.stale += summary.stale
+        box.stats.failed += summary.failed
+        box.stats.delivered = box.stats.delivered.saturating_add(summary.delivered)
+        box.stats.filtered = box.stats.filtered.saturating_add(summary.filtered)
+        box.stats.refused = box.stats.refused.saturating_add(summary.refused)
+    })
+}
+
+priv fn record_remote(p: Publisher, count: u64) {
+    if count == 0 { return }
+    std.sync.Mutex.with<Mailbox, ()>(p.queue, { mut box =>
+        box.stats.disconnected = box.stats.disconnected.saturating_add(count)
+    })
+}

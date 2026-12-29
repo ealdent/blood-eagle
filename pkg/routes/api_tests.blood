@@ -1,0 +1,103 @@
+namespace routes
+
+@derive(http.Api)
+pub service Editions {
+    @http.get(path: "/{code}", encoding: .Encoded)
+    fn read(code: str) -> str
+}
+
+priv layer EditionsImpl: Editions {
+    fn read(code: str) -> str { "edition $code" }
+}
+
+@derive(std.Json)
+pub struct BookInput { pub title: str }
+
+@derive(http.Api)
+@http.Api(prefix: "/books")
+pub service Library {
+    @http.get(path: "/{id}", description: "Read a book")
+    @http.query_params(language: "lang")
+    fn show(id: u64, language: Option<str>) -> str
+
+    @http.mount(path: "/editions")
+    fn editions(mut r: http.At<Editions.Http.Routes>) -> http.Response
+
+    @http.post(path: "/", status: 201, max_body: 128)
+    fn create(book: BookInput) -> str
+}
+
+priv layer LibraryImpl: Library {
+    fn show(id: u64, language: Option<str>) -> str {
+        let lang = language ?? "en"
+        "$id/$lang"
+    }
+    fn editions(mut r: http.At<Editions.Http.Routes>) -> http.Response {
+        provide { EditionsImpl } { Editions.Http.handle(mut r) }
+    }
+    fn create(book: BookInput) -> str { "created ${book.title}" }
+}
+
+priv layer BooksApi(move api: Api<Library.Http.Routes>): http.App needs { Library } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register(mut b, api.declarations)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(response) { return response }
+        let at = api.at(req.clone()) catch { http.Answered { answer } => return answer }
+        Library.Http.handle(mut at)
+    }
+}
+
+priv fn library_api() -> Api<Library.Http.Routes> fails { DeclarationError, http.RouteConflict } {
+    let scope = Scope {
+        prefix: "/orgs/{org}", max_body: .Some(64),
+        through: [Pipeline { name: "auth", steps: ["member"] }],
+    }
+    scope.api<Library.Http.Routes>(Library.Http.contract(), 50, "library.blood")?
+}
+
+test "typed service mounts share declaration metadata and dispatch even with interleaved mounts" {
+    let api = library_api()?
+    assert api.declarations.len() == 3
+    let table = api.declarations.clone()
+    assert table[0].handler == "Library.show" && table[0].operation.summary == "Read a book"
+    assert table[1].pattern == "/orgs/{org}/books/editions/{code}" && table[1].encoding == .Encoded
+    assert table[2].operation.status == .Some(201) && table[2].max_body == .Some(64)
+    let row = std.json.decode<Inspection>(inspect(table, .Post, "/orgs/a/books")?)?
+    assert row.success_status == .Some(201) && row.pipelines == ["auth"]
+    let bounded = http.RouterBuilder.new()
+    register_bounded(mut bounded, table)?
+    let router = bounded.compile()?
+    let policy = router.policy(51) ?? return assert false
+    assert policy.encoding == .Encoded && policy.body_plan is .Worker { .. }
+    let urls = links(table)?
+    let generated = Library.Http.Url { prefix: "/orgs/4" }
+    let path = urls.verify(50, generated.of(.Show { id: 7, language: .Some("fr") }))?
+    assert path == "/orgs/4/books/7?lang=fr"
+    assert (try urls.verify(51, path.clone())).is_err()
+    assert (try urls.verify(50, "//example.org/7")).is_err()
+    let edition = urls.path(51, [("org", "4"), ("code", "A/B")])?
+    assert edition == "/orgs/4/books/editions/A%2FB"
+    provide { LibraryImpl, BooksApi(move api) } {
+        let book = http.call(.Get, path)
+        assert book.status == 200 && std.bytes.to_str(book.body.as_bytes())? == "7/fr"
+        let child = http.call(.Get, edition)
+        assert child.status == 200 && std.bytes.to_str(child.body.as_bytes())? == "edition A/B"
+        let created = http.call(.Post, "/orgs/1/books", "Content-Type: application/json", r#"{"title":"Rain"}"#)
+        assert created.status == 201 && std.bytes.to_str(created.body.as_bytes())? == "created Rain"
+        assert http.call(.Post, "/orgs/1/books", "Content-Type: application/json", std.text.repeat("x", 65)).status == 413
+        // A well-formed path outside the declared u64 domain misses the typed route.
+        assert http.call(.Get, "/orgs/1/books/NaN").status == 404
+        assert http.call(.Get, "/orgs/1/books/%FF").status == 400
+        assert http.call(.Get, "/nothing").status == 404
+    }
+}
+
+test "API projection rejects a service contract from another type and ID overflow" {
+    let scope = Scope {}
+    let mismatched: Option<Api<Library.Http.Routes>> = try scope.api<Library.Http.Routes>(Editions.Http.contract(), 0)
+    assert mismatched.is_none()
+    let overflow: Option<Api<Library.Http.Routes>> = try scope.api<Library.Http.Routes>(Library.Http.contract(), std.u32.MAX - 1)
+    assert overflow.is_none()
+}

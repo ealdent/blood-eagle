@@ -1,0 +1,90 @@
+/// Optional endpoint error templates. The application owns its explicit
+/// replies and the error renderer never receives the request or exception.
+namespace errorview
+
+@derive(Copy, Eq, Show)
+pub enum Preferred { Html, Json, Text }
+
+@derive(Copy)
+pub struct Problem {
+    pub request_id: u64
+    pub status: u16
+    pub format: controller.Format
+}
+
+/// Return the encoded text for the selected format. None selects the
+/// framework's public status message. The original status and headers survive.
+pub shareable service View {
+    fn body(problem: Problem) -> Option<str>
+}
+
+pub layer Standard: View {
+    fn body(_problem: Problem) -> Option<str> { .None }
+}
+
+priv fn select(req: http.Request, preferred: Preferred) -> controller.Format {
+    let offered: [controller.Format; 3] = match preferred {
+        .Html => [.Html, .Json, .Text],
+        .Json => [.Json, .Html, .Text],
+        .Text => [.Text, .Html, .Json],
+    }
+    // A malformed or unsupported Accept header must not mask the original error.
+    controller.negotiate(req.header("Accept") ?? "", offered) ?? offered[0]
+}
+
+priv fn bound_representation(res: http.Response) -> bool {
+    if res.headers.is_empty() { return false }
+    res.header("Content-Encoding").is_some() || res.header("Content-Range").is_some()
+        || res.header("Content-Length").is_some() || res.header("Content-Disposition").is_some()
+        || res.header("ETag").is_some() || res.header("Last-Modified").is_some()
+        || res.header("Content-Digest").is_some() || res.header("Repr-Digest").is_some()
+        || res.header("Digest").is_some()
+}
+
+priv fn media(format: controller.Format) -> str {
+    match format {
+        .Html => "text/html; charset=utf-8",
+        .Text => "text/plain; charset=utf-8",
+        _ => format.media(),
+    }
+}
+
+/// Replace the current error body unless its headers describe a specific
+/// representation. Only the public problem fields reach the view.
+/// Keep cookies and protocol metadata,
+/// including Allow, WWW-Authenticate, Retry-After and existing Vary tokens.
+pub fn render(req: http.Request, mut tx: endpoint.Exchange, preferred: Preferred = .Html) needs { View } {
+    let status = tx.response.status
+    if status < 400 || status >= 600 || bound_representation(tx.response) { return }
+    let format = select(req, preferred)
+    let problem = Problem { request_id: tx.request_id, status, format }
+    let page = match View.body(problem) {
+        .Some(text) => http.Response.text(status, move text).with_content_type(media(format)),
+        .None => controller.problem(format, status).with_content_type(media(format)),
+    }
+    std.mem.swap<http.Body>(mut page.body, mut tx.response.body)
+    tx.response = tx.response.with_header("Content-Type", page.content_type)
+    if tx.response.header("Cache-Control").is_none() {
+        tx.response = tx.response.with_header("Cache-Control", "no-store")
+    }
+    let reply = std.mem.replace<http.Response>(mut tx.response, http.Response.empty(500))
+    tx.response = controller.vary_accept(move reply)
+}
+
+priv fn empty_error(res: http.Response) -> bool {
+    res.status >= 400 && res.status < 600 && res.body is .Empty && res.content_type.is_empty()
+}
+
+/// Wrap a site. Its unmatched callback may still replace the routing error,
+/// and its final hook sees the error body selected here.
+pub layer Render(preferred: Preferred): endpoint.Site needs { endpoint.Site, View } {
+    fn unmatched(req: http.Request, mut tx: endpoint.Exchange) {
+        render(req, mut tx, preferred)
+        endpoint.Site.unmatched(req, mut tx)
+    }
+    fn before_send(req: http.Request, mut tx: endpoint.Exchange) {
+        if empty_error(tx.response) { render(req, mut tx, preferred) }
+        endpoint.Site.before_send(req, mut tx)
+    }
+    ..
+}

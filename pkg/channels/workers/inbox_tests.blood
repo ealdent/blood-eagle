@@ -1,0 +1,171 @@
+namespace channelwork
+
+priv fn chosen(_kind: channels.InboxKind, _topic: str, event: str) -> bool { event == "deferred" }
+
+priv layer LocalNotices: channels.Inbox {
+    fn handle_info(_id: u64, _identity: str, _message: channels.Message) -> Option<channels.Action> {
+        .Some(channels.Action { pushes: [channels.Push { event: "inline" }] })
+    }
+    fn socket_id(identity: str) -> Option<str> { .Some("reader:$identity") }
+    fn assigned_group(identity: str, _fields: channels.SocketAssigns) -> Option<str> { .Some("other:$identity") }
+}
+
+priv layer OrderedMessages: Handler {
+    fn inbox(_ctx: Context, identity: str, m: channels.Message, kind: channels.InboxKind) -> channels.Action {
+        assert m.reply_ref.is_none() && identity == "reader" && m.event == "deferred"
+        assert m.socket_assigns.read<str>() == .Some("paid")
+        let fields: Map<str, std.json.Value> = Map.new()
+        if kind == .Info {
+            assert m.state.is_empty() && (try m.payload.get("reason")) is .Ok(body) && body.as_str() == .Some("private")
+            fields.insert("source", .Str { value: "info" })
+        } else {
+            assert kind == .Cast && m.binary is .Some(body) && body[0] == 255
+            assert m.state.get_view("source") is .Some(name) && name.as_str() == .Some("info")
+            fields.insert("source", .Str { value: "cast" })
+        }
+        channels.Action { update_state: .Some(move fields), pushes: [channels.Push { event: "processed" }] }
+    }
+    fn perform(_ctx: Context, _identity: str, m: channels.Message) -> channels.Action {
+        assert m.reply_ref == .Some("client") && m.event == "deferred"
+        assert m.state.get_view("source") is .Some(name) && name.as_str() == .Some("cast")
+        channels.Action { reply: .Ok(channels.Payload.json(m.state)) }
+    }
+}
+
+priv fn complete_notice(pool: Pool, mut hub: channels.Hub, expected: Option<channels.InboxKind>)
+    needs { Handler, channels.SocketHandler, channels.Guard } {
+    let .Ok(.Channel(job)) = pool.ready.try_recv() else { assert false; return }
+    assert job.input.inbox == expected
+    let ctx = Context {
+        peer: job.peer, generation: job_key(job), deadline_ms: job.deadline_ms, state: pool.state.share(),
+    }
+    defer { release_registry(move ctx.state) }
+    let result = invoke(ctx, job, pool.config)
+    assert pool.done.try_send(Finished { generation: job_key(job), result: move result }).is_ok()
+    let _ = harvest(pool, mut hub, 0)
+}
+
+priv fn finish_notice(pool: Pool, mut hub: channels.Hub, move result: Outcome)
+    needs { channels.SocketHandler, channels.Guard } {
+    assert pool.done.try_send(Finished { generation: 1, result: move result }).is_ok()
+    let _ = harvest(pool, mut hub, 0)
+}
+
+priv fn has_text(mut hub: channels.Hub, marker: str) -> bool {
+    let .Some(body) = hub.pop(1) else { return false }
+    let text = std.bytes.to_str(body.bytes) ?? return false
+    text.contains(marker)
+}
+
+priv fn ordered_inbox(pool: Pool) needs {
+    std.sys.Clock, channels.SocketHandler, channels.Guard, channels.Inbox, Handler,
+} fails { channels.Access } {
+    let hub = opened(.Some("paid"))?
+    let .Some(address) = hub.member_reference(1, "room:local") else { assert false; return }
+    provide { Dispatch(pool), DispatchInbox(pool, InboxRules { choose: chosen }), Timed(pool.config.timeout_ms) } {
+        assert channels.Inbox.socket_id("a") == .Some("reader:a")
+        assert channels.Inbox.assigned_group("a", address.socket_assigns) == .Some("other:a")
+        let info = channels.Push { event: "deferred", payload: channels.Payload.json(ErrorReply { reason: "private" }) }
+        let cast = channels.Push { event: "deferred", payload: channels.Payload.binary([255, 0]) }
+        assert hub.info(1, address, info) == .Accepted
+        assert hub.cast(1, address, cast) == .Accepted
+        let frame = r#"["1","client","room:local","deferred",{}]"#
+        assert hub.receive(1, frame, false) == .Accepted
+        assert hub.info(1, address, info) == .Full && !hub.full(1)
+        assert pool.stats().pending == 3 && pool.stats().rejected == 1 && pool.ready.len() == 1
+        assert hub.info(1, address, channels.Push { event: "fast" }) == .Accepted
+        assert has_text(mut hub, "inline")
+        assert hub.cast(1, address, channels.Push { event: "fast" }) == .Ignored
+        assert hub.receive(1, r#"[null,"now","phoenix","heartbeat",{}]"#, false) == .Accepted
+        assert has_text(mut hub, "now") && hub.pop(1).is_none()
+        complete_notice(pool, mut hub, .Some(.Info))
+        assert has_text(mut hub, "processed")
+        complete_notice(pool, mut hub, .Some(.Cast))
+        assert has_text(mut hub, "processed")
+        complete_notice(pool, mut hub, .None)
+        assert has_text(mut hub, "cast") && hub.pop(1).is_none()
+        assert pool.stats().pending == 0 && pool.stats().input_bytes == 0
+        assert pool.timings() is .Some(value) && value.event.callbacks == 3
+    }
+}
+
+test "info, cast and equal named client requests preserve one lane and distinct authority" {
+    provide { std.sys.Host, Reader, channels.Guard.Allow, LocalNotices, OrderedMessages } {
+        let pool = Pool.new(Config {
+            events: ["deferred"], workers: 1, max_in_flight: 4, per_channel: 3, max_input_bytes: 512, timings: true,
+        })?
+        defer pool.release()
+        ordered_inbox(pool)?
+    }
+}
+
+priv fn only_inbox(pool: Pool) needs {
+    std.sys.Clock, channels.SocketHandler, channels.Guard, channels.Inbox,
+} fails { channels.Access } {
+    let hub = opened()?
+    let .Some(address) = hub.member_reference(1, "room:local") else { assert false; return }
+    provide { Dispatch(pool), DispatchInbox(pool, InboxRules { choose: chosen }) } {
+        assert hub.receive(1, r#"["1","user","room:local","deferred",{}]"#, false) == .Accepted
+        assert pool.stats().submitted == 0
+        let large = channels.Push { event: "deferred", payload: channels.Payload.binary(Vec.filled<u8>(128, 0)) }
+        assert hub.info(1, address, large) == .Full && pool.stats().input_rejected == 1
+        assert hub.cast(1, address, channels.Push { event: "deferred" }) == .Accepted
+        assert pool.stats().submitted == 1 && pool.stats().pending == 1 && pool.stats().input_bytes > 0
+    }
+}
+
+test "server-only workers leave every client event local and bound input before admission" {
+    let bad = Config { events: ["deferred"], client_events: false }
+    assert (try bad.validate()).err() == .Some(.Events)
+    provide { std.sys.Host, Reader, channels.Guard.Allow, LocalNotices } {
+        let pool = Pool.new(Config { client_events: false, max_input_bytes: 128 })?
+        defer pool.release()
+        only_inbox(pool)?
+    }
+}
+
+priv fn wrong_answer(pool: Pool) needs {
+    std.sys.Clock, channels.SocketHandler, channels.Guard, channels.Inbox,
+} fails { channels.Access } {
+    let hub = opened()?
+    let .Some(address) = hub.member_reference(1, "room:local") else { assert false; return }
+    provide { Dispatch(pool), DispatchInbox(pool, InboxRules { choose: chosen }) } {
+        let event = channels.Push { event: "deferred" }
+        assert hub.info(1, address, event) == .Accepted
+        let .Ok(.Channel(timed)) = pool.ready.try_recv() else { assert false; return }
+        let _ = harvest(pool, mut hub, timed.deadline_ms)
+        assert hub.pop(1).is_none() && pool.stats().pending == 1 && pool.stats().timed_out == 1
+        finish_notice(pool, mut hub, .Ready(channels.Action { close: true }))
+        assert pool.stats().timed_out == 1 && pool.stats().pending == 0 && hub.pop(1).is_none()
+        assert hub.info(1, address, event) == .Accepted
+        assert hub.cast(1, address, event) == .Accepted
+        assert hub.info(1, address, event) == .Accepted
+        assert pool.ready.try_recv().is_ok()
+        finish_notice(pool, mut hub, .TooLarge)
+        assert pool.stats().too_large == 1 && hub.pop(1).is_none()
+        assert pool.ready.try_recv().is_ok()
+        let invalid = channels.Action {
+            reply: .Error(channels.Payload.empty()), pushes: [channels.Push { event: "leak" }], close: true,
+        }
+        finish_notice(pool, mut hub, .Ready(move invalid))
+        assert hub.pop(1).is_none() && pool.stats().cancelled == 1
+        assert pool.ready.try_recv().is_ok()
+        finish_notice(pool, mut hub, .Ready(channels.Action { pushes: [channels.Push { event: "ok" }] }))
+        assert has_text(mut hub, "ok") && pool.stats().pending == 0 && pool.stats().input_bytes == 0
+        // A submitted head and its waiting sibling both count on shutdown.
+        assert hub.info(1, address, event) == .Accepted
+        assert hub.cast(1, address, event) == .Accepted
+        assert pool.ready.try_recv().is_ok() && pool.stats().input_bytes > 0
+        close(pool)
+        assert pool.stats().pending == 0 && pool.stats().input_bytes == 0 && pool.stats().cancelled == 3
+        assert hub.info(1, address, event) == .Full && !hub.full(1) && hub.pop(1).is_none()
+    }
+}
+
+test "server timeout, oversized result and attempted reply produce no client packet or partial action" {
+    provide { std.sys.Host, Reader, channels.Guard.Allow, LocalNotices } {
+        let pool = Pool.new(Config { max_input_bytes: 256 })?
+        defer pool.release()
+        wrong_answer(pool)?
+    }
+}

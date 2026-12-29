@@ -1,0 +1,67 @@
+namespace routes
+
+priv layer TerminalParent(move table: Vec<Route>, move child: http.Router): http.App {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        register(mut builder, table)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(response) { return response }
+        for route in table {
+            if route.id != req.route_id { continue }
+            let tenant = req.param(0) ?? "none"
+            let response = provide { Child } { route.forward_in_place(mut req, child) }
+            let state = "${req.match_status}|${req.param_count}|${req.pattern}|${req.allow}"
+            return response.with_header("X-Tenant", tenant).with_header("X-Match", state)
+        }
+        http.Response.status(500)
+    }
+}
+
+test "terminal forwards leave child metadata, preserve request bytes and honor tighter body limits" {
+    let scope = Scope { prefix: "/org/{tenant}" }
+    let table = scope.forward(Forward { first_id: 20, path: "/admin", handler: "admin", methods: [.Get, .Post] })?
+    provide { TerminalParent(move table, compile(child_table())?) } {
+        let root = http.call(.Get, "/org/22/admin?tab=new")
+        assert root.status == 200 && root.header("X-Match") == .Some("200|0|/|")
+        assert root.header("X-Tenant") == .Some("22")
+        assert std.bytes.to_str(root.body.as_bytes())? == "44|/|tab=new|||"
+        let posted = http.call(.Post, "/org/team/admin/logs/a%20b?q=a+b&n=3", "X-Marker: seen", "data")
+        assert posted.header("X-Tenant") == .Some("team")
+        assert posted.header("X-Match") == .Some("200|1|/logs/{code}|")
+        assert std.bytes.to_str(posted.body.as_bytes())? == "45|/logs/a%20b|q=a+b&n=3|seen|a%20b|data"
+        let large = http.call(.Post, "/org/team/admin/logs/a", "", "extra")
+        assert large.status == 413 && large.header("X-Match") == .Some("0|0||")
+        let method = http.call(.Get, "/org/team/admin/logs/a")
+        assert method.status == 405 && method.header("X-Match") == .Some("405|0||POST")
+        let miss = http.call(.Get, "/org/team/admin/missing")
+        assert miss.status == 404 && miss.header("X-Match") == .Some("404|0||")
+        let bad = http.call(.Get, "/org/team/admin//bad")
+        assert bad.status == 400 && bad.header("X-Match") == .Some("200|2|/org/{tenant}/admin/*rest|")
+    }
+}
+
+test "owned forwarding clears parent fields even before dispatch and failed rewrites leave input intact" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("GET /org/22/admin?tab=new HTTP/1.1\r\nHost: example.org\r\nX-Marker: seen\r\n\r\n")
+    let cursor = 0u64
+    let .Whole { req: wire } = http.next_request(raw.view_of(), mut cursor, 2048) else { assert false; return () }
+    let req = http.Request.from_wire(wire, move raw)
+    let table = Scope { prefix: "/org/{tenant}" }.forward(Forward {
+        first_id: 20, path: "/admin", handler: "admin", methods: [.Get],
+    })?
+    req.route_id = 20
+    req.param_count = 1
+    req.match_status = 200
+    req.params[0] = std.bytes.Span { off: 9, len: 2 }
+    req.pattern = table[0].pattern.clone()
+    req.allow = "stale"
+    let source = req.head.target
+    assert (try remount(table[1], mut req)).is_err()
+    assert req.head.target.off == source.off && req.head.target.len == source.len
+    assert req.param(0) == .Some("22") && req.allow == "stale" && req.route_id == 20
+    let child = table[0].forwarded(move req)?
+    assert child.match_status == 0 && child.route_id == http.NO_ROUTE && child.param_count == 0
+    assert child.params[0].len == 0 && child.pattern.is_empty() && child.allow.is_empty()
+    assert std.bytes.to_str(child.path())? == "/" && std.bytes.to_str(child.query())? == "tab=new"
+    assert child.header("X-Marker") == .Some("seen")
+}

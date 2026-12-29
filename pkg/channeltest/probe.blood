@@ -1,0 +1,94 @@
+/// Synchronous Phoenix Socket test client. Drive several clients against
+/// one hub, consuming each mailbox in order and checking exact reply refs.
+namespace channeltest
+
+@derive(Copy, Eq, Show)
+pub enum Error { Sequence, Rejected, NotJoined, Empty, Binary, Malformed, Unexpected, Payload, Version, Gap(u64) }
+
+pub struct Probe {
+    pub id: u64,
+    priv seq: u64 = 0,
+    priv codec: Option<ClientCodec> = .None,
+    priv generation: Map<str, str> = Map.new(),
+}
+
+pub fn Probe.connect(mut hub: channels.Hub, request: channels.Connect) -> Probe
+    needs { channels.SocketHandler } fails { channels.Access } {
+    Probe { id: hub.connect(request)? }
+}
+
+pub fn Probe.close(client: Probe, mut hub: channels.Hub) -> bool needs { channels.SocketHandler } {
+    hub.disconnect(client.id)
+}
+
+priv fn next_tag(mut client: Probe) -> str fails { Error } {
+    if client.seq == std.u64.MAX { fail Error.Sequence }
+    client.seq += 1
+    "${client.seq}"
+}
+
+priv fn legacy_frame<T: std.Json>(tag: str, topic: str, event: str, payload: T) -> str {
+    "{\"topic\":${std.json.encode(topic)},\"event\":${std.json.encode(event)},\"payload\":${std.json.encode(payload)},\"ref\":${std.json.encode(tag)}}"
+}
+
+priv fn send<T: std.Json>(mut client: Probe, mut hub: channels.Hub, topic: str, event: str, payload: T) -> str
+    needs { channels.SocketHandler } fails { Error } {
+    let wire = selected(client, hub)?
+    if event != "phx_join" && !hub.joined(client.id, topic) {
+        if event != "phx_leave" || !hub.joining(client.id, topic) { fail Error.NotJoined }
+    }
+    let tag = next_tag(mut client)?
+    let reference = if event == "phx_join" { tag.clone() }
+        else { client.generation.get(topic) ?? fail Error.NotJoined }
+    let frame = if wire == .V1 { legacy_frame(tag, topic, event, payload) }
+        else { "[${std.json.encode(reference)},${std.json.encode(tag)},${std.json.encode(topic)},${std.json.encode(event)},${std.json.encode(payload)}]" }
+    submit(client, mut hub, wire, frame, false)?
+    // A closing callback can still have a correlated reply waiting in
+    // the queue. Retain its reference until the next join attempt.
+    if event == "phx_join" {
+        if hub.joined(client.id, topic) || hub.joining(client.id, topic) {
+            client.generation.insert(topic.clone(), move reference)
+        } else { let _ = client.generation.remove(topic) }
+    }
+    tag
+}
+
+pub fn Probe.join<T: std.Json>(mut client: Probe, mut hub: channels.Hub, topic: str, payload: T) -> str
+    needs { channels.SocketHandler } fails { Error } {
+    send<T>(mut client, mut hub, topic, "phx_join", payload)?
+}
+
+pub fn Probe.push<T: std.Json>(mut client: Probe, mut hub: channels.Hub, topic: str, event: str, payload: T) -> str
+    needs { channels.SocketHandler } fails { Error } {
+    send<T>(mut client, mut hub, topic, event, payload)?
+}
+
+pub fn Probe.leave(mut client: Probe, mut hub: channels.Hub, topic: str) -> str
+    needs { channels.SocketHandler } fails { Error } {
+    send<Map<str, str>>(mut client, mut hub, topic, "phx_leave", Map.new())?
+}
+
+/// Consume exactly one text frame. Binary replies and events have dedicated helpers.
+pub fn Probe.next(client: Probe, mut hub: channels.Hub) -> channels.Message fails { Error } {
+    let wire = selected(client, hub)?
+    let packet = take_packet(client, mut hub, wire)?
+    if packet.binary { fail Error.Binary }
+    let decoded = if wire == .Custom { channels.Serializer.V2 } else { wire }
+    channels.decode(packet.bytes, false, packet.bytes.len(), decoded) ?? fail Error.Malformed
+}
+
+pub fn Probe.event(client: Probe, mut hub: channels.Hub, topic: str, event: str) -> std.json.Value fails { Error } {
+    let message = client.next(mut hub)?
+    if message.topic != topic || message.event != event { fail Error.Unexpected }
+    message.payload
+}
+
+pub fn Probe.reply(client: Probe, mut hub: channels.Hub, topic: str, tag: str, status: str = "ok") -> std.json.Value fails { Error } {
+    let message = client.next(mut hub)?
+    if message.event != "phx_reply" || message.topic != topic || message.reply_ref != .Some(tag.clone()) {
+        fail Error.Unexpected
+    }
+    let actual = message.payload.get("status") ?? fail Error.Malformed
+    if actual.as_str() != .Some(status.clone()) { fail Error.Unexpected }
+    message.payload.get("response") ?? fail Error.Malformed
+}

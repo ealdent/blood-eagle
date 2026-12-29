@@ -1,0 +1,289 @@
+namespace phxboard
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+priv fn visitor(cookies: str) -> Option<str> {
+    let token = http.Cookie.get(cookies, "field_log")?
+    if token.len() != 64 || !std.enc.is_lower_hex(token) { return .None }
+    .Some(token)
+}
+
+priv fn secret() -> Option<str> needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(32) ?? return .None
+    .Some(std.enc.hex_str(bytes))
+}
+
+priv fn equal_token(expected: str, supplied: str) -> bool {
+    expected.len() == supplied.len() && std.crypto.ct_eq(expected, supplied)
+}
+
+priv fn unavailable() -> http.Response {
+    http.Response.text(503, "Log unavailable").with_header("Retry-After", "1")
+}
+
+priv fn expired() -> http.Response {
+    let content = html.strict"""
+        <main id="expired">
+          <h1>Log expired</h1>
+          <p>This browser no longer has access to that field log.</p>
+          <a href="/">Start a new log</a>
+        </main>
+        """ ?? return unavailable()
+    let head = html.strict"<link rel=\"stylesheet\" href=\"/log.css\">" ?? return unavailable()
+    let page = views.document(views.Page { title: "Log expired · Field log", head }, content) ?? return unavailable()
+    http.Response.html(410, page)
+}
+
+priv fn open_log(
+    store: view pulse.Owners<Board>, req: http.Request, mode: Mode, script: str, census: Census,
+) -> http.Response needs { std.sys.Clock, std.sys.Random } {
+    let cookie = visitor(req.header("cookie") ?? "") ?? (secret() ?? return unavailable())
+    let csrf = secret() ?? return unavailable()
+    let ticket = secret() ?? return unavailable()
+    let nonce = std.sys.Random.bytes(16) ?? return unavailable()
+    let root = "log-${std.enc.hex_str(nonce)}"
+    let photos = req.route_id == 30 || req.route_id == 31
+    let automatic = req.route_id == 31 || (!photos && (mode == .Automatic || mode == .External))
+    let board = mount(root, csrf, ticket, automatic, mode != .Native, !photos && mode == .External, photos) ?? return unavailable()
+    board.script = script.clone()
+    if req.route_id == 11 || req.route_id == 19 || req.route_id == 22 || req.route_id == 24 {
+        let child_ticket = secret() ?? return unavailable()
+        let lifetime = if req.route_id == 19 { phxview.ChildMode.Sticky } else { phxview.ChildMode.Nested }
+        let initial: Option<SwiftCount> = if req.route_id == 24 { .Some(latest_count(census)) } else { .None }
+        install_station(mut board, child_ticket, mode, lifetime, req.route_id == 22, move initial) ?? return unavailable()
+    }
+    let header = http.Cookie.format("field_log", cookie, http.CookieOptions {
+        same_site: .Strict, secure: false,
+    }) ?? return unavailable()
+    store.open("$cookie-$root", now_ms(), move board) ?? return unavailable()
+    http.Response.empty(303).with_header("Location", path(root, false)).with_header("Set-Cookie", header)
+}
+
+priv fn text_limits() -> controller.Limits {
+    controller.Limits { bytes: 4096, fields: 12, name_bytes: 32 }
+}
+
+/// The submitter names the command in both the native HTML form and
+/// LiveView's form event. A new entry is accepted once for each next ID.
+priv fn submission(log: pulse.StreamPage<Log, Bird>, form: controller.Params, checking: bool) -> Option<Intent> {
+    let action = form.require("action") ?? return .None
+    if !equal_token(log.model.csrf, form.require("_csrf_token") ?? return .None) { return .None }
+    if action == "record" {
+        let sequence = std.num.parse_u64(form.require("next") ?? return .None) ?? return .None
+        if sequence != log.model.next { return .None }
+        let value = form.require("species") ?? return .None
+        if checking { return .Some(.Check(value)) }
+        return .Some(.Record(value))
+    }
+    if checking { return .None }
+    target(log, form.require("key") ?? return .None, action)
+}
+
+priv fn visit(
+    mut board: Board, route_id: u32, form: controller.Params, mode: Mode,
+) -> http.Response {
+    if route_id == 28 { return http.Response.html(200, outline_page(board, mode) ?? return unavailable()) }
+    if route_id == 29 { return outline_native(mut board, form) }
+    if route_id == 12 { return native_weather(mut board, form) }
+    if route_id == 16 {
+        if !form.all("tally").is_empty() { return native_count(board, form, mode) }
+        return native_mark(mut board, form)
+    }
+    if route_id == 15 {
+        return http.Response.html(200, summary_page(board, mode) ?? return unavailable())
+    }
+    if route_id == 4 {
+        let token = form.require("_csrf_token") ?? return http.Response.text(400, "Missing form token")
+        if !equal_token(board.log.state().model.csrf, token) { return http.Response.empty(403) }
+        let intent = submission(board.log.state(), form, false) ?? return http.Response.text(409, "Review this sighting")
+        apply_detached(mut board, intent) ?? return unavailable()
+        if board.log.state().model.issue.is_empty() {
+            let state = board.log.state().model
+            return http.Response.empty(303).with_header("Location", path(state.root, state.stars))
+        }
+    } else {
+        apply_detached(mut board, .Filter(route_id == 3)) ?? return unavailable()
+    }
+    let doc = page(board, mode) ?? return unavailable()
+    let status = if route_id == 4 { 422u16 } else { 200u16 }
+    http.Response.html(status, move doc)
+}
+
+/// Preserve a one-time HTTP receipt across the handover to a fresh
+/// connected mount. A plain preview ordinarily needs no retained state.
+priv fn prepare_preview(
+    mut board: Board, mode: Mode, stars: bool, notice: str,
+) -> html.Html fails { html.Error, pulse.Error, phxview.Error } {
+    let page = preview_page(board, mode, stars, notice)?
+    board.document_notice = if notice.is_empty() && board.log.state().model.notice.is_empty() { .None }
+        else { .Some(DocumentNotice { stars, text: notice.clone() }) }
+    page
+}
+
+priv fn connected_log() -> http.Response {
+    http.Response.text(409, "This log is open in a connected window. Use that window, or close it and reload before editing.")
+}
+
+/// A second HTTP client cannot advance the frame used for incremental
+/// rendering. The server can explicitly hand one validated form to HTTP.
+/// Counts and print previews only read the log. The observer uses its
+/// own authenticated endpoint and delivers through the owner's inbox.
+priv fn competing_edit(
+    board: Board, route_id: u32, form: controller.Params,
+) -> Option<http.Response> {
+    if route_id != 4 && route_id != 12 && route_id != 16 && route_id != 29 { return .None }
+    if route_id == 16 && !form.all("tally").is_empty() { return .None }
+    let token = form.require("_csrf_token") ?? {
+        if route_id == 4 { return .Some(http.Response.text(400, "Missing form token")) }
+        return .Some(http.Response.empty(403))
+    }
+    if !equal_token(board.log.state().model.csrf, token) { return .Some(http.Response.empty(403)) }
+    if route_id == 12 && prepared_print(board, form) { return .None }
+    // Group sheets only read the index. The print path rechecks its
+    // membership and order and cannot dispatch an edit.
+    if route_id == 29 && sheet_request(form) { return .None }
+    .Some(connected_log())
+}
+
+priv fn existing(
+    store: view pulse.Owners<Board>, req: http.Request, mode: Mode, bus: publisher.Publisher,
+    template: views.Template, census: Census,
+) -> http.Response needs { std.sys.Clock, std.sys.Random } {
+    let cookies = req.header("cookie") ?? ""
+    let cookie = visitor(cookies) ?? return expired()
+    let root = req.param(0) ?? return expired()
+    if root.len() != 36 { return expired() }
+    if req.route_id == 13 || req.route_id == 14 { return observer(store, bus, "$cookie-$root", req, template) }
+    if req.route_id == 20 { return external_request(store, req, "$cookie-$root") }
+    if req.route_id == 10 { return import_request(store, req, "$cookie-$root", mode) }
+    let form = if req.route_id == 4 || req.route_id == 12 || req.route_id == 16 || req.route_id == 17 || req.route_id == 29 {
+        controller.form(req, text_limits()) ?? return http.Response.text(400, "Invalid form")
+    } else { controller.Params {} }
+    let now = now_ms()
+    let ticket = if req.route_id == 17 {
+        secret() ?? return unavailable()
+    } else { http.Cookie.get(cookies, phxview.FLASH_COOKIE) ?? "" }
+    try {
+        store.with_peers("$cookie-$root", now, { mut board, peers =>
+            if peers > 0 {
+                let rejected = competing_edit(board, req.route_id, form)
+                if move rejected is .Some(response) { return move response }
+            }
+            if req.route_id == 17 { return native_finish(mut board, form, ticket, now) }
+            if req.route_id == 12 && !form.all("tally_base").is_empty() {
+                return census_native(mut board, census, bus, form, mode)
+            }
+            if req.route_id == 2 || req.route_id == 3 || req.route_id == 18 {
+                let target = std.bytes.to_str(req.rx.view_span(req.head.target)) ?? ""
+                let notice = board.flash.take(ticket, target, now) ?? ""
+                let response = if req.route_id == 18 {
+                    http.Response.html(200, print_page(board, notice) ?? return unavailable())
+                } else if peers > 0 {
+                    let stars = req.route_id == 3
+                    let document = prepare_preview(mut board, mode, stars, notice) ?? return unavailable()
+                    http.Response.html(200, move document)
+                } else {
+                    if census.enabled { census_reload(mut board, census) ?? return unavailable() }
+                    board.document_notice = .None
+                    install_notice(mut board, notice) ?? return unavailable()
+                    visit(mut board, req.route_id, form, mode)
+                }
+                if notice.is_empty() { return move response }
+                let clear = receipt_cookie("", 0) ?? return unavailable()
+                return response.with_header("Set-Cookie", clear)
+            }
+            visit(mut board, req.route_id, form, mode)
+        })?
+    } catch {
+        reason => if reason == pulse.Error.Gone { expired() } else { unavailable() },
+    }
+}
+
+priv fn javascript(data: str) -> http.Response {
+    if data.is_empty() { return http.Response.empty(404) }
+    http.Response.ok(data.clone()).with_content_type("text/javascript; charset=utf-8")
+}
+
+priv layer Pages(
+    owner: std.sync.Shared<std.sync.Mutex<pulse.Owners<Board>>>, assets: Assets, bus: publisher.Publisher,
+    reports: std.sync.Shared<std.sync.Mutex<SwiftCount>>,
+    controls: std.sync.Shared<std.sync.Mutex<pulse.JobControl<SurveyWork, SurveyAnswer>>>,
+): socket.Requests needs { std.sys.Clock, std.sys.Random } {
+    fn routes(mut routes: http.RouterBuilder) fails { http.RouteConflict } {
+        routes.add(.Get, "/", 1)?
+        routes.add(.Get, "/log/{root}", 2)?
+        routes.add(.Get, "/log/{root}/starred", 3)?
+        routes.add(.Post, "/log/{root}", 4)?
+        routes.add(.Get, "/log.css", 5)?
+        routes.add(.Get, assets.script, 6)?
+        routes.add(.Get, "/phoenix.mjs", 7)?
+        routes.add(.Get, "/phoenix_live_view.esm.js", 8)?
+        routes.add(.Get, "/favicon.ico", 9)?
+        routes.add(.Post, "/log/{root}/import", 10)?
+        routes.add(.Get, "/survey", 11)?
+        routes.add(.Get, "/photos", 30)?
+        routes.add(.Get, "/photos/quick", 31)?
+        routes.add(.Post, "/log/{root}/weather", 12)?
+        routes.add(.Get, "/log/{root}/observer", 13)?
+        routes.add(.Post, "/log/{root}/observer", 14)?
+        routes.add(.Get, "/log/{root}/summary", 15)?
+        routes.add(.Post, "/log/{root}/summary", 16)?
+        routes.add(.Post, "/log/{root}/finish", 17)?
+        routes.add(.Get, "/log/{root}/print", 18)?
+        routes.add(.Get, "/survey/sticky", 19)?
+        routes.add(.Get, "/survey/guide", 22)?
+        routes.add(.Get, "/expired", 23)?
+        routes.add(.Get, "/log/{root}/close", 25)?
+        routes.add(.Post, "/log/{root}/close", 26)?
+        routes.add(.Get, "/closed", 27)?
+        routes.add(.Get, "/log/{root}/index", 28)?
+        routes.add(.Post, "/log/{root}/index", 29)?
+        if assets.team { routes.add(.Get, "/survey/team", 24)? }
+        if assets.mode == .External {
+            routes.add(.Put, "/log/{root}/upload", 20)?
+            routes.add(.Get, "/external.js", 21)?
+        }
+    }
+
+    fn reply(req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let answer = match req.route_id {
+            1 | 2 | 3 | 4 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 17 | 18 | 19 | 20 | 22 | 24 | 28 | 29 | 30 | 31 => {
+                let census = Census { enabled: assets.team, record: reports.share() }
+                defer release_census(move census)
+                let store = owner.with_mutex { registry => registry.share() }
+                defer store.release()
+                if req.route_id == 1 || req.route_id == 30 || req.route_id == 31 || req.route_id == 11 || req.route_id == 19 || req.route_id == 22 || req.route_id == 24 {
+                    // Only admission needs idle storage back. Expiry
+                    // itself is enforced on every visit and event.
+                    let idle = store.collect_expired(now_ms())
+                    if !idle.is_empty() {
+                        let cleanup = controls.with_mutex { handle => handle.share() }
+                        defer cleanup.release()
+                        for old in idle { release_log(old.session, cleanup, bus, true) }
+                    }
+                    open_log(store, req, assets.mode, assets.script, census)
+                } else { existing(store, req, assets.mode, bus, assets.observer_template, census) }
+            },
+            5 => http.Response.ok(assets.css.clone()).with_content_type("text/css; charset=utf-8"),
+            6 => javascript(assets.bootstrap),
+            7 => javascript(assets.phoenix),
+            8 => javascript(assets.liveview),
+            21 => javascript(assets.uploader),
+            23 => expired(),
+            25 | 26 => {
+                let store = owner.with_mutex { registry => registry.share() }
+                defer store.release()
+                let cleanup = controls.with_mutex { handle => handle.share() }
+                defer cleanup.release()
+                close_log(store, req, bus, cleanup)
+            },
+            27 => closed(),
+            _ => http.Response.empty(204),
+        }
+        answer.with_header("Cache-Control", "no-store")
+            .with_header("X-Content-Type-Options", "nosniff")
+            .with_header("Referrer-Policy", "no-referrer")
+            .with_header("Content-Security-Policy", "default-src 'self'; img-src 'self' blob:; connect-src 'self' ws://127.0.0.1:* ws://localhost:*; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+    }
+}

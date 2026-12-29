@@ -1,0 +1,130 @@
+namespace generator
+
+pub const LEGACY_TOOLCHAIN: str = "0.0.23"
+pub const PRIOR_TOOLCHAIN: str = "0.0.24"
+pub const TOOLCHAIN: str = "0.0.25"
+
+/// Check the complete original declaration set, including files that will
+/// remain identical. A lock computed from a subset could drop dependencies.
+/// Resolve the new lock from staged declarations before applying changes.
+pub struct Upgrade {
+    pub checks: Plan = Plan {},
+    pub staging: Plan = Plan {},
+    pub changes: Plan = Plan {},
+    pub guide: Edit,
+}
+
+priv fn Upgrade.declaration(mut u: Upgrade, move path: str, move before: str, move after: str) {
+    u.checks.edits.push(Edit { path: path.clone(), previous: .Some(before.clone()), text: before.clone() })
+    if path != MANIFEST { u.staging.create(path.clone(), after.clone()) }
+    u.changes.update(move path, move before, move after)
+}
+
+/// Only the top-level declaration owns a compiler pin.
+pub fn upgrade_file(p: Project) -> str fails { Error } {
+    if local_member(p) {
+        if needs_ui_upgrade(p) {
+            fail reject("the enclosing workspace owns this member's toolchain and lock. Preview local UI changes with eagle upgrade --member --dry-run")
+        }
+        fail reject("the enclosing workspace owns this member's toolchain and lock")
+    }
+    if workspace(p) { return "workspace.blood" }
+    "package.blood"
+}
+
+/// The pin selects the template. The caller must still compare the entire
+/// file with Upgrade.checks before staging any edits.
+pub fn previous_toolchain(declaration: str, migrating_ui: bool = false) -> str fails { Error } {
+    if declaration.contains("    toolchain: \"$TOOLCHAIN\"\n") {
+        if migrating_ui { return TOOLCHAIN.clone() }
+        fail reject("project already uses Blood $TOOLCHAIN. Use eagle pin for a compatible framework revision")
+    }
+    for version in [PRIOR_TOOLCHAIN, LEGACY_TOOLCHAIN] {
+        if declaration.contains("    toolchain: \"$version\"\n") { return version.clone() }
+    }
+    if migrating_ui { fail reject("expected gen.live on Blood $LEGACY_TOOLCHAIN, $PRIOR_TOOLCHAIN or $TOOLCHAIN") }
+    fail reject("expected a generated project on Blood $LEGACY_TOOLCHAIN or $PRIOR_TOOLCHAIN")
+}
+
+priv fn check_legacy(p: Project) fails { Error } {
+    if !p.context_app.is_empty() { fail reject("a promoted library requires Blood 0.0.24") }
+    if contains_kind(p, "migration") { fail reject("custom migrations require a project on Blood 0.0.24") }
+    if p.database_workers.is_some() { fail reject("database workers require a project on Blood 0.0.24") }
+    if p.database_wait_ms.is_some() { fail reject("repository deadlines require a project on Blood 0.0.24") }
+    if postgres(p) { fail reject("generated PostgreSQL requires a project on Blood 0.0.24") }
+    if contains_kind(p, "logger") { fail reject("generated request logging requires a project on Blood 0.0.24") }
+    if binary_ids(p) { fail reject("UUID resource IDs require a new project on Blood 0.0.24") }
+    if container_release(p) { fail reject("container bindings require a project on Blood 0.0.24") }
+    for f in p.features {
+        for field in f.fields {
+            if extended_scalar(field_type(field)) { fail reject("these field types require a project on Blood 0.0.24") }
+        }
+        if needs_json_storage(f) || has_redacted(f) { fail reject("array, map and redacted fields require a project on Blood 0.0.24") }
+        if f.kind == "json" && f.options.contains("conditional") { fail reject("conditional requests require a project on Blood 0.0.24") }
+        if !f.actions.is_empty() { fail reject("selected JSON actions require a project on Blood 0.0.24") }
+        if has_optional(f) { fail reject("optional fields require a project on Blood 0.0.24") }
+        if f.storage.is_some() { fail reject("custom SQL storage requires a project on Blood 0.0.24") }
+    }
+}
+
+/// Refresh declarations, including the direct SQLite test dependency
+/// needed by standalone libraries. The application owns its source code.
+pub fn upgrade(p: Project, revision: str = REVISION, from_version: str = PRIOR_TOOLCHAIN) -> Upgrade fails { Error } {
+    if needs_ui_upgrade(p) {
+        fail reject("gen.live sources and their dependency must migrate together. Use ui_upgrade")
+    }
+    prepare_upgrade(p, revision, from_version, false)?
+}
+
+/// Prepare declarations for the old gen.live contract on either a previous
+/// compiler or the current one. Pair this with rename_ui on every ui_files
+/// entry before applying changes. Keep sources out of the lock workspace.
+pub fn ui_upgrade(p: Project, revision: str = REVISION, from_version: str = TOOLCHAIN) -> Upgrade fails { Error } {
+    if !needs_ui_upgrade(p) { fail reject("expected an unmigrated gen.live application") }
+    prepare_upgrade(p, revision, from_version, true)?
+}
+
+/// Change a member's local package name and UI ledger without selecting a
+/// framework commit or creating a staging workspace. The caller also checks
+/// the member's own ui_files before applying any of the edits.
+pub fn ui_member_upgrade(p: Project) -> Plan fails { Error } {
+    p.validate()?
+    if p.layout != "member" || !needs_ui_upgrade(p) {
+        fail reject("upgrade --member requires a web member with unmigrated gen.live features")
+    }
+    let next = p.clone()
+    next.legacy_ui = .Some(true)
+    next.validate()?
+    let changes = Plan {}
+    changes.update(p.file("package.blood"), package_text(p), package_text(next))
+    changes.update(MANIFEST.clone(), metadata(p), metadata(next))
+    changes
+}
+
+priv fn prepare_upgrade(p: Project, revision: str, from_version: str, ui: bool) -> Upgrade fails { Error } {
+    p.validate()?
+    if from_version == LEGACY_TOOLCHAIN {
+        check_legacy(p)?
+    } else if from_version != PRIOR_TOOLCHAIN && !(ui && from_version == TOOLCHAIN) {
+        fail reject("unsupported source toolchain")
+    }
+    let pin = upgrade_file(p)?
+    let next = p.clone()
+    next.revision = revision.clone()
+    if ui { next.legacy_ui = .Some(true) }
+    next.validate()?
+    let text = if library(next) { library_guide(next) } else { guide(next) }
+    let previous = if ui { guide(p) } else { text.clone() }
+    let original = previous.replace("Use Blood $TOOLCHAIN", "Use Blood $from_version")
+    let u = Upgrade { guide: Edit { path: "README.md", previous: .Some(original), text } }
+    if workspace(p) {
+        u.declaration(pin.clone(), workspace_text(p, from_version), workspace_text(next))
+    }
+    if split_layout(p) {
+        let data = domain_project(p)
+        u.declaration(data.file("package.blood"), package_text(data), package_text(domain_project(next)))
+    }
+    u.declaration(p.file("package.blood"), package_text(p, from_version), package_text(next))
+    u.declaration(MANIFEST.clone(), metadata(p), metadata(next))
+    u
+}

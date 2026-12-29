@@ -1,0 +1,86 @@
+namespace logger
+
+/// Choose a level or suppress a record using only the public request
+/// metadata. These callbacks run on the route's execution lane.
+pub shareable service Policy default Policy.Normal {
+    fn start(_request_id: u64, _method: str, _pattern: str) -> Option<std.log.Level> { .None }
+    fn finish(event: endpoint.Event) -> Option<std.log.Level>
+    fn expired(_method: str, _pattern: str, _age: endpoint.Expiry) -> Option<std.log.Level> { .Some(.Warn) }
+    fn refused(_method: str, _pattern: str, _reason: http.Overloaded) -> Option<std.log.Level> { .Some(.Warn) }
+    fn closed(reason: http.StreamCloseReason) -> Option<std.log.Level> {
+        match reason {
+            .Overflow | .WriteTimeout | .IoError => .Some(.Warn),
+            _ => .None,
+        }
+    }
+}
+
+pub fn status_level(status: u16) -> std.log.Level {
+    if status >= 500 { .Error } else if status >= 400 { .Warn } else { .Info }
+}
+
+pub layer Policy.Normal: Policy {
+    fn finish(event: endpoint.Event) -> Option<std.log.Level> { .Some(status_level(event.status)) }
+}
+
+priv fn stage(reason: http.StreamCloseReason) -> str {
+    match reason {
+        .Overflow => "overflow", .WriteTimeout => "write_timeout", .IoError => "io_error",
+        .PeerClosed => "peer_closed", .Shutdown => "shutdown", .Closed => "closed",
+    }
+}
+
+priv fn public_failure(cause: Option<endpoint.Failure>) -> Option<telemetry.Failure> {
+    let .Some(value) = cause else { return .None }
+    let source: telemetry.FailureSource = match value {
+        .Routing(_) => .Routing, .Rejected(_) => .Rejected, .Fallback(_) => .Fallback,
+    }
+    .Some(telemetry.Failure { source, status: value.status() })
+}
+
+/// Place below vitals.Observe to combine logs and counters. No payload,
+/// request target, raw header or cookie crosses this boundary.
+pub layer Observe(queue: telemetry.Buffer): endpoint.Observer needs { std.sys.Clock, Policy } {
+    fn now_ns() -> u64 { std.sys.Clock.now() }
+    fn start(id: u64, method: str, route: str) {
+        if Policy.start(id, method, route) is .Some(level) {
+            let _ = queue.record(telemetry.Record {
+                event: "endpoint.start", level, id, method: method.clone(), pattern: route.clone(),
+            })
+        }
+    }
+    fn finish(event: endpoint.Event) {
+        if Policy.finish(event) is .Some(level) {
+            let _ = queue.record(telemetry.Record {
+                event: "endpoint.stop", level, id: event.request_id,
+                method: event.method.clone(), pattern: event.route.clone(), stage: event.stage.clone(),
+                status: event.status, failure: public_failure(event.failure),
+                elapsed_ns: event.elapsed_ns, worker_delay_ms: event.worker_delay_ms,
+                input_bytes: event.request_bytes, output_bytes: event.response_bytes,
+            })
+        }
+    }
+    fn expired(method: str, route: str, age: endpoint.Expiry) {
+        if Policy.expired(method, route, age) is .Some(level) {
+            let _ = queue.record(telemetry.Record {
+                event: "endpoint.expired", level, method: method.clone(), pattern: route.clone(),
+                status: 503, worker_delay_ms: .Some(age.delay_ms),
+                context: .Expired { limit_ms: age.limit_ms, retry_after_secs: age.retry_after_secs },
+            })
+        }
+    }
+    fn refused(method: str, route: str, reason: http.Overloaded) {
+        if Policy.refused(method, route, reason) is .Some(level) {
+            let _ = queue.record(telemetry.Record {
+                event: "endpoint.refused", level, method: method.clone(), pattern: route.clone(), status: 503,
+                context: .Refused { in_flight: reason.in_flight, max_in_flight: reason.max_in_flight,
+                    retry_after_secs: reason.retry_after_secs },
+            })
+        }
+    }
+    fn closed(reason: http.StreamCloseReason) {
+        if Policy.closed(reason) is .Some(level) {
+            let _ = queue.record(telemetry.Record { event: "endpoint.close", stage: stage(reason), level })
+        }
+    }
+}

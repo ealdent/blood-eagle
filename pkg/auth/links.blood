@@ -1,0 +1,92 @@
+namespace auth
+
+priv fn save_link(mut db: Directory, move token: str, move link: Link) -> Delivery fails { Error } {
+    let key = fresh(db, token)?
+    let now = link.issued_at
+    // Only the latest link per login address or per account change is valid.
+    retain_links(mut db) { old =>
+        old.expires_at > now && !(old.change == link.change &&
+            (if link.change { old.owner == link.owner } else { old.address == link.address }))
+    }
+    if db.links.len() >= db.config.max_links { fail Error.Capacity }
+    let address = link.address.clone()
+    if db.persistent { track(mut db, "l/$key", .Some(std.json.encode(link))) }
+    db.links.insert(move key, move link)
+    Delivery { address, token }
+}
+
+priv fn directory_request(mut db: Directory, email: str, move token: str, now: u64, register: bool)
+    -> Option<Delivery> fails { Error } {
+    let address = normalize(email)?
+    let owner = db.emails.get_str(address) ?? 0
+    if owner == 0 && !register { return .None }
+    for link in db.links.values_view() {
+        if !link.change && link.address == address && now < link.expires_at &&
+            (now < link.issued_at || now - link.issued_at < db.config.resend_secs) { return .None }
+    }
+    let link = Link { address, owner, change: false, issued_at: now, expires_at: until(now, db.config.login_secs)? }
+    .Some(save_link(mut db, move token, move link)?)
+}
+
+priv fn verified_link(db: Directory, proof: str, now: u64, change: bool) -> Link fails { Error } {
+    let link = db.links.get_str(fingerprint(proof)) ?? fail Error.InvalidCredentials
+    if link.change != change { fail Error.InvalidCredentials }
+    if now < link.issued_at || now >= link.expires_at { fail Error.Expired }
+    link
+}
+
+priv fn directory_consume(mut db: Directory, proof: str, move token: str, now: u64) -> Grant needs { std.sys.Random } fails { Error } {
+    let link = verified_link(db, proof, now, false)?
+    let owner = db.emails.get_str(link.address) ?? 0
+    if owner != link.owner { fail Error.InvalidCredentials }
+    let key = fresh(db, token)?
+    let end = until(now, db.config.session_secs)?
+    let existing = db.users.index_of_opt(owner)
+    let full = if existing is .Some(i) {
+        db.users.values_view()[i].sessions.len() >= db.config.sessions_per_user
+    } else { false }
+    capacity(mut db, now, full)?
+    if owner == 0 {
+        if db.users.len() >= db.config.max_users || db.last_id == std.u64.MAX { fail Error.Capacity }
+        let subject = random_token()?
+        let _ = fresh(db, subject)?
+        if subject == token { fail Error.RandomUnavailable }
+        db.last_id += 1
+        owner = db.last_id
+        db.subjects.insert(subject.clone(), owner)
+        db.users.insert(owner, Entry { user: User { id: owner, email: link.address.clone(), subject } })
+        db.emails.insert(link.address.clone(), owner)
+    }
+    remove_link(mut db, fingerprint(proof))
+    issue(mut db, owner, move token, move key, now, now, end)?
+}
+
+priv fn directory_change_email(mut db: Directory, session: str, email: str, move token: str, now: u64)
+    -> Delivery fails { Error } {
+    let current = recent(db, session, now)?
+    let address = normalize(email)?
+    if db.emails.contains_str(address) { fail Error.AddressTaken }
+    let link = Link {
+        address, owner: current.user.id, change: true,
+        issued_at: now, expires_at: until(now, db.config.change_secs)?,
+    }
+    save_link(mut db, move token, move link)?
+}
+
+priv fn directory_confirm_email(mut db: Directory, session: str, proof: str, move token: str, now: u64)
+    -> Grant fails { Error } {
+    let current = recent(db, session, now)?
+    let link = verified_link(db, proof, now, true)?
+    if link.owner != current.user.id { fail Error.InvalidCredentials }
+    if db.emails.contains_str(link.address) { fail Error.AddressTaken }
+    let key = fresh(db, token)?
+    let id = current.user.id
+    let i = db.users.index_of_opt(id) ?? fail Error.InvalidCredentials
+    let _ = revoke(mut db, current.user)
+    let _ = db.emails.remove(current.user.email)
+    db.emails.insert(link.address.clone(), id)
+    let users = db.users.values_view_mut()
+    users[i].user.email = link.address.clone()
+    retain_links(mut db) { pending => pending.address != link.address }
+    issue(mut db, id, move token, move key, now, current.authenticated_at, current.expires_at)?
+}

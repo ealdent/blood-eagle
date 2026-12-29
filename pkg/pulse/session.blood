@@ -1,0 +1,196 @@
+/// The caller owns one session and serializes access to it.
+namespace pulse
+
+@derive(Copy, Eq)
+pub enum Navigation { Push, Replace, Redirect }
+
+/// Commands accompany one successful change. Snapshots never replay them.
+@derive(std.Json, Eq, Show)
+pub struct Command {
+    pub kind: str
+    pub value: str
+    pub name: str = ""
+}
+
+pub fn Command.navigate(path: str, how: Navigation = .Push) -> Command fails { html.Error } {
+    let url = html.Url.parse_local(path)?
+    let kind = match how { .Push => "push", .Replace => "replace", .Redirect => "redirect" }
+    Command { kind, value: url.into_str() }
+}
+
+pub fn Command.title(title: str) -> Command {
+    Command { kind: "title", value: title.clone() }
+}
+
+/// Move focus after installing a patch. Resolve the id inside this root.
+pub fn Command.focus(id: str) -> Command fails { Error } {
+    if !valid_key(id) { fail .InvalidKey }
+    Command { kind: "focus", value: id.clone() }
+}
+
+/// Announce plain text in an application-provided status region.
+pub fn Command.announce(text: str) -> Command {
+    Command { kind: "announce", value: text.clone() }
+}
+
+@derive(Copy, Eq, Show)
+pub enum EventPhase { Before, After }
+
+/// Deliver to hooks on the previous or the newly installed render.
+/// Keep the default event envelope identical for existing clients.
+pub fn Command.event<T: std.Json>(name: str, data: T, phase: EventPhase = .After) -> Command {
+    let kind = if phase == .Before { "event-before" } else { "event" }
+    Command { kind, name: name.clone(), value: std.json.encode(data) }
+}
+
+/// Build the whole next state and frame before replacing either one. The
+/// renderer borrows the proposed state and can fail without altering a session.
+pub struct Transition<S> {
+    priv state: S
+    priv frame: Frame
+    priv commands: Vec<Command>
+}
+
+pub fn Transition.render<S>(move state: S, render: S -> Frame fails E) -> Transition<S> fails E {
+    let frame = render(state)?
+    Transition<S> { state, frame, commands: [] }
+}
+
+pub fn Transition.send<S>(move change: Transition<S>, move command: Command) -> Transition<S> {
+    change.commands.push(move command)
+    change
+}
+
+/// Release temporary render inputs from the proposed model. The sealed
+/// frame and commands remain unchanged. A failure discards this candidate.
+pub fn Transition.after_render<S: std.Storable>(
+    move change: Transition<S>, finish: (mut S, Frame) -> () from {} fails E,
+) -> Transition<S> fails E {
+    let Transition { state, frame, commands } = move change
+    finish(mut state, frame)?
+    Transition<S> { state, frame, commands }
+}
+
+/// Install a prepared mount at revision zero without rendering twice.
+/// The caller delivers these commands once. Snapshots do not replay them.
+pub fn Transition.start<S>(move change: Transition<S>) -> (Session<S>, Vec<Command>) {
+    let Transition { state, frame, commands } = move change
+    (Session<S> { state, frame, version: 0 }, move commands)
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Patch {
+    pub base: u64
+    pub version: u64
+    pub reset: bool = false
+    pub changes: Changes = Changes {}
+    pub commands: Vec<Command> = []
+}
+
+pub struct Session<S> {
+    priv state: S
+    priv frame: Frame
+    priv version: u64
+}
+
+pub fn Session.mount<S>(move state: S, render: S -> Frame fails E) -> Session<S> fails E {
+    let frame = render(state)?
+    Session<S> { state, frame, version: 0 }
+}
+
+pub fn Session.version<S>(session: Session<S>) -> u64 { session.version }
+pub fn Session.state<S>(session: Session<S>) -> view S { session.state }
+
+pub fn Session.fragment<S>(session: Session<S>, id: str) -> Fragment {
+    session.frame.fragment(id, session.version)
+}
+
+pub fn Session.root<S>(session: Session<S>, id: str) -> html.Html fails { html.Error } {
+    session.frame.root(id, session.version)?
+}
+
+priv fn check_version(current: u64, expected: u64) fails { Error } {
+    if expected != current { fail .Stale { current } }
+    // Revisions travel as JSON numbers and must remain exact in browsers.
+    if current >= 9007199254740991 { fail .VersionLimit }
+}
+
+/// Reject a stale event before calling the application, even after a lost
+/// acknowledgement. This guarantee covers state in memory. The application
+/// owns the transaction for any external effects.
+pub fn Session.dispatch<S>(
+    mut session: Session<S>, expected: u64, update: S -> Transition<S> fails E,
+) -> Patch fails { Error, E } {
+    session.dispatch_with_frame(expected, { state, _ => update(state)? })?
+}
+
+priv fn stage_transition<S>(
+    session: Session<S>, expected: u64, update: (S, Frame) -> Transition<S> fails E,
+) -> (Session<S>, Patch) fails { Error, E } {
+    check_version(session.version, expected)?
+    let candidate = update(session.state, session.frame)?
+    frame_transition(expected, session.frame, move candidate)
+}
+
+priv fn frame_transition<S>(expected: u64, previous: Frame, move candidate: Transition<S>) -> (Session<S>, Patch) {
+    let changes = diff(previous, candidate.frame)
+    let Transition { state, frame, commands } = move candidate
+    let version = expected + 1
+    (Session<S> { state, frame, version }, Patch { base: expected, version, changes, commands })
+}
+
+/// Supply the current frame to an incremental renderer. The same stale check
+/// and atomic replacement apply whether or not the renderer reuses any markup.
+pub fn Session.dispatch_with_frame<S>(
+    mut session: Session<S>, expected: u64, update: (S, Frame) -> Transition<S> fails E,
+) -> Patch fails { Error, E } {
+    let (next, patch) = stage_transition(session, expected, update)?
+    session = move next
+    move patch
+}
+
+/// Encode against the proposed state, frame and patch before publishing
+/// the transition. A failed encoder leaves the previous session intact.
+/// External changes made inside callbacks remain the caller’s responsibility.
+pub fn Session.dispatch_with<S, R>(
+    mut session: Session<S>, expected: u64, update: (S, Frame) -> Transition<S> fails E,
+    encode: (Session<S>, Patch) -> R from {} fails E,
+) -> R fails { Error, E } {
+    let (next, patch) = stage_transition(session, expected, update)?
+    install_encoded(mut session, move next, patch, encode)?
+}
+
+/// Accept an already rendered candidate when the application may decide
+/// to return without changing anything. Keep the same session lease from
+/// inspecting the state through this call. A revision identifies a version
+/// within one session, never the owner or an authenticated client.
+pub fn Session.commit_with<S, R>(
+    mut session: Session<S>, expected: u64, move candidate: Transition<S>,
+    encode: (Session<S>, Patch) -> R from {} fails E,
+) -> R fails { Error, E } {
+    check_version(session.version, expected)?
+    let (next, patch) = frame_transition(expected, session.frame, move candidate)
+    install_encoded(mut session, move next, patch, encode)?
+}
+
+priv fn install_encoded<S, R>(
+    mut session: Session<S>, move next: Session<S>, patch: Patch,
+    encode: (Session<S>, Patch) -> R from {} fails E,
+) -> R fails E {
+    let reply = encode(next, patch)?
+    session = move next
+    move reply
+}
+
+/// Recover a client with no trustworthy local frame.
+pub fn Session.snapshot<S>(session: Session<S>) -> Patch {
+    let changes = Changes {}
+    session.frame.regions.for_each { key, markup => changes.write.push(write(key, markup)) }
+    Patch { base: 0, version: session.version, reset: true, changes }
+}
+
+/// Rejoin with an exact local revision without replacing inputs or losing focus.
+pub fn Session.sync<S>(session: Session<S>, known: u64) -> Patch {
+    if session.version == known { Patch { base: known, version: known } }
+    else { session.snapshot() }
+}

@@ -1,0 +1,102 @@
+namespace presence
+
+/// Additional public group fields. Device metadata and references stay
+/// under the exclusive control of the local tracker and its replicas.
+pub struct Profile {
+    pub fields: Map<str, std.json.Value> = Map.new()
+}
+
+/// One synchronous local lookup per nonempty group set. The application
+/// can carry a preloaded public directory in context. No client identity
+/// or connection parameter is supplied by the tracker.
+pub struct Fetch {
+    pub load: fn(str, [str], Map<str, std.json.Value>) -> Map<str, Profile>
+    pub context: Map<str, std.json.Value> = Map.new()
+    pub profile_bytes: u64 = 2048
+    pub directory: Directory = Directory {}
+}
+
+priv fn checked_bytes(profile: Profile, limit: u64) -> Option<u64> {
+    if profile.fields.is_empty() || profile.fields.contains("metas") { return .None }
+    let bytes = metadata_size(profile.fields)
+    if bytes > limit { .None } else { .Some(bytes) }
+}
+
+/// Retrieve a single profile under the same validation as a full snapshot.
+/// The caller selects an authorized public key before this lookup.
+pub fn Fetch.profile(source: Fetch, topic: str, key: str) -> Option<Profile> {
+    if source.profile_bytes == 0 { return .None }
+    if !source.directory.entries.is_empty() {
+        let .Some(table) = source.table(topic) else { return .None }
+        let .Some(profile) = table.get_view(key) else { return .None }
+        if checked_bytes(profile, source.profile_bytes).is_none() { return .None }
+        return .Some(Profile { fields: profile.fields.clone() })
+    }
+    let lookup = source.load
+    let extra = lookup(topic, [key.clone()], source.context)
+    let .Some(profile) = extra.remove(key) else { return .None }
+    if checked_bytes(profile, source.profile_bytes).is_none() { return .None }
+    .Some(move profile)
+}
+
+/// Write directly beside the device array. The comma replaces the
+/// profile's opening brace, and its own closing brace ends the group.
+priv fn append_profile(mut out: std.bytes.Bytes, profile: Profile, bytes: u64) -> bool {
+    let start = out.len()
+    out.resize(start + bytes, 0u8)
+    let target = out.slice_mut(start, start + bytes)
+    let at = 0u64
+    std.Json.to_json(profile.fields, mut target, mut at)
+    if at != bytes || target[0] != '{' || target[bytes - 1] != '}' { return false }
+    target[0] = ','
+    true
+}
+
+/// Keep keys and grouped device bytes immutable while consulting the
+/// directory. A profile can add fields only to an existing public key.
+priv fn projected(state: StateWriter, topic: str, source: Fetch, prefix: str, suffix: str) -> Option<str> {
+    if state.failed { return .None }
+    if state.groups.is_empty() || source.profile_bytes == 0 { return grouped(state, prefix, suffix) }
+    if !source.directory.entries.is_empty() {
+        let .Some(extra) = source.table(topic) else { return grouped(state, prefix, suffix) }
+        return grouped(state, prefix, suffix, extra, source.profile_bytes)
+    }
+    let lookup = source.load
+    let extra = lookup(topic, state.groups.keys_view(), source.context)
+    grouped(state, prefix, suffix, extra, source.profile_bytes)
+}
+
+pub fn StateWriter.finish_with(move state: StateWriter, topic: str, source: Fetch) -> Option<str> {
+    projected(state, topic, source, "", "")
+}
+
+priv fn side(groups: Map<str, Group>, topic: str, source: Fetch, budget: u64) -> Option<str> {
+    let state = StateWriter.new(budget)
+    let keys = groups.keys_view()
+    let values = groups.values_view()
+    for i in 0..keys.len() {
+        for meta in values[i].metas {
+            if !append_if_fits(mut state, keys[i], meta) { return .None }
+        }
+    }
+    state.finish_with(topic, source)
+}
+
+priv const BOTH: str = r#","leaves":"#
+
+/// Enrich joins and leaves independently. This client representation is
+/// never required for peer replication.
+pub fn Diff.encode_with(diff: Diff, topic: str, source: Fetch, max_bytes: u64) -> Option<str> {
+    let fixed = JOIN_BEGIN.len() + BOTH.len() + LEAVE_END.len()
+    if max_bytes < fixed { return .None }
+    let room = max_bytes - fixed
+    let .Some(added) = side(diff.joins, topic, source, room) else { return .None }
+    let .Some(removed) = side(diff.leaves, topic, source, room - added.len()) else { return .None }
+    let output = std.bytes.Bytes.with_capacity(fixed + added.len() + removed.len())
+    output.push_str(JOIN_BEGIN)
+    output.push_str(added)
+    output.push_str(BOTH)
+    output.push_str(removed)
+    output.push_str(LEAVE_END)
+    .Some(output.into_str() ?? return .None)
+}

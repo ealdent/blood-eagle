@@ -1,0 +1,120 @@
+namespace socket
+
+priv const AUTH_PROTOCOL: str = "base64url.bearer.phx."
+
+/// Reject ambiguity in transport-level credentials and origin checks.
+priv fn single_header(req: http.Request, name: str) -> bool {
+    let bytes = req.rx.view_of()
+    let lines = req.head.headers
+    let value = http.header_in(bytes, lines, name) ?? return true
+    let start = value.off.to_u64()
+    if !std.bytes.is_valid_utf8(bytes[start..start + value.len.to_u64()]) { return false }
+    last_header(bytes, lines, value, name)
+}
+
+priv fn last_header(bytes: [u8], lines: std.bytes.Span, value: std.bytes.Span, name: str) -> bool {
+    let end = lines.off.to_u64() + lines.len.to_u64()
+    let at = value.off.to_u64() + value.len.to_u64()
+    while at < end && bytes[at] != '\n' { at += 1 }
+    if at + 1 >= end { return true }
+    (try http.header_in(bytes, span(at + 1, end - at - 1), name)).is_err()
+}
+
+priv fn socket_headers(req: http.Request, websocket: bool) -> bool {
+    for name in ["origin", "authorization", "cookie", "x-phoenix-authtoken", "sec-fetch-site"] {
+        if !single_header(req, name) { return false }
+    }
+    if websocket {
+        for name in ["sec-websocket-key", "sec-websocket-version", "sec-websocket-protocol"] {
+            if !single_header(req, name) { return false }
+        }
+    } else if !single_header(req, "x-phoenix-longpoll-token") { return false }
+    true
+}
+
+priv fn unique_fields(fields: [(str, str)]) -> bool {
+    let version = false
+    let token = false
+    for (key, _) in fields {
+        if key == "vsn" {
+            if version { return false }
+            version = true
+        }
+        if key == "token" {
+            if token { return false }
+            token = true
+        }
+    }
+    true
+}
+
+priv fn valid_token(value: str, limit: u64) -> bool {
+    if value.is_empty() || value.len() > limit { return false }
+    for i in 0..value.len() {
+        if value.byte(i) < 32 || value.byte(i) == 127 { return false }
+    }
+    true
+}
+
+/// The Phoenix client encodes standard Base64 without padding in an
+/// auxiliary WebSocket subprotocol alongside the "phoenix" offer.
+priv fn socket_token(protocols: str, limit: u64 = std.u64.MAX) -> Option<str> fails { std.Malformed } {
+    let token: Option<str> = .None
+    let phoenix = false
+    let at = 0u64
+    while next_offer(protocols, mut at) is .Some(name) {
+        if name == "phoenix" { phoenix = true }
+        if name.starts_with(AUTH_PROTOCOL) {
+            if token.is_some() { fail std.Malformed { at: 0 } }
+            let data = name[AUTH_PROTOCOL.len()..name.len()]
+            if !fits_decoded(data, limit, false) { fail std.Malformed { at: 0 } }
+            let bytes = std.enc.base64_decode_vec(data, .StandardNoPad)?
+            token = .Some(std.bytes.to_str(bytes)?)
+        }
+    }
+    if token.is_some() && !phoenix { fail std.Malformed { at: 0 } }
+    token
+}
+
+/// Only connect and guarded poll resumption receive these headers. Omit
+/// transport credentials or query strings in diagnostics or publications.
+priv fn connect_info(req: http.Request, route: PathMatch, options: Options,
+    serializer: channels.Serializer, paths: Paths) -> Option<channels.Connect> {
+    let transport = route.transport
+    let headers: Map<str, str> = Map.new()
+    for name in ["authorization", "cookie", "host", "origin", "user-agent",
+        "sec-websocket-protocol", "x-phoenix-authtoken", "sec-fetch-site"] {
+        let .Some(value) = req.header(name) else { continue }
+        headers.insert(name.clone(), move value)
+    }
+    if !options.connect_headers.is_empty() && !extra_headers(mut headers, req, options) { return .None }
+    let token: Option<str> = if transport == .WebSocket {
+        if headers.get_view("sec-websocket-protocol") is .Some(protocol) {
+            socket_token(protocol, options.auth_token_bytes) ?? { return .None }
+        } else { .None }
+    } else { headers.lookup("x-phoenix-authtoken") }
+    if token is .Some(value) && !valid_token(value, options.auth_token_bytes) { return .None }
+    let target = req.head.target
+    let start = target.off.to_u64()
+    let raw = req.rx.view_range(start, start + target.len.to_u64())
+    let info = channels.Connect {
+        target: std.bytes.to_str(raw) ?? "",
+        origin: headers.lookup("origin") ?? "",
+        auth_token: token, transport, headers, serializer,
+    }
+    if paths.router.is_some() {
+        let .Some(matched) = capture_path(paths, req.path(), route) else { return .None }
+        info.mount = move matched.name
+        info.path_params = move matched.params
+    }
+    .Some(move info)
+}
+
+/// Same-origin browsers can omit Origin on GET and include it on POST.
+/// Required origins always bind exactly, as do cross-origin sessions.
+priv fn audience(req: http.Request, required: bool) -> str {
+    let host = req.header("host") ?? ""
+    let origin = req.header("origin") ?? ""
+    if origin.is_empty() || (!required && host_origin(.Host, host, origin)) { return host }
+    "$host\n$origin"
+}

@@ -1,0 +1,253 @@
+namespace routes
+
+@derive(Path, Eq, Show)
+@Path(pattern: "/{lang}/v{edition}/book-{isbn}.pdf")
+priv struct EditionPath {
+    @Path(name: "isbn") code: str,
+    lang: str,
+    edition: u32,
+}
+
+test "the struct supplies the pattern and binds typed captures out of field order" {
+    let urls = links(link_table())?
+    let value = EditionPath { code: "978+1", lang: "fr", edition: 8 }
+    assert pattern<EditionPath>() == "/{lang}/v{edition}/book-{isbn}.pdf"
+    let destination = urls.typed<EditionPath>(4, value)?
+    let path = destination.path()
+    assert path == "/fr/v8/book-978%2B1.pdf"
+    let book = matcher(link_table())?
+    let .Matched(hit) = book.route_info(.Get, path) else { assert false; return () }
+    assert hit.captures<EditionPath>()? == value
+}
+
+@derive(Path, Eq, Show)
+@Path(pattern: "/books/{id}")
+priv struct TitlePath { id: str }
+
+@derive(Copy, Path, Eq, Show)
+@Path(pattern: "/books/featured")
+priv struct FeaturedPath {}
+
+@derive(Path, Eq, Show)
+@Path(pattern: "/assets/*file")
+priv struct AssetPath { file: str }
+
+test "typed links still resolve against literals and reject stale declarations" {
+    let urls = links(link_table())?
+    urls.check_path<TitlePath>(90)?
+    assert (try urls.check_path<TitlePath>(7)) == .Err(.UnknownRoute { id: 7 })
+    assert (try urls.check_path<TitlePath>(404)) == .Err(.UnknownRoute { id: 404 })
+    let target = urls.typed<FeaturedPath>(7, FeaturedPath {})?
+    assert target.path() == "/books/featured"
+    let collision = TitlePath { id: "featured" }
+    assert (try urls.typed<TitlePath>(90, collision)) is .Err(.Shadowed { id: 90, by: 7 })
+    assert (try urls.typed<TitlePath>(7, collision)) is .Err(.UnknownRoute { id: 7 })
+    for bad in ["", ".", "..", "bad/segment", "x\\y", "bad\nvalue"] {
+        assert (try urls.typed<TitlePath>(90, TitlePath { id: bad.clone() })).is_err()
+    }
+    let book = matcher(link_table())?
+    let .Matched(featured) = book.route_info(.Head, "/books/featured") else { assert false; return () }
+    assert featured.captures<FeaturedPath>()? == FeaturedPath {}
+    assert (try featured.captures<TitlePath>()) == .Err(.UnknownRoute { id: 7 })
+    let .Matched(overflow) = book.route_info(.Get, "/fr/v4294967296/book-code.pdf") else { assert false; return () }
+    assert (try overflow.captures<EditionPath>()) == .Err(.InvalidParam { id: 4, name: "edition" })
+}
+
+test "typed wildcards retain hierarchy and reject unsafe segments" {
+    let urls = links(link_table())?
+    let book = matcher(link_table())?
+    for text in ["", "red & blue/été/%20/", "x+a"] {
+        let value = AssetPath { file: text.clone() }
+        let target = urls.typed<AssetPath>(3, value)?
+        let path = target.path()
+        assert path == urls.path(3, [("file", text.clone())])?
+        let .Matched(hit) = book.route_info(.Get, path) else { assert false; return () }
+        assert hit.captures<AssetPath>()? == value
+    }
+    for bad in ["/host", "//host", "x//y", "x/../y"] {
+        assert (try urls.typed<AssetPath>(3, AssetPath { file: bad.clone() })).is_err()
+    }
+}
+
+@derive(Copy, http.ParamValue, Eq, Show)
+priv enum Shelf { @http.ParamValue(name: "open-shelf") Open, Closed }
+
+@derive(Copy, Path, Eq, Show)
+@Path(pattern: "/shelves/{shelf}/{number}")
+priv struct ShelfPath { number: u16, shelf: Shelf }
+
+priv fn path_table() -> Vec<Route> {
+    [
+        Route { id: 30, method: .Get, pattern: pattern<ShelfPath>(), handler: "book" },
+        Route { id: 31, method: .Get, pattern: pattern<TitlePath>(), handler: "title", encoding: .Encoded },
+        Route { id: 32, method: .Get, pattern: "/other/{id}", handler: "other" },
+    ]
+}
+
+priv layer PathPages(move urls: Links): http.App {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        register(mut builder, path_table())?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_id == 30 {
+            let item = urls.captures<ShelfPath>(req) ?? return http.Response.status(400)
+            if item.shelf != .Open { return http.Response.status(404) }
+            return http.Response.text(200, "${item.number}")
+        }
+        let book = urls.captures<TitlePath>(req) ?? return http.Response.status(400)
+        http.Response.text(200, move book.id)
+    }
+}
+
+test "a routed request uses the same enum and numeric codecs as local links" {
+    let urls = links(path_table())?
+    let title = TitlePath { id: "a/b+%20" }
+    let target = urls.typed<TitlePath>(31, title)?
+    let path = target.path([("id", "query")])
+    assert path == "/books/a%2Fb%2B%2520?id=query"
+    let item = ShelfPath { number: 27, shelf: .Open }
+    let shelf = urls.typed<ShelfPath>(30, item)?
+    let location = shelf.path()
+    assert location == "/shelves/open-shelf/27"
+    provide { PathPages(move urls) } {
+        let book = http.call(.Get, path)
+        assert book.status == 200 && std.bytes.to_str(book.body.as_bytes())? == title.id
+        let found = http.call(.Get, location)
+        assert found.status == 200 && std.bytes.to_str(found.body.as_bytes())? == "27"
+        assert http.call(.Get, "/shelves/open-shelf/65536").status == 400
+        assert http.call(.Get, "/shelves/missing/42").status == 400
+        assert http.call(.Get, "/books/%FF").status == 400
+        assert http.call(.Get, "/other/27").status == 400
+    }
+}
+
+test "a checked destination composes with parent routers, typed queries and configured origins" {
+    let urls = links(path_table())?
+    let app = Scope { prefix: "/org/{tenant}" }
+    let table = app.forward(Forward { first_id: 1, path: "/staff", handler: "books", methods: [.Get] })?
+    let parent = links(table)?
+    let target = urls.typed<ShelfPath>(30, ShelfPath { number: 27, shelf: .Open })?
+    let mounted = parent.forward(1, [("tenant", "A+B")], move target)?
+    let public = Base.parse("https://books.example/desk/")?
+    let filter = Filters { q: "books + music", tag: ["a", "b"], limit: 9 }
+    let href = mounted.path_with<Filters>(filter, "page 1", .Url(public))
+    assert href == "https://books.example/desk/org/A%2BB/staff/shelves/open-shelf/27?${http.format_query<Filters>(filter)}#page%201"
+}
+
+@derive(Path, Eq, Show)
+@Path(pattern: "/assets/*file")
+priv struct AssetSegments { file: Vec<str> }
+
+@derive(Path, Eq, Show)
+@Path(pattern: "/assets/*file")
+priv struct AssetIds { file: Vec<u16> }
+
+test "typed segment lists apply a codec per member and keep the wildcard root distinct" {
+    let urls = links(link_table())?
+    let book = matcher(link_table())?
+    let root = urls.typed<AssetSegments>(3, AssetSegments { file: [] })?
+    assert root.path() == "/assets/"
+    let value = AssetSegments { file: ["C++", "été", ""] }
+    let target = urls.typed<AssetSegments>(3, value)?
+    let path = target.path()
+    assert path == "/assets/C%2B%2B/%C3%A9t%C3%A9/"
+    let .Matched(found) = book.route_info(.Get, path) else { assert false; return () }
+    assert found.captures<AssetSegments>()? == value
+    let numbers = AssetIds { file: [1, 9, 127] }
+    let numeric = urls.typed<AssetIds>(3, numbers)?
+    let text = numeric.path()
+    assert text == "/assets/1/9/127"
+    let .Matched(ids) = book.route_info(.Get, text) else { assert false; return () }
+    assert ids.captures<AssetIds>()? == numbers
+    let .Matched(bad) = book.route_info(.Get, "/assets/1/65536") else { assert false; return () }
+    assert (try bad.captures<AssetIds>()) == .Err(.InvalidParam { id: 3, name: "file" })
+    for part in ["", "a/b", ".", ".."] {
+        let invalid = AssetSegments { file: [part.clone(), "tail"] }
+        assert (try urls.typed<AssetSegments>(3, invalid)) is .Err(.InvalidParam { id: 3, name: "file" })
+    }
+}
+
+priv fn file_declarations() -> Vec<Route> {
+    [Route {
+        id: 3, method: .Get, pattern: pattern<AssetSegments>(), handler: "assets", encoding: .Encoded,
+    }]
+}
+
+priv layer SegmentPages(move urls: Links): http.App {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        register(mut builder, file_declarations())?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = urls.captures<AssetSegments>(req) ?? return http.Response.status(400)
+        if path.file == ["a+b", "z"] { return http.Response.status(204) }
+        http.Response.status(404)
+    }
+}
+
+test "an encoded slash cannot smuggle a second level into one wildcard member" {
+    provide { SegmentPages(links(file_declarations())?) } {
+        assert http.call(.Get, "/assets/a%2Bb/z").status == 204
+        assert http.call(.Get, "/assets/a%2Fb/z").status == 400
+    }
+}
+
+test "a typed destination keeps its named site, checked table and public directory together" {
+    let sites = hosts(aliased_sites())?
+    let urls = sites.links([
+        Base.parse("https://www.example.org:8443/catalog")?.site("main", "www.example.org"),
+        Base.parse("https://west.branch.example.org/shelf/")?.site("west", "*.branch.example.org"),
+        Base.parse("https://staff.example.org")?.site("staff", "staff.example.org"),
+    ])?
+    urls.check_path<TitlePath>("main", 90)?
+    urls.check_path<FeaturedPath>("west", 7)?
+    let value = TitlePath { id: "a + b" }
+    let query: Vec<(str, str)> = [("q", "?"), ("q", "a=b")]
+    let target = urls.typed_path<TitlePath>("main", 90, value, query, "1 2")?
+    assert target == "/catalog/books/a%20%2B%20b?q=%3F&q=a%3Db#1%202"
+    let url = urls.typed_url<TitlePath>("main", 90, value, query, "1 2")?
+    assert url == "https://www.example.org:8443$target"
+    let filter = Filters { q: "hi + bye", tag: ["a", "b"], limit: 2 }
+    let west = urls.typed_url_with<TitlePath, Filters>("west", 90, value, filter)?
+    assert west == urls.url_with<Filters>("west", 90, [("id", value.id.clone())], filter)?
+    let .Matched(found) = sites.route_info("west.branch.example.org", .Head, "/books/a%20%2B%20b")? else {
+        assert false; return ()
+    }
+    assert found.captures<TitlePath>()? == value
+    let missing = try {
+        let _ = urls.typed_url<TitlePath>("east.branch.example.org", 90, value)?
+        false
+    } catch { OriginError.UnknownName => true, err => fail err }
+    assert missing
+    let foreign = try {
+        let _ = urls.typed_path<TitlePath>("staff", 90, value)?
+        false
+    } catch { LinkError.UnknownRoute { id: 90 } => true, err => fail err }
+    assert foreign
+    let shadow = try {
+        let _ = urls.typed_url<TitlePath>("west", 90, TitlePath { id: "featured" })?
+        false
+    } catch { LinkError.Shadowed { id: 90, by: 7 } => true, err => fail err }
+    assert shadow
+}
+
+test "count raw wildcard separators before decoding without dropping empty or trailing tails" {
+    let book = matcher(file_declarations())?
+    let .Matched(root) = book.route_info(.Get, "/assets/") else { assert false; return () }
+    assert root.captures<AssetSegments>()?.file.is_empty()
+    // HTTP permits encoded slashes only in whole, non-wildcard captures.
+    assert book.route_info(.Get, "/assets/a%2Fb/c") is .BadTarget
+    assert (try read_parts<str>(3, "file", "a%2Fb/c")) == .Err(.InvalidParam { id: 3, name: "file" })
+    let .Matched(split) = book.route_info(.Get, "/assets/a%252Fb/c") else { assert false; return () }
+    assert split.segments("file")? == ["a%2Fb", "c"]
+    assert split.captures<AssetSegments>()?.file == ["a%2Fb", "c"]
+    let counts: Vec<u64> = [0, 1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 127, 128, 129]
+    for i in counts {
+        let path = "/assets/"
+        for _ in 0..i { path.push("%31/") }
+        let .Matched(hit) = book.route_info(.Get, path) else { assert false; return () }
+        let parts = hit.captures<AssetSegments>()?
+        let expected = if i == 0 { 0 } else { i + 1 }
+        assert parts.file.len() == expected && parts.file == hit.segments("file")?
+        if i > 0 { assert parts.file[i - 1] == "1" && parts.file[i] == "" }
+    }
+}

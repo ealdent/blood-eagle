@@ -1,0 +1,85 @@
+namespace socket
+
+test "an exact page fits JSON escapes and every base64 tail without consuming the next packet" {
+    provide { Accepted } {
+        let hub = channels.Hub.new(channels.Limits {})
+        let id = hub.connect(channels.Connect { target: "/", transport: .LongPoll })?
+        let token = "tag\"\\🌱"
+        assert hub.receive(id, r#"["1","1","r","phx_join",{}]"#, false) == .Accepted
+        let _ = hub.pop(id)
+        let events: Vec<channels.Push> = [channels.Push { event: "quoted \"🌱\"\n" }]
+        for n in 0..6 {
+            events.push(channels.Push { event: "bytes", payload: channels.Payload.binary(Vec.filled<u8>(n, 255)) })
+        }
+        for event in events {
+            assert hub.push(id, "r", event)?
+            let expected = drain_poll(mut hub, id, token)
+            assert hub.push(id, "r", event)? && hub.push(id, "r", event)?
+            let used = hub.mailbox_usage()
+            assert drain_poll_page(mut hub, id, token, PollOutput { bytes: expected.len() - 1 }).is_none()
+            assert hub.mailbox_usage() == used
+            let same = drain_poll_page(mut hub, id, token, PollOutput { bytes: expected.len() }) ?? []
+            assert same == expected && hub.mailbox_usage().packets == 1
+            assert drain_poll(mut hub, id, token) == expected
+        }
+    }
+}
+
+test "page boundaries include the separator and preserve V1 objects and V2 strings" {
+    provide { Accepted } {
+        for older in [false, true] {
+            let hub = channels.Hub.new(channels.Limits {})
+            let serializer: channels.Serializer = if older { .V1 } else { .V2 }
+            let id = hub.connect(channels.Connect { target: "/", transport: .LongPoll, serializer })?
+            let beat = if older { r#"{"topic":"phoenix","event":"heartbeat","payload":{},"ref":"r"}"# }
+                else { r#"[null,"r","phoenix","heartbeat",{}]"# }
+            for _ in 0..2 { assert hub.receive(id, beat, false) == .Accepted }
+            let expected = drain_poll(mut hub, id, "token")
+            for _ in 0..6 { assert hub.receive(id, beat, false) == .Accepted }
+            let almost = drain_poll_page(mut hub, id, "token", PollOutput { bytes: expected.len() - 1 }) ?? []
+            let one = std.json.decode<PollBody>(std.bytes.to_str(almost)?)?
+            assert one.messages.len() == 1 && one.messages[0].is_object() == older
+            let single = drain_poll_page(mut hub, id, "token", PollOutput { packets: 1 }) ?? []
+            assert single == almost
+            let pair = drain_poll_page(mut hub, id, "token", PollOutput { bytes: expected.len() }) ?? []
+            assert pair == expected && hub.mailbox_usage().packets == 2
+            assert (drain_poll_page(mut hub, id, "token", PollOutput { packets: 2 }) ?? []) == expected
+            assert hub.queued_bytes(id) == 0
+            let empty = drain_poll(mut hub, id, "token")
+            assert drain_poll_page(mut hub, id, "token", PollOutput { bytes: empty.len() - 1 }).is_none()
+            assert (drain_poll_page(mut hub, id, "token", PollOutput { bytes: empty.len() }) ?? []) == empty
+        }
+    }
+}
+
+test "measuring a shared poll packet preserves every reader and retains an oversized message" {
+    provide { Accepted } {
+        let hub = channels.Hub.new(channels.Limits {})
+        let first = hub.connect(channels.Connect { target: "/", transport: .LongPoll })?
+        let other = hub.connect(channels.Connect { target: "/", transport: .LongPoll })?
+        for id in [first, other] {
+            assert hub.receive(id, r#"["1","1","r","phx_join",{}]"#, false) == .Accepted
+            let _ = hub.pop(id)
+        }
+        let bytes = channels.Payload.binary(Vec.filled<u8>(8192, 42u8))
+        let sent = hub.broadcast("r", .None, channels.Push { event: "bytes", payload: bytes })?
+        assert sent.delivered == 2 && hub.mailbox_usage().shared_packets == 1
+        let key = hub.shared_packet_key(first)
+        assert key.is_some() && hub.shared_packet_key(other) == key
+        let limits = PollOutput { bytes: 1024 }
+        assert drain_poll_page(mut hub, first, "t", limits).is_none()
+        assert hub.mailbox_usage().packets == 2 && hub.shared_packet_key(first) == key
+        let page = drain_poll_page(mut hub, other, "t", PollOutput { bytes: 16384 }) ?? []
+        assert page.len() > 8192 && hub.shared_packet_key(first) == key
+        assert drain_poll(mut hub, first, "t") == page && hub.mailbox_usage() == channels.MailboxUsage {}
+    }
+}
+
+test "listener caps must allow an envelope and at least one packet" {
+    let options = Options { poll_output: PollOutput { packets: 0 } }
+    assert (try options.validate()).err() == .Some(.InvalidLimit)
+    options.poll_output = PollOutput { bytes: 127 }
+    assert (try options.validate()).err() == .Some(.InvalidLimit)
+    options.poll_output = PollOutput { packets: 1, bytes: 128 }
+    options.validate()?
+}

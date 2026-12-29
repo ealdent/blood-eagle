@@ -1,0 +1,490 @@
+namespace generator
+
+// A dependency upgrade changes the package name. Existing applications
+// retain their resource paths, generated filenames and handler symbols.
+priv fn ui_package(p: Project) -> str {
+    if p.legacy_ui == .Some(false) { "live" } else { "pulse" }
+}
+
+priv fn ui_stem(p: Project) -> str { if p.legacy_ui.is_some() { "live" } else { "pulse" } }
+
+priv fn handler_stem(p: Project, f: Feature) -> str {
+    if f.kind == "pulse" { ui_stem(p) } else { f.kind.clone() }
+}
+
+priv fn ui_template(text: str, p: Project, f: Feature) -> str {
+    let source = text.replace("@ui_package@", ui_package(p)).replace("@ui@", ui_stem(p))
+        .replace("@ui_title@", if p.legacy_ui.is_some() { "Live" } else { "Pulse" })
+    template(source, p, f)
+}
+
+priv fn pulse_cursor_type(p: Project) -> str { if binary_ids(p) { "std.Uuid" } else { "u64" } }
+
+priv fn pulse_store_setup(p: Project) -> str {
+    let setup = ""
+    let source = r#"    let cache_@key@ = @ui_package@.Store.new<@pulse_cursor@>(128, 300000) ?? return startup_failed("invalid limits for @ui@ @table@")
+    let @ui@_@key@ = std.sync.Shared.new_mutex(move cache_@key@)
+    defer std.sync.Shared.release_mutex(move @ui@_@key@)
+"#
+    let concurrent = r#"    let registry_@key@ = @ui_package@.Registry.new<@pulse_cursor@>(128, 300000) ?? return startup_failed("invalid limits for @ui@ @table@")
+    let @ui@_@key@ = std.sync.Shared.new_mutex(move registry_@key@)
+    defer std.sync.Shared.release_mutex_with(move @ui@_@key@, |move owner: @ui_package@.Registry<@pulse_cursor@>| { owner.release() })
+"#
+    let connected = phoenix_setup()
+    for f in p.features {
+        if f.kind == "pulse" {
+            let boot = if phoenix_page(f) { connected }
+                else if f.options.contains("concurrent") { concurrent } else { source }
+            setup.push(ui_template(boot, p, f))
+        }
+    }
+    setup.replace("@pulse_cursor@", pulse_cursor_type(p))
+}
+
+priv fn pulse_routes(p: Project, f: Feature, schema: Feature, first: u64) -> str {
+    let script = if f.options.contains("javascript") {
+        r#"    rows.push(group.route(routes.Route {
+        id: @script@, method: .Get, pattern: "/client.js", handler: "@table@.script",
+        source: "@client_file@", presentation: "javascript", inline_handler: @inline@, max_body: .Some(0),
+        focused_test: "blood test -k @ui@",
+        sources: [
+@client_auth@@client_link@            routes.Source { stage: "dispatch", file: "@file@", symbol: "@key@_@ui@" },
+            routes.Source { stage: "client", file: "@client_file@", symbol: "@key@_client" },
+        ],
+    })?)
+"#
+    } else { "" }
+    let source = r#"priv fn @key@_@ui@_routes() -> Vec<routes.Route> fails { routes.DeclarationError } {
+    let group = routes.Scope {
+        prefix: "@mount_prefix@/@ui@/@table@", max_body: .Some(@body_limit@),
+        through: [routes.Pipeline {
+            name: "@ui@", steps: ["headers"], services: ["@store@", "@ui_package@.Registry", "session"@extra@],
+        }],
+    }
+    let trace: Vec<routes.Source> = [
+@authorization@        routes.Source { stage: "dispatch", file: "@file@", symbol: "@key@_@ui@" },
+        routes.Source { stage: "event", file: "@file@", symbol: "@key@_@ui@_action" },
+@link_stage@@write_trace@@preload@        routes.Source { stage: "storage", file: "@storage@", symbol: "@model@Repository" },
+        routes.Source { stage: "render", file: "@file@", symbol: "@key@_frame" },
+    ]
+@mount_sources@@event_sources@    let rows: Vec<routes.Route> = [
+        group.route(routes.Route {
+            id: @mount@, method: .Get, pattern: "/", handler: "@table@.mount",
+            source: "@file@", sources: @mount_trace@, presentation: "html", focused_test: "blood test -k @ui@",
+        })?,
+        group.route(routes.Route {
+            id: @events@, method: .Post, pattern: "/events", handler: "@table@.events",
+@event_contract@            source: "@file@", sources: @event_trace@, presentation: "json", focused_test: "blood test -k @ui@",
+        })?,
+    ]
+@script_route@@page_routes@    rows
+}
+"#
+    let scoped = owned(p, f)
+    let authorization = if scoped {
+        r#"        routes.Source { stage: "authorization", file: "@registry@", symbol: "request_account" },
+"#.replace("@registry@", p.file("registry.blood"))
+    } else { "" }
+    let link = if f.options.contains("links") {
+        r#"        routes.Source { stage: "links", file: "@path@", symbol: "@helper@.to_path" },
+"#.replace("@path@", p.file("${link_stem(p, f)}.blood")).replace("@helper@", link_type(p, f))
+    } else { "" }
+    let forms = f.options.contains("forms")
+    let write = if forms {
+        r#"        routes.Source { stage: "write", file: "@actions@", symbol: "@key@_@ui@_write" },
+"#.replace("@actions@", p.file("${f.plural}_${ui_stem(p)}_forms.blood"))
+    } else { "" }
+    if checks_drafts(f) {
+        let check = r#"        routes.Source { stage: "validation", file: "@actions@", symbol: "@key@_@ui@_validate" },
+"#
+        write.push(check.replace("@actions@", p.file("${f.plural}_${ui_stem(p)}_forms.blood")))
+    }
+    if pulse_pages(f) {
+        let panel = r#"        routes.Source { stage: "page", file: "@actions@", symbol: "@key@_@ui@_panel" },
+"#
+        write.push(panel.replace("@actions@", p.file("${f.plural}_${ui_stem(p)}_forms.blood")))
+    }
+    let preload = list_sources(p, f, true)
+    let linked = p.linked_reads == .Some(true)
+    let sources = if linked {
+        "    let mount_trace = trace.clone()\n    mount_trace.push(${linked_trace(p)})\n"
+    } else { "" }
+    let pages = pulse_pages(f)
+    let mounted = if !linked { "trace.clone()" } else if pages { "mount_trace.clone()" } else { "move mount_trace" }
+    let event = if pages { "trace.clone()" } else { "move trace" }
+    let event_sources = ""
+    let contract = ""
+    let uploads = html_uploads(p, f.model)
+    if forms && !phoenix_page(f) && !uploads.is_empty() {
+        let stage = r#"    let event_trace = @trace@
+    event_trace.push(routes.Source { stage: "uploads", file: "@html@", symbol: "@key@_form" })
+"#
+        event_sources = stage.replace("@html@", p.file("${f.plural}_html.blood")).replace("@trace@", event)
+        event = "move event_trace"
+        contract = pulse_upload_contract(schema, uploads, f)
+    }
+    let text = source.replace("@page_routes@", if pages { pulse_page_routes(first) } else { "" })
+        .replace("@event_sources@", event_sources).replace("@event_contract@", contract)
+        .replace("@event_trace@", event)
+        .replace("@mount_sources@", sources).replace("@mount_trace@", mounted)
+        .replace("@preload@", preload).replace("@script_route@", script).replace("@script@", "${first + 2}")
+        .replace("@body_limit@", if forms { "65536" } else { "4096" }).replace("@write_trace@", write)
+        .replace("@authorization@", authorization)
+        .replace("@link_stage@", link).replace("@client_link@", link.replace("        routes.", "            routes."))
+        .replace("@client_auth@", authorization.replace("        routes.", "            routes."))
+        .replace("@storage@", domain_file(p, "${snake(f.context)}_${f.plural}.blood"))
+        .replace("@extra@", if scoped { ", \"auth.Accounts\"" } else { "" })
+        .replace("@inline@", if scoped { "false" } else { "true" })
+        .replace("@mount@", "$first").replace("@events@", "${first + 1}")
+        .replace("@file@", p.file("${f.plural}_${ui_stem(p)}.blood")).replace("@client_file@", p.file("${f.plural}_client.blood"))
+    if phoenix_page(f) {
+        text = text.replace("@ui_package@.Registry", "phxview.Pages")
+            .replace(r#"presentation: "json""#, r#"presentation: "html""#)
+    }
+    ui_template(text, p, f)
+}
+
+priv fn pulse_source(p: Project, f: Feature, schema: Feature, first: u64) -> str {
+    let javascript = f.options.contains("javascript")
+    let script = if javascript { r#"<script type="module" src="@mount_prefix@/@ui@/@table@/client.js"></script>"# } else { "" }
+    let client = if javascript {
+        r#"    if handler == "@table@.script" {
+        return http.Response.ok(@key@_client()).with_content_type("text/javascript; charset=utf-8")
+    }
+"#
+    } else { "" }
+    let connected = phoenix_page(f)
+    let mount = if connected { phoenix_mount() } else {
+        r#"/// Each tab owns a short-lived stream bound to its browser's forgery token.
+/// The owner stores markup and a cursor. It never holds a database handle.
+priv fn @key@_mount(cache: view @ui_package@.Registry<@pulse_cursor@>,
+    state: session.Session, after: @key_type@, now: u64@subject_arg@@panel_param@) -> http.Response
+    needs { @store@, std.sys.Random } fails { html.Error, views.Error, @data@Failure, @ui_package@.Error } {
+    let rows = @store@.@index_service@(after)?
+    let initial = @ui_package@.Session.mount<@pulse_cursor@>(@initial_cursor@, { _ => @key@_frame(rows@panel_arg@)? })?
+    let root = initial.root("@key@-@ui@")?
+    let stream = std.enc.base64_str(std.sys.Random.bytes(18) ?? fail @data@Failure.Unavailable, .UrlNoPad)
+    let key = "@identity@${state.csrf()}.$stream"
+    let fields = html.strict"""
+      <input type="hidden" name="stream" value="$stream">
+      <input type="hidden" name="event" value="refresh">
+      <input type="hidden" name="version" value="0">
+      <input type="hidden" name="after" value="@wire_cursor@">
+      <button type="submit">Refresh</button>
+      """?
+    let form = views.form(views.Form { action: "@mount_prefix@/@ui@/@table@/events", method: .Post, csrf: state.csrf() }, fields)?
+"#
+    }
+    let controls = if connected && f.options.contains("forms") { r#"<p id="pulse-status" role="status"></p>"# } else if connected { "" } else {
+        r#"<section id="controls">$form<span role="status"></span></section>"#
+    }
+    let events = if connected { phoenix_events(f, phoenix_files(p, f)) } else {
+        r#"    let key = "@identity@${state.csrf()}.$stream"
+    if event == "close" {
+        let _ = cache.close(key)?
+        return http.Response.no_content()
+    }
+@check_event@    let expected = std.num.parse_u64(params.require("version")?) ?? fail controller.Error.BadInput
+@submitted@    let format = controller.accepts(req, [.Html, .Json])?
+    if format == .Html {
+        let _ = cache.close(key)?
+        return controller.redirect("@mount_prefix@/@ui@/@table@?after=@redirect_cursor@", 303)?
+    }
+    // The reservation only covers this stream. Other tabs proceed without
+    // waiting for this query, template render or diff to finish.
+    let patch = cache.with(key, now, { mut mounted =>
+        if event == "sync" { mounted.sync(expected) }
+        else if mounted.version() != expected { mounted.snapshot() }
+        else {
+@event_body@        }
+    })?
+@patch_reply@
+"#
+    }
+    let source = r#"namespace @app@
+
+@routes@
+priv fn @key@_frame(@frame_input@@editor_param@) -> @ui_package@.Frame fails { html.Error, @ui_package@.Error } {
+@start_frame@    if @count@ == 0 { frame.add("empty", html.strict"<p>No entries yet.</p>"?)? }
+    for i in 0..std.num.min(@count@, @page_size@u64) {
+        let row = @entries@[i]
+@row_link@        let text = @display@
+@parent_values@        let markup = html.strict"""
+          <article>@row_title@<small>Version ${row.version}</small>@edit_link@</article>
+          """?
+        frame.add("record-${row.id}", markup)?
+    }
+    if @has_more@ {
+        let more = html.Url.parse_local("@mount_prefix@/@ui@/@table@?after=${@entries@[@page_last@].id}")?
+        frame.add("next", html.strict"<a href=\"$more\" rel=\"next\">Next page</a>"?)?
+    }
+@finish_frame@}
+
+@mount@    let content = html.strict"""
+      <main><nav><a href="@mount_prefix@/@table@">@label@</a>@create_link@</nav>
+      <h1>@ui_title@ @table_words@</h1>
+      @controls@$root</main>
+      @script@
+      """?
+    let style = html.strict"""
+      <style>
+        body {font: 1.1rem/1.5 system-ui; color: #1e2634; max-width: 48rem; margin: 3rem auto; padding: 0 1rem;}
+        nav,article,section {display: flex; justify-content: space-between; align-items: center; gap: 1rem;}
+        h1 {font: 2.5rem Georgia,serif;}
+        a {color: #224e88; overflow-wrap: anywhere;}
+        article {padding: 1rem 0; border-bottom: 1px solid #cad1dc;}
+        small {white-space: nowrap; color: #445773;}
+        button {font: inherit; padding: .5rem 1rem; color: white; background: #224e88; border: none; cursor: pointer;}
+        [role=status] {font-size: .9rem;}
+@labels_style@@editor_style@      </style>
+      """?
+    let page = views.document(views.Page { title: "@ui_title@ @table_words@", head: style }, content)?
+@admit@    http.Response.html(200, move page)
+}
+
+priv fn @key@_@ui@_action(handler: str, req: http.Request, state: session.Session, config: session.Config,
+    cache: view @owner@, now: u64@subject_arg@) -> http.Response
+    needs { @store@, std.sys.Random }
+    fails { html.Error@action_views@, @data@Failure, @ui_package@.Error, controller.Error, session.Error@projection_error@ } {
+    if handler == "@table@.mount"@get_handlers@ {
+        let query = controller.query(req)?
+        let _ = query.accepts(req, [.Html])?
+@cursor@@read_panel@        return @key@_mount(cache, state, after, now@subject@@page_arg@)?
+    }
+    let params = @form_decoder@?
+    state.protect(config, req, params.optional("_csrf_token")?)?
+    let event = params.require("event")?
+@upload_guard@@validation@    let stream = params.require("stream")?
+    if stream.len() != 24 { fail controller.Error.BadInput }
+@events@}
+
+priv fn @key@_@ui@(handler: str, req: http.Request, config: session.Config, keys: session.Keys,
+    owner: view std.sync.Shared<std.sync.Mutex<@owner@>>@access_arg@) -> http.Response
+    needs { @store@, std.sys.Clock, std.sys.Random } {
+@client@    let cache = owner.with_mutex { registry => registry.share() }
+    defer cache.release()
+@load@    let result: Result<http.Response, u16> = try {
+        .Ok(@key@_@ui@_action(handler, req, state, config, cache, std.sys.Clock.now() / 1000000@access@)?)
+    } catch {
+@frame_limit@        @ui_package@.Error.Gone => .Ok(controller.problem(.Json, 410)),
+        @ui_package@.Error.Busy | @ui_package@.Error.Full => .Err(503),
+        session.Error.Forbidden => .Err(403),
+        controller.Error.BadInput | controller.Error.Missing | controller.Error.Duplicate => .Err(400),
+        controller.Error.TooLarge => .Err(413),
+        controller.Error.NotAcceptable => .Err(406),
+        controller.Error.Unsupported => .Err(415),
+@page_missing@        @data@Failure.Unavailable => .Err(503),
+        _ => .Err(500),
+    }
+    let response = controller.action<u16>(move result, { code => controller.problem(.Html, code) })
+    let secured = controller.browser_headers(move response)
+        .with_header("Cache-Control", "private, no-store").with_header("Vary", "Accept")
+    state.commit(config, keys, seconds, move secured) ?? controller.problem(.Html, 500)
+}
+"#
+    let scoped = requested_scope(schema)
+    let load = if scoped { "    let seconds = access.now\n    let state = access.state\n" } else {
+        r#"    let time = std.sys.Clock.wall().ns
+    if time < 0 { return controller.problem(.Html, 500) }
+    let seconds = time.to_u64() / 1000000000
+    let state = session.load(req, config, keys, seconds) ?? return controller.problem(.Html, 500)
+"#
+    }
+    let uuid = binary_ids(p)
+    let cursor = if uuid { read_cursor(p) } else {
+        r#"        let after = std.num.parse_i64(query.optional("after")? ?? "0") ?? fail controller.Error.BadInput
+        if after < 0 { fail controller.Error.BadInput }
+"#
+    }
+    let submitted = if uuid {
+        r#"    let after = @data@parse_resource_id(params.require("after")?, true) ?? fail controller.Error.BadInput
+"#
+    } else {
+        r#"    let after = std.num.parse_i64(params.require("after")?) ?? fail controller.Error.BadInput
+    if after < 0 { fail controller.Error.BadInput }
+"#
+    }
+    let pages = by_model(p, "html", f.model) ?? f.clone()
+    let forms = f.options.contains("forms")
+    let create = if !forms && exposes(pages, "create") { r#"<a href="@mount_prefix@/@table@/new">Add @model@</a>"# } else { "" }
+    let url = if exposes(pages, "show") {
+        r#"        let url = html.Url.parse_local("@mount_prefix@/@table@/${row.id}")?
+"#
+    } else { "" }
+    let title = if url.is_empty() { r#"$text"# } else { r#"<a href="$url">$text</a>"# }
+    let edit = if connected && forms {
+        r#"<a href="$edit" phx-click="edit" phx-value-id="${row.id}">Edit</a>"#
+    } else if forms {
+        r#"<a href="$edit" data-live-click="edit" data-live-click-value="${row.id}">Edit</a>"#
+    } else { "" }
+    if forms {
+        url.push(r#"        let edit = html.Url.parse_local("@mount_prefix@/@table@/${row.id}/edit")?
+"#)
+    }
+    let bookmarks = pulse_pages(f)
+    if bookmarks {
+        url = r#"        let url = html.Url.parse_local("@mount_prefix@/@ui@/@table@/${row.id}")?
+        let edit = html.Url.parse_local("@mount_prefix@/@ui@/@table@/${row.id}/edit")?
+"#
+        if connected {
+            title = r#"<a href="$url" @patch_link@>$text</a>"#
+            edit = r#"<a href="$edit" @patch_link@>Edit</a>"#
+        } else {
+            title = r#"<a href="$url" data-live-click="show" data-live-click-value="${row.id}">$text</a>"#
+        }
+    }
+    let labelled = !f.labels.is_empty()
+    let (parents, labels) = row_labels(p, f, schema)
+    if labelled { title = "<div>$title$labels</div>" }
+    let files = forms && !connected && !pages.uploads.is_empty()
+    let decoder = if files { "@key@_form(req, false)" } else { "controller.form(req, controller.Limits { @form_limits@ })" }
+    let page = source.replace("@mount@", mount).replace("@controls@", controls).replace("@events@", events)
+        .replace("@form_decoder@", decoder).replace("@upload_guard@", if files { pulse_upload_guard(schema, pages.uploads) } else { "" })
+        .replace("@slot@", "$first")
+        .replace("@account@", if scoped { ", subject: subject.clone()" } else { "" })
+        .replace("@owner@", if connected { "phxview.Pages<PulseCursor>" } else { "@ui_package@.Registry<@pulse_cursor@>" })
+        .replace("@action_views@", if connected && !bookmarks { "" } else { ", views.Error" })
+        .replace("@projection_error@", if connected { ", phxview.Error" } else { "" })
+        .replace("@admit@", if connected { "" } else { "    cache.open(key, now, move initial)?\n" })
+    let out = pulse_presentation(page, forms, bookmarks, connected, phoenix_files(p, f)).replace("@routes@", pulse_routes(p, f, schema, first))
+        .replace("@editor_param@", if connected && bookmarks { ", cursor: PulseCursor, move editor: Option<html.Html> = .None" }
+            else if connected { ", cursor: PulseCursor" }
+            else if bookmarks { ", move editor: Option<html.Html> = .None" } else { "" })
+        .replace("@panel_param@", if connected && bookmarks { ", path: str, query: controller.Params" }
+            else if bookmarks { ", panel: Option<html.Html>" } else { "" })
+        .replace("@panel_arg@", if bookmarks { ", panel.clone()" } else { "" })
+        .replace("@panel_errors@", if bookmarks { ", controller.Error, views.Error" } else { "" })
+        .replace("@select_panel@", if bookmarks { phoenix_select_panel() } else { "" })
+        .replace("@page_arg@", if connected && bookmarks { ", path, query" } else if bookmarks { ", panel" } else { "" })
+        .replace("@get_handlers@", if bookmarks { r#" || handler == "@table@.@ui@_new" ||
+       handler == "@table@.@ui@_show" || handler == "@table@.@ui@_edit""# } else { "" })
+        .replace("@page_missing@", if bookmarks { "        @data@Failure.Missing => .Err(404),\n" } else { "" })
+        .replace("@read_panel@", if connected && bookmarks { "        let path = std.bytes.to_str(req.path()) ?? fail controller.Error.BadInput\n" }
+            else if bookmarks { pulse_page_mount() } else { "" })
+        .replace("@validation@", if checks_drafts(f) && !connected { validation_event() } else { "" })
+        .replace("@parent_values@", parents).replace("@labels_style@", labels_style(f))
+        .replace("@count@", if labelled { "page.entries.len()" } else { "rows.len" })
+        .replace("@has_more@", if labelled { "page.next.is_some()" } else { "rows.len > @page_size@" })
+        .replace("@entries@", if labelled { "page.entries" } else { "rows" })
+        .replace("@frame_input@", if labelled { "page: @list_row@WithParents" } else { "rows: [@list_row@]" })
+        .replace("@list_row@", index_row(p, f))
+        .replace("@frame_arg@", if labelled { "page" } else { "rows" })
+        .replace("@index_service@", index_service(p, f))
+        .replace("@edit_link@", edit)
+        .replace("@row_link@", url).replace("@row_title@", title).replace("@create_link@", create)
+        .replace("@patch_link@", phoenix_patch_link())
+        .replace("@pulse_cursor@", pulse_cursor_type(p)).replace("@key_type@", key_type(p))
+        .replace("@initial_cursor@", if uuid { "after" } else { "after.to_u64()" })
+        .replace("@redirect_cursor@", if (forms || connected) && uuid { r#"${after.text()}"# } else { r#"$after"# })
+        .replace("@connected_cursor@", if uuid { r#"${cursor.after.text()}"# } else { r#"${cursor.after}"# })
+        .replace("@wire_cursor@", if uuid { r#"${after.text()}"# } else { r#"$after"# })
+        .replace("@cursor@", cursor).replace("@submitted@", submitted)
+        .replace("@subject_arg@", if scoped { ", subject: str" } else { "" })
+        .replace("@subject@", if scoped { ", subject" } else { "" })
+        .replace("@identity@", if scoped { r#"$subject."# } else { "" })
+        .replace("@access_arg@", if scoped { ", access: VerifiedAccount" } else { "" })
+        .replace("@access@", if scoped { ", access.actor.user.subject" } else { "" })
+        .replace("@load@", load)
+        .replace("@client@", client).replace("@script@", script)
+        .replace("@display@", visible_label(p, schema, html_uploads(p, f.model))).replace("@label@", label(f.plural))
+        .replace("@table_words@", f.plural.replace("_", " "))
+    ui_template(page_bounds(reply_deadline(p, move out, "Html"), p, f), p, f)
+}
+
+priv fn pulse_client(p: Project, f: Feature, schema: Feature) -> str {
+    if phoenix_page(f) { return phoenix_client(p, f, schema) }
+    let source = r##"namespace @app@
+
+/// Application-owned enhancement. The native form works without this asset.
+priv fn @key@_client() -> str {
+    r#"@pulse_client@
+const controls = document.getElementById("controls")
+@binding@pulseForm(document.getElementById("@key@-@ui@"), {
+  form: controls.querySelector("form"),
+  status: controls.querySelector('[role="status"]'),
+  interval: @interval@, close: "close", sync: "sync",
+@prepare@})
+@subscribe@@guard@
+"#
+}
+"##
+    let uploads = html_uploads(p, f.model)
+    let prepare = if f.options.contains("forms") { pulse_prepare(uploads) } else { "" }
+    let pages = pulse_pages(f)
+    if pages {
+        prepare = prepare.replace("    const editor = action?.element", "    locations.prepare(values, action)\n    const editor = action?.element")
+            .replace("  onError() {", "  deferLink: locations.deferLink,\n  onPatch: locations.applied,\n  onError() {\n    locations.failed()")
+    }
+    let guard = if f.options.contains("forms") { pulse_form_guard() } else { "" }
+    if checks_drafts(f) { guard.push(validation_client(schema, uploads)) }
+    let push = push_resource(f)
+    let subscribe = if push { "watchPulse(page, \"pulse/@key@\")\n" } else { "" }
+    let binding = if pages {
+        subscribe.push("locations.attach(page)\n")
+        r#"const locations = pulsePages(document.getElementById("@key@-@ui@"), "@mount_prefix@/@ui@/@table@")
+const page = "#
+    } else if push { "const page = " } else { "" }
+    let body = source.replace("@prepare@", prepare).replace("@guard@\n", guard).replace("@subscribe@", subscribe)
+        .replace("@binding@", binding)
+        .replace("@interval@", if push { "60000" } else { "5000" })
+    let script = pulse_client_template()
+    if pages {
+        script.push("\n")
+        script.push(pulse_pages_template())
+    }
+    if checks_drafts(f) {
+        script.push("\n")
+        script.push(pulse_validate_template())
+    }
+    if push {
+        script.push("\n")
+        script.push(pulse_push_template())
+    }
+    ui_template(body, p, f).replace("@pulse_client@", script)
+}
+
+priv fn add_pulse(mut plan: Plan, p: Project, f: Feature, schema: Feature, first: u64) {
+    let tests = r#"namespace @app@
+
+test "@ui@ @table@ pages only write changed regions and recover stale revisions" {
+    let rows@empty@
+    let mounted = @ui_package@.Session.mount<@pulse_cursor@>(@initial@, { _ => @key@_frame(rows)? })?
+    let first = mounted.root("@key@-@ui@")?
+    assert first.as_str().contains("data-live-key=\"empty\"")
+    let patch = mounted.dispatch(0, { _ =>
+        @ui_package@.Transition.render<@pulse_cursor@>(@initial@, { _ => @key@_frame(rows)? })?
+    })?
+    assert patch.version == 1 && patch.changes.write.is_empty()
+    assert mounted.sync(0).reset && !mounted.sync(1).reset
+}
+"#
+    if phoenix_page(f) {
+        tests = phoenix_page_tests()
+        if pulse_pages(f) { tests.push(phoenix_bookmark_test(p)) }
+    }
+    if f.options.contains("javascript") {
+        let client = r#"
+test "@ui@ @table@ client source maps to its declared route" {
+    let table = @key@_@ui@_routes()?
+    let links = routes.links(table)?
+    assert links.path(@script@)? == "@mount_prefix@/@ui@/@table@/client.js"
+    assert !@key@_client().is_empty()
+}
+"#
+        tests.push(client.replace("@script@", "${first + 2}"))
+    }
+    let row = index_row(p, f)
+    let empty = if f.labels.is_empty() { ": Vec<$row> = []" } else {
+        " = ${row}WithParents { entries: [], next: .None }"
+    }
+    tests = tests.replace("@empty@", empty).replace("@pulse_cursor@", pulse_cursor_type(p)).replace("@initial@", first_cursor(p))
+    let key = f.plural
+    plan.create(p.file("${key}_${ui_stem(p)}.blood"), pulse_source(p, f, schema, first))
+    if f.options.contains("forms") {
+        plan.create(p.file("${key}_${ui_stem(p)}_forms.blood"), pulse_forms_source(p, f, schema))
+    }
+    plan.create(p.file("${key}_${ui_stem(p)}_tests.blood"), ui_template(tests, p, f))
+    if f.options.contains("javascript") {
+        plan.create(p.file("${key}_client.blood"), pulse_client(p, f, schema))
+    }
+}

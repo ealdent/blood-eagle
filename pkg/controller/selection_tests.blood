@@ -1,0 +1,99 @@
+namespace controller
+
+@budget(max_heap_allocs: 0)
+priv fn selection_bytes(params: Params, key: str) -> u64 fails { Error } {
+    let items = params.selection(key)? ?? return 0
+    let total = 0u64
+    items.for_each({ value => total += value.len() })
+    total
+}
+
+test "marked selections distinguish omitted, clear and ordered repeated values without changing the source" {
+    let key = "parcel[notifications]"
+    let empty = parse("parcel[notes]=none")?
+    assert empty.selection(key)?.is_none()
+    let clear = parse("parcel[notifications][]=")?
+    let cleared = clear.selection(key)? ?? fail std.NotFound {}
+    assert cleared.is_empty() && cleared.values().is_empty()
+    let prefs = parse("parcel[notifications][]=&parcel[notifications][]=out&parcel[notes]=memo&parcel[notifications][]=a%2Bb&parcel[notifications][]=out&tail=a")?
+    let saved = prefs.pairs.clone()
+    let chosen = prefs.selection(key)? ?? fail std.NotFound {}
+    assert !chosen.is_empty() && chosen.len() == 3
+    assert chosen.values() == ["out", "a+b", "out"]
+    assert selection_bytes(prefs, key)? == 9
+    assert prefs.pairs == saved
+    let long = std.text.repeat("x", 120)
+    let row = "package[1][delivery_options]"
+    let payload = Params { pairs: [("package[1][delivery_options][]", ""), ("package[1][delivery_options][]", long)] }
+    assert selection_bytes(payload, row)? == 120
+}
+
+test "marked selections reject mixed shapes, missing or repeated markers and reserved selectors" {
+    let empty = Params {}
+    for key in ["", "[]", "a[]", "a[][]", "a]", "a[b]x", "_csrf_token", "_method", "_format[override]"] {
+        assert (try empty.selection(key)) is .Err(.BadInput)
+    }
+    let key = "box[tags]"
+    for raw in [
+        "box[tags][]=one", "box[tags][]=a&box[tags][]=", "box[tags][]=&box[tags][]=x&box[tags][]=",
+        "box[tags][]=&box[tags][]=", "box[tags]=x", "box[tags][0]=x", "box[tags][][]=x",
+        "box=x&box[tags][]=", "box[]=x&box[tags][]=", "box[][a]=x&box[tags][]=b",
+    ] {
+        let params = parse(raw)?
+        let saved = params.pairs.clone()
+        assert (try params.selection(key)).is_err()
+        assert params.pairs == saved
+    }
+    let repeated = parse("box[tags][]=&box%5Btags%5D%5B%5D=")?
+    assert (try repeated.selection(key)) is .Err(.Duplicate)
+    assert (try parse("tags[]=&tags[]=one", Limits { fields: 1 })) is .Err(.TooLarge)
+}
+
+priv fn chosen_controls(req: http.Request) -> u16 fails { Error } {
+    let inputs = ActionParams.new(req, Params { pairs: [("tags", "path")] })?
+    let items = inputs.selection("tags")?
+    let form = form_data(req)?
+    let from_form = form.selection("tags")? ?? return if items.is_none() { 204 } else { 500 }
+    let selected = items ?? return 500
+    if from_form.values() != selected.values() { return 500 }
+    if selected.is_empty() { return 200 }
+    if selected.values() == ["one", "two"] { 201 } else { 422 }
+}
+
+priv layer ChoiceSubmit: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Post, "/", 1)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let code = chosen_controls(req) catch { err => err.status() }
+        http.Response.empty(code)
+    }
+}
+
+test "marked selections read only submitted form fields and reject overlapping files" {
+    let target = "/?tags[]=&tags[]=query"
+    let marker = "--demo\r\nContent-Disposition: form-data; name=\"tags[]\"\r\n\r\n\r\n"
+    let one = "--demo\r\nContent-Disposition: form-data; name=\"tags[]\"\r\n\r\none\r\n"
+    let two = "--demo\r\nContent-Disposition: form-data; name=\"tags[]\"\r\n\r\ntwo\r\n"
+    let file = upload_part("doc", "receipt.txt", "proof")
+    let body = upload_message([marker.clone(), one.clone(), file, two])
+    let owned = parse_multipart(MEDIA, body)?
+    let selected = owned.selection("tags")? ?? fail std.NotFound {}
+    assert selected.values() == ["one", "two"] && owned.files.len() == 1
+    let plain = "Content-Type: application/x-www-form-urlencoded"
+    let mixed = "Content-Type: $MEDIA"
+    provide { ChoiceSubmit } {
+        assert http.call(.Post, target, plain, "kind=book").status == 204
+        assert http.call(.Post, target, plain, "tags[]=").status == 200
+        assert http.call(.Post, target, plain, "tags[]=&tags[]=one&tags[]=two").status == 201
+        assert http.call(.Post, target, plain, "tags[]=one").status == 400
+        assert http.call(.Post, target, "Content-Type: application/json", "{\"tags\":[]}").status == 415
+        assert http.call(.Post, target, mixed, body).status == 201
+        for key in ["tags", "tags[]", "tags[0]"] {
+            let conflict = upload_message([marker.clone(), upload_part(key, "receipt.txt"), one.clone()])
+            let index = index_multipart(MEDIA, conflict)?
+            let stored = parse_multipart(MEDIA, conflict)?
+            assert (try stored.selection("tags")) is .Err(.BadInput)
+            assert (try index.selection("tags")) is .Err(.BadInput)
+            assert http.call(.Post, target, mixed, conflict).status == 400
+        }
+    }
+}

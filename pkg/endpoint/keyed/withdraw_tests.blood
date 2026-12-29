@@ -1,0 +1,75 @@
+namespace keyed
+
+priv fn remove_waiter(mut table: Schedule, slot: u32) {
+    let conn = http.ConnId { slot, gen: 1 }
+    let at = table.waiting.index_of_opt(conn.raw()) ?? { assert false; return }
+    let client = endpoint.Client.from_http(table.waiting.values_view()[at].meta)
+    assert withdraw(mut table, conn.raw(), client) == .Some(conn)
+    assert withdraw(mut table, conn.raw(), client).is_none()
+}
+
+test "withdrawals at every queue position preserve FIFO, counts and other keys" {
+    let s = Schedule {}
+    let policy = Policy { max_in_flight: 8 }
+    let .Ok(.Some(head)) = put(mut s, .Some(0), make(1)?, policy, 10) else { assert false; return }
+    let .Ok(.Some(other)) = put(mut s, .Some(1), make(8)?, policy, 10) else { assert false; return }
+    assert put(mut s, .Some(1), make(9)?, policy, 10) is .Ok(.None)
+    for slot in 2..8 {
+        assert put(mut s, .Some(0), make(slot.to_u32())?, policy, 10) is .Ok(.None)
+    }
+    let id = (http.ConnId { slot: 2, gen: 1 }).raw()
+    assert withdraw(mut s, id, endpoint.Client.new(id, 999)).is_none()
+    assert used(s) == 9
+    remove_waiter(mut s, 4)
+    remove_waiter(mut s, 7)
+    remove_waiter(mut s, 2)
+    assert used(s) == 6 && s.sent.len() == 2
+    assert put(mut s, .Some(0), make(10)?, policy, 10) is .Ok(.None)
+    let .Some(third) = collect(mut s, head.conn) else { assert false; return }
+    assert third.conn.slot == 3
+    remove_waiter(mut s, 5)
+    let .Some(sixth) = collect(mut s, third.conn) else { assert false; return }
+    assert sixth.conn.slot == 6
+    remove_waiter(mut s, 10)
+    assert collect(mut s, sixth.conn).is_none()
+    let .Some(ninth) = collect(mut s, other.conn) else { assert false; return }
+    assert ninth.conn.slot == 9
+    assert collect(mut s, ninth.conn).is_none()
+    assert used(s) == 0 && s.lines.is_empty()
+}
+
+test "retire a parked read without waiting for its key and return one ticket" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, ByRoute } {
+        let limits = endpoint.Limits { workers: 1, max_in_flight: 2 }
+        let pool = endpoint.worker_pool(limits)?
+        defer pool.release()
+        defer pool.close()
+        let links = endpoint.Links.new()
+        defer links.release()
+        assert links.start(limits.max_in_flight)
+        provide { Watching(links), Lane(pool, limits, Policy {}), endpoint.Track(links, limits) } {
+            assert http.WorkerLane.claim_reactor(1, http.OffloadWake.none())
+            defer http.WorkerLane.release_reactor(1)
+            let a = make(1)?
+            let b = make(2)?
+            let conn = b.conn
+            let first = endpoint.Client.from_http(a.meta)
+            let second = endpoint.Client.from_http(b.meta)
+            assert offer(1, move a).is_ok()
+            assert offer(1, move b).is_ok()
+            assert http.WorkerLane.in_flight() == 2 && pool.in_flight() == 1
+            links.abandon(second)
+            let out: Vec<http.OffloadResult<http.Outcome>> = []
+            assert http.WorkerLane.drain_into(2, mut out) == 0
+            assert http.WorkerLane.drain_into(1, mut out) == 1
+            assert out.len() == 1 && out[0].conn == conn && out[0].value is .Abort
+            assert http.WorkerLane.in_flight() == 1 && pool.in_flight() == 1
+            assert http.WorkerLane.drain_into(1, mut out) == 0
+            assert offer(1, make(3)?).is_ok()
+            assert pool.in_flight() == 1 && http.WorkerLane.in_flight() == 2
+            links.abandon(first)
+            assert http.WorkerLane.drain_into(1, mut out) == 0
+            assert http.WorkerLane.in_flight() == 2
+        }
+    }
+}

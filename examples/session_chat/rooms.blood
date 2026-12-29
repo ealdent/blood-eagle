@@ -1,0 +1,70 @@
+namespace session_chat
+
+/// The framework treats the socket identity as private application data.
+/// This value is never sent to a client, peer, Presence or diagnostics.
+@derive(std.Json)
+priv struct Binding {
+    grant: str
+    csrf: str
+}
+
+@derive(std.Json)
+priv struct Ready { subject: str }
+
+@derive(std.Json)
+priv struct Echo { subject: str, text: str }
+
+/// The owner checks only the local session index. A busy directory
+/// denies access instead of parking the whole listener behind its lock.
+priv fn subject(accounts: std.sync.Shared<std.sync.Mutex<auth.Directory>>, token: str, time: u64) -> Option<str> {
+    let result = accounts.try_with_mutex { state => try state.resume(token, time) }
+    let .Some(.Ok(scope)) = result else { return .None }
+    .Some(scope.user.subject.clone())
+}
+
+priv fn current(accounts: std.sync.Shared<std.sync.Mutex<auth.Directory>>, identity: str) -> Option<str>
+    needs { std.sys.Clock } {
+    let binding = std.json.decode<Binding>(identity) ?? return .None
+    subject(accounts, binding.grant, now() ?? return .None)
+}
+
+priv layer Live(app: Settings, accounts: std.sync.Shared<std.sync.Mutex<auth.Directory>>): channels.Guard
+    needs { std.sys.Clock } {
+    fn active(identity: str) -> bool { current(accounts, identity).is_some() }
+    fn resume(identity: str, req: channels.Connect) -> bool {
+        let binding = std.json.decode<Binding>(identity) ?? return false
+        let time = now() ?? return false
+        let state = socket_session.resume(req, binding.csrf, app.browser, app.keys, time, app.proof) ?? return false
+        let grant = state.get("account_token") ?? return false
+        std.crypto.ct_eq(grant, binding.grant) && subject(accounts, grant, time).is_some()
+    }
+}
+
+priv layer Rooms(app: Settings, accounts: std.sync.Shared<std.sync.Mutex<auth.Directory>>): channels.SocketHandler
+    needs { std.sys.Clock } {
+    fn connect(req: channels.Connect) -> Option<str> {
+        let time = now() ?? return .None
+        let state = socket_session.open(req, app.browser, app.keys, time, app.proof) ?? return .None
+        let grant = state.get("account_token") ?? return .None
+        let _ = subject(accounts, grant, time) ?? return .None
+        .Some(std.json.encode(Binding { grant, csrf: state.csrf() }))
+    }
+    fn join(_peer: u64, identity: str, msg: channels.Message) -> channels.Join {
+        let owner = current(accounts, identity) ?? return channels.Join { accept: false }
+        if msg.topic != "account:$owner" { return channels.Join { accept: false } }
+        channels.Join { accept: true, response: channels.Payload.json(Ready { subject: owner }) }
+    }
+    fn handle(_peer: u64, identity: str, msg: channels.Message) -> channels.Action {
+        let owner = current(accounts, identity) ?? return channels.Action { close: true }
+        if msg.topic == "account:$owner" && msg.event == "echo" {
+            if (try msg.payload.get("text")) is .Ok(value) && value.as_str() is .Some(text) {
+                if !text.is_empty() && text.len() <= 256 {
+                    let result = Echo { subject: owner.clone(), text: text.clone() }
+                    return channels.Action { reply: .Ok(channels.Payload.json(result)) }
+                }
+            }
+        }
+        channels.Action { reply: .Error(channels.Payload.empty()) }
+    }
+    fn leave(_peer: u64, _identity: str, _topic: str) {}
+}

@@ -1,0 +1,100 @@
+namespace routes
+
+/// Optional public operation details, either written by an application or
+/// supplied by Scope.api from an @derive(http.Api) service.
+pub struct Operation {
+    pub summary: str = "",
+    pub status: Option<u16> = .None,
+    pub params: Vec<http.ParamContract> = [],
+    pub response_type: str = "",
+    /// Explicit on-wire names for a multipart/form-data alternative.
+    pub multipart: Vec<FormPart> = [],
+}
+
+/// Typed adapter for a generated or hand-written http.ApiTable. Add its
+/// declarations to the application table, then pass the routed request to at.
+pub struct Api<R> {
+    pub declarations: Vec<Route>,
+    priv first_id: u32,
+    priv slots: Option<Index>,
+    priv router: http.Router,
+    priv layout: R,
+}
+
+/// Import a service's ordinary buffered endpoints. Refuse streaming body or
+/// response policies which a buffered handler cannot honor.
+pub fn Scope.api<R: http.ApiTable>(
+    scope: Scope, contract: http.ApiContract, first_id: u32, source: str = "",
+) -> Api<R> fails { DeclarationError, http.RouteConflict } {
+    service_api<R>(scope, contract, first_id, source, .None)?
+}
+
+priv fn service_api<R: http.ApiTable>(
+    scope: Scope, contract: http.ApiContract, first_id: u32, source: str, bindings: Option<[EndpointId]>,
+) -> Api<R> fails { DeclarationError, http.RouteConflict } {
+    check_prefix(scope.prefix)?
+    let endpoints: Vec<http.EndpointContract> = []
+    http.ApiTable.push_endpoints<R>("", mut endpoints)
+    if contract.endpoints != endpoints {
+        fail invalid(scope.prefix, "service contract differs from its typed route table")
+    }
+    let assigned: Vec<u32> = if bindings is .Some(ids) {
+        bind_api_ids(endpoints, ids)?
+    } else {
+        check_api_range(scope.prefix, first_id, endpoints.len())?
+        []
+    }
+    let start = if assigned.is_empty() { first_id } else { assigned[0] }
+    let direct = true
+    let declarations: Vec<Route> = Vec.with_capacity(endpoints.len())
+    for i in 0..endpoints.len() {
+        let ep = endpoints[i]
+        if ep.route_kind != .Reply || ep.body_plan is .Pipe || ep.body_plan is .Spool { .. } {
+            fail invalid(ep.path, "use a streaming or upgrade transport for this endpoint")
+        }
+        let id = if assigned.is_empty() { first_id + i.to_u32() } else { assigned[i] }
+        if start.to_u64() + i != id.to_u64() { direct = false }
+        declarations.push(scope.route(Route {
+            id, method: ep.method, pattern: ep.path.clone(),
+            handler: qualify(contract.name, ep.operation), source: source.clone(),
+            services: [contract.name.clone()], encoding: ep.encoding,
+            max_body: ep.body_plan.effective_max_body(ep.max_body),
+            operation: Operation {
+                summary: ep.summary.clone(), status: .Some(ep.status), params: ep.params.clone(),
+                response_type: ep.response_type.clone(),
+            },
+        })?)
+    }
+    let builder = http.RouterBuilder.new()
+    if !scope.prefix.is_empty() { builder.push_prefix(scope.prefix)? }
+    let (layout, next) = http.ApiTable.register<R>(mut builder, 0)?
+    if next.to_u64() != endpoints.len() {
+        fail invalid(scope.prefix, "typed route layout and contract lengths differ")
+    }
+    let slots: Option<Index> = if direct { .None } else { .Some(index(declarations)) }
+    Api { declarations, first_id: start, slots, router: builder.compile()?, layout }
+}
+
+/// The service may assign IDs in a different order from its public contract
+/// (e.g. local leaves before nested mounts). Resolve its private ID against
+/// its own compiled router. Both routers share the same path and capture spans.
+pub fn Api.at<R: std.Clone>(api: Api<R>, move req: http.Request) -> http.At<R> fails { http.Answered } {
+    let route = api.declaration(req.route_id) ?? fail http.Answered { answer: http.Response.status(404) }
+    if req.pattern != route.pattern { fail http.Answered { answer: http.Response.status(404) } }
+    let method = route.method
+    if method != req.method() && !(method == .Get && req.method() == .Head) {
+        fail http.Answered { answer: http.Response.status(405) }
+    }
+    if route.max_body is .Some(limit) {
+        if req.body_span.len.to_u64() > limit { fail http.Answered { answer: http.Response.status(413) } }
+    }
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0, len: 0 }; 16]
+    let .Found { index, param_count } = api.router.match_bytes(req.method(), req.path(), mut spans) else {
+        fail http.Answered { answer: http.Response.status(404) }
+    }
+    if param_count != req.param_count {
+        fail http.Answered { answer: http.Response.status(400) }
+    }
+    req.route_id = index.to_u32()
+    http.At.new(move req, api.layout.clone())
+}

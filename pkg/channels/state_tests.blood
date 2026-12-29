@@ -1,0 +1,96 @@
+namespace channels
+
+priv fn color(value: str) -> Map<str, std.json.Value> {
+    let state: Map<str, std.json.Value> = Map.new()
+    state.insert("color", .Str { value: value.clone() })
+    state
+}
+
+priv layer Paint: SocketHandler {
+    fn connect(req: Connect) -> Option<str> { .Some(req.target.clone()) }
+    fn join(_id: u64, _identity: str, _m: Message) -> Join {
+        Join { accept: true, state: color("red") }
+    }
+    fn handle(_id: u64, _identity: str, m: Message) -> Action {
+        if m.event == "paint" {
+            return Action { reply: .Ok(Payload.empty()), update_state: .Some(color("gold")) }
+        }
+        Action { reply: .Ok(Payload.json(m.state)) }
+    }
+    fn leave(_id: u64, _identity: str, _topic: str) {}
+}
+
+priv layer Notices: Inbox {
+    fn socket_id(identity: str) -> Option<str> { .Some("user:$identity") }
+    fn handle_info(_id: u64, _identity: str, m: Message) -> Option<Action> {
+        if m.event == "change" {
+            let prior = Push { event: "prior", payload: Payload.json(m.state) }
+            return .Some(Action { pushes: [prior], update_state: .Some(color("blue")) })
+        }
+        if m.event == "reply" { return .Some(Action { reply: .Ok(Payload.empty()) }) }
+        if m.event == "large" { return .Some(Action { update_state: .Some(color("very very long")) }) }
+        .None
+    }
+}
+
+test "private channel state belongs to one membership and info resolves its latest revision" {
+    provide { Paint, Notices, Guard.Allow } {
+        let h = Hub.new(Limits { state_bytes: 18 })
+        let id = h.connect(Connect { target: "first" })?
+        let other = h.connect(Connect { target: "second" })?
+        let join = r#"["1","1","room","phx_join",{}]"#
+        for reader in [id, other] {
+            assert h.receive(reader, join, false) == .Accepted
+            assert !next_text(mut h, reader).contains("red")
+        }
+        let from = Message {
+            generation: 1, revision: 1, topic: "room", event: "delay",
+            join_ref: .Some("1"), reply_ref: .Some("7"), state: color("red"),
+        }
+        let reference = from.reference()
+        assert reference.state.is_empty() && reference.revision == 1
+        assert h.receive(id, r#"["1","2","room","paint",{}]"#, false) == .Accepted
+        let _ = h.pop(id)
+        assert h.info(id, reference, Push { event: "change" }) == .Accepted
+        assert next_text(mut h, id) == r#"["1",null,"room","prior",{"color":"gold"}]"#
+        let stale = Action { update_state: .Some(color("red")), broadcasts: [Push { event: "lost" }] }
+        assert h.complete(id, reference, move stale) == .Accepted
+        assert next_text(mut h, id).contains("error")
+        assert h.pop(other).is_none()
+        let read = r#"["1","3","room","read",{}]"#
+        assert h.receive(id, read, false) == .Accepted && next_text(mut h, id).contains("blue")
+        assert h.receive(other, read, false) == .Accepted && next_text(mut h, other).contains("red")
+        assert h.info(id, reference, Push { event: "reply" }) == .Malformed
+        assert h.info(id, reference, Push { event: "large" }) == .Malformed
+        assert h.info(id, reference, Push { event: "ignored" }) == .Ignored
+        assert h.pop(id).is_none()
+        assert h.receive(id, join, false) == .Accepted
+        let _ = h.pop(id)
+        let _ = h.pop(id)
+        assert h.info(id, reference, Push { event: "change" }) == .Ignored
+        assert h.receive(id, read, false) == .Accepted && next_text(mut h, id).contains("red")
+        assert h.disconnect(id) && h.disconnect(other) && h.states.is_empty()
+    }
+}
+
+test "state has its own admission limit before joining and on deferred actions" {
+    provide { Paint } {
+        let h = Hub.new(Limits { state_bytes: 8 })
+        let peer = h.connect(Connect { target: "reader" })?
+        assert h.receive(peer, r#"["1","1","room","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut h, peer).contains("error") && !h.joined(peer, "room")
+        assert h.states.is_empty()
+        let action = Action { update_state: .Some(color("red")) }
+        assert !action.fits(8, 1) && action.fits(15, 1)
+    }
+}
+
+test "channel budgets count the same escaped scalar and nested map bytes as the wire" {
+    let wire = r#"{"a\tb":[false,"snow 🌨️",{"text":"\\\"quote\""}],"b":null}"#
+    let fields = std.json.decode<Map<str, std.json.Value>>(wire)?
+    let size = std.json.encode(fields).len()
+    assert wire_size(fields) == size
+    assert fits_state(fields, size) && !fits_state(fields, size - 1)
+    let text: std.json.Value = .Str { value: std.text.join(Vec.filled<str>(512, "α\n"), "") }
+    assert wire_size(text) == std.json.encode(text).len()
+}

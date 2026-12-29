@@ -1,0 +1,263 @@
+namespace postage
+
+@derive(std.Json, Copy)
+priv struct Parcel { units: u64 }
+
+@derive(std.Json, Eq, Copy)
+priv struct Estimate { cents: u64 }
+
+@derive(std.Json, Eq)
+priv struct Label { name: str, tags: Vec<str> }
+
+@derive(std.Json, Eq)
+priv struct Preview { service: str, label: Label }
+
+@derive(Copy, routes.Path, Eq, Show)
+@routes.Path(pattern: "/quotes/{units}")
+priv struct QuotePath { units: u64 }
+
+priv fn table() -> Vec<routes.Route> fails { routes.DeclarationError } {
+    let declarations = routes.Scope {}.forward(routes.Forward {
+        first_id: 20, path: "/shops/{shop}", handler: "shared", methods: [.Get],
+    })?
+    declarations.append_move([
+        routes.Route { id: 7, method: .Post, pattern: "/parcels", handler: "submit", max_body: .Some(48) },
+        routes.Route { id: 9, method: .Get, pattern: "/quote", handler: "quote", inline_handler: true },
+        routes.Route { id: ESTIMATE_SCRIPT, method: .Get, pattern: "/quote/estimate.js", handler: "estimate_script" },
+        routes.Route { id: PROOFS_PAGE, method: .Get, pattern: "/quote/proofs", handler: "packet" },
+        routes.Route { id: PROOFS_FORM, method: .Post, pattern: "/quote/proofs", handler: "packet", max_body: .Some(PROOFS_MAX_BODY) },
+        routes.Route { id: PREFERENCES_PAGE, method: .Get, pattern: "/quote/preferences", handler: "preferences" },
+        routes.Route { id: PREFERENCES_SAVE, method: .Post, pattern: "/quote/preferences", handler: "preferences" },
+        routes.Route { id: PREFERENCES_RESET, method: .Post, pattern: "/quote/preferences/reset", handler: "preferences" },
+        routes.Route { id: TAG_PREVIEW, method: .Get, pattern: "/labels/preview", handler: "tag" },
+        routes.Route { id: PICKUP_PAGE, method: .Get, pattern: "/quote/pickup", handler: "pickup" },
+        routes.Route { id: SHARED_RATES, method: .Get, pattern: "/rates/shared", handler: "compare" },
+        routes.Route { id: DELIVERY_PAGE, method: .Get, pattern: "/quote/delivery", handler: "delivery" },
+        routes.Route { id: PARCEL_PAGE, method: .Get, pattern: "/quote/parcels", handler: "boxes" },
+        routes.Route { id: PARCEL_FORM, method: .Post, pattern: "/quote/parcels", handler: "boxes", max_body: .Some(PARCEL_MAX_BODY) },
+        routes.Route { id: 11, method: .Patch, pattern: "/labels", handler: "preview", max_body: .Some(256) },
+        routes.Route { id: 15, method: .Put, pattern: "/proof", handler: "proof", max_body: .Some(512) },
+    ])
+    declarations.append_move(quote_routes()?)
+    declarations.append_move(regional_routes()?)
+    // Multipart previews and the four-row editor have explicit larger limits.
+    for i in 0..declarations.len() {
+        if declarations[i].max_body.is_none() { declarations[i].max_body = .Some(512) }
+    }
+    declarations
+}
+
+priv struct Catalog {
+    layout: views.TypedTemplate<QuotePage>,
+    preferences: PreferencePage,
+    actions: routes.ResourceActions,
+    forms: routes.FormMethods,
+    desk: Desk,
+    keys: session.Keys,
+    scripts: controller.PrivateScripts,
+    share: routes.Destination,
+    shops: routes.Links,
+    quotes: routes.Links,
+    pages: routes.Matcher,
+    base: routes.Base,
+}
+
+priv fn catalog(declarations: [routes.Route], origin: str = "http://127.0.0.1:4086") -> Catalog
+    needs { std.sys.Random }
+    fails {
+        http.RouteConflict, routes.InvalidOrigin, routes.DeclarationError, routes.LinkError,
+        controller.Error, session.Error, views.TemplateError, views.SubmitError, views.Error, std.NotFound
+    } {
+    let actions = quote_resource().actions()?
+    let posts = [routes.FormPost { id: FORM_ENTRY, targets: actions.form_targets() }]
+    let forms = routes.FormMethods.new(declarations, posts)?
+    let desk = regional_desk(declarations, posts)?
+    let pages = routes.matcher([
+        routes.Route { id: 13, method: .Get, pattern: routes.pattern<QuotePath>(), handler: "shared_quote" },
+    ])?
+    let shops = routes.links(declarations)?
+    Catalog {
+        layout: views.Template.embedded<QuotePage>()?,
+        preferences: preference_page(shops)?,
+        share: shops.destination(SHARED_RATES)?,
+        scripts: controller.PrivateScripts.new(origin)?,
+        actions, forms, desk, keys: session.Keys.fresh()?,
+        shops, quotes: routes.links(pages.declarations())?, pages: move pages,
+        base: routes.Base.parse("https://postage.example:8443/edge")?,
+    }
+}
+
+// A published quote can be opened without a cookie. The proxy strips
+// /edge, the parent selects a shop, the child reads only its local path.
+priv layer Quotes(site: Catalog): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        routes.register(mut b, site.pages.declarations())?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(reply) { return reply }
+        let page = site.quotes.captures<QuotePath>(req) ?? return http.Response.empty(422)
+        estimate(page.units)
+    }
+}
+
+priv fn published_quote(site: Catalog, units: u64) -> http.Response fails { routes.LinkError } {
+    let page = site.quotes.typed<QuotePath>(13, QuotePath { units })?
+    let mounted = site.shops.forward(20, [("shop", "A+B")], move page)?
+    let url = mounted.path([("tag", "app"), ("tag", "m #")], "rate 1", .Url(site.base))
+    http.Response.empty(303).with_header("Location", url)
+}
+
+priv fn shared(site: Catalog, route: routes.Route, req: http.Request) -> http.Response {
+    let shop = site.shops.capture<str>(req, "shop") ?? return http.Response.empty(400)
+    if shop != "A+B" { return http.Response.empty(404) }
+    provide { Quotes(site) } { route.forward_to(req, site.pages.router()) }
+}
+
+// Leave room for Chromium's navigation, client hint and cookie headers.
+priv fn framing() -> http.Config { http.Config { max_headers: 32, max_body: PROOFS_MAX_BODY } }
+
+priv fn submit(site: Catalog, req: http.Request) -> http.Response {
+    let parcel = req.json<Parcel>() ?? return http.Response.empty(422)
+    if parcel.units == 0 || parcel.units > 1000 { return http.Response.empty(422) }
+    if req.header("X-Publish") == .Some("1") {
+        return published_quote(site, parcel.units) ?? http.Response.empty(500)
+    }
+    http.Response.empty(303).with_header("Location", "/quote")
+        .with_header("Set-Cookie", "units=${parcel.units}; Path=/quote; HttpOnly; SameSite=Lax")
+}
+
+priv fn quote(req: http.Request) -> http.Response {
+    let quantity = http.Cookie.get(req.header("Cookie") ?? "", "units") ?? return http.Response.empty(404)
+    let units = std.num.parse_u64(quantity) ?? return http.Response.empty(422)
+    estimate(units)
+}
+
+priv fn cents(units: u64) -> u64 { 200 + units * 12 }
+
+priv fn estimate(units: u64) -> http.Response {
+    if units == 0 || units > 1000 { return http.Response.empty(422) }
+    http.Response.json(200, Estimate { cents: cents(units) })
+}
+
+// The caller selects a service in the URL and submits label details in the
+// body. Supplying the other field in either source cannot replace it.
+priv fn read_label(inputs: controller.ActionParams) -> Preview fails { controller.Error } {
+    let service = inputs.query.require("service")?
+    let selected = inputs.require("label")?
+    if selected.source != .Body { fail controller.Error.BadInput }
+    let label = std.json.decode<Label>(selected.value.encode()) ?? fail controller.Error.BadInput
+    Preview { service, label }
+}
+
+priv fn preview(req: http.Request) -> http.Response fails { controller.Error } {
+    let inputs = controller.ActionParams.new(req, controller.Params {})?
+    http.Response.json(200, read_label(inputs)?)
+}
+
+// Quote the size of one submitted binary proof, keeping file contents
+// separate from the label text even when the same name appears in a form.
+@derive(std.Json, Eq)
+priv struct Proof { preview: Preview, bytes: u64 }
+
+priv fn proof(req: http.Request) -> http.Response fails { controller.Error } {
+    let inputs = controller.ActionParams.new(req, controller.Params {})?
+    if inputs.files.len() != 1 || inputs.files[0].field != "proof" { fail controller.Error.BadInput }
+    let preview = read_label(inputs)?
+    let data = inputs.files[0].bytes(req.body_bytes())?
+    http.Response.json(200, Proof { preview, bytes: data.len() })
+}
+
+priv layer Postage(site: Catalog): endpoint.Site needs { std.sys.Random, std.sys.Clock } {
+    fn enter(step: str, req: http.Request, mut tx: endpoint.Exchange) -> bool {
+        if step != "quantity" { tx.reject(http.Response.empty(500)); return false }
+        tx.stage = "quote_access"
+        if req.method() == .Delete && http.Cookie.get(req.header("Cookie") ?? "", "units").is_none() {
+            tx.reject(http.Response.empty(404))
+            return false
+        }
+        true
+    }
+
+    fn leave(step: str, mut tx: endpoint.Exchange) {
+        tx.response = tx.response.with_header("X-Quote-Guard", step)
+    }
+
+    fn handle(route: routes.Route, req: http.Request, mut tx: endpoint.Exchange) {
+        tx.response = match route.handler {
+            "submit" => submit(site, req),
+            "shared" => shared(site, route, req),
+            "preview" => preview(req) ?? http.Response.empty(422),
+            "proof" => proof(req) ?? http.Response.empty(422),
+            "quote" => quote(req),
+            "estimate_script" => estimate_script(site, req) ?? http.Response.empty(500),
+            "preferences" => preferences(site, req) ?? http.Response.empty(500),
+            "packet" => proof_preview(site, req) ?? http.Response.empty(500),
+            "tag" => label_preview(site, req) ?? http.Response.empty(500),
+            "pickup" => pickup(site, req) ?? http.Response.empty(500),
+            "boxes" => parcels(site, req) ?? http.Response.empty(500),
+            "quote.edit" => editor(site, req) ?? http.Response.empty(500),
+            "quote.update" | "quote.delete" => write_quote(site, route, req) ?? http.Response.empty(422),
+            _ => http.Response.empty(500),
+        }
+    }
+
+    fn before_send(req: http.Request, mut tx: endpoint.Exchange) {
+        if req.route_id == ESTIMATE_SCRIPT {
+            let reply = std.mem.replace(mut tx.response, http.Response.empty(500))
+            tx.response = site.scripts.apply(req, move reply)
+        }
+    }
+}
+
+// A worker-specific policy. The quote page and early refusals skip this.
+priv layer Processing: http.WorkerHandler needs { http.WorkerHandler } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        match http.WorkerHandler.handle(meta, mut req, body) {
+            .Reply(answer) => .Reply(answer.with_header("Cache-Control", "no-store")),
+            _ => .Reply(http.Response.empty(500)),
+        }
+    }
+}
+
+priv layer Version: http.Exchange needs { http.Exchange } {
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        // Browser page and form requests cannot require a custom API header.
+        if meta.route_id == EDITOR || meta.route_id == FORM_ENTRY ||
+            meta.route_id == DESK_EDITOR || meta.route_id == DESK_POST ||
+            meta.route_id == PREFERENCES_PAGE || meta.route_id == PREFERENCES_SAVE || meta.route_id == PREFERENCES_RESET ||
+            meta.route_id == PROOFS_PAGE || meta.route_id == PROOFS_FORM ||
+            meta.route_id == PARCEL_PAGE || meta.route_id == PARCEL_FORM ||
+            meta.route_id == PICKUP_PAGE || meta.route_id == DELIVERY_PAGE || meta.route_id == TAG_PREVIEW ||
+            meta.route_id == SHARED_RATES || meta.route_id == ESTIMATE_SCRIPT { return .Proceed }
+        if req.header("X-Quote-Version") != .Some("1") { return .Reply(http.Response.empty(412)) }
+        .Proceed
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        head.headers.set("Vary", "X-Quote-Version") ?? { head.status = 500 }
+    }
+    ..
+}
+
+pub fn main() -> u8 fails {
+    std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, endpoint.InvalidLimits,
+    routes.InvalidOrigin, routes.DeclarationError, routes.LinkError, controller.Error, session.Error,
+    views.TemplateError, views.SubmitError, views.Error, views.SlotError, html.Error, std.NotFound
+} {
+    let port = provide { std.sys.Host } { std.num.parse_u64(std.sys.Env.var("BLOOD_PORT") ?? "4086") ?? 0 }
+    if port == 0 || port > 65535 { return 2 }
+    let (declarations, tariffs) = rates(table()?)?
+    let site = provide { std.sys.Host } { catalog(declarations, "http://127.0.0.1:$port")? }
+    defer site.keys.wipe()
+    provide { std.sys.Host, std.tasks.PoolTasks, Postage(site), Pricing(tariffs, site.share),
+              endpoint.Silent, endpoint.SharedSite(move declarations),
+              endpoint.Inline, Version, QuoteWorker(site), Processing,
+              http.Ticker.None, http.SseHub.None, http.PipeLane.None } {
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        let config = http.ServerConfig { port: port.to_u16(), config: framing() }
+        endpoint.run(move config, endpoint.Limits { workers: 2, max_in_flight: 12 }, signals)?
+        0
+    }
+}

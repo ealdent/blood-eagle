@@ -1,0 +1,101 @@
+/// LiveSocket selects a named application uploader for these entries.
+/// The callback builds public JSON after all selection and ticket checks.
+/// The caller owns provider credentials, object cleanup and authorization.
+namespace phxview
+
+pub struct Destination {
+    pub uploader: str
+    pub metadata_bytes: u64 = 16384
+}
+
+pub struct ExternalGrant {
+    priv reference: str
+    priv entries: std.json.Value
+    priv chunk_bytes: u64
+    priv timeout_ms: u64
+}
+
+/// Count the exact encoded entry size with a fixed scratch buffer. The
+/// transport budget must also fit the surrounding reply and its diff.
+priv fn grant_size(value: std.json.Value) -> u64 {
+    let scratch: [u8; 1] = [0u8; 1]
+    let used = 0u64
+    std.Json.to_json(value, mut scratch, mut used)
+    used
+}
+
+pub fn FileSet.allow_external(
+    mut input: FileSet, p: Projection, id: u64, message: channels.Message, tickets: [str],
+    now_ms: u64, destination: Destination,
+    describe: (str, pulse.File, str) -> std.json.Value from {} fails E,
+) -> ExternalGrant fails { Error, pulse.UploadError, E } {
+    if !input.external { fail pulse.UploadError.WrongStorage }
+    if !valid_root(destination.uploader) || destination.metadata_bytes == 0 {
+        fail pulse.UploadError.InvalidLimits
+    }
+    check_member(mut input, p, id, now_ms)?
+    let (grant, slots) = prepare_grant(input, message, tickets)?
+    let entries = std.json.object()
+    let used = 2u64
+    for i in 0..slots.len() {
+        let active = input.files.values_view()[slots[i]].state
+        let .Some(file) = active.file else { fail Error.InvalidMessage }
+        let data = describe(active.entry, file, tickets[i])?
+        if !data.is_object() { fail Error.InvalidMessage }
+        let detail = std.json.object()
+        put(mut detail, "uploader", string(destination.uploader))
+        put(mut detail, "data", move data)
+        let value = detail.finish()
+        // The validated browser entry contains only decimal digits.
+        used += active.entry.len() + 3 + grant_size(value)
+        if i != 0 { used += 1 }
+        if used > destination.metadata_bytes { fail pulse.UploadError.TooLarge }
+        put(mut entries, active.entry, move value)
+    }
+    activate_grant(mut input, slots.view_of(), tickets)
+    ExternalGrant {
+        reference: grant.reference.clone(), entries: entries.finish(),
+        chunk_bytes: grant.chunk_bytes, timeout_ms: grant.timeout_ms,
+    }
+}
+
+pub fn ExternalGrant.reply(grant: ExternalGrant, reply: std.json.Value) -> std.json.Value fails { Error } {
+    approved_uploads(reply, grant.reference, grant.chunk_bytes, grant.timeout_ms, grant.entries.clone())?
+}
+
+/// Hand off a final grant without copying public uploader metadata.
+pub fn ExternalGrant.into_reply(move grant: ExternalGrant, reply: std.json.Value) -> std.json.Value fails { Error } {
+    let ExternalGrant { reference, entries, chunk_bytes, timeout_ms } = move grant
+    approved_uploads(reply, reference, chunk_bytes, timeout_ms, move entries)?
+}
+
+/// Verify the current reservation before inspection. The active peer can
+/// be different from the provider callback's transport. The caller must
+/// independently authenticate both the owner and the provider.
+pub fn FileSet.confirm_external(
+    mut input: FileSet, p: Projection, entry: str, ticket: str, now_ms: u64,
+    inspect: (str, pulse.File) -> u64 from {} fails E,
+) -> pulse.Progress fails { Error, pulse.UploadError, E } {
+    if !input.external { fail pulse.UploadError.WrongStorage }
+    let id = input.peer ?? fail Error.InvalidTicket
+    check_member(mut input, p, id, now_ms)?
+    let slot = input.files.index_of_str_opt(entry) ?? fail Error.InvalidTicket
+    let pending = input.files.values_view()[slot]
+    if !pending.state.preflighted || ticket.is_empty() || ticket.len() != pending.ticket.len() ||
+        !std.crypto.ct_eq(ticket, pending.ticket) { fail Error.InvalidTicket }
+    let result = input.data.confirm_external(entry, now_ms, inspect)?
+    let files = input.files.values_view_mut()
+    files[slot].ticket = ""
+    files[slot].state.received = result.received
+    result
+}
+
+pub fn FileSet.consume_external<R>(
+    mut input: FileSet, p: Projection, id: u64, now_ms: u64, commit: pulse.WrittenFiles -> R from {} fails E,
+) -> R fails { Error, pulse.UploadError, E } {
+    completed_set(mut input, p, id, now_ms)?
+    let result = input.data.consume_external_all(now_ms, commit)?
+    input.files.clear()
+    input.peer = .None
+    result
+}

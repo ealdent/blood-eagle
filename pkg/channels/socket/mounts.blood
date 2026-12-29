@@ -1,0 +1,187 @@
+namespace socket
+
+/// One application-defined socket name and the paths it reserves.
+/// An empty pattern disables that transport for this mount.
+pub struct Mount {
+    pub name: str
+    pub websocket: str = ""
+    pub longpoll: str = ""
+    /// Omit to inherit every listener origin rule. Supplying this
+    /// replaces the full policy for both transports on this mount.
+    pub origins: Option<OriginRules> = .None
+    /// Keep version 2 even when the listener also accepts legacy JSON.
+    pub require_v2: bool = false
+    /// Never negotiate permessage-deflate on this mount.
+    pub disable_deflate: bool = false
+}
+
+/// Use the conventional Phoenix transport suffixes beneath a prefix.
+pub fn Mount.at(name: str, prefix: str, origins: Option<OriginRules> = .None) -> Mount {
+    Mount {
+        name: name.clone(), origins: origins.clone(),
+        websocket: if prefix == "/" { "/websocket" } else { "$prefix/websocket" },
+        longpoll: if prefix == "/" { "/longpoll" } else { "$prefix/longpoll" },
+    }
+}
+
+/// Compile once before accepting requests. A listener without named
+/// mounts keeps the original two literal comparisons.
+pub struct Paths {
+    priv websocket: str = ""
+    priv longpoll: str = ""
+    priv router: Option<http.Router> = .None
+    priv names: Vec<str> = []
+    priv policies: Map<u64, OriginRules> = Map.new()
+    // A table has at most 32 named mounts. Index the two restrictions
+    // directly by mount number, independent of which transports exist.
+    priv v2_only: u64 = 0
+    priv plain: u64 = 0
+    priv polling: bool = false
+}
+
+/// An ordinary HTTP adapter can use empty paths to reserve no sockets.
+pub fn Paths.empty() -> Paths { Paths {} }
+
+priv fn mount_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+            || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+priv fn add_path(mut routes: http.RouterBuilder, pattern: str, id: u32) fails { Configuration } {
+    if pattern.is_empty() { return }
+    if !pattern.starts_with("/") || pattern.len() > 1024 || pattern.contains("?")
+        || pattern.contains("#") || pattern.contains("//") { fail .InvalidPath }
+    routes.add(.Get, pattern, id) ?? fail .InvalidPath
+}
+
+priv fn unique_params(router: http.Router, index: u64) -> bool {
+    let names: Set<str> = Set.new()
+    for i in 0..16 {
+        let name = router.param_name(index, i)
+        if name.is_empty() { break }
+        if !names.insert(move name) { return false }
+    }
+    true
+}
+
+/// The Blood HTTP router selects literals before parameters. Reserve
+/// one leaf per transport, independently of the incoming HTTP method.
+/// Socket code validates the actual method after path selection.
+pub fn Paths.compile(mounts: [Mount]) -> Paths fails { Configuration } {
+    if mounts.is_empty() || mounts.len() > 32 { fail .InvalidPath }
+    let names: Vec<str> = []
+    let policies: Map<u64, OriginRules> = Map.new()
+    let polling = false
+    let v2_only = 0u64
+    let plain = 0u64
+    let routes = http.RouterBuilder.new()
+    for i in 0..mounts.len() {
+        let mount = mounts[i]
+        if !mount_name(mount.name) || names.contains(mount.name)
+            || (mount.websocket.is_empty() && mount.longpoll.is_empty()) { fail .InvalidPath }
+        names.push(mount.name.clone())
+        if mount.origins is .Some(rules) {
+            rules.validate()?
+            policies.insert(i, rules.clone())
+        }
+        if mount.require_v2 { v2_only = v2_only | (1u64 << i) }
+        if mount.disable_deflate { plain = plain | (1u64 << i) }
+        let id = (i * 2).to_u32()
+        add_path(mut routes, mount.websocket, id)?
+        add_path(mut routes, mount.longpoll, id + 1)?
+        if !mount.longpoll.is_empty() { polling = true }
+    }
+    let router = routes.compile() ?? fail .InvalidPath
+    for index in 0..mounts.len() * 2 {
+        if !unique_params(router, index) { fail .InvalidPath }
+    }
+    Paths { names: move names, policies: move policies, router: .Some(move router), v2_only, plain, polling }
+}
+
+pub fn Paths.has_poll(paths: Paths) -> bool { paths.polling }
+
+priv fn route_transport(index: u64) -> channels.Transport {
+    if index & 1 == 0 { .WebSocket } else { .LongPoll }
+}
+
+/// Keep the HTTP router's spans only for this request. Inspect them on
+/// admission or guarded resumption. Borrow this large stack value through
+/// each callback. Ordinary polls never allocate fields.
+priv struct PathMatch {
+    transport: channels.Transport
+    index: u64 = 0
+    require_v2: bool = false
+    disable_deflate: bool = false
+    count: u8 = 0
+    spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0, len: 0 }; 16]
+}
+
+priv fn match_path(paths: Paths, path: [u8]) -> Option<PathMatch> {
+    if paths.router is .Some(router) {
+        let route = PathMatch { transport: .WebSocket }
+        let .Found { index, param_count } = router.match_bytes(.Get, path, mut route.spans) else { return .None }
+        route.index = index
+        route.count = param_count
+        route.transport = route_transport(index)
+        let bit = 1u64 << (index / 2)
+        route.require_v2 = (paths.v2_only & bit) != 0
+        route.disable_deflate = (paths.plain & bit) != 0
+        return .Some(move route)
+    }
+    if !paths.websocket.is_empty() && std.bytes.eq(path, paths.websocket) {
+        return .Some(PathMatch { transport: .WebSocket })
+    }
+    if paths.polling && std.bytes.eq(path, paths.longpoll) {
+        return .Some(PathMatch { transport: .LongPoll })
+    }
+    .None
+}
+
+/// Classify the request path without allocating captures. The argument
+/// must exclude the query string, as returned by http.Request.path().
+pub fn Paths.transport(paths: Paths, path: [u8]) -> Option<channels.Transport> {
+    let .Some(route) = match_path(paths, path) else { return .None }
+    .Some(route.transport)
+}
+
+pub struct Path {
+    pub name: str = ""
+    pub transport: channels.Transport
+    pub params: Map<str, str> = Map.new()
+    pub require_v2: bool = false
+    pub disable_deflate: bool = false
+}
+
+/// Capture names and original percent-encoded path values. Do not merge
+/// these fields with user-supplied query parameters of the same name.
+pub fn Paths.resolve(paths: Paths, path: [u8]) -> Option<Path> {
+    let .Some(route) = match_path(paths, path) else { return .None }
+    capture_path(paths, path, route)
+}
+
+priv fn capture_path(paths: Paths, path: [u8], route: PathMatch) -> Option<Path> {
+    if std.bytes.find_byte2(path, 0, path.len(), '?', '#') < path.len() { return .None }
+    let .Some(router) = paths.router else { return .Some(Path { transport: route.transport }) }
+    let params: Map<str, str> = Map.new()
+    for i in 0..route.count.to_u64() {
+        let span = route.spans[i]
+        let start = span.off.to_u64()
+        let text = std.bytes.to_str(path[start..start + span.len.to_u64()]) ?? return .None
+        params.insert(router.param_name(route.index, i), move text)
+    }
+    .Some(Path {
+        name: paths.names[route.index / 2].clone(), transport: route.transport, params: move params,
+        require_v2: route.require_v2, disable_deflate: route.disable_deflate,
+    })
+}
+
+pub fn Server.paths(server: Server) -> view Paths { server.routes }
+
+pub fn Server.transport(server: Server, path: [u8]) -> Option<channels.Transport> {
+    server.routes.transport(path)
+}

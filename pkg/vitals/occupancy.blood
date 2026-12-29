@@ -1,0 +1,62 @@
+namespace vitals
+
+/// Requests admitted by attached HTTP worker lanes. Includes queued work,
+/// running handlers and results the listener has yet to collect. Detaching
+/// releases the listener's tickets even if a handler needs time to finish.
+@derive(std.Json, Copy)
+pub struct Occupancy {
+    pub in_flight: u64
+    pub peak_in_flight: u64
+}
+
+/// A meter can cover several independent listeners. Count accepted offers
+/// on the submitting listener without taking the route registry mutex.
+/// The HTTP protocol serializes offer, drain and detach on a given lane.
+priv struct Tickets {
+    current: std.sync.Shared<std.sync.Atomic<u64>>
+    peak: std.sync.Shared<std.sync.Atomic<u64>>
+}
+
+priv fn counters() -> Tickets {
+    Tickets {
+        current: std.sync.Shared.new_atomic<u64>(0),
+        peak: std.sync.Shared.new_atomic<u64>(0),
+    }
+}
+
+priv fn release_tickets(move tickets: Tickets) {
+    let Tickets { current, peak } = move tickets
+    std.sync.Shared.release_atomic(move current)
+    std.sync.Shared.release_atomic(move peak)
+}
+
+priv fn take_ticket(t: Tickets) {
+    let active = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(t.current, { cell =>
+        cell.fetch_add(1, .Relaxed) + 1
+    })
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(t.peak, { cell =>
+        let peak = cell.load(.Relaxed)
+        while peak < active {
+            let (seen, written) = cell.compare_exchange(peak, active, .Relaxed, .Relaxed)
+            if written { break }
+            peak = seen
+        }
+    })
+}
+
+priv fn give_back(t: Tickets, count: u64) {
+    if count == 0 { return }
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(t.current, { cell =>
+        let _ = cell.fetch_sub(count, .Relaxed)
+    })
+}
+
+priv fn occupancy(t: Tickets) -> Occupancy {
+    let now = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(t.current, { cell => cell.load(.Relaxed) })
+    let high = std.sync.Shared.with<std.sync.Atomic<u64>, u64>(t.peak, { cell => cell.load(.Relaxed) })
+    Occupancy { in_flight: now, peak_in_flight: std.num.max(now, high) }
+}
+
+priv fn detach(meter: Meter, held: std.sync.Atomic<u64>) {
+    if meter.tickets is .Some(t) { give_back(t, held.swap(0, .Relaxed)) }
+}

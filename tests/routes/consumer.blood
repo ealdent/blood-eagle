@@ -1,0 +1,406 @@
+namespace consumer
+
+// Keep the implementation outside routes. A derived application record
+// must depend only on the public package surface.
+@derive(Copy, http.ParamValue, Eq, Show)
+priv struct Account { value: u64 }
+
+@derive(Copy, routes.Path, Eq, Show)
+@routes.Path(pattern: "/accounts/{account}/books/{book-id}")
+priv struct Book {
+    @routes.Path(name: "book-id") id: u64,
+    account: Account,
+}
+
+@derive(routes.Path)
+@routes.Path(pattern: "/archive/*parts")
+priv struct Trail { parts: Vec<u64> }
+
+@derive(routes.Path, Eq, Show)
+@routes.Path(pattern: "/{lang}/org/{tenant}")
+priv struct Branch { lang: str, tenant: str }
+
+@derive(Copy, routes.Path, Eq, Show)
+@routes.Path(literal: "/ø/résumé {id}.html")
+priv struct Report { id: u64 }
+
+@derive(routes.Param)
+priv struct Member { id: Account, notes: Vec<str> }
+
+@derive(routes.Param)
+@routes.Param(key: "slug")
+priv struct Status { id: u64, slug: Option<str> = .None }
+
+@derive(http.Api)
+pub service Shelf {
+    @http.get(path: "/status/{code}")
+    @http.query_params(language: "lang")
+    fn lookup(code: str, language: Option<str>) -> str
+}
+
+priv fn declarations() -> Vec<routes.Route> {
+    [
+        routes.Route { id: 11, method: .Get, pattern: routes.pattern<Book>(), handler: "show" },
+        routes.Route { id: 12, method: .Get, pattern: routes.pattern<Trail>(), handler: "archive" },
+        routes.Route { id: 17, method: .Get, pattern: "/status/{code}", handler: "status" },
+    ]
+}
+
+priv fn reports() -> Vec<routes.Route> {
+    [routes.Route {
+        id: 24, method: .Get, pattern: routes.pattern<Report>(), handler: "report",
+    }]
+}
+
+priv fn published(selected: routes.RouteInfo, latest: u64) -> bool {
+    let page = selected.captures<Report>() ?? return false
+    page.id <= latest
+}
+
+// A status page can offer a public link in another language, preserving
+// its encoded path while replacing every parameter from the private page.
+@derive(http.Query)
+priv struct Language { lang: str }
+
+priv layer StatusPage(move urls: routes.Links, move public: routes.Base): http.App {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        routes.register(mut builder, declarations())?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(response) { return response }
+        if req.route_id != 17 { return http.Response.status(404) }
+        let page = urls.current(req, .Clear) ?? return http.Response.status(400)
+        let french = page.path_with<Language>(Language { lang: "fr" }, "summary", .Url(public))
+        http.Response.text(200, french)
+    }
+}
+
+// The same leaf application runs directly or below any number of mounts.
+// Only the bootstrap knows about the reverse proxy's public directory.
+priv layer LibraryPage(urls: routes.Links, script: routes.Script, base: routes.Base): http.App {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        routes.register(mut builder, declarations())?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(response) { return response }
+        let local = urls.current(req, .Clear) ?? return http.Response.status(400)
+        let page = script.forward(move local) ?? return http.Response.status(409)
+        let book = urls.typed<Book>(11, Book { id: 718, account: Account { value: 204 } })
+            ?? return http.Response.status(500)
+        let detail = script.forward(move book) ?? return http.Response.status(409)
+        let canonical = page.path([], "", .Url(base))
+        let next = detail.path([("q", "a+b")], "notes", .Path(base))
+        http.Response.text(200, "$canonical|$next")
+    }
+}
+
+priv struct LibrarySite {
+    tenants: Vec<routes.Route>, tenant_links: routes.Links, tenant_router: http.Router,
+    pages: routes.Links, router: http.Router, public: routes.Base,
+}
+
+priv layer Organizations(site: LibrarySite, script: routes.Script): http.App {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        routes.register(mut builder, site.tenants)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(response) { return response }
+        let mount = site.tenant_links.mount(30, req) ?? return http.Response.status(400)
+        let nested = script.enter(mount)
+        for route in site.tenants {
+            if route.id == req.route_id {
+                return provide { LibraryPage(site.pages, nested, site.public) } {
+                    route.forward_in_place(mut req, site.router)
+                }
+            }
+        }
+        http.Response.status(500)
+    }
+}
+
+priv layer Languages(table: Vec<routes.Route>, urls: routes.Links, site: LibrarySite): http.App {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        routes.register(mut builder, table)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(response) { return response }
+        let root = routes.Script.root()
+        let mount = urls.mount(20, req) ?? return http.Response.status(400)
+        let nested = root.enter(mount)
+        for route in table {
+            if route.id == req.route_id {
+                let reply = provide { Organizations(site, nested) } { route.forward_to(req, site.tenant_router) }
+                // This parent still owns its original match after a copying forward.
+                return reply.with_header("X-Language", req.param(0) ?? "")
+            }
+        }
+        http.Response.status(500)
+    }
+}
+
+priv fn reusable_library() -> u8 {
+    let languages = routes.Scope {}.forward(routes.Forward {
+        first_id: 20, path: "/{lang}", handler: "language", methods: [.Get],
+    }) ?? return 92
+    let tenants = routes.Scope {}.forward(routes.Forward {
+        first_id: 30, path: "/org/{name}", handler: "tenant", methods: [.Get],
+    }) ?? return 93
+    let site = LibrarySite {
+        tenant_links: routes.links(tenants) ?? return 94,
+        tenant_router: routes.compile(tenants) ?? return 95,
+        tenants: move tenants,
+        pages: routes.links(declarations()) ?? return 96,
+        router: routes.compile(declarations()) ?? return 97,
+        public: routes.Base.parse("https://books.example.org/reader/") ?? return 98,
+    }
+    let root = routes.Script.root()
+    provide { LibraryPage(site.pages, root, site.public) } {
+        let reply = http.call(.Get, "/status/new?token=secret")
+        let links = std.bytes.to_str(reply.body.as_bytes()) ?? return 99
+        if reply.status != 200 || links !=
+            "https://books.example.org/reader/status/new|/reader/accounts/204/books/718?q=a%2Bb#notes" { return 100 }
+    }
+    let urls = routes.links(languages) ?? return 101
+    provide { Languages(languages, urls, site) } {
+        let reply = http.call(.Get, "/fr/org/A+B/status/new?token=secret", "Host: private.invalid")
+        if reply.status != 200 || reply.header("X-Language") != .Some("fr") { return 102 }
+        let links = std.bytes.to_str(reply.body.as_bytes()) ?? return 103
+        if links != "https://books.example.org/reader/fr/org/A%2BB/status/new|/reader/fr/org/A%2BB/accounts/204/books/718?q=a%2Bb#notes" {
+            return 104
+        }
+        if http.call(.Get, "/fr/org/A%2BB/accounts/204/books/718?q=a%2Bb").status != 200 { return 105 }
+        if http.call(.Get, "/en/org/Other/missing").status != 404 { return 106 }
+    }
+    0
+}
+
+// Parent and child records may both use id. A child link carries the
+// library's id under the capture reserved by the parent's declaration.
+@derive(Copy, routes.Path)
+@routes.Path(pattern: "/libraries/{id}")
+priv struct LibraryKey { id: u64 }
+
+@derive(Copy, routes.Path)
+@routes.Path(pattern: "/libraries/{library_id}/books/{id}")
+priv struct LibraryBookKey { library_id: u64, id: u64 }
+
+priv layer NestedLibrary(
+    table: Vec<routes.Route>, urls: routes.Links, library_id: u32, book_id: u32,
+): http.App {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        routes.register(mut builder, table)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(response) { return response }
+        if req.route_id == 90 { return http.Response.ok("Editor's pick") }
+        if req.route_id == library_id {
+            let key = urls.captures<LibraryKey>(req) ?? return http.Response.status(400)
+            if key.id != 204 { return http.Response.status(404) }
+            let first = LibraryBookKey { library_id: key.id, id: 718 }
+            let target = urls.typed<LibraryBookKey>(book_id, first) ?? return http.Response.status(500)
+            return http.Response.empty(303).with_header("Location", target.path())
+        }
+        if req.route_id == book_id {
+            let book = urls.captures<LibraryBookKey>(req) ?? return http.Response.status(400)
+            if book.library_id == 204 && book.id == 718 { return http.Response.ok("The Dispossessed") }
+        }
+        http.Response.status(404)
+    }
+}
+
+priv fn nested_library() -> u8 {
+    let scope = routes.Scope {}
+    let libraries = routes.Resource {
+        first_id: 100, path: "/libraries", controller: "Libraries",
+        only: .Some([.Show]), param: "library_id",
+    }
+    let books = routes.Resource {
+        first_id: 120, path: "/books", controller: "Books", only: .Some([.Show]),
+    }
+    let table = scope.resources(libraries) ?? return 107
+    let member = scope.member(libraries) ?? return 108
+    let children = member.resources(books) ?? return 109
+    table.append_move(move children)
+    let catalog = scope.collection(libraries) ?? return 110
+    let featured = catalog.route(routes.Route {
+        id: 90, method: .Get, pattern: "/featured", handler: "Libraries.featured",
+    }) ?? return 111
+    table.push(move featured)
+    let parents = libraries.actions() ?? return 112
+    let descendants = books.actions() ?? return 113
+    let parent = parents.id(.Show) ?? return 114
+    let child = descendants.id(.Show) ?? return 115
+    let registered = routes.links(table) ?? return 116
+    let urls = registered.with_member_key(scope, libraries) ?? return 128
+    urls.check_path<LibraryKey>(parent) ?? return 117
+    urls.check_path<LibraryBookKey>(child) ?? return 118
+    provide { NestedLibrary(table, urls, parent, child) } {
+        let first = http.call(.Get, "/libraries/204?library_id=2&id=8")
+        if first.status != 303 { return 119 }
+        let location = first.header("Location") ?? return 120
+        if location != "/libraries/204/books/718" { return 121 }
+        let page = http.call(.Get, location)
+        let title = std.bytes.to_str(page.body.as_bytes()) ?? return 122
+        if page.status != 200 || title != "The Dispossessed" { return 123 }
+        if http.call(.Get, "/libraries/205/books/718").status != 404 { return 124 }
+        if http.call(.Get, "/libraries/204/books/xyz").status != 400 { return 125 }
+        if http.call(.Get, "/libraries/featured").status != 200 { return 126 }
+        if http.call(.Delete, location).status != 405 { return 127 }
+    }
+    0
+}
+
+// The record's effective PATCH cannot cross a POST-only parent until
+// the child verifies its own transport. No form renderer is required.
+priv fn book_update() -> bool {
+    let table = [
+        routes.Route { id: 100, method: .Post, pattern: routes.pattern<Book>(), handler: "entry" },
+        routes.Route { id: 101, method: .Patch, pattern: routes.pattern<Book>(), handler: "update" },
+    ]
+    let forms = routes.FormMethods.new(table, [routes.FormPost { id: 100, targets: [101] }]) ?? return false
+    let child = routes.links(table) ?? return false
+    let book = Book { id: 718, account: Account { value: 204 } }
+    let action = child.typed<Book>(101, book) ?? return false
+    let entry = forms.submission(100, 101, move action) ?? return false
+    if entry.selected.id != 101 || entry.selected.method != .Patch { return false }
+    let office = routes.Scope {}.forward(routes.Forward {
+        first_id: 500, path: "/{lang}/office", handler: "office", methods: [.Post],
+    }) ?? return false
+    let parent = routes.links(office) ?? return false
+    let result = parent.forward(500, [("lang", "fr")], move entry.transport) ?? return false
+    result.path() == "/fr/office/accounts/204/books/718"
+}
+
+pub fn main() -> u8 {
+    if !book_update() { return 129 }
+    let table = declarations()
+    let urls = routes.links(table) ?? return 1
+    urls.check_path<Book>(11) ?? return 2
+    let value = Book { id: 718, account: Account { value: 204 } }
+    let target = urls.typed<Book>(11, value) ?? return 3
+    let path = target.path([("q", "a+b")])
+    if path != "/accounts/204/books/718?q=a%2Bb" { return 4 }
+    let legacy = urls.path(17, [("code", "ok")]) ?? return 5
+    if legacy != "/status/ok" { return 6 }
+    let book = routes.matcher(move table) ?? return 7
+    let .Matched(hit) = book.route_info(.Get, path) else { return 8 }
+    let keys = hit.captures<Book>() ?? return 9
+    if keys != value { return 10 }
+    let .Matched(other) = book.route_info(.Get, legacy) else { return 11 }
+    let code = other.capture<str>("code") ?? return 12
+    if code != "ok" { return 13 }
+    let sites = routes.hosts([routes.Host { pattern: "*.example.org", table: declarations() }]) ?? return 14
+    let base = routes.Base.parse("https://books.example.org/reader") ?? return 15
+    let public = sites.links([base.site("public", "*.example.org")]) ?? return 16
+    let url = public.typed_url<Book>("public", 11, value) ?? return 17
+    if url != "https://books.example.org/reader/accounts/204/books/718" { return 18 }
+    let folder = urls.typed<Trail>(12, Trail { parts: [2, 3, 5] }) ?? return 19
+    let archive = folder.path()
+    if archive != "/archive/2/3/5" { return 20 }
+    let .Matched(entry) = book.route_info(.Get, archive) else { return 21 }
+    let trail = entry.captures<Trail>() ?? return 22
+    if trail.parts != [2, 3, 5] { return 23 }
+    let member = Member { id: value.account, notes: ["private"] }
+    let account = routes.to_param<Member>(member) ?? return 24
+    if account != "204" { return 25 }
+    let status = Status { id: 45 }
+    if (try routes.to_param<Status>(status)) != .Err(routes.MissingKey { field: "slug" }) { return 26 }
+    status.slug = .Some("in review")
+    let pair = routes.record_param<Status>("code", status) ?? return 27
+    let link = urls.path(17, [pair]) ?? return 28
+    if link != "/status/in%20review" { return 29 }
+    let scope = routes.Scope { prefix: routes.pattern<Branch>() }
+    let scoped = scope.mount(declarations()) ?? return 30
+    let branch = Branch { lang: "fr", tenant: "A+B" }
+    let prefix = scope.link_prefix() ?? return 31
+    let bound = prefix.bind_typed<Branch>(branch) ?? return 32
+    let scoped_urls = routes.links(scoped) ?? return 33
+    let destination = scoped_urls.typed_under<Book>(bound, 11, value) ?? return 34
+    let address = destination.path()
+    if address != "/fr/org/A%2BB/accounts/204/books/718" { return 35 }
+    let scoped_book = routes.matcher(move scoped) ?? return 36
+    let .Matched(info) = scoped_book.route_info(.Get, address) else { return 37 }
+    let (head, leaf) = info.scoped_captures<Branch, Book>(prefix) ?? return 38
+    if head != branch || leaf != value { return 39 }
+    let literal = routes.encode_pattern("/ø/résumé {id}.html") ?? return 40
+    if literal != routes.pattern<Report>() { return 41 }
+    let report_urls = routes.links(reports()) ?? return 42
+    let report = Report { id: 101 }
+    let document = report_urls.typed<Report>(24, report) ?? return 43
+    let report_path = document.path()
+    if report_path != "/%C3%B8/r%C3%A9sum%C3%A9%20101.html" { return 44 }
+    let documents = routes.matcher(reports()) ?? return 45
+    let .Matched(selected) = documents.route_info(.Get, report_path) else { return 46 }
+    let key = selected.captures<Report>() ?? return 47
+    if key != report { return 48 }
+    let latest = 100u64
+    let lookup = documents.route_info(.Get, report_path)
+    if !(lookup.filter({ hit => published(hit, latest) }) is .Missing) { return 49 }
+    let outer = routes.Scope {}.forward(routes.Forward {
+        first_id: 30, path: "/guide", handler: "guide", methods: [.Get],
+    }) ?? return 50
+    let guide = routes.matcher(move outer) ?? return 51
+    let through = routes.CheckMount { first_id: 30, child: documents }
+    let examples = [routes.LinkExample { target: "/guide$report_path", expected: .Some(24) }]
+    let issues = guide.check_links_where(examples, { hit => published(hit, latest) }, [through])
+    if issues.len() != 1 || !issues[0].declined() || issues[0].depth != 1 { return 52 }
+    let accepted = guide.check_links_where(examples, { hit => published(hit, 101) }, [through])
+    if !accepted.is_empty() { return 53 }
+    let declared = guide.explain_link(examples[0], [through])
+    let checked = guide.explain_link_where(examples[0], { hit => published(hit, latest) }, [through])
+    if declared.contains(report_path) || checked.contains(report_path) { return 54 }
+    let first = std.json.decode<std.json.Value>(declared) ?? return 55
+    let second = std.json.decode<std.json.Value>(checked) ?? return 56
+    let pass = first.get("ok") ?? return 57
+    let result = second.get("ok") ?? return 58
+    if (pass != .Bool { value: true }) || (result != .Bool { value: false }) { return 59 }
+    let steps = second.get("steps") ?? return 60
+    let terminal = steps.at(1) ?? return 61
+    let selected_name = terminal.get("handler") ?? return 62
+    if (selected_name != .Str { value: "report" }) { return 63 }
+    let service = Shelf.Http.Url { prefix: "" }
+    let generated = service.of(.Lookup { code: "review", language: .Some("A&B") })
+    if generated != "/status/review?lang=A%26B" { return 64 }
+    let service_link = urls.from_target(17, generated.clone()) ?? return 65
+    let absolute = service_link.path([("lang", "fr/#")], "more #1", .Url(base))
+    if absolute != "https://books.example.org/reader/status/review?lang=A%26B&lang=fr%2F%23#more%20%231" { return 66 }
+    let service_url = public.verify_url("public", 17, generated.clone()) ?? return 67
+    let relative = public.verify_path("public", 17, move generated) ?? return 68
+    if relative != "/reader/status/review?lang=A%26B" { return 69 }
+    if service_url != "https://books.example.org$relative" { return 70 }
+    let mounted = guide.inventory_through([through]) ?? return 71
+    let catalog = std.json.decode<std.json.Value>(mounted) ?? return 72
+    let listed = catalog.get("routes") ?? return 73
+    let listing = listed.at(0) ?? return 74
+    let pattern = listing.get("pattern") ?? return 75
+    if (pattern != .Str { value: "/guide$literal" }) { return 76 }
+    let contract = Shelf.Http.contract()
+    let proposed = routes.automatic_api_ids(contract, 17) ?? return 77
+    let pinned = routes.EndpointId { operation: "lookup", id: 17, path: "/status/{code}", method: .Some(.Get) }
+    if proposed.len() != 1 || proposed[0] != pinned { return 78 }
+    let api = scope.api_ids<Shelf.Http.Routes>(contract, [pinned], "shelf.blood") ?? return 79
+    let declaration = api.declaration(17) ?? return 80
+    if declaration.pattern != "/{lang}/org/{tenant}/status/{code}" || declaration.source != "shelf.blood" { return 81 }
+    let mapped = routes.links(api.declarations) ?? return 82
+    let scoped_service = Shelf.Http.Url { prefix: "/fr/org/4" }
+    let lookup_url = scoped_service.of(.Lookup { code: "pending", language: .Some("en") })
+    let verified = mapped.verify(17, move lookup_url) ?? return 83
+    if verified != "/fr/org/4/status/pending?lang=en" { return 84 }
+    let mounts: [routes.CheckMount; 1] = [through]
+    let .Reached(routed) = guide.route_through(.Get, examples[0].target, mounts) else { return 85 }
+    if routed.depth != 1 || !routed.host_pattern.is_empty() { return 86 }
+    let .Matched(child) = routed.result else { return 87 }
+    let local = child.captures<Report>() ?? return 88
+    if local != report { return 89 }
+    provide { StatusPage(move urls, move base) } {
+        let result = http.call(.Get, "/status/in%20review?lang=en&token=private", "Host: proxy.invalid")
+        let french = std.bytes.to_str(result.body.as_bytes()) ?? return 90
+        if result.status != 200 || french != "https://books.example.org/reader/status/in%20review?lang=fr#summary" {
+            return 91
+        }
+    }
+    let nested = nested_library()
+    if nested != 0 { return nested }
+    reusable_library()
+}

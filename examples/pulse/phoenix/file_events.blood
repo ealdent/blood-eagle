@@ -1,0 +1,146 @@
+namespace phxboard
+
+priv fn show_file(mut board: Board, issue: str = "") -> std.json.Value fails { pulse.Error } {
+    let box = ImportBox { state: board.transfer.state(), issue: issue.clone() }
+    if immediate_checks(board) { box.checks = board.log.state().model.import_box.checks.clone() }
+    if !board.writer.files.is_empty() { retain_list_entries(mut board.writer, box.state) }
+    apply(mut board, .Selection(move box)) ?? fail .InvalidPatch
+}
+
+priv fn stop_file(mut board: Board, id: u64, issue: str) -> std.json.Value fails { pulse.Error } {
+    let _ = board.transfer.cancel(id)
+    show_file(mut board, issue)?
+}
+
+priv fn take_list(
+    mut transfer: phxview.FileSet, p: phxview.Projection, id: u64, now: u64, room: u64,
+) -> Vec<str> fails { ImportError } {
+    try {
+        transfer.consume(p, id, now, { files =>
+            let names: Vec<str> = []
+            files.for_each { _, _, bytes => append_list(mut names, bytes, room)? }?
+            names
+        })?
+    } catch {
+        ImportError.Full => fail .Full,
+        _ => fail .Invalid,
+    }
+}
+
+priv fn finish_file(mut board: Board, id: u64, now: u64) -> std.json.Value fails { pulse.Error } {
+    if immediate_checks(board) { return show_file(mut board)? }
+    if board.log.state().model.photos { return finish_photos(mut board, id, now)? }
+    let room = 40 - board.log.state().items.len()
+    let outcome = if board.log.state().model.external {
+        try take_external(mut board.transfer, board.writer, board.wire, id, now, room)
+    } else if board.log.state().model.automatic {
+        try take_written(mut board.transfer, board.writer, board.wire, id, now, room)
+    } else { try take_list(mut board.transfer, board.wire, id, now, room) }
+    match outcome {
+        .Ok(names) => {
+            board.writer.files.clear()
+            apply(mut board, .Import(move names)) ?? fail .InvalidPatch
+        },
+        .Err(problem) => stop_file(mut board, id, problem_text(problem))?,
+    }
+}
+
+priv fn file_event(
+    mut board: Board, id: u64, event: phxview.Event, now: u64,
+) -> std.json.Value fails { pulse.Error } {
+    if event.target != .Some("upload") { fail .InvalidPatch }
+    if event.kind == "click" && event.name == "cancel-upload" {
+        let field = event.value.get_view("entry") ?? fail .InvalidPatch
+        let key = field.as_str() ?? fail .InvalidPatch
+        if key.is_empty() || !board.transfer.cancel(id, key) { fail .InvalidPatch }
+        return show_file(mut board)?
+    }
+    if event.kind != "form" { fail .InvalidPatch }
+    let fields = controller.parse(event.value.as_str() ?? "", text_limits()) ?? fail .InvalidPatch
+    if !import_authorized(board.log.state().model, fields) { fail .InvalidToken }
+    if event.name == "import" { return finish_file(mut board, id, now)? }
+    if event.name != "select" { fail .InvalidPatch }
+    if event.uploads.is_null() { return stop_file(mut board, id, "")? }
+    let photos = board.log.state().model.photos
+    if !photos && board.log.state().items.len() >= 40 { return stop_file(mut board, id, problem_text(.Full))? }
+    let room = 40 - board.log.state().items.len()
+    let planned = board.transfer.len()
+    try {
+        board.transfer.select_with(board.wire, id, event, now, { item =>
+            let expected = if photos { "photos" } else { "sightings" }
+            if item.field()? is .Some(field) && field != expected { fail ImportError.Invalid }
+            if photos {
+                if !photo_media(item.file.media) { fail ImportError.Invalid }
+            } else { admit_list(mut planned, room)? }
+        })?
+    } catch {
+        ImportError.Full => return show_file(mut board, problem_text(.Full))?,
+        pulse.UploadError.Expired => return stop_file(mut board, id, "Upload expired. Choose the files again.")?,
+        _ => {
+            if photos { return decline_photos(mut board, id, event)? }
+            return stop_file(mut board, id, import_help())?
+        },
+    }
+    show_file(mut board)?
+}
+
+priv fn handle_packet(
+    mut board: Board, id: u64, message: channels.Message, origin: str, now: u64, tickets: [str],
+) -> Outcome fails { pulse.Error } {
+    if message.event == "allow_upload" {
+        if board.log.state().model.external { return external_allow(mut board, id, message, tickets, now)? }
+        let grant = board.transfer.allow(board.wire, id, message, tickets, now) ?? {
+            let help = if board.log.state().model.photos { photo_problem() } else { import_help() }
+            let invalid = stop_file(mut board, id, help)?
+            return .Json(board.transfer.reject(invalid, "invalid") ?? fail .InvalidPatch)
+        }
+        let reply = show_file(mut board)?
+        return .Json(grant.reply(reply) ?? fail .InvalidPatch)
+    }
+    if message.event == "progress" {
+        if immediate_checks(board) { return .Json(quick_progress(mut board, id, message, now)?) }
+        let event = board.transfer.progress_event(board.wire, id, message, now) ?? {
+            return .Json(stop_file(mut board, id, "Upload interrupted. Choose the file again.")?)
+        }
+        if event is .Inactive { return .Json(std.json.object().finish()) }
+        if event is .ClientError { .. } {
+            // Imports are atomic. A storage failure invalidates every
+            // receipt, even those staged before the browser reported it.
+            let issue = if board.log.state().model.external { "Storage unavailable. Choose the files again." }
+                else { "Upload interrupted. Choose the file again." }
+            return .Json(stop_file(mut board, id, issue)?)
+        }
+        return .Json(show_file(mut board)?)
+    }
+    let select = if message.payload.get_view("event") is .Some(name) {
+        name.as_str() == .Some("select")
+    } else { false }
+    let request = board.wire.read(message, origin, select) ?? fail .InvalidPatch
+    if request is .Event(event) {
+        if event.name == "select" || event.name == "import" || event.name == "cancel-upload" {
+            return .Json(file_event(mut board, id, event, now)?)
+        }
+    }
+    receive(mut board, request)?
+}
+
+priv fn file_chunk(mut board: Board, id: u64, message: channels.Message, now: u64) -> channels.Action {
+    let progress = if board.log.state().model.automatic && !board.log.state().model.photos {
+        write_list(mut board.transfer, mut board.writer, board.wire, id, message, now) ?? {
+            return channels.Action { reply: .Error(channels.Payload.empty()), close: true }
+        }
+    } else {
+        board.transfer.chunk(board.wire, id, message, now) ?? {
+            return channels.Action { reply: .Error(channels.Payload.empty()), close: true }
+        }
+    }
+    channels.Action { reply: .Ok(channels.Payload.empty()), close: progress.complete }
+}
+
+priv fn disconnect(mut board: Board, id: u64, topic: str) {
+    // The hub retires a finished chunk channel before final progress.
+    if topic.starts_with("lvu:") && !board.transfer.interrupted(id, topic) { return }
+    if board.transfer.cancel(id) {
+        let _ = show_file(mut board, "Upload interrupted. Choose the file again.") ?? return
+    }
+}

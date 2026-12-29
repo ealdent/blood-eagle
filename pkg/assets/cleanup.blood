@@ -1,0 +1,96 @@
+namespace assets
+
+@derive(Copy)
+pub struct Cleanup {
+    pub age_seconds: u64 = 3600
+    pub keep: u64 = 2
+    pub all: bool = false
+    pub max_file_bytes: u64 = 33_554_432
+}
+
+priv fn stale(m: Manifest, options: Cleanup, now: u64) -> Vec<str> {
+    let paths = m.digests.keys_view()
+    let rows = m.digests.values_view()
+    let order: Vec<u64> = []
+    for i in 0..paths.len() {
+        if !options.all && m.latest.get_view(rows[i].logical_path) is .Some(name) {
+            if paths[i] == name { continue }
+        }
+        order.push(i)
+    }
+    order.sort_by({ a, b => rows[b].mtime.cmp(rows[a].mtime).then(b.cmp(a)) })
+    let counts: Map<str, u64> = Map.new()
+    let selected: Vec<str> = []
+    for i in order {
+        let slot = counts.ensure_str(rows[i].logical_path, 0)
+        let values = counts.values_view_mut()
+        values[slot] += 1
+        if options.all || values[slot] > options.keep ||
+            now.saturating_sub(rows[i].mtime) > options.age_seconds {
+            selected.push(paths[i].clone())
+        }
+    }
+    selected
+}
+
+priv fn check_deletion(
+    root: str, name: str, expected: str, limit: u64, mut queued: Vec<str>,
+) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !regular(root, name)? { return }
+    let path = "$root/$name"
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, limit)?
+    if integrity(data.view_of()) != expected { fail .Changed }
+    queued.push(move path)
+}
+
+priv fn queue_sidecars(
+    root: str, options: Cleanup, suffix: str, digests: Map<str, Artifact>, latest: Map<str, str>,
+    mut files: Map<str, str>, mut queued: Vec<str>,
+) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let compressed: Vec<str> = []
+    for path in files.keys_view() {
+        if options.all || (!digests.contains(path) && !latest.contains(path)) {
+            compressed.push(path.clone())
+        }
+    }
+    let max = options.max_file_bytes.saturating_add(1_048_576)
+    for name in compressed {
+        let .Some(hash) = files.remove(name) else { fail .InvalidManifest }
+        check_deletion(root, "$name$suffix", hash, max, mut queued)?
+    }
+}
+
+/// Count removed files, including sidecars and, for all, the manifest.
+/// A modified artifact or an invalid manifest stops cleanup before deletion.
+pub fn clean(root: str, options: Cleanup = Cleanup {}) -> u64
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let m = load(root)?
+    let manifest = "$root/$MANIFEST_NAME"
+    if !std.sys.Fs.exists(manifest)? { return 0 }
+    let names = stale(m, options, timestamp())
+    let queued: Vec<str> = []
+    for name in names {
+        let .Some(artifact) = m.digests.remove(name) else { fail .InvalidManifest }
+        check_deletion(root, name, artifact.sha512, options.max_file_bytes, mut queued)?
+    }
+    queue_sidecars(root, options, ".gz", m.digests, m.latest, mut m.gzip, mut queued)?
+    for i in 0..m.variants.len() {
+        let suffix = sidecar_suffix(m.variants[i].coding) ?? fail .InvalidManifest
+        queue_sidecars(root, options, suffix, m.digests, m.latest, mut m.variants[i].files, mut queued)?
+    }
+    let max = options.max_file_bytes.saturating_add(1_048_576)
+    let retired = m.retired.keys_view()
+    let hashes = m.retired.values_view()
+    for i in 0..retired.len() {
+        check_deletion(root, retired[i], hashes[i], max, mut queued)?
+    }
+    m.retired = Map.new()
+    let text = if options.all { "" } else { serialize(m)? }
+    for path in queued { std.sys.Fs.remove(path)? }
+    if options.all {
+        std.sys.Fs.remove(manifest)?
+        return queued.len() + 1
+    }
+    std.sys.Fs.write_atomic(manifest, text)?
+    queued.len()
+}

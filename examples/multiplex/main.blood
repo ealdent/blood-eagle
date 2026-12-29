@@ -1,0 +1,146 @@
+namespace multiplex
+
+priv fn table() -> Vec<routes.Route> {
+    [
+        routes.Route { id: 1, method: .Get, pattern: "/health", handler: "health", inline_handler: true },
+        routes.Route { id: 2, method: .Get, pattern: "/api/books/{id}", handler: "book" },
+        routes.Route { id: 3, method: .Get, pattern: "/delay/{ms}", handler: "delay" },
+        routes.Route { id: 4, method: .Post, pattern: "/echo", handler: "echo", max_body: .Some(131072) },
+        routes.Route { id: 5, method: .Get, pattern: "/session", handler: "session" },
+        routes.Route { id: 6, method: .Get, pattern: "/empty", handler: "empty" },
+    ]
+}
+
+@derive(std.Json)
+priv struct Book { id: u64, query: str }
+
+priv fn reply(handler: str, req: http.Request) -> http.Response needs { std.tasks.Tasks } {
+    if handler == "health" { return http.Response.ok("ok") }
+    if handler == "session" {
+        return http.Response.ok(req.header("cookie") ?? "")
+            .with_added_header("Set-Cookie", "a=1; HttpOnly; SameSite=Strict")
+            .with_added_header("Set-Cookie", "b=2; HttpOnly; SameSite=Strict")
+    }
+    if handler == "echo" {
+        let body = Vec.with_capacity_u8(req.body_bytes().len())
+        body.push_bytes(req.body_bytes())
+        return http.Response.bytes(200, move body)
+    }
+    if handler == "empty" { return http.Response.no_content() }
+    let n = std.num.parse_u64(req.param(0) ?? "") ?? return http.Response.status(400)
+    if handler == "book" {
+        let query = std.bytes.to_str(req.query()) ?? return http.Response.status(400)
+        return http.Response.json(200, Book { id: n, query })
+    }
+    if n > 5000 { return http.Response.status(400) }
+    std.tasks.sleep(std.time.millis(n.to_i64())) ?? return http.Response.status(503)
+    http.Response.ok("done")
+}
+
+priv layer Demo(probe: bool): endpoint.Site needs { std.tasks.Tasks, http.SseHub } {
+    let waiting: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn enter(_step: str, _req: http.Request, mut _tx: endpoint.Exchange) -> bool { true }
+    fn handle(route: routes.Route, req: http.Request, mut tx: endpoint.Exchange) {
+        tx.stage = route.handler.clone()
+        if probe && route.handler == "delay" {
+            // Admission also counts queued jobs. A reset measurement
+            // needs to know when both waits have actually started.
+            let _ = waiting.fetch_add(1, .AcqRel)
+            defer { let _ = waiting.fetch_sub(1, .AcqRel) }
+            tx.response = reply(route.handler, req)
+        } else if probe && route.handler == "health" {
+            tx.response = http.Response.ok("ok").with_header("X-Waiting", "${waiting.load(.Acquire)}")
+        } else if route.handler == "publish" {
+            let topic = req.param(0) ?? ""
+            let data = std.bytes.to_str(req.body_bytes()) ?? ""
+            let frame = http.SseFrame { event: "change", data: data.clone() }
+            let n = streams.publish(topic, frame) ?? { tx.response = http.Response.status(400); return }
+            tx.response = http.Response.ok("$n")
+        } else { tx.response = reply(route.handler, req) }
+    }
+    fn leave(_step: str, mut _tx: endpoint.Exchange) {}
+}
+
+priv fn encrypted(owner: secure.Owner, port: u16, options: http2.Options, limits: endpoint.Limits, rooms: bool) needs {
+    endpoint.Site, endpoint.Observer, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.Signals, std.tasks.Tasks
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, endpoint.InvalidLimits, socket.Configuration } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let listener = http.listen(port)?
+    defer std.sys.Net.close_quiet(move listener)
+    provide { secure.Encrypted(owner), endpoint.SharedSite(table()) } {
+        if rooms {
+            provide { chat.Rooms(""), channels.Guard.Allow, socket.Attachment.None } {
+                http2.serve_channels_using_on(listener, signals, options, socket.Options { poll_ms: 1000 }, limits)?
+            }
+        } else {
+            http2.serve_using_on(listener, signals, true, options, limits)?
+        }
+    }
+}
+
+pub fn main() -> u8 fails {
+    std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, endpoint.InvalidLimits, socket.Configuration
+} {
+    let probe = provide { std.sys.Host } { std.sys.Env.var("BLOOD_WAIT_PROBE") == .Some("on") }
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, Demo(probe), endpoint.Silent } {
+        let port = std.num.parse_u64(std.sys.Env.var("BLOOD_PORT") ?? "4150") ?? 0
+        let timeout = std.num.parse_u64(std.sys.Env.var("BLOOD_RESPONSE_MS") ?? "10000") ?? 0
+        if port == 0 || port > 65535 || timeout == 0 || timeout > 30000 { return 2 }
+        let body_ms = std.num.parse_u64(std.sys.Env.var("BLOOD_BODY_MS") ?? "15000") ?? 0
+        if body_ms == 0 || body_ms > 600000 { return 2 }
+        let budget = std.num.parse_u64(std.sys.Env.var("BLOOD_RESPONSE_BYTES") ?? "1048576") ?? 0
+        let idle = std.num.parse_u64(std.sys.Env.var("BLOOD_IDLE_MS") ?? "30000") ?? 0
+        let requests = std.num.parse_u64(std.sys.Env.var("BLOOD_HTTP1_REQUESTS") ?? "1000") ?? 0
+        if budget < 512 || budget > 4194304 || idle == 0 || idle > 600000 || requests == 0 || requests > 100000 { return 2 }
+        let pending = std.num.parse_u64(std.sys.Env.var("BLOOD_H2_PENDING_BYTES") ?? "0") ?? return 2
+        if pending != 0 && pending < 1048576 { return 2 }
+        let options = http2.Options {
+            pending_body_bytes: pending,
+            response_ms: timeout, response_bytes: budget, idle_ms: idle, http1_requests: requests.to_u32(),
+            http1_body_ms: body_ms, http2_body_ms: body_ms,
+        }
+        let limits = endpoint.Limits { workers: 2, max_in_flight: 2 }
+        let args = std.os.args()
+        let streaming = std.sys.Env.var("BLOOD_STREAMS") ?? "off"
+        let linked = std.sys.Env.var("BLOOD_LINKED") ?? "off"
+        let admission = selection(linked) ?? return 2
+        if admission != .Off && streaming == "off" {
+            provide { http2.NoStreams } {
+                return serve_linked(args, port.to_u16(), options, limits, table(), admission)?
+            }
+        }
+        if streaming == "on" {
+            let life = std.num.parse_u64(std.sys.Env.var("BLOOD_PULL_MS") ?? "60000") ?? 0
+            let rooms = (args.len() == 3 && args[2] == "--channels") || (args.len() == 1 && args[0] == "--channels")
+            options.negotiate = rooms || (args.len() == 3 && args[2] == "--negotiate")
+            if life == 0 || life > 600000 || (args.len() != 0 && args.len() != 2 && !options.negotiate) { return 2 }
+            options.pull_timeout_ms = life
+            return reports(port.to_u16(), args, options, limits, admission, probe)?
+        }
+        if streaming != "off" { return 2 }
+        if args.len() == 1 && args[0] == "--channels" {
+            provide { http2.NoStreams } { tcp_rooms(port.to_u16(), options, limits, false)? }
+            return 0
+        }
+        if args.is_empty() {
+            http2.serve(port.to_u16(), table(), options, limits)?
+            return 0
+        }
+        let rooms = args.len() == 3 && args[2] == "--channels"
+        let both = rooms || (args.len() == 3 && args[2] == "--negotiate")
+        if args.len() != 2 && !both {
+            std.sys.Stdio.eprintln("usage: multiplex [CERT_PEM KEY_PEM [--negotiate|--channels]]")
+            return 2
+        }
+        options.negotiate = both
+        let protocol: https.Protocol = if both { .Negotiate } else { .Http2 }
+        let identity = https.load("localhost", args[0], args[1], protocol) ?? return 2
+        let owner = if both { secure.Owner.negotiated(move identity) } else { secure.Owner.new(move identity, true) }
+        defer owner.close()
+        encrypted(owner, port.to_u16(), options, limits, rooms)?
+        0
+    }
+}

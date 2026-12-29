@@ -1,0 +1,107 @@
+namespace transactions
+
+priv fn initialize_receipts() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.migrate([
+        sql.Migration { version: 1, name: "receipts", up: RECEIPTS },
+        sql.Migration { version: 2, name: "expiry", up: RECEIPT_EXPIRY },
+    ])?
+    let _ = sql"CREATE TABLE events (seq INTEGER PRIMARY KEY, entry TEXT)".exec()?
+}
+
+priv fn insert_result(tx: Context, entry: str) -> Result<(i64, str), str> needs { sql.Db } {
+    provide { sql.InTx(tx.id()) } {
+        let _ = sql"INSERT INTO events(entry) VALUES($entry)".exec() ?? return .Err("insert failed")
+        if entry == "refuse" { return .Err("refused") }
+        let id = sql"SELECT MAX(seq) FROM events".scalar<i64>() ?? return .Err("missing")
+        .Ok((id, entry.clone()))
+    }
+}
+
+priv fn replay_result(tx: Context, saved: str, entry: str) -> Result<i64, str> needs { sql.Db } {
+    if saved != entry { return .Err("different") }
+    provide { sql.InTx(tx.id()) } {
+        let id = sql"SELECT MAX(seq) FROM events WHERE entry=$saved".scalar<i64>() ?? return .Err("missing")
+        .Ok(id)
+    }
+}
+
+priv fn attempt(key: ReceiptKey, r: Retention, entry: str)
+    -> Result<Receipt<i64>, Failure<ReceiptError<str>>> needs { sql.Db } {
+    once<i64, str>(key, r,
+        { tx => insert_result(tx, entry) },
+        { tx, saved => replay_result(tx, saved, entry) },
+    )
+}
+
+test "receipt keys and retention require bounded valid components and checked time arithmetic" {
+    let long = std.text.join(Vec.filled<str>(129, "x"), "")
+    for item in ["", long, "x/y", "x y", "abc\r", "á", "a;b", "key\0tail"] {
+        assert receipt_key("write", item).is_none()
+        assert receipt_key(item, "key").is_none()
+    }
+    let key = receipt_key("write.v1", "k-Z_4") ?? fail sql.Error.Decode
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        initialize_receipts()?
+        for r in [
+            Retention { now: -1, seconds: 5 },
+            Retention { now: 1, seconds: 0 },
+            Retention { now: 2, seconds: 9, sweep: 257 },
+            Retention { now: std.i64.MAX, seconds: 1 },
+            Retention { now: 1, seconds: std.u64.MAX },
+        ] {
+            assert attempt(key, r, "sample") is .Err(.Step { cause: .InvalidRetention, .. })
+        }
+        assert sql"SELECT COUNT(*) FROM eagle_receipts".scalar<i64>()? == 0
+    }
+}
+
+test "replay is scoped, rejects conflicting input and never extends expiration" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        initialize_receipts()?
+        let key = receipt_key("shelf", "k1") ?? fail sql.Error.Decode
+        let under = receipt_key("other", "k1") ?? fail sql.Error.Decode
+        let first = Retention { now: 10, seconds: 5 }
+        let last = Retention { now: 14, seconds: 30 }
+        assert attempt(key, first, "book") is .Ok(r) && !r.replayed && r.value == 1
+        assert attempt(under, first, "other") is .Ok(r) && !r.replayed && r.value == 2
+        assert attempt(key, last, "book") is .Ok(r) && r.replayed && r.value == 1
+        assert attempt(key, last, "different") is .Err(.Step { cause: .Operation("different"), .. })
+        assert sql"SELECT COUNT(*) FROM events".scalar<i64>()? == 2
+        let later = Retention { now: 15, seconds: 3 }
+        assert attempt(key, later, "new") is .Ok(r) && !r.replayed && r.value == 3
+        assert attempt(key, later, "new") is .Ok(r) && r.replayed && r.value == 3
+    }
+}
+
+test "invalid receipt values and rejected writes release the key and roll back prior effects" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        initialize_receipts()?
+        let key = receipt_key("shelf", "k2") ?? fail sql.Error.Decode
+        let keep = Retention { now: 10, seconds: 3 }
+        for invalid in ["", "x\x00y", std.text.join(Vec.filled<str>(4097, "a"), "")] {
+            assert attempt(key, keep, invalid) is .Err(.Step { cause: .InvalidResult, rollback_error: .None, .. })
+        }
+        assert attempt(key, keep, "refuse") is .Err(.Step { cause: .Operation("refused"), .. })
+        assert sql"SELECT COUNT(*) FROM events".scalar<i64>()? == 0
+        assert sql"SELECT COUNT(*) FROM eagle_receipts".scalar<i64>()? == 0
+        assert attempt(key, keep, "retry") is .Ok(r) && !r.replayed && r.value == 1
+    }
+}
+
+test "each sweep removes at most the requested number of expired receipts from its namespace" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        initialize_receipts()?
+        let early = Retention { now: 0, seconds: 10 }
+        for token in ["a", "b", "c"] {
+            assert attempt(receipt_key("one", token) ?? fail sql.Error.Decode, early, token) is .Ok(_)
+        }
+        assert attempt(receipt_key("two", "d") ?? fail sql.Error.Decode, early, "other") is .Ok(_)
+        let later = Retention { now: 11, seconds: 20, sweep: 2 }
+        let key = receipt_key("one", "e") ?? fail sql.Error.Decode
+        assert attempt(key, later, "fresh") is .Ok(r) && !r.replayed
+        assert attempt(key, later, "fresh") is .Ok(r) && r.replayed
+        assert sql"SELECT COUNT(*) FROM eagle_receipts WHERE namespace='one'".scalar<i64>()? == 2
+        assert sql"SELECT COUNT(*) FROM eagle_receipts WHERE namespace='two'".scalar<i64>()? == 1
+        assert sql"SELECT COUNT(*) FROM eagle_receipts WHERE expires_at=31".scalar<i64>()? == 1
+    }
+}

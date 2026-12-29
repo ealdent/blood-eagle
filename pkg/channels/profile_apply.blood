@@ -1,0 +1,116 @@
+namespace channels
+
+// Only the local tracker can vouch for an atomic replacement. It emits
+// one prior and one current device for the same public name, linked by
+// phx_ref_prev. Separate leave and join events always end the lookup.
+priv fn local_replacement(diff: presence.Diff) -> bool {
+    if diff.joins.len() != 1 || diff.leaves.len() != 1 ||
+        diff.joins.keys_view()[0] != diff.leaves.keys_view()[0] { return false }
+    let before = diff.leaves.values_view()[0]
+    let after = diff.joins.values_view()[0]
+    if before.metas.len() != 1 || after.metas.len() != 1 { return false }
+    let .Some(value) = after.metas[0].get_view("phx_ref_prev") else { return false }
+    let .Str { value: prior } = value else { return false }
+    !prior.is_empty() && prior == device_ref(before.metas[0])
+}
+
+@derive(Copy, Eq)
+priv enum ProfileEvent { Reset, LocalEdit, Devices }
+
+// A pending ticket stays unusable until flush_presence commits the new
+// references. Only that ordered replay can determine whether adding or
+// dropping a device introduced or removed a public name.
+priv fn mark_profiles_dirty(mut store: ProfileStore, topic: str, change: ProfileEvent = .Reset) {
+    let .Some(index) = store.rooms.index_of_opt(topic) else { return }
+    let edit = change == .LocalEdit
+    let check_keys = change != .Reset && store.limits.follow_public_keys
+    let slots = store.rooms.values_view_mut()
+    if !check_keys && !(edit && store.limits.follow_metadata) { slots[index].ticket = 0 }
+    // Once invalidated, no later event in this turn can save the ticket.
+    if !check_keys && !edit { slots[index].changes = .Membership }
+    else if slots[index].changes == .Clean { slots[index].changes = .KeepRows }
+}
+
+priv fn prune_directory(mut source: presence.Fetch, topic: str, current: TrackedRoom) -> u64 {
+    let .Some(table) = source.table(topic) else { return 0 }
+    let retired: Vec<str> = []
+    for key in table.keys_view() {
+        if current.unavailable || !current.groups.contains(key) { retired.push(key.clone()) }
+    }
+    if retired.is_empty() { return 0 }
+    let rows = source.take(topic)
+    let freed = 0u64
+    for key in retired {
+        let .Some(profile) = rows.remove(key) else { continue }
+        freed += key.len() + presence.metadata_size(profile.fields)
+    }
+    let _ = source.replace(topic, move rows)
+    freed
+}
+
+priv fn take_directory(mut h: Hub) -> Option<presence.Fetch> {
+    let source = move h.limits.fetch
+    h.limits.fetch = .None
+    move source
+}
+
+priv fn settle_profiles(mut h: Hub) {
+    let .Some(store) = h.metadata.profiles.try_pop() else { return }
+    let .Some(source) = take_directory(mut h) else { return }
+    for i in 0..store.rooms.len() {
+        let changes = store.rooms.values_view()[i].changes
+        if changes == .Clean { continue }
+        // When no public name changed, avoid walking every cached row.
+        if changes == .KeepRows {
+            let slots = store.rooms.values_view_mut()
+            slots[i].changes = .Clean
+            continue
+        }
+        let topic = store.rooms.keys_view()[i]
+        let .Some(current) = h.metadata.rooms.get_view(topic) else { continue }
+        let freed = prune_directory(mut source, topic, current)
+        store.used -= freed
+        let slots = store.rooms.values_view_mut()
+        slots[i].bytes -= freed
+        slots[i].changes = .Clean
+    }
+    h.limits.fetch = .Some(move source)
+    h.metadata.profiles.push(move store)
+}
+
+/// The owner accepts the latest ticket once. Preflight the complete local
+/// diff, preserve the earlier table on failure, and retain no client data
+/// outside the ordinary bounded mailboxes. Profiles never enter the peer
+/// backend, public feed, raw observer journal or another channel's sources.
+pub fn Hub.apply_profiles(mut h: Hub, move update: ProfileUpdate) -> pubsub.Receipt fails { CallError } {
+    if h.metadata.profiles.is_empty() { fail .Unhandled }
+    let store = h.metadata.profiles[0]
+    let .Some(index) = store.rooms.index_of_opt(update.topic) else { fail .Unhandled }
+    let previous = store.rooms.values_view()[index]
+    if previous.ticket == 0 || previous.ticket != update.version || previous.changes != .Clean { fail .Stale }
+    let remaining = store.used - previous.bytes
+    let maximum = store.limits.cache_bytes
+    let slots = h.metadata.profiles[0].rooms.values_view_mut()
+    slots[index].ticket = 0
+    if update.weight > maximum - remaining { fail .TooLarge }
+    let .Some(room) = h.metadata.rooms.get_view(update.topic) else { fail .Stale }
+    let .Some(source) = h.limits.fetch else { fail .Unhandled }
+    let budget = std.num.min(h.metadata.state_bytes, h.limits.queue_bytes)
+    if room.used.saturating_add(update.additional) > budget { fail .TooLarge }
+    let receipt = pubsub.Receipt {}
+    if !h.bus.members(update.topic).is_empty() {
+        let delta = source.profile_diff(update.topic, room.groups, update.rows, budget) ?? fail .TooLarge
+        let .Some(text) = move delta else { return pubsub.Receipt {} }
+        let event = Push { event: "presence_diff", payload: Payload { text: move text } }
+        let effects = BroadcastEffects {}
+        let decoded: Option<Message> = .None
+        receipt = deliver_joined(mut h, update.topic, .None, event, mut effects, mut decoded) ?? fail .Invalid
+    }
+    let .Some(current) = take_directory(mut h) else { fail .Unhandled }
+    let _ = current.replace(update.topic, move update.rows)
+    h.limits.fetch = .Some(move current)
+    h.metadata.profiles[0].used = remaining + update.weight
+    let selected = h.metadata.profiles[0].rooms.values_view_mut()
+    selected[index].bytes = update.weight
+    receipt
+}

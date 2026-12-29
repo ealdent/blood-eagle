@@ -1,0 +1,66 @@
+namespace queries
+
+test "preloads deduplicate parent IDs, enforce scope for each batch and preserve empty groups" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        fixture()?
+        provide { sql.QueryBudget(2) } {
+            let groups = preload<i64, Article>([9, 8, 8, 7, 99], "owner", sql"year >= ${2001i64}",
+                { row => row.owner }, Preload { batch: 2 })?
+            assert sql.QueryBudgetCtrl.used() == 2
+            assert groups.len() == 4
+            let first = groups.many(7) ?? { assert false; return }
+            assert first.len() == 2 && first[0].id == 1 && first[1].id == 2
+            let empty = groups.many(99) ?? { assert false; return }
+            assert empty.is_empty() && groups.many(42).is_none()
+            assert (try groups.one(7)) is .Err(.MultipleRows)
+            assert (try groups.one(42)) is .Err(.WrongParent)
+            assert groups.one(99)?.is_none()
+            let related = groups.one(8)? ?? { assert false; return }
+            assert related.id == 8
+        }
+        provide { sql.QueryBudget(0) } {
+            let none = preload<i64, Article>([], "owner", unrestricted(), { row => row.owner })?
+            assert none.len() == 0 && sql.QueryBudgetCtrl.used() == 0
+        }
+    }
+}
+
+priv fn too_many(limit: u64) -> bool needs { sql.Db } fails { sql.Error, RelationError } {
+    try {
+        let _ = preload<i64, Article>([7, 8], "owner", unrestricted(), { row => row.owner },
+            Preload { rows: limit, batch: 1 })?
+        false
+    } catch {
+        RelationError.TooManyRows => true,
+        _ => ?,
+    }
+}
+
+test "preload stops on overflow in the first or later batch and supports non-numeric keys" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        fixture()?
+        assert too_many(1)?
+        assert too_many(5)?
+        assert !too_many(6)?
+        let groups = preload<str, Article>(["z", "a"], "title", sql"owner = ${7i64}", { row => row.title.clone() })?
+        assert groups.len() == 4 && groups.one("z")?.is_some()
+    }
+}
+
+test "invalid association declarations and mismatched callbacks never return partial groups" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        fixture()?
+        assert (try validate_relation<Article>("absent", unrestricted(), 1, Preload {})) is .Err(.UnknownColumn)
+        assert (try validate_relation<Article>("title", unrestricted(), 3, Preload { keys: 2 })) is .Err(.TooManyKeys)
+        assert (try validate_relation<Article>("owner", unrestricted(), 1, Preload { batch: 0 })) is .Err(.InvalidLimits)
+        assert (try validate_relation<Article>("owner", sql.frag(""), 1, Preload {})) is .Err(.InvalidScope)
+        let refused = try {
+            let _ = preload<i64, Article>([7, 8], "owner", unrestricted(), { _row => 8 }, Preload { batch: 1 })?
+            false
+        } catch {
+            RelationError.WrongParent => true,
+            _ => ?,
+        }
+        assert refused
+    }
+}

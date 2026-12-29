@@ -1,0 +1,119 @@
+namespace worker_chat
+
+priv struct Revocations {
+    readers: std.sync.Shared<std.sync.Mutex<Set<str>>>
+}
+
+priv layer Session(blocked: Revocations): channels.Guard {
+    fn active(identity: str) -> bool {
+        blocked.readers.with_mutex { names => !names.contains(identity) }
+    }
+    fn resume(_identity: str, _request: channels.Connect) -> bool { true }
+}
+
+priv layer Pages(pool: channelwork.Pool, blocked: Revocations, admin: str): socket.Requests {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 1)?
+        b.add(.Get, "/stats", 2)?
+        if !admin.is_empty() {
+            b.add(.Post, "/revoke/{name}", 3)?
+            if pool.timings().is_some() { b.add(.Get, "/timings", 5)? }
+        }
+        b.add(.Get, "/", 4)?
+    }
+    fn reply(req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(response) { return move response }
+        if req.route_id == 1 { return http.Response.text(200, "ok") }
+        if req.route_id == 2 {
+            return http.Response.json(200, pool.stats()).with_header("Cache-Control", "no-store")
+        }
+        if req.route_id == 3 || req.route_id == 5 {
+            let supplied = req.bearer() ?? ""
+            if admin.is_empty() || !std.crypto.ct_eq(admin, supplied) {
+                return http.Response.empty(403).with_header("Cache-Control", "no-store")
+            }
+            if req.route_id == 5 {
+                let .Some(sample) = pool.timings() else { return http.Response.empty(404) }
+                return http.Response.json(200, sample).with_header("Cache-Control", "no-store")
+            }
+            let name = req.param(0) ?? ""
+            if name.is_empty() || name.len() > 32 { return http.Response.empty(400) }
+            let accepted = blocked.readers.with_mutex { mut names =>
+                if names.contains(name) { true }
+                else if names.len() == 64 { false }
+                else { names.insert(name.clone()) }
+            }
+            return http.Response.empty(if accepted { 204 } else { 503 })
+        }
+        http.Response.text(200, "Join room:books and push lookup or announce to /socket.\n")
+    }
+}
+
+priv fn serve(pool: channelwork.Pool, blocked: Revocations, port: u16, key: str, admin: str, lookup: bool, options: socket.Options) needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks, Lifecycle,
+} fails { socket.Configuration, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let listener = http.listen(port)?
+    defer std.sys.Net.close_quiet(move listener)
+    provide { Session(blocked), Pages(pool, blocked, admin), chat.Rooms(key), Rooms(lookup), Lookup(key) } {
+        pool.serve_on(listener, signals, options, http.WorkerConfig { workers: 2 })?
+    }
+}
+
+pub fn main() -> u8 fails {
+    channelwork.Invalid, socket.Configuration, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded,
+} {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let port = std.num.parse_u64(std.sys.Env.var("BLOOD_PORT") ?? "4150") ?? 0
+        if port == 0 || port > 65535 { return 2 }
+        let timeout = std.num.parse_u64(std.sys.Env.var("BLOOD_WORK_TIMEOUT_MS") ?? "3000") ?? 0
+        let capacity = std.num.parse_u64(std.sys.Env.var("BLOOD_WORK_LIMIT") ?? "3") ?? return 2
+        let per_channel = std.num.parse_u64(std.sys.Env.var("BLOOD_WORK_PER_CHANNEL") ?? "2") ?? return 2
+        let bytes = std.num.parse_u64(std.sys.Env.var("BLOOD_WORK_INPUT_BYTES") ?? "0") ?? return 2
+        let per_peer = std.num.parse_u64(std.sys.Env.var("BLOOD_WORK_PER_PEER") ?? "0") ?? return 2
+        let per_topic = std.num.parse_u64(std.sys.Env.var("BLOOD_WORK_PER_TOPIC") ?? "0") ?? return 2
+        let connects = std.num.parse_u64(std.sys.Env.var("BLOOD_WORK_CONNECTS") ?? "0") ?? return 2
+        let timing = std.sys.Env.var("BLOOD_WORK_TIMINGS") ?? "0"
+        if timing != "0" && timing != "1" { return 2 }
+        let key = std.sys.Env.var("BLOOD_SOCKET_TOKEN") ?? ""
+        let admin = std.sys.Env.var("BLOOD_WORK_ADMIN") ?? ""
+        if !admin.is_empty() && (admin.len() < 24 || std.crypto.ct_eq(admin, key)) { return 2 }
+        let pool = channelwork.Pool.new(channelwork.Config {
+            events: ["lookup", "announce", "store", "recover_after"],
+            join_topics: ["room:slow"], max_joins: 1, max_connects: connects,
+            workers: 2, max_in_flight: capacity, per_channel, per_peer, per_topic, max_input_bytes: bytes,
+            timeout_ms: timeout, result_bytes: 1024, timings: timing == "1",
+        })?
+        defer pool.release()
+        let blocked = Revocations { readers: std.sync.Shared.new_mutex(Set.new<str>()) }
+        defer { std.sync.Shared.release_mutex(move blocked.readers) }
+        let options = socket.Options { poll_ms: 500 }
+        if !chat.configure_poll_input(mut options) { return 2 }
+        if std.sys.Env.var("BLOOD_WORK_IDLE_MS") is .Some(idle) {
+            options.idle_ms = std.num.parse_u64(idle) ?? return 2
+        }
+        if std.sys.Env.var("BLOOD_WORK_ERRORS") == .Some("1") {
+            options.connect_headers = ["x-demo-edition"]
+            options.websocket_errors = [
+                socket.WebSocketError { code: 1, status: .Bearer, text: "Subscription required" },
+                socket.WebSocketError { code: 2, status: .RateLimited(30), text: "Preview busy" },
+                socket.WebSocketError { code: 3, status: .NotFound, text: "Unavailable edition" },
+            ]
+        }
+        if std.sys.Env.var("BLOOD_WORK_LIFECYCLE") == .Some("1") {
+            let log = std.sync.Shared.new_mutex(Counts {})
+            defer std.sync.Shared.release_mutex(move log)
+            provide { Summary(log) } {
+                serve(pool, blocked, port.to_u16(), key, admin, connects != 0, options)?
+            }
+            let line = log.with_mutex { counts => std.json.encode(counts) }
+            std.sys.Stdio.write_out("$line\n")?
+        } else {
+            provide { Lifecycle.Quiet } {
+                serve(pool, blocked, port.to_u16(), key, admin, connects != 0, options)?
+            }
+        }
+        0
+    }
+}

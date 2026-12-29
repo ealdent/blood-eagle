@@ -1,0 +1,92 @@
+namespace settings
+
+priv struct Site {
+    name: str
+    port: u16
+}
+
+test "only one writer wins a generation and stale caches cannot return" {
+    let app = Runtime.new(Site { name: "Before", port: 4100 }, 1)
+    defer app.release()
+    let previous = app.snapshot()
+    assert previous.value.name == "Before"
+    assert previous.value.port == 4100 && app.generation() == 1
+    app.put(1, "url", "http://localhost:4100")?
+    assert app.cached(1, "url")? == .Some("http://localhost:4100")
+    assert (try app.put(1, "other", "")).err() == .Some(.Capacity)
+    let next = app.replace(1, Site { name: "After", port: 4200 })?
+    assert next == 2 && app.cached(next, "url")?.is_none()
+    assert (try app.cached(1, "url")).err() == .Some(.Stale)
+    assert (try app.put(1, "url", "stale")).err() == .Some(.Stale)
+    assert (try app.replace(1, previous.value.clone())).err() == .Some(.Stale)
+    app.put(next, "url", "current")?
+    let generation = app.clear(next)?
+    assert generation == 3 && app.cached(generation, "url")?.is_none()
+    assert app.snapshot().value.name == "After" && previous.value.name == "Before"
+}
+
+test "concurrent updates from the same version publish exactly one whole value" {
+    provide { std.tasks.PoolTasks } {
+        let runtime = Runtime.new(Site { name: "base", port: 4000 })
+        defer runtime.release()
+        let second = runtime.share()
+        defer second.release()
+        scope {
+            let one = fork { (try runtime.replace(1, Site { name: "blue", port: 4100 })).is_ok() }
+            let two = fork { (try second.replace(1, Site { name: "green", port: 4200 })).is_ok() }
+            let blue = std.tasks.Task.join_ok<bool>(move one)
+            let green = std.tasks.Task.join_ok<bool>(move two)
+            assert blue != green
+            let final = runtime.snapshot()
+            assert final.generation == 2
+            if blue {
+                assert final.value.name == "blue" && final.value.port == 4100
+            } else {
+                assert final.value.name == "green" && final.value.port == 4200
+            }
+        }
+    }
+}
+
+test "derived cache values are generation-specific and misses run outside the lock" {
+    let runtime = Runtime.new(Site { name: "North", port: 4100 }, 1)
+    defer runtime.release()
+    let builds = 0u64
+    assert runtime.derive("url", { snap =>
+        builds += 1
+        assert runtime.generation() == snap.generation
+        .Cache("${snap.value.name}:${snap.value.port}")
+    })? == "North:4100"
+    assert runtime.derive("url", { _ => builds += 1; .Cache("unexpected") })? == "North:4100"
+    assert builds == 1
+    // At capacity a miss can still serve a response without evicting the first result.
+    assert runtime.derive("other", { _ => .Cache("value") })? == "value"
+    assert runtime.cached(1, "other")?.is_none()
+    assert runtime.cached(1, "url")? == .Some("North:4100")
+    assert runtime.clear(1)? == 2
+    assert runtime.derive("url", { _ => .Once("one") })? == "one"
+    assert runtime.cached(2, "url")?.is_none()
+    assert runtime.derive("url", { _ => .Cache("two") })? == "two"
+}
+
+test "a writer can publish during computation and stale values never enter the next cache" {
+    let runtime = Runtime.new(1u64)
+    defer runtime.release()
+    let competitor = runtime.share()
+    defer competitor.release()
+    let result = try runtime.derive("name", { snap =>
+        assert (try competitor.replace(snap.generation, 2u64)) == .Ok(2u64)
+        .Cache("stale")
+    })
+    assert result == .Err(.Stale)
+    assert runtime.cached(2, "name")?.is_none()
+    let winner = runtime.derive("name", { snap =>
+        assert (try competitor.put(snap.generation, "name", "earlier")).is_ok()
+        .Cache("later")
+    })?
+    assert winner == "earlier" && runtime.cached(2, "name")? == .Some("earlier")
+    assert (try runtime.derive("other", { snap =>
+        assert (try competitor.clear(snap.generation)) == .Ok(3u64)
+        .Once("expired")
+    })) == .Err(.Stale)
+}

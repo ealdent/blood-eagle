@@ -1,0 +1,161 @@
+/// A second main view in the same authenticated live session. A summary
+/// renders a snapshot on each visit. The editable log persists while
+/// this view owns the channel. HTTP can render the snapshot independently.
+namespace phxboard
+
+priv struct Summary {
+    root: str
+    csrf: str
+    total: u64
+    stars: u64
+    sky: str = ""
+    station: Option<html.Html> = .None
+    tally: Counts = Counts {}
+}
+
+priv struct SummaryView {
+    session: pulse.Session<Summary>
+    wire: phxview.Projection
+    queue: phxview.Stream
+    actions: ReviewActions
+}
+
+priv fn summary_path(root: str) -> str { "/log/$root/summary" }
+
+priv fn summarize(board: Board) -> Summary {
+    let state = board.log.state()
+    let stars = 0u64
+    state.items.for_each { _, bird =>
+        if bird.starred { stars += 1 }
+    }
+    let summary = Summary {
+        root: state.model.root.clone(), csrf: state.model.csrf.clone(),
+        total: state.items.len(), stars,
+    }
+    if board.station is .Some(station) {
+        if station.gate.sticky() { summary.station = state.model.weather.clone() }
+        else { summary.sky = station.session.state().sky.clone() }
+    }
+    summary
+}
+
+priv fn summary_report(data: Summary) -> pulse.Rendered fails { html.Error } {
+    let return_to = html.Url.parse_local("/log/${data.root}/finish")?
+    let close = html.Url.parse_local("/log/${data.root}/close")?
+    let weather = if data.sky.is_empty() { html.Html.empty() } else {
+        html.strict"<div><dt>Field conditions</dt><dd id=\"summary-sky\">${data.sky}</dd></div>"?
+    }
+    let marker = if data.station.is_some() {
+        html.strict"""
+            <input type="hidden" name="_from" form="weather" value="summary">
+            <input type="hidden" name="_from" form="survey-notes" value="summary">
+            """?
+    } else { html.Html.empty() }
+    pulse.rendered"""
+        <section id="summary" aria-labelledby="report-title">
+          <h1 id="report-title" tabindex="-1">Sighting summary</h1>
+          <p>All entries in this field log, including those outside your current filter.</p>
+          <dl>
+            <div><dt>Sightings</dt><dd id="summary-all">${data.total}</dd></div>
+            <div><dt>Starred</dt><dd id="summary-stars" aria-live="polite" aria-atomic="true">${data.stars}</dd></div>
+            $weather
+          </dl>
+          $marker<form method="post" action="$return_to" phx-submit="summary-return">
+            <input type="hidden" name="_csrf_token" value="${data.csrf}">
+            <button type="submit" name="destination" value="log">Back to sightings</button>
+            <button type="submit" name="destination" value="print">Print view</button>
+            <a href="#species-counts">Species counts</a>
+            <a href="$close">Close this log</a>
+          </form>
+        </section>
+        """?
+}
+
+priv fn summary_frame(data: Summary, queue: phxview.Stream, connected: bool = true) -> pulse.Frame fails { html.Error, pulse.Error } {
+    let frame = pulse.Frame.new()
+    frame.add_rendered("report", summary_report(data)?)?
+    if data.station is .Some(slot) { frame.add("station", slot.clone())? }
+    frame.add("controls", review_controls(data, connected)?)?
+    frame.add("review", queue.placeholder())?
+    frame.add("tally", tally_panel(data)?)?
+    if counts_window(data.tally).is_some() {
+        let groups = group_stream(data.root) ?? fail pulse.Error.InvalidPatch
+        frame.add("groups", groups.placeholder())?
+    }
+    frame
+}
+
+priv fn summary_title() -> str { "Sighting summary" }
+
+priv fn summary_view(board: Board, initial: Counts = Counts {}, connected: bool = true) -> SummaryView fails {
+    pulse.Error, html.Error, phxview.Error,
+} {
+    let root = board.log.state().model.root.clone()
+    let queue = phxview.Stream.new(root, "review", "queue", phxview.StreamOptions { rows: 40 })?
+    let snapshot = summarize(board)
+    snapshot.tally = initial.clone()
+    let session = pulse.Session.mount<Summary>(move snapshot, { data => summary_frame(data, queue, connected)? })?
+    let wire = phxview.Projection.mount(root, session)?
+    let actions = review_actions(wire)?
+    SummaryView { session, wire, queue, actions }
+}
+
+priv fn summary_page(board: Board, mode: Mode, initial: Counts = Counts {}) -> html.Html fails { pulse.Error, html.Error, phxview.Error } {
+    let report = summary_view(board, initial, false)?
+    let seeds = summary_seeds(board, report)?
+    let token = if mode == .Native { "" } else { board.ticket.clone() }
+    let panels = weather_panel(board, mode, true)?
+    let content = report.wire.fragment(report.session, token, seeds, panels.view_of())?
+    layout(board, mode, content, summary_title())?
+}
+
+priv fn summary_join(
+    mut board: Board, resume: bool = false, events: [pulse.Command] = [],
+) -> channels.Join fails { pulse.Error } {
+    let initial = Counts {}
+    if resume && board.summary is .Some(previous) {
+        let saved = previous.session.state().tally
+        if counts_current(saved, board) {
+            initial = saved.clone()
+            if initial.result.ticket() is .Some(ticket) {
+                let _ = initial.result.cancel(.Job(ticket))
+            }
+        }
+    }
+    let report = summary_view(board, initial) ?? fail .InvalidPatch
+    let seeds = summary_seeds(board, report)?
+    let response = report.wire.join_stream_payload(report.session, seeds, summary_title(), "", events) ?? fail .InvalidPatch
+    board.summary = .Some(move report)
+    channels.Join { accept: true, response }
+}
+
+priv fn summary_event(
+    mut board: Board, message: channels.Message, origin: str, now: u64 = 0, ticket: str = "",
+) -> channels.Payload fails { pulse.Error } {
+    let .Some(report) = board.summary else { fail .InvalidPatch }
+    let model = board.log.state().model
+    let request = report.wire.read(message, origin) ?? fail .InvalidPatch
+    match request {
+        .Acknowledge(reply) => channels.Payload.json(reply),
+        .Patch(pathname) => {
+            let .Some(.Listing(_)) = route(model.root, phxview.split_location(pathname)) else { fail .InvalidPatch }
+            channels.Payload.json(phxview.link_redirect())
+        },
+        .Event(event) => {
+            if event.kind == "js" && event.target == .Some("groups") { return group_scroll(mut board, event)? }
+            if event.kind == "click" || event.kind == "hook" {
+                let batch = review_batch(board, report, event) ?? fail .InvalidPatch
+                return report.wire.stream_payload(report.session, [batch]) ?? fail .InvalidPatch
+            }
+            if event.kind == "form" && event.name == "summary-star" && event.target == .Some("review") {
+                let form = controller.parse(event.value.as_str() ?? "", text_limits()) ?? fail .InvalidPatch
+                let mark = parse_mark(board, form)?
+                return review_mark(mut board, mark)?
+            }
+            if event.name != "summary-return" || event.kind != "form" || event.target.is_some() {
+                fail .InvalidPatch
+            }
+            finish_response(mut board, event, ticket, now)?
+        },
+    }
+}

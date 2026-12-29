@@ -1,0 +1,104 @@
+namespace pulse
+
+priv fn async_seed() -> Rows<u64> {
+    Rows<u64> { items: [("a", 10), ("b", 20), ("c", 30)], mode: .Reset }
+}
+
+test "async streams keep their rows across refresh, cancellation and a rejected result" {
+    let state = AsyncStream.new<u64, u64, str>(3)?
+    assert state.stream().len() == 0 && state.status().value().is_none()
+    assert state.start(1).is_none()
+    assert state.resolve(1, .Ok(async_seed()))?
+    assert state.stream().len() == 3 && state.status().value().is_some()
+    assert state.start(2).is_none()
+    assert state.start(3) == .Some(2)
+    assert state.start(3, .Clear).is_none() && state.status().value().is_some()
+    let invalid = Rows<u64> { items: [("", 8)] }
+    assert !state.resolve(2, .Ok(invalid.clone()))? && !state.cancel(2)
+    assert (try state.resolve(3, .Ok(invalid))) is .Err(.InvalidKey)
+    assert state.status().loading() is .Some(active) && active == 3
+    assert state.resolve(3, .Err("unavailable"))?
+    assert state.status().value().is_some() && state.status().failure() is .Some(failure) && failure == "unavailable"
+    assert state.stream().get("b") is .Some(value_b) && value_b == 20
+    assert !state.resolve(3, .Ok(async_seed()))?
+    assert state.start(4, .Clear).is_none() && state.status().value().is_none()
+    assert state.status().failure().is_none() && state.stream().len() == 3
+    assert state.cancel(4) && !state.cancel(4)
+    assert !state.resolve(4, .Err("late"))?
+    assert state.start(5).is_none()
+    assert state.resolve(5, .Ok(Rows<u64> { items: [], mode: .Reset }))?
+    assert state.stream().len() == 0
+    let report = state.status().value() ?? fail Error.MissingKey
+    assert report.mode == .Reset && report.received == 0 && report.dropped == 0
+}
+
+test "staged stream pages update existing keys without moving or temporarily evicting them" {
+    let state = AsyncStream.new<u64, u64, str>(4, .KeepLast)?
+    let _ = state.start(1)
+    assert state.resolve(1, .Ok(async_seed()))?
+    let _ = state.start(2)
+    let batch = Rows<u64> { items: [("d", 40), ("e", 50), ("a", 11), ("b", 21)] }
+    let next = state.stage(2, .Ok(batch))? ?? fail Error.MissingKey
+    assert state.status().loading() is .Some(active) && active == 2 && state.stream().get("b") is .Some(value_b) && value_b == 20
+    let rows = next.stream()
+    assert rows.len() == 4 && rows.get("a").is_none()
+    assert rows.keys()[0] == "b" && rows.keys()[1] == "c" && rows.keys()[2] == "d" && rows.keys()[3] == "e"
+    assert rows.get("b") is .Some(value_b) && value_b == 21 && rows.get("e") is .Some(value_e) && value_e == 50
+    let info = (next.status().value() ?? fail Error.MissingKey).to_owned()
+    assert info.received == 4 && info.retained == 4 && info.dropped == 1
+    let _ = next.start(3)
+    let failed = next.stage(3, .Err("upstream"))? ?? fail Error.MissingKey
+    assert failed.stream().len() == 4 && failed.status().failure() is .Some(failure) && failure == "upstream"
+    assert next.status().loading() is .Some(active) && active == 3 && failed.status().value() is .Some(previous) && previous == info
+}
+
+test "indexed pages preserve input order, clamp offsets and trim only the finished window" {
+    let empty = Stream.new<u64>(5, .KeepFirst)?
+    let (base, _) = empty.merged(async_seed())?
+    let page = Rows<u64> { mode: .At(1), items: [("x", 1), ("b", 2), ("y", 3), ("z", 4)] }
+    let (rows, info) = base.merged(page)?
+    assert info.dropped == 1 && rows.len() == 5
+    assert rows.keys()[0] == "a" && rows.keys()[1] == "x" && rows.keys()[2] == "y"
+    assert rows.keys()[3] == "z" && rows.keys()[4] == "b" && rows.get("b") is .Some(value_b) && value_b == 2
+    let (tail, _) = base.merged(Rows<u64> { mode: .At(std.u64.MAX), items: [("end", 99)] })?
+    assert tail.keys()[3] == "end" && tail.len() == 4
+    let (start, _) = base.merged(Rows<u64> { mode: .At(0), items: [("first", 1), ("second", 2)] })?
+    assert start.keys()[0] == "first" && start.keys()[1] == "second" && start.keys()[2] == "a"
+}
+
+test "failed batches keep the active attempt and all previous values available for retry" {
+    let state = AsyncStream.new<u64, u64, str>(3)?
+    let _ = state.start(1)
+    assert state.resolve(1, .Ok(async_seed()))?
+    let _ = state.start(2)
+    let repeated = Rows<u64> { items: [("b", 1), ("b", 2)] }
+    let full = Rows<u64> { items: [("b", 1), ("d", 2)] }
+    assert (try state.resolve(2, .Ok(repeated))) is .Err(.DuplicateKey { .. })
+    assert (try state.resolve(2, .Ok(full))) is .Err(.Full)
+    assert state.stream().get("b") is .Some(value_b) && value_b == 20 && state.status().loading() is .Some(active) && active == 2
+    assert state.resolve(2, .Ok(Rows<u64> { items: [("b", 11)] }))?
+    assert state.stream().get("b") is .Some(value_b) && value_b == 11 && state.stream().len() == 3
+}
+
+test "a job can retry a failed render without losing its asynchronous rows" {
+    let jobs = Jobs.new<u64, Result<Rows<u64>, str>>(1, 30)?
+    defer jobs.release()
+    let state = AsyncStream.new<u64, Ticket, str>(3)?
+    let task = jobs.start(1, 8)?
+    let _ = state.start(task)
+    assert jobs.step({ _, _ => .Ok(async_seed()) })
+    let retry = try jobs.consume(task, 9, { answer =>
+        let candidate = state.stage(task, answer)? ?? fail Error.MissingKey
+        assert candidate.stream().len() == 3
+        if candidate.stream().len() > 0 { fail Error.InvalidPatch }
+        true
+    })
+    assert retry is .Err(.InvalidPatch)
+    assert jobs.state(task) == .Ready && state.stream().len() == 0
+    let saved = jobs.consume(task, 10, { answer =>
+        state.stage(task, answer)? ?? fail Error.MissingKey
+    })?
+    let .Ready(next) = move saved else { fail Error.MissingKey }
+    assert next.stream().len() == 3 && next.status().loading().is_none()
+    assert jobs.state(task) == .Gone
+}

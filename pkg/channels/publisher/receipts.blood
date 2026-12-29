@@ -1,0 +1,62 @@
+namespace publisher
+
+/// Local socket enqueue counts only. Cluster scope can also export the
+/// original event, independently of the number of local recipients.
+@derive(Copy)
+pub enum BroadcastResult {
+    Applied(pubsub.Receipt),
+    Rejected(Admission),
+    Failed(channels.CallError),
+    Closed,
+    Timeout,
+}
+
+/// Wait for local dispatch on a producer task, never the listener.
+/// A timeout can race a dispatch which has already started.
+pub fn Publisher.broadcast_wait(p: Publisher, scope: Scope, topic: str, move event: channels.Push,
+    except: Option<u64> = .None, timeout_ms: u64 = 1000) -> BroadcastResult {
+    let (command, bytes, valid) = publication(scope, topic, move event, except)
+    publication_answer(request(p, move command, bytes, valid, timeout_ms, scope))
+}
+
+/// Same outcome as broadcast_wait. The owner checks the saved sender
+/// when this command reaches the front of the queue.
+pub fn Publisher.broadcast_from_wait(p: Publisher, scope: Scope, sender: Target, topic: str,
+    move event: channels.Push, timeout_ms: u64 = 1000) -> BroadcastResult {
+    let (command, bytes, valid) = attributed(p, scope, sender, topic, move event)
+    publication_answer(request(p, move command, bytes, valid, timeout_ms, scope))
+}
+
+priv fn publication_answer(move response: Response) -> BroadcastResult {
+    match move response {
+        .Published(receipt) => .Applied(receipt),
+        .Regular(outcome) => match outcome {
+            .Rejected(reason) => .Rejected(reason),
+            .Failed(reason) => .Failed(reason),
+            .Timeout => .Timeout,
+            .Closed => .Closed,
+            .Answer(_) => .Failed(.Invalid),
+        },
+        _ => .Failed(.Invalid),
+    }
+}
+
+priv fn apply_publication(mut hub: channels.Hub, move command: Command, move port: Port, limit: u64)
+    -> Outcome needs { channels.SocketHandler, channels.Guard, channels.Inbox } {
+    // Three unsigned counters. Refuse before running any outgoing rule.
+    if limit < 24 {
+        finish(move port, .Failed(.TooLarge))
+        return .Failed
+    }
+    let result = dispatch(mut hub, move command)
+    match result {
+        .Applied(receipt) => {
+            let _ = port.sender.try_send(.Published(receipt))
+            release_port(move port)
+        },
+        .Stale => finish(move port, .Failed(.Stale)),
+        .Blocked(reason) => finish(move port, .Failed(reason)),
+        _ => finish(move port, .Failed(.Invalid)),
+    }
+    result
+}

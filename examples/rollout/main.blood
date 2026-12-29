@@ -1,0 +1,97 @@
+/// An application task owns operational changes. There is no HTTP management route.
+namespace rollout
+
+priv layer Watch(control: endpoint.Control, signals: std.sys.SignalWatcher,
+    display: settings.Runtime<Display>, source: Source): endpoint.Manager
+    needs { std.sys.Signals, std.sys.Stdio, std.sys.Fs } {
+    fn supervise() fails { std.sys.IoError, endpoint.ProfileError } {
+        let reported = false
+        loop {
+            let state = control.status()
+            if state.stopping || state.done { return }
+            if state.listening && state.applied >= state.requested && !state.changing && !reported {
+                std.sys.Stdio.write_out("${std.json.encode(state)}\n")?
+                reported = true
+            }
+            let event = std.sys.Signals.wait(signals, .Some(20_000_000))?
+            match event {
+                .None => continue,
+                .Some(.Usr1) => control.set_ready(false),
+                .Some(.Usr2) => control.set_ready(true),
+                .Some(.Hup) => {
+                    if source.file.is_none() {
+                        let next = if state.profile == "online" { "maintenance" } else { "online" }
+                        let _ = control.activate(next)?
+                    } else if load(source) is .Some(next) {
+                        // This task is the only publisher. Route selection and data
+                        // replacement have separate lifetimes and acknowledgments.
+                        let _ = control.activate(next.profile)?
+                        let current = display.generation()
+                        let updated = display.replace(current, move next.display) ?? return
+                        std.sys.Stdio.eprintln("Published display generation $updated")
+                    } else {
+                        std.sys.Stdio.eprintln("Invalid rollout settings. Keeping the last generation.")
+                    }
+                },
+                _ => return,
+            }
+            reported = false
+        }
+    }
+}
+
+pub fn main() -> u8 fails {
+    std.sys.IoError, endpoint.InvalidLimits, endpoint.ProfileError, http.RouteConflict, http.WorkerLimitExceeded,
+} {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let port = std.num.parse_u64(std.sys.Env.var("BLOOD_PORT") ?? "4190") ?? return 2
+        if port > 65535 { return 2 }
+        let source = Source {
+            file: std.sys.Env.var("BLOOD_ROLLOUT_FILE"),
+            delay: std.sys.Env.var("BLOOD_ROLLOUT_DELAY_MS"),
+        }
+        let .Some(plan) = load(source) else {
+            std.sys.Stdio.eprintln("Invalid rollout settings. Check BLOOD_ROLLOUT_FILE and BLOOD_ROLLOUT_DELAY_MS.")
+            return 2
+        }
+        let display = settings.Runtime.new(move plan.display)
+        defer display.release()
+        let signals = std.sys.Signals.open([.Int, .Term, .Hup, .Usr1, .Usr2])?
+        defer signals.close() ?? ()
+        let active = profiles()
+        if plan.profile == "maintenance" { active.swap(0, 1) }
+        let config = http.ServerConfig { port: port.to_u16(), drain_ms: 3000 }
+        let limits = endpoint.Limits { workers: 1, max_in_flight: 2 }
+        let cert = std.sys.Env.var("BLOOD_TLS_CERT")
+        let key = std.sys.Env.var("BLOOD_TLS_KEY")
+        if cert.is_some() != key.is_some() { return 2 }
+        if std.sys.Env.var("BLOOD_ROLLOUT_SOCKET") is .Some(path) {
+            if path.is_empty() || cert.is_some() { return 2 }
+            let (server, control) = endpoint.bind_unix(path, move config, table(), active, limits)?
+            defer control.release()
+            let probe = control.probe()
+            defer probe.release()
+            control.set_ready(true)
+            provide { Books(probe, display), endpoint.Silent, Watch(control, signals, display, source) } {
+                server.run_managed()?
+            }
+            return 0
+        }
+        let (server, control) = endpoint.bind(move config, table(), active, limits)?
+        defer control.release()
+        let probe = control.probe()
+        defer probe.release()
+        control.set_ready(true)
+        provide { Books(probe, display), endpoint.Silent, Watch(control, signals, display, source) } {
+            if cert is .Some(file) {
+                let identity = https.load("localhost", file, key ?? "") ?? {
+                    server.close()
+                    std.sys.Stdio.eprintln("Cannot load the local test certificate and key.")
+                    return 2
+                }
+                https.run_managed(move server, move identity)?
+            } else { server.run_managed()? }
+        }
+        0
+    }
+}

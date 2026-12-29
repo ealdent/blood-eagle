@@ -1,0 +1,98 @@
+namespace socket
+
+priv layer TrackExit(log: std.sync.Mutex<Vec<channels.Termination>>): channels.SocketHandler {
+    fn connect(req: channels.Connect) -> Option<str> { .Some(req.target.clone()) }
+    fn join(_id: u64, _identity: str, _message: channels.Message) -> channels.Join { channels.Join { accept: true } }
+    fn handle(_id: u64, _identity: str, _message: channels.Message) -> channels.Action { channels.Action {} }
+    fn terminate(_id: u64, _identity: str, _topic: str, last: channels.Departure) {
+        std.sync.Mutex.with<Vec<channels.Termination>, ()>(log, { mut reasons => reasons.push(last.reason) })
+    }
+    fn leave(_id: u64, _identity: str, _topic: str) {}
+}
+
+priv fn expire_reasons(log: std.sync.Mutex<Vec<channels.Termination>>) {
+    provide { TrackExit(log) } {
+        let server = start(Options { channels: channels.Limits { queue_packets: 1 } })
+        let awake: Set<u64> = Set.new()
+        for id in 1..5 {
+            let peer = server.hub.connect(channels.Connect { target: "guest", transport: .LongPoll }) ?? 0
+            assert peer == id
+            add_session(mut server, "token", Session { peer, until_ms: 20, waiting: .Some(peer) })
+            let packet = r#"["1","1","test","phx_join",{}]"#
+            assert server.hub.receive(peer, packet, false) == .Accepted
+            if id == 2 { revoke_session(mut server, "token", peer) }
+            if id == 3 {
+                assert server.hub.receive(peer, r#"[null,"2","phoenix","heartbeat",{}]"#, false) == .Full
+            }
+            expire_due(mut server, mut awake, tick(if id == 1 { 20u64 } else { 5u64 }), id == 4)
+            schedule_changes(mut server, mut awake)
+            assert !server.hub.connected(peer) && server.sessions.is_empty() && awake.contains(peer)
+            expire_due(mut server, mut awake, tick(30), true)
+        }
+    }
+}
+
+test "the session owner terminates each joined generation once with its disconnect cause" {
+    let log = std.sync.Mutex.new<Vec<channels.Termination>>([])
+    expire_reasons(log)
+    let ended = std.sync.Mutex.into_inner<Vec<channels.Termination>>(move log)
+    assert ended.len() == 4
+    assert ended[0] == .Disconnect(.Expired)
+    assert ended[1] == .Disconnect(.Revoked)
+    assert ended[2] == .Disconnect(.Overload)
+    assert ended[3] == .Disconnect(.Shutdown)
+}
+
+priv layer DeferredMembership: channels.SocketHandler {
+    fn connect(req: channels.Connect) -> Option<str> { .Some(req.target.clone()) }
+    fn start_join(id: u64, _name: str, _request: channels.Message, ticket: u64) -> channels.JoinStart {
+        assert ticket == id
+        .Deferred
+    }
+    fn join(id: u64, _identity: str, _message: channels.Message) -> channels.Join {
+        assert id == 4 || id == 5
+        channels.Join { accept: true }
+    }
+    fn handle(_id: u64, _identity: str, _message: channels.Message) -> channels.Action { channels.Action {} }
+    fn leave(_id: u64, _identity: str, _topic: str) {}
+}
+
+test "transport closes, timeouts and poll expiry precede a same-turn completed join" {
+    provide { std.sys.Host, DeferredMembership, channels.Guard.Allow } {
+        let server = start(Options {})
+        let state = Loop { poll: std.sys.Poll.open()? }
+        defer std.sys.Poll.close(mut state.poll) ?? ()
+        let join = r#"["1","1","room","phx_join",{}]"#
+        for i in 0..5 {
+            let peer = server.hub.connect(channels.Connect { target: "/", transport: .WebSocket })?
+            assert server.hub.receive(peer, join, false) == .Accepted
+            let mode: Mode = if i == 0 { .Closing } else if i == 1 { .Dead } else { .WebSocket }
+            let until_ms = if i == 2 { 10u64 } else { 20u64 }
+            let token = peer + 10
+            state.clients.insert(token, Client { fd: -1, token, timer: i, until_ms, peer, mode })
+            state.slots.push(token)
+            if i < 2 { let _ = state.awake.insert(token) }
+            // Both timers became due. The second peer already had its
+            // idle deadline extended by an inbound frame during ready().
+            if i == 2 || i == 3 { state.timers.set(i, .Some(10)) }
+        }
+        let peer = server.hub.connect(channels.Connect { target: "/", transport: .LongPoll })?
+        assert server.hub.receive(peer, join, false) == .Accepted
+        add_session(mut server, "key", Session { peer, until_ms: 10, waiting: .Some(99) })
+        assert server.hub.pending_joins() == 6
+        before_results(mut server, mut state, tick(10))
+        assert server.hub.pending_joins() == 2 && server.hub.work_changes() == 4
+        assert state.awake.contains(13) && state.awake.contains(14) && state.awake.contains(99)
+        assert !state.awake.contains(15) && server.sessions.is_empty()
+        for id in 1..7 {
+            let reference = channels.Message {
+                topic: "room", event: "phx_join", generation: id, join_ref: .Some("1"), reply_ref: .Some("1"),
+            }
+            let result = server.hub.complete_join(id, reference, .Continue(Map.new()))
+            if id == peer { assert result == .Offline }
+            else if id == 4 || id == 5 { assert result == .Accepted }
+            else { assert result == .Ignored }
+        }
+        assert server.hub.members("room").len() == 2 && server.hub.pending_joins() == 0
+    }
+}

@@ -1,0 +1,110 @@
+namespace testkit
+
+priv layer Browser: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/scope/seed", 1)?
+        b.add(.Get, "/scope/echo", 2)?
+        b.add(.Get, "/echo", 3)?
+        b.add(.Get, "/share", 4)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        if req.route_id == 1 {
+            return http.Response.empty(303).with_header("Location", "/scope/echo")
+                .with_added_header("Set-Cookie", "local=mine; Path=/scope; HttpOnly; Max-Age=10")
+        }
+        if req.route_id == 4 {
+            return http.Response.no_content()
+                .with_added_header("Set-Cookie", "shared=both; Domain=example.test; Path=/scope; Max-Age=5")
+                .with_added_header("Set-Cookie", "secure=only; Domain=example.test; Path=/; Secure")
+        }
+        let host = req.header("Host") ?? "-"
+        let auth = req.header("Authorization") ?? "-"
+        let language = req.header("Accept-Language") ?? "-"
+        let cookies = req.header("Cookie") ?? ""
+        let local_value = http.Cookie.get(cookies, "local") ?? "-"
+        let shared = http.Cookie.get(cookies, "shared") ?? "-"
+        let secure = http.Cookie.get(cookies, "secure") ?? "-"
+        http.Response.text(200, "$host|$auth|$language|$local_value|$shared|$secure")
+    }
+}
+
+test "a host with a port retains the wire authority and matches cookies by hostname and path" {
+    provide { Browser, http.Exchange.FromApp } {
+        for authority in ["localhost:4000", "orders.example.test:443", "127.0.0.1:4000", "[::1]:8080"] {
+            let client = Client.new(authority, true, 100)?
+            let posted = client.get("/scope/seed")?
+            assert client.cookie("local", "/scope/echo") == .Some("mine")
+            assert client.cookie("local", "/scopeX").is_none()
+            assert text(client.follow(posted)?, 200)? == "$authority|-|-|mine|-|-"
+            assert text(client.get("/echo")?, 200)? == "$authority|-|-|-|-|-"
+            client.check_cookie("demo=checked; Path=/; Secure")?
+            client.set_cookie("demo=ok; Path=/; Secure")?
+            assert client.cookie("demo") == .Some("ok")
+            client.delete_cookie("demo")?
+            assert client.cookie("demo").is_none()
+            client.now_secs = 110
+            assert client.cookie("local", "/scope").is_none()
+        }
+    }
+}
+
+test "ordinary and explicit default ports share credentials while a new port only keeps in-scope cookies" {
+    provide { Browser, http.Exchange.FromApp } {
+        let client = Client.new("shop.example.test", true, 100)?
+        let seed = http.TestReq.get("/scope/seed").host("SHOP.example.test:443")
+            .bearer("example").header("Accept-Language", "fr")
+        let redirect = client.send_and_recycle(move seed)?
+        client.change_origin("SHOP.example.test:443", true)?
+        assert text(client.follow(redirect)?, 200)? == "SHOP.example.test:443|Bearer example|fr|mine|-|-"
+        client.recycle(http.TestReq.get("/scope/echo").host("shop.example.test").bearer("next"))?
+        let wrong = http.TestReq.get("/scope/echo").host("shop.example.test:8443")
+        assert (try client.send_and_recycle(move wrong)) is .Err(.InvalidTarget)
+        assert text(client.get("/scope/echo")?, 200)? == "SHOP.example.test:443|Bearer next|-|mine|-|-"
+        client.change_origin("shop.example.test:8443", true)?
+        assert text(client.get("/scope/echo")?, 200)? == "shop.example.test:8443|-|-|mine|-|-"
+        client.change_origin("shop.example.test:80", false)?
+        client.recycle(http.TestReq.get("/scope/echo").host("SHOP.example.test").header("Accept-Language", "it"))?
+        client.change_origin("shop.example.test", false)?
+        assert text(client.get("/scope/echo")?, 200)? == "shop.example.test|-|it|mine|-|-"
+        client.change_origin("shop.example.test:80", true)?
+        assert text(client.get("/scope/echo")?, 200)? == "shop.example.test:80|-|-|mine|-|-"
+    }
+}
+
+test "changing origins uses the same jar with domain, path, secure and expiry rules" {
+    provide { Browser, http.Exchange.FromApp } {
+        let client = Client.new("shop.example.test:443", true, 100)?
+        let _ = client.get("/scope/seed")?
+        let _ = client.send_and_recycle(http.TestReq.get("/share").bearer("example"))?
+        assert text(client.get("/scope/echo")?, 200)? == "shop.example.test:443|Bearer example|-|mine|both|only"
+        client.change_origin("other.example.test", true)?
+        assert text(client.get("/scope/echo")?, 200)? == "other.example.test|-|-|-|both|only"
+        assert text(client.get("/echo")?, 200)? == "other.example.test|-|-|-|-|only"
+        client.change_origin("other.example.test:80", false)?
+        assert text(client.get("/scope/echo")?, 200)? == "other.example.test:80|-|-|-|both|-"
+        client.change_origin("other.test", true)?
+        assert text(client.get("/scope/echo")?, 200)? == "other.test|-|-|-|-|-"
+        client.now_secs = 105
+        client.change_origin("shop.example.test", true)?
+        assert text(client.get("/scope/echo")?, 200)? == "shop.example.test|-|-|mine|-|only"
+    }
+}
+
+test "an invalid origin never switches the client or carries credentials to a different authority" {
+    provide { Browser, http.Exchange.FromApp } {
+        let client = Client.new("[::1]:443", true, 100)?
+        let _ = client.send_and_recycle(http.TestReq.get("/scope/seed").host("[::1]").bearer("ok"))?
+        for bad in ["", ":80", "example.test:0", "example.test:65536", "host:443:80", "[::1]:bad",
+            "::1", "http://host", "host?a", "host#fragment", "host/path", "user@host", "host\n"] {
+            assert (try client.change_origin(bad, false)) is .Err(.InvalidTarget)
+        }
+        assert text(client.get("/scope/echo")?, 200)? == "[::1]:443|Bearer ok|-|mine|-|-"
+        client.change_origin("[::1]:8443", true)?
+        assert text(client.get("/scope/echo")?, 200)? == "[::1]:8443|-|-|mine|-|-"
+        let broken = Client.new("shop.example.test:bad")?
+        assert (try broken.set_cookie("a=value; Path=/")) is .Err(.InvalidCookie)
+        assert (try broken.get("/echo")) is .Err(.InvalidRequest)
+    }
+}

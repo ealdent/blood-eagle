@@ -1,0 +1,402 @@
+namespace http2
+
+/// Regular routes buffer directly after a checked head. A sink owns one
+/// outstanding block. Later DATA for that stream can use the rest of its
+/// receive window but cannot earn more credit until the sink acknowledges.
+priv struct Body {
+    ticket: u64 = 0
+    limit: u64
+    until: u64
+    head: bool
+    seen: u64 = 0
+    offered: u64 = 0
+    waiting: bool = false
+    finished: bool = false
+    sent_end: bool = false
+    data: InputBuffer = InputBuffer {}
+}
+
+priv struct Inputs {
+    open: Map<u32, Body> = Map.new()
+    refusing: Map<u32, u64> = Map.new()
+    sinks: u64 = 0
+    held: u64 = 0
+    allowance: Option<u64> = .None
+    due: u64 = std.u64.MAX
+    order: Vec<u32> = []
+}
+
+priv fn retain(mut inputs: Inputs, id: u32, move body: Body) {
+    if body.ticket != 0 { inputs.sinks += 1 }
+    inputs.held += held_bytes(body.data)
+    inputs.due = std.num.min(inputs.due, body.until)
+    inputs.open.insert(id, move body)
+}
+
+priv fn take_body(mut inputs: Inputs, id: u32) -> Option<Body> {
+    let .Some(item) = inputs.open.remove(id) else { return .None }
+    if item.ticket != 0 { inputs.sinks -= 1 }
+    inputs.held -= held_bytes(item.data)
+    .Some(move item)
+}
+
+// Removing the earliest body can leave a conservative wakeup until the
+// next pump. Never arm a past deadline when no inputs remain to pump.
+@inline
+priv fn input_deadline(inputs: Inputs) -> u64 {
+    if inputs.open.is_empty() && inputs.refusing.is_empty() { std.u64.MAX } else { inputs.due }
+}
+
+// Buffered DATA is already in place after decoding. Only a sink can
+// need delivery or an acknowledgment between incoming frames.
+@inline
+priv fn needs_pump(inputs: Inputs, now_ms: u64, draining: bool) -> bool {
+    inputs.sinks > 0 || !inputs.refusing.is_empty() ||
+        (!inputs.open.is_empty() && (draining || now_ms >= inputs.due))
+}
+
+priv fn cancel_body(body: Body) needs { socket.Ingress } {
+    if body.ticket != 0 { socket.Ingress.cancel(body.ticket) }
+}
+
+/// The listener serves one peer at a time. Each turn sees a fixed
+/// allowance after subtracting the other peers. Changes within this
+/// peer (reset, expiry, completion or sink transfer) take effect at once.
+@inline
+priv fn begin_input_turn(mut inputs: Inputs, mut tickets: Tickets, maximum: u64) {
+    tickets.pending_bytes -= inputs.held
+    inputs.allowance = .Some(maximum - tickets.pending_bytes)
+}
+
+@inline
+priv fn end_input_turn(inputs: Inputs, mut tickets: Tickets) {
+    tickets.pending_bytes += inputs.held
+}
+
+@inline
+priv fn fits_listener(inputs: Inputs, bytes: u64) -> bool {
+    if inputs.allowance is .Some(space) { return bytes <= space - inputs.held }
+    true
+}
+
+priv fn cancel_all_inputs(inputs: Inputs, mut tickets: Tickets) needs { socket.Ingress } {
+    if inputs.allowance.is_some() { tickets.pending_bytes -= inputs.held }
+    for body in inputs.open.values_view() { cancel_body(body) }
+}
+
+priv fn reset_input(mut p: Peer, id: u32) needs { socket.Ingress } {
+    let _ = p.inputs.refusing.remove(id)
+    if take_body(mut p.inputs, id) is .Some(body) { cancel_body(body) }
+}
+
+/// End an unread request only after all response bytes have been framed.
+/// Blood already retires a refused, unstarted Expect request on END_STREAM.
+priv fn answer_input(mut p: Peer, id: u32, body: Body, move response: http.Response,
+    now: http.Now, options: Options) {
+    respond(mut p, id, move response, body.head, now, options)
+    if body.finished { return }
+    if p.conn.stream_pending(id) == 0 { p.conn.reset(id, .NoError, mut p.tx); return }
+    let until = now.ms + options.write_ms
+    p.inputs.refusing.insert(id, until)
+    p.inputs.due = std.num.min(p.inputs.due, until)
+}
+
+priv fn input_failure(mut p: Peer, id: u32, body: Body, code: u16, now: http.Now, options: Options)
+    needs { socket.Ingress } {
+    cancel_body(body)
+    answer_input(mut p, id, body, http.Response.empty(code), now, options)
+}
+
+/// Report pressure at the decision point, while the current stream
+/// still owns its buffered prefix and the other peers are in tickets.
+@cold
+priv fn report_pressure(inputs: Inputs, tickets: Tickets, maximum: u64, bytes: u64, declared: bool)
+    needs { endpoint.Application } {
+    endpoint.Application.pending_refused(endpoint.PendingBodyRefusal {
+        maximum_bytes: maximum, held_bytes: tickets.pending_bytes + inputs.held,
+        offered_bytes: bytes, declared,
+    })
+}
+
+priv fn busy_input(mut p: Peer, id: u32, body: Body, now: http.Now, options: Options)
+    needs { socket.Ingress } {
+    cancel_body(body)
+    let reply = http.Response.empty(503).with_header("Retry-After", "1").with_header("Cache-Control", "no-store")
+    answer_input(mut p, id, body, move reply, now, options)
+}
+
+priv fn grant(mut p: Peer, id: u32, n: u64) -> bool {
+    try {
+        p.conn.release_stream_capacity_lazy(id, n, mut p.tx)?
+        true
+    } catch {
+        http.H2Error { stream: 0, .. } => { p.closing = true; false },
+        http.H2Error { .. } => { p.conn.reset(id, .Internal, mut p.tx); false },
+    }
+}
+
+priv fn accept_head(mut p: Peer, id: u32) -> bool {
+    if !p.conn.expects_continue(id) { return true }
+    try {
+        p.conn.send_continue(id, mut p.tx)?
+        true
+    } catch {
+        http.H2Error { stream: 0, .. } => { p.closing = true; false },
+        http.H2Error { .. } => { p.conn.reset(id, .Internal, mut p.tx); false },
+    }
+}
+
+/// Apply one result synchronously. A terminal Reply transfers no pending
+/// cleanup to the listener. Every other terminal path must cancel once.
+priv fn settle(mut p: Peer, id: u32, mut body: Body, move result: socket.Receipt,
+    now: http.Now, options: Options) -> bool needs { socket.Ingress } {
+    match result {
+        .Wait => { body.waiting = true; true },
+        .Reply(response) => {
+            answer_input(mut p, id, body, move response, now, options)
+            false
+        },
+        .Ready => {
+            if body.sent_end {
+                input_failure(mut p, id, body, 500, now, options)
+                return false
+            }
+            body.waiting = false
+            if !grant(mut p, id, body.offered) || !accept_head(mut p, id) {
+                cancel_body(body)
+                return false
+            }
+            body.offered = 0
+            true
+        },
+    }
+}
+
+priv fn begin_input(mut p: Peer, mut tickets: Tickets, stream: u32, move headers: Vec<http.H2Field>, end: bool,
+    router: http.Router, secure: bool, now: http.Now, options: Options, paths: socket.Paths)
+    needs { socket.Ingress, endpoint.Application, http.WorkerLane, http.Exchange, http.SseHub } {
+    if p.draining { p.conn.reset(stream, .RefusedStream, mut p.tx); return }
+    let body = Body { limit: options.body_bytes, until: now.ms + options.http2_body_ms, head: false, finished: end }
+    // HEADERS with END_STREAM is already a complete request. Use the
+    // complete parser once so empty entities retain the buffered convention.
+    let (req, length_at) = parse_headers(headers.view_of(), secure, end) catch {
+        Refusal { code } => { input_failure(mut p, stream, body, code, now, options); return },
+    }
+    let method = req.method()
+    body.head = method == .Head
+    let reserved = paths.transport(req.path())
+    let length = req.head().content_length
+    if reserved == .Some(.LongPoll) {
+        if length > body.limit {
+            input_failure(mut p, stream, body, 413, now, options)
+        } else if !fits_listener(p.inputs, length) {
+            report_pressure(p.inputs, tickets, options.pending_body_bytes, length, true)
+            busy_input(mut p, stream, body, now, options)
+        } else if end {
+            dispatch_action(mut p, mut tickets, stream, .Inline(move req), body.head, now, options, paths)
+        } else if accept_head(mut p, stream) {
+            body.data = open_buffer(req.into_rx(), length_at, length, method)
+            retain(mut p.inputs, stream, move body)
+        }
+        return
+    }
+    let prepared = endpoint.prepare_request(router, move req)
+    if reserved.is_none() {
+        if prepared.policy() is .Some(rule) {
+            let limit = rule.effective_max_body() ?? options.body_bytes
+            if socket.Ingress.enabled() && (rule.body_plan is .Spool { .. } || rule.body_plan is .Pipe) {
+                if length > limit {
+                    input_failure(mut p, stream, body, 413, now, options)
+                    return
+                }
+                if tickets.serial == std.u64.MAX {
+                    input_failure(mut p, stream, body, 503, now, options)
+                    return
+                }
+                let routed = prepared.input(router) ?? {
+                    input_failure(mut p, stream, body, 500, now, options)
+                    return
+                }
+                tickets.serial += 1
+                body.ticket = tickets.serial
+                body.limit = limit
+                let receipt = socket.Ingress.begin(body.ticket, p.token, move routed, rule.body_plan, limit)
+                if settle(mut p, stream, mut body, move receipt, now, options) {
+                    retain(mut p.inputs, stream, move body)
+                }
+                return
+            }
+            body.limit = std.num.min(body.limit, limit)
+        }
+    }
+    if length > body.limit {
+        input_failure(mut p, stream, body, 413, now, options)
+        return
+    }
+    // A declaration can rule out a buffered body before Continue.
+    // The listener reserves no space until it actually receives DATA.
+    if !fits_listener(p.inputs, length) {
+        report_pressure(p.inputs, tickets, options.pending_body_bytes, length, true)
+        busy_input(mut p, stream, body, now, options)
+        return
+    }
+    if end {
+        let action = prepared.buffered(router)
+        dispatch_action(mut p, mut tickets, stream, move action, body.head, now, options, paths)
+    } else if accept_head(mut p, stream) {
+        body.data = open_buffer(prepared.into_rx(), length_at, length, method)
+        retain(mut p.inputs, stream, move body)
+    }
+}
+
+// A contiguous DATA frame stays in the peer buffer until this turn ends.
+// Fragmented frames arrive as a vector owned by the HTTP codec.
+@derive(Eq, Show)
+priv enum Block { Owned(Vec<u8>), Received { start: u64, stop: u64 } }
+
+// A live stream keeps its slot across DATA frames. Removing it and
+// inserting it again moves unrelated streams and reindexes the map.
+@derive(Eq, Show)
+priv enum DataStep { Absent, Queued, Busy(u64), Grant(u64), Dispatch(Block), Refuse(u16) }
+
+priv fn stage_data(mut inputs: Inputs, stream: u32, move block: Block, end: bool,
+    rx: std.bytes.Bytes, now_ms: u64, capacity: u64) -> DataStep {
+    let i = inputs.open.index_of_opt(stream) ?? return .Absent
+    let n = match block {
+        .Owned(bytes) => bytes.len(),
+        .Received { start, stop } => stop - start,
+    }
+    let available = fits_listener(inputs, n)
+    let bodies = inputs.open.values_view_mut()
+    // A final frame may race the timer. Mark END_STREAM before replying
+    // so a refusal cannot reset a stream that has already finished.
+    bodies[i].finished = end
+    if bodies[i].until <= now_ms { return .Refuse(408) }
+    // held still includes this stream's unconsumed bytes. seen also
+    // counts earlier blocks already handed off to a streaming sink.
+    if n > bodies[i].limit - bodies[i].seen || n > capacity.saturating_sub(inputs.held) {
+        return .Refuse(413)
+    }
+    if !available { return .Busy(n) }
+    bodies[i].seen += n
+    // Dispatch consumes a buffered request in this same turn. Count its
+    // final bytes against the same limits, but leave them in the codec
+    // or peer buffer until the request takes its own copy. Sinks can wait
+    // for another turn and therefore always need owned bytes.
+    if end && bodies[i].ticket == 0 { return .Dispatch(move block) }
+    accept_block(mut bodies[i].data, move block, rx)
+    inputs.held += n
+    if bodies[i].ticket != 0 { .Queued } else { .Grant(n) }
+}
+
+priv fn extend_input(mut p: Peer, mut tickets: Tickets, stream: u32, move block: Block, end: bool,
+    move trailers: Vec<http.H2Field>, router: http.Router, now: http.Now,
+    options: Options, paths: socket.Paths) needs {
+    socket.Ingress, endpoint.Application, http.WorkerLane, http.Exchange, http.SseHub,
+} {
+    let step = stage_data(mut p.inputs, stream, move block, end, p.rx, now.ms, options.buffered_bytes)
+    match move step {
+        .Absent | .Queued => (),
+        .Grant(n) => {
+            if !grant(mut p, stream, n) { let _ = take_body(mut p.inputs, stream) }
+        },
+        .Busy(n) => {
+            report_pressure(p.inputs, tickets, options.pending_body_bytes, n, false)
+            let body = take_body(mut p.inputs, stream) ?? return
+            busy_input(mut p, stream, body, now, options)
+        },
+        .Refuse(status) => {
+            let body = take_body(mut p.inputs, stream) ?? return
+            input_failure(mut p, stream, body, status, now, options)
+        },
+        .Dispatch(last) => {
+            let body = take_body(mut p.inputs, stream) ?? return
+            if p.draining { p.conn.reset(stream, .RefusedStream, mut p.tx); return }
+            let Body { data, head, .. } = move body
+            let action = match move last {
+                .Owned(bytes) => route(router, move data, bytes.view_of(), trailers.view_of(), paths),
+                .Received { start, stop } => route(router, move data, p.rx.view_range(start, stop), trailers.view_of(), paths),
+            }
+            dispatch_action(mut p, mut tickets, stream, move action, head, now, options, paths)
+        },
+    }
+}
+
+priv fn incoming(mut p: Peer, mut tickets: Tickets, move ev: http.H2StreamEvent, router: http.Router, secure: bool,
+    now: http.Now, options: Options, paths: socket.Paths) needs {
+    socket.Ingress, endpoint.Application, http.WorkerLane, http.Exchange, http.SseHub,
+} {
+    match move ev {
+        .Headers { stream, headers, end_stream } => {
+            begin_input(mut p, mut tickets, stream, move headers, end_stream, router, secure, now, options, paths)
+        },
+        .Data { stream, bytes, end_stream } => {
+            extend_input(mut p, mut tickets, stream, .Owned(move bytes), end_stream, [], router, now, options, paths)
+        },
+        .Trailers { stream, trailers } => {
+            extend_input(mut p, mut tickets, stream, .Owned([]), true, move trailers, router, now, options, paths)
+        },
+        .Reset { stream, .. } => {
+            reset_input(mut p, stream)
+            close_stream(mut p.sources, mut tickets, stream, .PeerClosed)
+            reset_poll(mut p.polls, stream)
+            if p.pending.remove(stream) is .Some(wait) {
+                abandoned(wait)
+                endpoint.Application.closed(.PeerClosed)
+            }
+        },
+        .GoAway { .. } => p.draining = true,
+        .Informational { .. } => p.closing = true,
+    }
+}
+
+/// Coalesce frames into at most a window per sink and dispatch one block
+/// per stream per turn. Return stream credit only when the sink is ready.
+priv fn pump_inputs(mut p: Peer, now: http.Now, options: Options) needs { socket.Ingress } {
+    let order = std.mem.replace<Vec<u32>>(mut p.inputs.order, [])
+    order.clear()
+    p.inputs.due = std.u64.MAX
+    for id in p.inputs.refusing.keys_view() { order.push(id) }
+    for id in order {
+        let due = p.inputs.refusing.get_cloned(id) ?? continue
+        if due <= now.ms || p.conn.stream_pending(id) == 0 {
+            let _ = p.inputs.refusing.remove(id)
+            p.conn.reset(id, if due <= now.ms { .Cancel } else { .NoError }, mut p.tx)
+        } else { p.inputs.due = std.num.min(p.inputs.due, due) }
+    }
+    order.clear()
+    for i in 0..p.inputs.open.len() {
+        let body = p.inputs.open.values_view()[i]
+        if body.ticket == 0 && !p.draining && body.until > now.ms {
+            p.inputs.due = std.num.min(p.inputs.due, body.until)
+        } else { order.push(p.inputs.open.keys_view()[i]) }
+    }
+    for id in order {
+        if p.closing || p.dead { break }
+        let .Some(body) = take_body(mut p.inputs, id) else { continue }
+        if body.until <= now.ms {
+            let status: u16 = if body.sent_end { 504 } else { 408 }
+            input_failure(mut p, id, body, status, now, options)
+            continue
+        }
+        if p.draining && !body.finished {
+            cancel_body(body)
+            p.conn.reset(id, .Cancel, mut p.tx)
+            continue
+        }
+        if body.waiting {
+            let result = socket.Ingress.poll(body.ticket)
+            if !settle(mut p, id, mut body, move result, now, options) { continue }
+        }
+        if !body.waiting && (body.finished || !body.data.bytes.is_empty()) {
+            body.sent_end = body.finished
+            if body.sent_end { body.until = now.ms + options.response_ms }
+            body.offered = body.data.bytes.len()
+            let result = socket.Ingress.push(body.ticket, body.data.bytes.view_of(), body.finished)
+            body.data.bytes = std.bytes.Bytes.new()
+            if !settle(mut p, id, mut body, move result, now, options) { continue }
+        }
+        retain(mut p.inputs, id, move body)
+    }
+    p.inputs.order = move order
+}

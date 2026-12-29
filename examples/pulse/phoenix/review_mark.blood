@@ -1,0 +1,64 @@
+/// Stars belong to the log. The checked state travels with the current
+/// review row and never changes any other sighting or stored property.
+namespace phxboard
+
+priv struct ReviewMark {
+    key: str
+    starred: bool
+    checked: bool
+}
+
+priv fn parse_mark(board: Board, form: controller.Params) -> ReviewMark fails { pulse.Error } {
+    let token = form.require("_csrf_token") ?? fail .InvalidToken
+    if !equal_token(board.log.state().model.csrf, token) { fail .InvalidToken }
+    let raw = form.require("mark") ?? fail .InvalidPatch
+    let fields = raw.split(":")
+    if fields.len() != 3 { fail .InvalidPatch }
+    if fields[0] != "star" && fields[0] != "unstar" { fail .InvalidPatch }
+    if fields[1] != "true" && fields[1] != "false" { fail .InvalidPatch }
+    if board.log.state().items.get(fields[2]).is_none() { fail .MissingKey }
+    ReviewMark { key: fields[2].clone(), starred: fields[0] == "star", checked: fields[1] == "true" }
+}
+
+priv fn save_mark(mut board: Board, mark: ReviewMark) fails { pulse.Error } {
+    let current = board.log.state().items.get(mark.key) ?? fail .MissingKey
+    if current.starred == mark.starred { return }
+    let intent = Intent.Mark { key: mark.key.clone(), starred: mark.starred }
+    apply_detached(mut board, intent) ?? fail .InvalidPatch
+}
+
+priv fn native_mark(mut board: Board, form: controller.Params) -> http.Response {
+    let mark = match (try parse_mark(board, form)) {
+        .Ok(value) => value.clone(),
+        .Err(.InvalidToken) => return http.Response.empty(403),
+        .Err(_) => return http.Response.text(409, "Review this sighting"),
+    }
+    save_mark(mut board, mark) ?? return unavailable()
+    http.Response.empty(303).with_header("Location", summary_path(board.log.state().model.root))
+}
+
+priv fn review_mark(mut board: Board, mark: ReviewMark) -> channels.Payload fails { pulse.Error } {
+    let .Some(active) = board.summary else { fail .InvalidPatch }
+    let bird = board.log.state().items.get(mark.key) ?? fail .MissingKey
+    let desired = Bird { species: bird.species.clone(), starred: mark.starred }
+    // Stage only the small summary and its one-row edit before updating
+    // the log. A rejected edit never advances the published projection.
+    let report = active.clone()
+    let data = summarize(board)
+    data.tally = report.session.state().tally.clone()
+    if bird.starred != mark.starred {
+        if mark.starred { data.stars += 1 } else { data.stars -= 1 }
+    }
+    let queue = report.queue
+    let batch = queue.batch()
+    let row = review_row(report, mark.key, desired, mark.checked) ?? fail .InvalidPatch
+    batch.update_rendered(mark.key, move row) ?? fail .InvalidPatch
+    let revision = report.session.version()
+    let patch = report.session.dispatch_region(revision, "report", { _ =>
+        pulse.Component.rendered<Summary>(data.clone(), { next => summary_report(next)? })?
+    }) ?? fail .InvalidPatch
+    let response = report.wire.reply_stream_payload(report.session, patch, [batch]) ?? fail .InvalidPatch
+    save_mark(mut board, mark)?
+    board.summary = .Some(move report)
+    move response
+}

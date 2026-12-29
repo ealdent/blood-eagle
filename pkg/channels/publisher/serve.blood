@@ -1,0 +1,73 @@
+namespace publisher
+
+/// Application-side producers share a bounded FIFO. Only the socket owner
+/// has access to the live hub. The inner attachment can publish any new
+/// cluster messages in this same poll turn.
+pub layer Attached(p: Publisher): socket.Attachment
+    needs { socket.Attachment, channels.SocketHandler, channels.Guard, channels.Inbox, channels.Calls, std.sys.Random, std.sys.Clock } {
+    fn register(mut hub: channels.Hub, mut poll: std.sys.Poller) fails { std.sys.IoError } {
+        let bytes = std.sys.Random.bytes(16) ?? fail std.sys.io(.Invalid, "publisher owner unavailable")
+        let owner = Owner { first: std.bytes.load_u64_be(bytes, 0), second: std.bytes.load_u64_be(bytes, 8) }
+        let wake = poll.waker(std.sys.WAKE_TOKEN)?
+        try { socket.Attachment.register(mut hub, mut poll)? } catch {
+            err => { wake.release(); fail err },
+        }
+        if p.lease_limits.entries != 0 && !hub.enable_leases(issuer(owner), p.lease_limits) {
+            wake.release()
+            socket.Attachment.deregister(mut poll)
+            fail std.sys.io(.Invalid, "cannot enable task presence on this owner")
+        }
+        if !start(p, owner, hub.replicating(), .Some(move wake), hub.enable_disconnects(),
+            hub.directed(), hub.peer_routes()) {
+            socket.Attachment.deregister(mut poll)
+            fail std.sys.io(.Invalid, "publisher has already been attached or closed")
+        }
+    }
+    fn turn(mut hub: channels.Hub, mut poll: std.sys.Poller, events: [std.sys.PollEvent], now_ms: u64) -> u64 {
+        if p.lease_limits.entries != 0 { hub.expire_leases(now_ms) }
+        if p.lease_limits.entries == 0 || hub.until_expiry(now_ms) != 0 {
+            drain(p, mut hub, now_ms)
+        }
+        if p.config.timers != 0 { deliver_timers(p, mut hub, std.sys.Clock.now()) }
+        let wait = socket.Attachment.turn(mut hub, mut poll, events, now_ms)
+        record_remote(p, hub.apply_disconnects())
+        if p.pending() != 0 { return 0 }
+        if p.lease_limits.entries != 0 { wait = std.num.min(wait, hub.until_expiry(now_ms)) }
+        if p.config.timers == 0 { return wait }
+        std.num.min(wait, until_timer(p, std.sys.Clock.now()))
+    }
+    fn exchange(mut polls: socket.PollExchange) -> bool { socket.Attachment.exchange(mut polls) }
+    fn pending(hub: channels.Hub) -> bool {
+        p.pending() != 0 || cleanup_due(p, hub) || socket.Attachment.pending(hub)
+    }
+    fn draining(status: socket.DrainProgress) { socket.Attachment.draining(status) }
+    fn deregister(mut poll: std.sys.Poller) {
+        p.close()
+        socket.Attachment.deregister(mut poll)
+    }
+}
+
+pub fn Publisher.serve_using_on(
+    p: Publisher, listener: std.os.Fd, signals: std.sys.SignalWatcher,
+    options: socket.Options = socket.Options {}, workers: http.WorkerConfig = http.WorkerConfig {},
+) needs {
+    socket.Wire, socket.Attachment, channels.SocketHandler, channels.Guard, channels.Inbox, channels.Calls, socket.Requests,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { socket.Configuration, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    provide { Attached(p) } {
+        socket.serve_bounded_guarded_using_on(listener, signals, options, workers)?
+    }
+}
+
+pub fn Publisher.serve_on(
+    p: Publisher, listener: std.os.Fd, signals: std.sys.SignalWatcher,
+    options: socket.Options = socket.Options {}, workers: http.WorkerConfig = http.WorkerConfig {},
+) needs {
+    channels.SocketHandler, channels.Guard, channels.Inbox, channels.Calls, socket.Requests, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { socket.Configuration, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    let transport = http.SocketTransport { listener: listener.borrow().raw_fd() }
+    provide { socket.Wire.Tcp(transport), socket.Attachment.None } {
+        p.serve_using_on(listener, signals, options, workers)?
+    }
+}

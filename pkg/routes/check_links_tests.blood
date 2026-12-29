@@ -1,0 +1,112 @@
+namespace routes
+
+test "link examples report redacted problems in source order and detect literal shadows" {
+    let compiled = matcher(fixtures())?
+    let checks: Vec<LinkExample> = [
+        LinkExample { target: "/books/one?view=list#intro", expected: .Some(90) },
+        LinkExample { target: "/books/featured", expected: .Some(90), source: "books/header.blood:12" },
+        LinkExample { target: "/books/hidden?private=secret", method: .Post },
+        LinkExample { target: "/unmatched/private" },
+        LinkExample { target: "//other.example/a" },
+        LinkExample { target: "/books/2#bad%xx" },
+        LinkExample { target: "/books/a%2Fb" },
+        LinkExample { target: "/books/%C3%A9", method: .Head, expected: .Some(90) },
+        LinkExample { target: "/books/1#tag#extra" },
+    ]
+    let issues = compiled.check_links(checks)
+    assert issues.len() == 7 && issues[0].index == 1 && issues[6].index == 8
+    assert issues[0].source == "books/header.blood:12" && issues[0].problem == .UnexpectedRoute
+    assert issues[0].expected == .Some(90) && issues[0].actual == .Some(7)
+    assert issues[0].handler == "featured" && issues[0].pattern == "/books/featured"
+    assert issues[1].problem == .WrongMethod && issues[1].allow == "GET, HEAD" && issues[1].method == "POST"
+    assert issues[2].problem == .Missing
+    for i in 3..issues.len() { assert issues[i].problem == .BadTarget }
+    let report = std.json.encode(issues)
+    assert !report.contains("private") && !report.contains("secret") && !report.contains("hidden")
+    assert !report.contains("other.example") && !report.contains("bad%xx")
+    assert std.json.decode<Vec<LinkIssue>>(report)? == issues
+}
+
+test "catch-all warnings are scoped to the selected route and preserve normal dispatch" {
+    let table = fixtures()
+    table.push(Route {
+        id: 504, method: .Get, pattern: "/*path", handler: "fallback", warn_on_verify: true,
+        source: "web.fallback", focused_test: "error page",
+    })
+    let compiled = matcher(move table)?
+    let issues = compiled.check_links([
+        LinkExample { target: "/books/featured" }, LinkExample { target: "/books/1" },
+        LinkExample { target: "/bokos/typo" },
+    ])
+    assert issues.len() == 1 && issues[0].index == 2 && issues[0].problem == .WarnOnVerify
+    assert issues[0].route_source == "web.fallback" && issues[0].focused_test == "error page"
+    let report = std.json.decode<Inspection>(compiled.inspect(.Get, "/bokos/typo"))?
+    assert report.status == 200 && report.id == .Some(504) && report.warn_on_verify == .Some(true)
+    assert !compiled.inspect(.Get, "/books/1").contains("warn_on_verify")
+}
+
+test "a literal through two dynamic mounts must reach the expected child using the original method" {
+    let outer = matcher(Scope { prefix: "/{tenant}" }.forward(Forward {
+        first_id: 30, path: "/store", handler: "store", methods: [.Get],
+    })?)?
+    let middle = matcher(Scope {}.forward(Forward {
+        first_id: 70, path: "/{locale}", handler: "catalog", methods: [.Get],
+    })?)?
+    let inner = matcher(fixtures())?
+    let shop = CheckMount { first_id: 30, child: middle }
+    let catalog = CheckMount { first_id: 70, child: inner }
+    let examples: Vec<LinkExample> = [
+        LinkExample { target: "/east/store/fr/books/featured?x=1#page", expected: .Some(7) },
+        LinkExample { target: "/east/store/fr/books/%C3%A9", method: .Head, expected: .Some(90) },
+    ]
+    assert outer.check_links(examples, [shop, catalog]).is_empty()
+    assert outer.check_links(examples)[0].problem == .MissingChild
+    assert outer.check_links(examples, [shop])[0].depth == 1
+    assert outer.check_links(examples, [catalog])[0].problem == .WrongMount
+    let bad = outer.check_links([LinkExample { target: "/east/store/fr/missing" }], [shop, catalog])
+    assert bad[0].problem == .Missing && bad[0].depth == 2
+    let method = outer.check_links([LinkExample { target: "/east/store/fr/books/1", method: .Post }], [shop, catalog])
+    assert method[0].problem == .WrongMethod && method[0].depth == 0
+}
+
+test "site checks follow only authorized mounts and keep virtual host failures distinct" {
+    let parent = Scope {}.forward(Forward { first_id: 10, path: "/admin", handler: "admin", methods: [.Get] })?
+    let sites = hosts([Host { pattern: "main.example", aliases: ["www.example"], table: parent }])?
+    let child = matcher(child_table())?
+    let roots: Vec<LinkExample> = [LinkExample { target: "/admin#dashboard", expected: .Some(44) }]
+    let mounted = CheckMount { first_id: 10, child }
+    assert sites.check_links("www.example", roots, [mounted])?.is_empty()
+    assert sites.check_links("main.example", [LinkExample { target: "/admin/" }], [mounted])?.is_empty()
+    let sni: [u8] = "main.example"
+    assert (try sites.check_links("www.example", roots, [mounted], .Some(sni))) is .Err(HostError { status: 421 })
+    assert (try sites.check_links("other.example", roots)) is .Err(HostError { status: 404 })
+    let blocked = matcher(Scope {}.forward(Forward {
+        first_id: 10, path: "/admin", handler: "admin", methods: [.Get], warn_on_verify: true,
+    })?)?
+    assert blocked.check_links(roots, [mounted])[0].problem == .WarnOnVerify
+}
+
+test "a bare mount keeps a synthetic root through another forward while other paths borrow the suffix" {
+    let outer = matcher(Scope {}.forward(Forward {
+        first_id: 4, path: "/work/{tenant}/admin", handler: "portal", methods: [.Get, .Post],
+    })?)?
+    let portal = matcher(Scope {}.forward(Forward {
+        first_id: 8, path: "/", handler: "child", methods: [.Get, .Post],
+    })?)?
+    let child = matcher(child_table())?
+    let root = CheckMount { first_id: 4, child: portal }
+    let passthrough = CheckMount { first_id: 8, child }
+    let checks: Vec<LinkExample> = [
+        LinkExample { target: "/work/acme/admin?where=/logs/5#here", expected: .Some(44) },
+        LinkExample { target: "/work/acme/admin/#note?more", expected: .Some(44) },
+        LinkExample { target: "/work/acme/admin/logs/x%3Fy?url=/logs/a#x", method: .Post, expected: .Some(45) },
+        LinkExample { target: "/work/acme/admin/logs/abc#q?x", method: .Post, expected: .Some(45) },
+    ]
+    let issues = outer.check_links_where(checks, { hit =>
+        if hit.route.id == 44 { true } else {
+            let code = hit.capture<str>("code") ?? return false
+            code == "x?y" || code == "abc"
+        }
+    }, [root, passthrough])
+    assert issues.is_empty()
+}

@@ -1,0 +1,69 @@
+namespace socket
+
+priv layer Access(valid: bool): channels.Guard {
+    fn active(identity: str) -> bool { valid && identity == "reader" }
+    fn resume(identity: str, req: channels.Connect) -> bool {
+        if identity != "reader" || req.transport != .LongPoll { return false }
+        let .Some(cookie) = req.headers.get_view("cookie") else { return false }
+        std.crypto.ct_eq(cookie, "session=reader")
+    }
+}
+
+priv fn poll_request(method: str, cookie: str, body: str, token: str = "t") -> http.Request fails { std.Malformed } {
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("$method /socket/longpoll?token=$token HTTP/1.1\r\nHost: localhost\r\nCookie: $cookie\r\n")
+    wire.push_str("Content-Length: ${body.len()}\r\n\r\n$body")
+    let scan: u64 = 0
+    let .Whole { req } = http.next_request(wire.view_of(), mut scan, 2048) else {
+        fail std.Malformed { at: 0 }
+    }
+    http.Request.from_wire(req, move wire)
+}
+
+test "poll authorization protects both writes and reads without evicting the authorized session" {
+    provide { Accepted, Access(true), std.sys.Random.Fixed } {
+        let server = start(Options {})
+        server.guarded = true
+        let id = server.hub.connect(channels.Connect { target: "/", transport: .LongPoll })?
+        add_session(mut server, "t", Session { peer: id, audience: "localhost", until_ms: 100 })
+        let query = http.Form.parse("token=t")
+        let beat = r#"[null,"1","phoenix","heartbeat",{}]"#
+        for method in ["GET", "POST"] {
+            let c = Client { fd: 1, token: 2, timer: 0, until_ms: 100 }
+            let bad = poll_request(method, "session=other", if method == "POST" { beat } else { "" })?
+            longpoll(mut server, mut c, bad, query, tick(1), PathMatch { transport: .LongPoll })
+            assert std.bytes.to_str(c.tx)?.contains("\"status\":403")
+            assert server.hub.connected(id) && server.hub.queued_bytes(id) == 0
+        }
+        let post = Client { fd: 1, token: 3, timer: 1, until_ms: 100 }
+        longpoll(mut server, mut post, poll_request("POST", "session=reader", beat)?, query, tick(2), PathMatch { transport: .LongPoll })
+        assert std.bytes.to_str(post.tx)?.contains("\"status\":200")
+        let get = Client { fd: 2, token: 4, timer: 2, until_ms: 100 }
+        longpoll(mut server, mut get, poll_request("GET", "session=reader", "")?, query, tick(3), PathMatch { transport: .LongPoll })
+        assert get.mode == .Pending && get.guard_peer == id && server.hub.queued_bytes(id) > 0
+        revoke_output(mut server, mut get, tick(4))
+        assert std.bytes.to_str(get.tx)?.contains("\"status\":403")
+        assert !std.bytes.to_str(get.tx)?.contains("phx_reply")
+        let awake: Set<u64> = Set.new()
+        expire_due(mut server, mut awake, tick(4), false)
+        assert !server.hub.connected(id) && server.sessions.is_empty()
+    }
+}
+
+test "revocation prevents dispatch and drops partially transmitted frames" {
+    provide { Accepted, Access(false) } {
+        let server = start(Options {})
+        server.guarded = true
+        let peer = server.hub.connect(channels.Connect { target: "/", transport: .WebSocket })?
+        let c = Client { fd: 1, token: 2, timer: 0, until_ms: 100, peer, guard_peer: peer, mode: .WebSocket }
+        c.rx = fragment(true, 1, r#"[null,"1","phoenix","heartbeat",{}]"#)
+        websocket_frames(mut server, mut c, tick(2))
+        assert c.mode == .Closing && server.hub.queued_bytes(peer) == 0
+        assert c.tx.len() == 4 && c.tx.view_of()[2] == 3 && c.tx.view_of()[3] == 240
+        c.mode = .WebSocket
+        c.guard_peer = peer
+        c.sent = 2
+        revoke_output(mut server, mut c, tick(3))
+        assert c.mode == .Dead
+    }
+}

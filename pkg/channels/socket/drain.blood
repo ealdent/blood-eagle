@@ -1,0 +1,101 @@
+namespace socket
+
+/// Stagger shutdown of established WebSockets. The listener still refuses
+/// new connections immediately and enforces the single drain_ms deadline.
+@derive(Copy)
+pub struct DrainBatches {
+    pub size: u64
+    pub interval_ms: u64
+}
+
+/// Complete means no WebSocket descriptors remained at the final sweep.
+/// Deadline and Interrupted distinguish the timeout from a second signal.
+@derive(Copy, Eq, Show, std.Json)
+pub enum DrainPhase { Started, Progress, Complete, Deadline, Interrupted }
+
+/// Counts only. A released descriptor does not prove that a particular
+/// frame reached a client. Earlier closes and write errors are included.
+@derive(Copy, Eq, std.Json)
+pub struct DrainProgress {
+    pub phase: DrainPhase = .Started
+    pub total: u64 = 0
+    /// Both counts fit the listener's std.sys.TIMER_SLOTS bound.
+    pub already_closing: u32 = 0
+    pub groups: u32 = 0
+    pub batch_size: u64 = 0
+    pub interval_ms: u64 = 0
+    pub released: u64 = 0
+    pub forced: u64 = 0
+    pub elapsed_ms: u64 = 0
+}
+
+priv struct Draining {
+    started_ms: u64 = 0
+    report: DrainProgress = DrainProgress {}
+}
+
+priv fn validate_drain(options: Options) fails { Configuration } {
+    let .Some(spec) = options.websocket_drain else { return }
+    if spec.size == 0 { fail .InvalidLimit }
+    if spec.interval_ms == 0 || options.drain_ms == 0 { fail .InvalidTimeout }
+}
+
+/// Reuse the idle deadlines and existing timer slots. No second task, wake
+/// queue or periodic scan is needed to drive later batches. Count only live
+/// WebSocket clients and reserve one interval for flushing the last batch.
+priv fn stage_drain(mut clients: Map<u64, Client>, options: Options, now_ms: u64) -> Draining {
+    let count = 0u64
+    let closing = 0u64
+    for client in clients.values_view() {
+        if client.mode == .WebSocket { count += 1 }
+        else if client.peer != 0 { closing += 1 }
+    }
+    let plan = Draining {
+        started_ms: now_ms,
+        report: DrainProgress { total: count + closing, already_closing: closing.to_u32() },
+    }
+    if count == 0 { return plan }
+    // Even a single immediate group must fence input before this turn's
+    // readable events. The signal and a new frame may wake the same poll.
+    let spec = options.websocket_drain ?? DrainBatches { size: count, interval_ms: 0 }
+    let batches = 1 + (count - 1) / spec.size
+    let step = std.num.min(spec.interval_ms, options.drain_ms / batches)
+    plan.report.batch_size = spec.size
+    plan.report.groups = batches.to_u32()
+    if batches > 1 { plan.report.interval_ms = step }
+    let offset = 0u64
+    let waiting = clients.values_view_mut()
+    for i in 0..waiting.len() {
+        if waiting[i].mode != .WebSocket { continue }
+        let delay = (offset / spec.size) * step
+        let due = now_ms.saturating_add(delay)
+        waiting[i].until_ms = std.num.min(waiting[i].until_ms, due)
+        // Locally end input before processing any poll events delivered
+        // with the signal. Keep pending writes and their earlier deadlines.
+        waiting[i].eof = true
+        waiting[i].buffered = false
+        waiting[i].again = false
+        offset += 1
+    }
+    plan
+}
+
+/// The descriptor map has one entry per remaining WebSocket.
+/// Long-poll waiting tokens live only in their sessions.
+priv fn drain_progress(mut plan: Draining, remaining: u64, now_ms: u64) -> Option<DrainProgress> {
+    let released = plan.report.total.saturating_sub(remaining)
+    if released <= plan.report.released { return .None }
+    plan.report.phase = .Progress
+    plan.report.released = released
+    plan.report.elapsed_ms = now_ms.saturating_sub(plan.started_ms)
+    .Some(plan.report)
+}
+
+priv fn drain_finished(plan: Draining, remaining: u64, interrupted: bool, now_ms: u64) -> DrainProgress {
+    let report = plan.report
+    report.forced = std.num.min(remaining, report.total)
+    report.released = report.total - report.forced
+    report.elapsed_ms = now_ms.saturating_sub(plan.started_ms)
+    report.phase = if report.forced == 0 { .Complete } else if interrupted { .Interrupted } else { .Deadline }
+    report
+}

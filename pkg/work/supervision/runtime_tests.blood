@@ -1,0 +1,195 @@
+namespace supervision
+
+priv layer Counting: Child {
+    fn run(spec: Spec, generation: u64, _stop: std.tasks.CancelToken) -> Exit {
+        if spec.id == 7 && generation == 3 { .Normal } else { .Failed }
+    }
+}
+
+priv fn simple() needs { std.tasks.Tasks, std.sys.Clock } fails { Invalid } {
+    provide { Counting } {
+        let opts = Options { delay_ms: 10 }
+        let s = Supervisor.new([Spec { id: 7, restart: .Transient }], opts)?
+        defer s.release()
+        let report = s.run()
+        assert report == Report { reason: .Finished, starts: 3, failures: 2, restarts: 2, last_failure: .Some(7) }
+        assert s.run().reason == .AlreadyRun
+    }
+}
+
+@timeout(ms: 5000)
+test "transient failure runs again until normal exit" {
+    provide { std.tasks.PoolTasks, std.sys.Host } { simple()? }
+}
+
+@tag("virtual")
+test "restart waves respect backoff in virtual time" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let begin = std.sys.Clock.now()
+        simple()?
+        assert std.sys.Clock.now() - begin == 20000000
+    }
+}
+
+@timeout(ms: 5000)
+test "temporary failures retire and permanent exits have a bounded restart budget" {
+    provide { std.tasks.PoolTasks, std.sys.Host, Counting } {
+        let opts = Options { delay_ms: 0, max_restarts: 2 }
+        let permanent = Supervisor.new([Spec { id: 7 }], opts)?
+        defer permanent.release()
+        assert permanent.run() == Report {
+            reason: .RestartLimit, starts: 3, restarts: 2, failures: 2, last_failure: .Some(7),
+        }
+        let temporary = Supervisor.new([Spec { id: 3, restart: .Temporary }], opts)?
+        defer temporary.release()
+        assert temporary.run() == Report { reason: .Finished, starts: 1, failures: 1, last_failure: .Some(3) }
+    }
+}
+
+test "plans reject duplicate identities, empty sets, excessive counts and invalid times" {
+    assert (try validate([], Options {}, 3)) == .Err(.ChildCount)
+    assert (try validate([Spec { id: 1 }, Spec { id: 1 }], Options {}, 3)) == .Err(.Duplicate)
+    assert (try validate([Spec { id: 1 }], Options {}, 1)) == .Err(.ChildCount)
+    assert (try validate([Spec { id: 1 }], Options { window_ms: 0 }, 3)) == .Err(.RestartBudget)
+    assert (try validate([Spec { id: 1 }], Options { delay_ms: std.u64.MAX }, 3)) == .Err(.Delay)
+}
+
+test "the oldest restart expires at the exact window boundary" {
+    let p = plan([], Options { max_restarts: 2, window_ms: 2 })
+    assert admit(mut p, 0)
+    assert admit(mut p, 1)
+    assert !admit(mut p, 1999999)
+    assert admit(mut p, 2000000)
+    assert !admit(mut p, 2000000)
+    assert admit(mut p, 2000001)
+}
+
+priv layer Dependent(
+    all: bool, entered: std.sync.Channel<u64>, move cleaned: std.sync.Atomic<u64>,
+): Child needs { std.tasks.Tasks } {
+    fn run(spec: Spec, generation: u64, stop: std.tasks.CancelToken) -> Exit {
+        if generation > 1 {
+            let expected: u64 = if all { 2 } else { 1 }
+            if cleaned.load(.Acquire) != expected { return .Failed }
+            return .Normal
+        }
+        if spec.id == 2 {
+            for _ in 0..2 { let _ = entered.recv() ?? return .Normal }
+            return .Failed
+        }
+        let _ = entered.try_send(spec.id)
+        if spec.id == 3 || all {
+            stop.wait()
+            let _ = cleaned.fetch_add(1, .Release)
+        }
+        .Normal
+    }
+}
+
+priv fn group(all: bool) needs { std.tasks.Tasks, std.sys.Clock } fails { Invalid } {
+    let strategy: Strategy = if all { .OneForAll } else { .RestForOne }
+    let opts = Options { strategy, delay_ms: 0, max_restarts: 1 }
+    let s = Supervisor.new([
+        Spec { id: 1, restart: .Transient },
+        Spec { id: 2, restart: .Transient },
+        Spec { id: 3, restart: .Transient },
+    ], opts)?
+    defer s.release()
+    let entered = std.sync.Channel.new<u64>(2)
+    defer entered.release()
+    let cleaned = std.sync.Atomic.new<u64>(0)
+    provide { Dependent(all, entered, move cleaned) } {
+        let report = s.run()
+        assert report == Report {
+            reason: .Finished, starts: if all { 6 } else { 5 }, restarts: 1,
+            failures: 1, last_failure: .Some(2),
+        }
+    }
+}
+
+@timeout(ms: 5000)
+test "group replacement waits for all dependencies to clean up" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        group(false)?
+        group(true)?
+    }
+}
+
+priv layer Idle(entered: std.sync.Channel<u64>): Child needs { std.tasks.Tasks } {
+    fn run(spec: Spec, _generation: u64, stop: std.tasks.CancelToken) -> Exit {
+        let _ = entered.try_send(spec.id)
+        stop.wait()
+        let _ = entered.try_send(0)
+        .Normal
+    }
+}
+
+@timeout(ms: 5000)
+test "a caller can wake a running supervisor and join every child on shutdown" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let entered = std.sync.Channel.new<u64>(2)
+        defer entered.release()
+        let s = Supervisor.new([Spec { id: 1 }, Spec { id: 2 }], Options {})?
+        defer s.release()
+        provide { Idle(entered) } {
+            scope {
+                let task = fork { s.run() }
+                let a = entered.recv() ?? 0
+                let b = entered.recv() ?? 0
+                assert a != b
+                s.stop()
+                s.stop()
+                let report = std.tasks.Task.join_ok<Report>(move task)
+                assert report == Report { reason: .Shutdown, starts: 2 }
+                assert entered.try_recv() == .Ok(0)
+                assert entered.try_recv() == .Ok(0)
+            }
+        }
+    }
+}
+
+priv layer SignalFirst(entered: std.sync.Channel<u64>): Child {
+    fn run(_spec: Spec, generation: u64, _stop: std.tasks.CancelToken) -> Exit {
+        let _ = entered.try_send(generation)
+        .Failed
+    }
+}
+
+@tag("virtual")
+test "shutdown interrupts a long backoff and a pre-stopped supervisor never dispatches" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let entered = std.sync.Channel.new<u64>(2)
+        defer entered.release()
+        let s = Supervisor.new([Spec { id: 0 }], Options { delay_ms: 60000 })?
+        defer s.release()
+        let other = Supervisor.new([Spec { id: 0 }], Options {})?
+        defer other.release()
+        provide { SignalFirst(entered) } {
+            other.stop()
+            assert other.run() == Report { reason: .Shutdown }
+            scope {
+                let task = fork { s.run() }
+                let generation = entered.recv() ?? 0
+                let before = std.sys.Clock.now()
+                std.tasks.sleep(std.time.millis(10)) ?? ()
+                s.stop()
+                let report = std.tasks.Task.join_ok<Report>(move task)
+                assert std.sys.Clock.now() - before == 10000000
+                assert generation == 1
+                assert report.starts == 1 && report.reason == .Shutdown
+                assert entered.len() == 0
+            }
+        }
+    }
+}
+
+test "a duplicate completion cannot take down a newer generation" {
+    let p = plan([Spec { id: 1 }], Options { delay_ms: 0 })
+    assert start(mut p, 0, 1) == .Some(1)
+    let done = Completion { index: 0, generation: 1, exit: .Failed }
+    assert complete(mut p, done, 2).is_empty()
+    assert start(mut p, 0, 2) == .Some(2)
+    assert complete(mut p, done, 3).is_empty()
+    assert p.slots[0].phase == .Running
+    assert p.report.restarts == 1
+}

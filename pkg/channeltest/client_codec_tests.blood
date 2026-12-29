@@ -1,0 +1,309 @@
+namespace channeltest
+
+// The application below carries both V2 shapes inside a binary envelope.
+// A distinct marker in each direction catches accidental reuse of the
+// client adapter as the hub's serializer.
+priv fn envelope(tag: u8, data: [u8], binary: bool, limit: u64, mut out: channels.Packet)
+    -> Result<(), channels.Invalid> {
+    if data.len() + 2 > limit { return .Err(.TooLarge) }
+    out.binary = true
+    out.bytes.push(tag)
+    out.bytes.push(if binary { 1 } else { 0 })
+    out.bytes.push_bytes(data)
+    .Ok(())
+}
+
+priv fn wrap(data: [u8], binary: bool, limit: u64, mut out: channels.Packet) -> Result<(), channels.Invalid> {
+    envelope('Q', data, binary, limit, mut out)
+}
+
+priv fn unwrap(data: [u8], binary: bool, limit: u64, mut out: channels.Packet) -> Result<(), channels.Invalid> {
+    if !binary || data.len() < 3 || data.len() > limit || data[0] != 'R' || data[1] > 1 { return .Err(.Shape) }
+    out = channels.Packet { binary: data[1] == 1, bytes: data[2..data.len()].to_vec() }
+    .Ok(())
+}
+
+priv fn server_read(data: [u8], binary: bool, budget: channels.CodecBudget, mut out: channels.Incoming)
+    -> Result<(), channels.Invalid> {
+    if !binary || data.len() < 3 || data[0] != 'Q' || data[1] > 1 { return .Err(.Shape) }
+    let message = channels.decode(data[2..data.len()], data[1] == 1, budget.bytes, .V2, budget.json_values)
+        ?? return .Err(.Shape)
+    out.header = channels.Header {
+        topic: message.topic.clone(), event: message.event.clone(),
+        join_ref: message.join_ref.clone(), reply_ref: message.reply_ref.clone(),
+    }
+    if message.binary is .Some(body) {
+        out.payload = channels.Packet { binary: true, bytes: body.clone() }
+    } else {
+        out.payload = channels.Packet { binary: false, bytes: std.bytes.of_str(message.payload.encode()) }
+    }
+    .Ok(())
+}
+
+priv fn server_write(kind: channels.FrameKind, header: channels.Header, body: channels.Payload, limit: u64,
+    mut out: channels.Packet) -> Result<(), channels.Invalid> {
+    if body.size() > limit { return .Err(.TooLarge) }
+    if kind == .Push && header.reply_ref is .Some(reply) {
+        let .Some(joined) = header.join_ref else { return .Err(.Metadata) }
+        let topic = std.json.encode(header.topic)
+        let event = std.json.encode(header.event)
+        let text = "[${std.json.encode(joined)},${std.json.encode(reply)},$topic,$event,${body.json_body()}]"
+        return envelope('R', text, false, limit, mut out)
+    }
+    let push = channels.Push { event: header.event.clone(), payload: body.clone() }
+    let packet = match kind {
+        .Reply(ok) => channels.encode_reply(channels.Message {
+            topic: header.topic.clone(), event: header.event.clone(),
+            join_ref: header.join_ref.clone(), reply_ref: header.reply_ref.clone(),
+        }, ok, body) ?? return .Err(.Payload),
+        .Broadcast => channels.encode_broadcast(header.topic, push) ?? return .Err(.Payload),
+        .Push => channels.encode_push(header.topic, header.join_ref, push) ?? return .Err(.Payload),
+    }
+    envelope('R', packet.bytes, packet.binary, limit, mut out)
+}
+
+priv fn custom_hub() -> channels.Hub {
+    channels.Hub.new(channels.Limits { codec: .Some(channels.Codec {
+        version: "test-binary", poll: .Binary, decode: server_read, encode: server_write,
+    }) })
+}
+
+priv fn adapter() -> ClientCodec { ClientCodec { encode: wrap, decode: unwrap } }
+
+test "unbound custom peers reject input, inspection and consumption without affecting the mailbox" {
+    provide { Transfers } {
+        let hub = custom_hub()
+        let guest = Probe.connect(mut hub, channels.Connect { target: "a", serializer: .Custom })?
+        assert (try guest.heartbeat(mut hub)).err() == .Some(.Version)
+        assert (try guest.join<Body>(mut hub, "資料", Body { value: "bad" })).err() == .Some(.Version)
+        assert guest.empty(hub) && !hub.joined(guest.id, "資料")
+        let early = channels.Packet { binary: false, bytes: [] }
+        let _ = wrap(r#"[null,"early","phoenix","heartbeat",{}]"#, false, 1000, mut early)
+        assert hub.receive_packet(guest.id, move early) == .Accepted
+        let usage = hub.mailbox_usage()
+        assert (try guest.next(mut hub)).err() == .Some(.Version)
+        assert (try guest.reply_binary(mut hub, "phoenix", "early")).err() == .Some(.Version)
+        assert (try guest.has_reply(hub, "phoenix", "early")).err() == .Some(.Version)
+        assert usage == hub.mailbox_usage()
+        let zero = adapter()
+        zero.bytes = 0
+        assert (try guest.use_codec(hub, zero)).err() == .Some(.Malformed)
+        guest.use_codec(hub, adapter())?
+        assert (try guest.use_codec(hub, adapter())).err() == .Some(.Version)
+        assert guest.has_reply(hub, "phoenix", "early")?
+        let _ = guest.reply(mut hub, "phoenix", "early")?
+        assert guest.heartbeat(mut hub)? == "1"
+        let _ = guest.reply(mut hub, "phoenix", "1")?
+        assert guest.empty(hub) && guest.close(mut hub)
+        for wire in [channels.Serializer.V1, channels.Serializer.V2] {
+            let plain = Probe.connect(mut hub, channels.Connect { target: "b", serializer: wire })?
+            assert (try plain.use_codec(hub, adapter())).err() == .Some(.Version)
+            let beat = plain.heartbeat(mut hub)?
+            let _ = plain.reply(mut hub, "phoenix", beat)?
+            assert plain.close(mut hub)
+        }
+    }
+}
+
+test "a custom binary envelope preserves typed replies, push versus broadcast and terminal references" {
+    provide { Transfers } {
+        let hub = custom_hub()
+        let a = Probe.connect(mut hub, channels.Connect { target: "a", serializer: .Custom, transport: .WebSocket })?
+        let b = Probe.connect(mut hub, channels.Connect { target: "b", serializer: .Custom, transport: .LongPoll })?
+        let plain = Probe.connect(mut hub, channels.Connect { target: "c" })?
+        a.use_codec(hub, adapter())?
+        b.use_codec(hub, adapter())?
+        let saved = Body { value: "fruit 🌱" }
+        assert a.join_as<Body, Body>(mut hub, "no", saved, "error")?.value == saved.value
+        assert a.join_as<Body, Body>(mut hub, "資料", saved)?.value == saved.value
+        let _ = b.join_as<Body, Body>(mut hub, "資料", saved)?
+        let _ = plain.join_as<Body, Body>(mut hub, "資料", saved)?
+        assert a.request<Body, Body>(mut hub, "資料", "edit", saved)?.value == saved.value
+        assert a.has_event(hub, "資料", "change")?
+        assert a.event_as<Body>(mut hub, "資料", "change", .Private)?.value == saved.value
+        assert a.event_as<Body>(mut hub, "資料", "change", .Broadcast)?.value == saved.value
+        assert b.event_as<Body>(mut hub, "資料", "change", .Broadcast)?.value == saved.value
+        assert plain.event_as<Body>(mut hub, "資料", "change", .Broadcast)?.value == saved.value
+
+        let blob = Vec.filled<u8>(1024, 255)
+        let ref = b.push_binary(mut hub, "資料", "chunk", blob)?
+        let usage = hub.mailbox_usage()
+        // The mixed audience holds one envelope per serializer.
+        let key = hub.shared_packet_key(a.id)
+        assert usage.shared_packets == 2 && key.is_some() && key != hub.shared_packet_key(plain.id)
+        assert b.has_reply(hub, "資料", ref, .Some("ok"))? && !b.has_reply(hub, "資料", ref, .Some("error"))?
+        assert a.has_event(hub, "資料", "chunk")? && !a.has_event(hub, "資料", "missing")?
+        assert usage == hub.mailbox_usage()
+        assert b.reply_binary(mut hub, "資料", ref)? == blob
+        assert b.event_binary(mut hub, "資料", "chunk", .Private)? == blob
+        assert hub.shared_packet_key(b.id) == key
+        assert b.event_binary(mut hub, "資料", "chunk", .Broadcast)? == blob
+        assert a.event_binary(mut hub, "資料", "chunk", .Broadcast)? == blob
+        assert plain.event_binary(mut hub, "資料", "chunk", .Broadcast)? == blob
+
+        let last = b.push_binary(mut hub, "資料", "close", blob)?
+        assert b.reply_binary(mut hub, "資料", last, "error")? == blob
+        b.terminal(mut hub, "資料", .Close)?
+        let leave = a.leave(mut hub, "資料")?
+        let _ = a.reply(mut hub, "資料", leave)?
+        a.terminal(mut hub, "資料", .Close)?
+        assert a.empty(hub) && b.empty(hub) && plain.empty(hub)
+        assert a.close(mut hub) && b.close(mut hub) && plain.close(mut hub)
+    }
+}
+
+test "a collected custom peer supports typed join after deferred admission" {
+    provide { Desk } {
+        let hub = custom_hub()
+        let request = channels.Connect {
+            target: "member", auth_token: .Some("fixture"), serializer: .Custom,
+        }
+        let .Pending(ticket) = Probe.begin_connect(mut hub, move request)? else { assert false; return }
+        assert Probe.take_connect(mut hub, ticket)?.is_none()
+        assert hub.complete_connect(ticket, clearance(true))
+        let .Some(client) = Probe.take_connect(mut hub, ticket)? else { assert false; return }
+        assert (try client.heartbeat(mut hub)).err() == .Some(.Version)
+        client.use_codec(hub, adapter())?
+        let response = client.join_as<Body, Body>(mut hub, "books", Body { value: "east" })?
+        assert response.value == "west" && client.close(mut hub)
+    }
+}
+
+test "a custom probe distinguishes a recoverable error from an orderly leave" {
+    provide { Endpoints } {
+        let hub = custom_hub()
+        let client = Probe.connect(mut hub, channels.Connect { target: "b", serializer: .Custom })?
+        client.use_codec(hub, adapter())?
+        let body = Body { value: "hello" }
+        let initial = client.join<Body>(mut hub, "books", body)?
+        let _ = client.reply(mut hub, "books", initial)?
+        let failed = client.push<Body>(mut hub, "books", "recover", body)?
+        let _ = client.reply(mut hub, "books", failed)?
+        client.terminal(mut hub, "books", .Error)?
+        let second = client.join<Body>(mut hub, "books", body)?
+        assert second != initial
+        let _ = client.reply(mut hub, "books", second)?
+        let last = client.leave(mut hub, "books")?
+        let _ = client.reply(mut hub, "books", last)?
+        client.terminal(mut hub, "books", .Close)?
+        assert client.empty(hub) && client.close(mut hub)
+    }
+}
+
+priv fn oversized(_data: [u8], _binary: bool, limit: u64, mut out: channels.Packet)
+    -> Result<(), channels.Invalid> {
+    out.bytes = Vec.filled<u8>(limit + 1, 7)
+    .Ok(())
+}
+
+priv fn invalid_text(_data: [u8], _binary: bool, _limit: u64, mut out: channels.Packet)
+    -> Result<(), channels.Invalid> {
+    out.bytes = [255]
+    .Ok(())
+}
+
+priv fn unused(_data: [u8], _binary: bool, _limit: u64, mut _out: channels.Packet)
+    -> Result<(), channels.Invalid> {
+    assert false
+    .Err(.Shape)
+}
+
+test "custom adapters reject oversize, invalid UTF-8 and wrong-direction packets before dispatch" {
+    provide { Rooms } {
+        let hub = custom_hub()
+        for codec in [
+            ClientCodec { bytes: 1, encode: unused, decode: unused },
+            ClientCodec { bytes: 128, encode: oversized, decode: unwrap },
+            ClientCodec { encode: invalid_text, decode: unwrap },
+            ClientCodec { encode: unwrap, decode: wrap },
+        ] {
+            let client = Probe.connect(mut hub, channels.Connect { target: "a", serializer: .Custom })?
+            client.use_codec(hub, codec)?
+            assert (try client.heartbeat(mut hub)).err() == .Some(.Malformed)
+            assert client.empty(hub) && client.close(mut hub)
+        }
+        let bad = Probe.connect(mut hub, channels.Connect { target: "b", serializer: .Custom })?
+        bad.use_codec(hub, ClientCodec { bytes: 256, encode: wrap, decode: oversized })?
+        let tag = bad.heartbeat(mut hub)?
+        let before = hub.mailbox_usage()
+        assert (try bad.has_reply(hub, "phoenix", tag)).err() == .Some(.Malformed)
+        assert hub.mailbox_usage() == before
+        assert (try bad.next(mut hub)).err() == .Some(.Malformed)
+        assert bad.empty(hub) && bad.close(mut hub)
+    }
+}
+
+test "a custom peer can inspect typed Presence alongside a default peer" {
+    provide { Tracked } {
+        let hub = custom_hub()
+        let a = Probe.connect(mut hub, channels.Connect { target: "left", serializer: .Custom })?
+        let b = Probe.connect(mut hub, channels.Connect { target: "right" })?
+        a.use_codec(hub, adapter())?
+        let _ = a.join_as<Body, Map<str, str>>(mut hub, "books", Body { value: "a" })?
+        assert a.presence_state<Readers>(mut hub, "books")?.contains("left")
+        let _ = b.join_as<Body, Map<str, str>>(mut hub, "books", Body { value: "b" })?
+        let change = a.presence_diff<Readers>(mut hub, "books")?
+        assert change.joins.contains("right") && change.leaves.is_empty()
+        assert b.close(mut hub)
+        let left = a.presence_diff<Readers>(mut hub, "books")?
+        assert left.leaves.contains("right") && left.joins.is_empty()
+        assert a.empty(hub) && a.close(mut hub)
+    }
+}
+
+priv fn stale_reference(data: [u8], binary: bool, limit: u64, mut out: channels.Packet)
+    -> Result<(), channels.Invalid> {
+    if unwrap(data, binary, limit, mut out) is .Err(reason) { return .Err(reason) }
+    if out.binary { return .Err(.Shape) }
+    let text = std.bytes.to_str(out.bytes) ?? return .Err(.Shape)
+    if text.contains("phx_close") {
+        out.bytes = std.bytes.of_str(r#"["stale","1","books","phx_close",{}]"#)
+    }
+    .Ok(())
+}
+
+test "checking a custom close requires both references after normalization" {
+    provide { Rooms } {
+        let hub = custom_hub()
+        let a = Probe.connect(mut hub, channels.Connect { target: "first", serializer: .Custom })?
+        a.use_codec(hub, ClientCodec { encode: wrap, decode: stale_reference })?
+        let _ = a.join_as<Body, Body>(mut hub, "books", Body { value: "a" })?
+        let left = a.leave(mut hub, "books")?
+        let _ = a.reply(mut hub, "books", left)?
+        assert (try a.terminal(mut hub, "books", .Close)).err() == .Some(.Unexpected)
+        assert a.empty(hub) && a.close(mut hub)
+    }
+}
+
+priv fn omit_shared_change(kind: channels.FrameKind, header: channels.Header, body: channels.Payload,
+    limit: u64, mut out: channels.Packet) -> Result<(), channels.Invalid> {
+    if kind == .Broadcast && header.event == "change" { return .Err(.TooLarge) }
+    server_write(kind, header, body, limit, mut out)
+}
+
+test "broadcast recovery preserves a private push and permits an explicit custom probe rejoin" {
+    provide { Transfers } {
+        let codec = channels.Codec {
+            version: "limited", poll: .Binary, decode: server_read, encode: omit_shared_change,
+            on_broadcast_failure: .Rejoin,
+        }
+        let hub = channels.Hub.new(channels.Limits { codec: .Some(move codec) })
+        let a = Probe.connect(mut hub, channels.Connect { target: "a", serializer: .Custom, transport: .LongPoll })?
+        let b = Probe.connect(mut hub, channels.Connect { target: "b" })?
+        a.use_codec(hub, adapter())?
+        let before = Body { value: "before" }
+        let _ = a.join_as<Body, Body>(mut hub, "資料", before)?
+        let _ = b.join_as<Body, Body>(mut hub, "資料", before)?
+        assert a.request<Body, Body>(mut hub, "資料", "edit", before)?.value == before.value
+        assert a.event_as<Body>(mut hub, "資料", "change", .Private)?.value == before.value
+        a.terminal(mut hub, "資料", .Error)?
+        assert a.empty(hub)
+        assert b.event_as<Body>(mut hub, "資料", "change", .Broadcast)?.value == before.value
+        let after = Body { value: "after" }
+        assert a.join_as<Body, Body>(mut hub, "資料", after)?.value == after.value
+        let next = channels.Push { event: "other", payload: channels.Payload.json(after) }
+        assert hub.publish("資料", .None, next)?.delivered == 2
+        assert a.event_as<Body>(mut hub, "資料", "other", .Broadcast)?.value == after.value
+        assert b.event_as<Body>(mut hub, "資料", "other", .Broadcast)?.value == after.value
+    }
+}

@@ -1,0 +1,163 @@
+namespace channels
+
+/// Server-selected public broadcasts routed through this channel. The
+/// selector receives the source topic in the message and must explicitly
+/// choose whether to push the original event, a replacement or nothing.
+pub struct Subscriptions {
+    pub topics: Vec<str> = []
+    pub handle: fn(Recipient, Message) -> Outgoing
+    pub assigns: Map<str, std.json.Value> = Map.new()
+}
+
+priv struct Subscription {
+    recipient: Recipient
+    topic: str
+    reference: Option<str>
+    handle: fn(Recipient, Message) -> Outgoing
+}
+
+/// A membership generation identifies one destination on this owner.
+/// Several channels on the same peer may follow the same source.
+priv struct Sources {
+    routes: pubsub.Bus
+    destinations: Map<u64, Subscription> = Map.new()
+}
+
+priv fn valid_sources(sources: Sources, owner: str, generation: u64, topics: [str]) -> bool {
+    if (try sources.routes.check_topics(generation, topics)).is_err() { return false }
+    for topic in topics {
+        if topic == owner || !valid_name(topic) { return false }
+    }
+    true
+}
+
+priv fn valid_subscriptions(h: Hub, m: Message, rule: Subscriptions) -> bool {
+    h.sources.destinations.len() < h.limits.subscriptions.subscribers
+        && valid_sources(h.sources, m.topic, m.generation, rule.topics)
+        && wire_size(rule.assigns) <= h.limits.assign_bytes
+}
+
+/// The caller validated both indexes on this turn. Neither index can
+/// change between that check and this installation on the same owner.
+priv fn set_sources(mut sources: Sources, generation: u64, topics: [str]) {
+    let _ = sources.routes.disconnect(generation)
+    for name in topics { let _ = sources.routes.subscribe(name, generation) }
+}
+
+priv fn register_sources(mut sources: Sources, id: u64, m: Message, generation: u64, rule: Subscriptions) {
+    let recipient = Recipient { peer: id, assigns: rule.assigns.clone() }
+    sources.destinations.insert(generation, Subscription {
+        recipient, topic: m.topic.clone(), reference: m.join_ref.clone(), handle: rule.handle,
+    })
+    set_sources(mut sources, generation, rule.topics)
+}
+
+priv fn drop_sources(mut sources: Sources, generation: u64) {
+    if sources.destinations.remove(generation).is_some() {
+        let _ = sources.routes.disconnect(generation)
+    }
+}
+
+// One delivery pass can target subscriptions on unrelated channels.
+// Only an original push with the same built-in serializer, destination
+// topic and exact join reference can reuse these bytes.
+priv struct Forwarded {
+    group: WireGroup = WireGroup {}
+    topic: str = ""
+    reference: Option<str> = .None
+    wire: Serializer = .V2
+}
+
+@derive(Copy)
+priv enum SourceBody { Public(u64), Replacement }
+
+priv fn shared_source(mut mail: Mailboxes, id: u64, mut cache: Forwarded, limits: Limits, mut receipt: pubsub.Receipt) -> bool {
+    if enqueue_group(mut cache.group, mut mail, id, limits) { receipt.delivered += 1; return true }
+    receipt.refused += 1
+    false
+}
+
+priv fn forward_source(mut mail: Mailboxes, destination: Subscription, event: Push, limits: Limits,
+    mut receipt: pubsub.Receipt, mut cache: Forwarded, body: SourceBody) -> bool {
+    let peer = destination.recipient.peer
+    let wire = selected(mail, peer)
+    if !event.application() {
+        observe(mut mail, .Failure, peer, destination.topic, .Application)
+        receipt.refused += 1
+        return false
+    }
+    if event.payload.bytes.is_some() && wire == .V1 {
+        receipt.filtered += 1
+        return false
+    }
+    let readers = if body is .Public(count) && wire != .Custom { count } else { 0u64 }
+    if readers > 1 && cache.group.key != 0 && wire == cache.wire && destination.topic == cache.topic
+        && destination.reference == cache.reference {
+        return shared_source(mut mail, peer, mut cache, limits, mut receipt)
+    }
+    let packet = wire_push(destination.topic, destination.reference, event, wire, limits) ?? {
+        if wire == .Custom { refuse_mailbox(mut mail, peer) }
+        observe(mut mail, .Failure, peer, destination.topic, .Application)
+        receipt.refused += 1
+        return false
+    }
+    if readers > 1 && cache.group.key == 0 {
+        let key = buffer_key(mut mail, readers, packet.bytes.len())
+        if key != 0 {
+            cache.wire = wire
+            cache.topic = destination.topic.clone()
+            cache.reference = destination.reference.clone()
+            cache.group = WireGroup { key, packet: .Some(move packet) }
+            return shared_source(mut mail, peer, mut cache, limits, mut receipt)
+        }
+    }
+    if enqueue(mut mail, peer, move packet, limits) { receipt.delivered += 1; return true }
+    receipt.refused += 1
+    false
+}
+
+priv fn deliver_sources(mut mail: Mailboxes, mut sources: Sources, mut states: Map<u64, MemberState>,
+    topic: str, except: Option<u64>, event: Push, limits: Limits,
+    mut effects: BroadcastEffects, mut receipt: pubsub.Receipt,
+    mut decoded: Option<Message>) fails { Invalid } {
+    let ids = sources.routes.members(topic)
+    if ids.is_empty() || !event.application() { return }
+    if ids.len() == 1 && ids[0] == effects.except_source { return }
+    if decoded.is_none() { decoded = .Some(unpack(topic, event)?) }
+    let .Some(message) = decoded else { fail .Payload }
+    let cache = Forwarded {}
+    for generation in ids {
+        if generation == effects.except_source { continue }
+        let .Some(slot) = sources.destinations.index_of_opt(generation) else { continue }
+        let entries = sources.destinations.values_view_mut()
+        let peer = entries[slot].recipient.peer
+        if except == .Some(peer) { continue }
+        let decide = entries[slot].handle
+        let decision = decide(entries[slot].recipient, message)
+        let close = decision is .Close
+        match move decision {
+            .Close | .Rejoin => {
+                stop_reader(mut mail, peer, entries[slot].topic, .Some(generation), close, mut effects, mut receipt)
+            },
+            .Forward => { let _ = forward_source(mut mail, entries[slot], event, limits, mut receipt, mut cache, .Public(ids.len())) },
+            .Suppress => receipt.filtered += 1,
+            .Replace(push) => { let _ = forward_source(mut mail, entries[slot], push, limits, mut receipt, mut cache, .Replacement) },
+            .Update { assigns, delivery } => {
+                let .Some(key) = editable_rule(mail, states, peer, entries[slot].topic, .Some(generation), assigns, limits) else {
+                    reject_edit(mut mail, peer, entries[slot].topic, mut receipt)
+                    continue
+                }
+                let applied = match delivery {
+                    .Forward => forward_source(mut mail, entries[slot], event, limits, mut receipt, mut cache, .Public(ids.len())),
+                    .Suppress => { receipt.filtered += 1; true },
+                    .Replace(push) => forward_source(mut mail, entries[slot], push, limits, mut receipt, mut cache, .Replacement),
+                }
+                if applied {
+                    advance_revision(mut states, key)
+                    entries[slot].recipient.assigns = move assigns
+                }
+            },
+        }
+    }
+    finish_group(move cache.group, mut mail)
+}

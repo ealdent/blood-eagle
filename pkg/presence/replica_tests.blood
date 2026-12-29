@@ -1,0 +1,104 @@
+namespace presence
+
+test "a device update from another process preserves local devices sharing its public key" {
+    let local = Tracker.new(Limits {})
+    let remote = Tracker.new(Limits {})
+    assert local.set_origin(1, 42)
+    assert remote.set_origin(2, 33)
+    let _ = local.track("lobby", 1, "reader", Map.new())?
+    assert !local.set_origin(1, 66)
+    let join = remote.track("lobby", 1, "reader", Map.new())?
+    let replica = Replica.new(2, 33)
+    replica.apply("lobby", join)?
+    let a = local.list("lobby")
+    replica.append("lobby", mut a)
+    assert a.get("reader")?.metas.len() == 2
+    assert std.json.encode(a).contains("1.42.1") && std.json.encode(a).contains("2.33.1")
+    let change = remote.update("lobby", 1, state("reading"))?
+    replica.apply("lobby", change)?
+    assert replica.count() == 1
+    let dropped = replica.departures()
+    assert std.json.encode(dropped.get("lobby")?.leaves) == std.json.encode(change.joins)
+    assert local.get_by_key("lobby", "reader").metas.len() == 1
+}
+
+test "foreign or duplicate references fail without mutating the last good snapshot" {
+    let tracker = Tracker.new(Limits {})
+    assert tracker.set_origin(1, 10)
+    let first = tracker.track("a", 1, "one", Map.new())?
+    let second = tracker.track("a", 2, "two", Map.new())?
+    let wrong = Replica.new(2, 10)
+    assert (try wrong.apply("a", first)).err() == .Some(.Origin)
+    let replica = Replica.new(1, 10, ReplicaLimits { records: 1 })
+    replica.apply("a", first)?
+    assert (try replica.apply("a", first)).err() == .Some(.Conflict)
+    assert (try replica.apply("a", second)).err() == .Some(.Capacity)
+    let stale = tracker.update("a", 2, Map.new())?
+    assert (try replica.apply("a", stale)).err() == .Some(.Conflict)
+    assert replica.count() == 1
+    let swap = tracker.update("a", 1, Map.new())?
+    replica.apply("a", swap)?
+    let leaves = tracker.untrack("a", 1) ?? Diff {}
+    replica.apply("a", leaves)?
+    assert replica.count() == 0
+}
+
+test "borrowed and owned replicas keep the same records across grouped snapshots and sparse leaves" {
+    let tracker = Tracker.new(Limits {})
+    assert tracker.set_origin(1, 55)
+    let a = Replica.new(1, 55)
+    let b = Replica.new(1, 55)
+    for id in 1..97 {
+        let n = id % 4
+        let _ = tracker.track("room", id, "reader:$n", state("page $id"))?
+    }
+    let start = Diff { joins: tracker.list("room") }
+    a.apply("room", start)?
+    b.apply_owned("room", move start)?
+    assert b.count() == 96 && a.departure_json("room", 65536) == b.departure_json("room", 65536)
+    for id in 1..97 {
+        let patch = tracker.update("room", id, state("next $id"))?
+        let before = std.json.encode(patch)
+        a.apply("room", patch)?
+        assert std.json.encode(patch) == before
+        b.apply_owned("room", move patch)?
+        if id % 3 != 0 {
+            let leave = tracker.untrack("room", id) ?? Diff {}
+            a.apply("room", leave)?
+            b.apply_owned("room", move leave)?
+        }
+    }
+    assert a.count() == 32 && b.count() == 32
+    let expected = a.departure_json("room", 65536) ?? ""
+    assert expected.contains("next 3")
+    assert b.departure_json("room", 65536) == .Some(expected.clone())
+    let end = std.json.decode<Diff>(expected)?
+    a.apply("room", end)?
+    b.apply_owned("room", move end)?
+    assert a.count() == 0 && a.topics().is_empty()
+    assert b.count() == 0 && b.topics().is_empty()
+}
+
+test "invalid owned metadata leaves a full replica untouched before a valid replacement" {
+    let tracker = Tracker.new(Limits {})
+    assert tracker.set_origin(3, 4)
+    let r = Replica.new(3, 4, ReplicaLimits { records: 1, per_topic: 1, topics: 1 })
+    let first = tracker.track("room", 1, "reader", state("here"))?
+    let other = tracker.track("room", 2, "guest", state("there"))?
+    r.apply_owned("room", first.clone())?
+    let valid = r.departure_json("room", 1000)
+    let duplicate = Diff { joins: first.joins.clone(), leaves: first.joins.clone() }
+    assert (try r.apply_owned("room", move duplicate)).err() == .Some(.Conflict)
+    assert (try r.apply_owned("room", other.clone())).err() == .Some(.Capacity)
+    assert (try r.apply_owned("books", move other)).err() == .Some(.Capacity)
+    let valid_update = tracker.update("room", 1, state("away"))?
+    let short = std.json.decode<Diff>(r#"{"joins":{"reader":{"metas":[{}]}},"leaves":{}}"#)?
+    let malformed = Diff { joins: short.joins, leaves: valid_update.leaves.clone() }
+    assert (try r.apply_owned("room", move malformed)).err() == .Some(.Shape)
+    let foreign = std.json.decode<Diff>(r#"{"joins":{"reader":{"metas":[{"phx_ref":"2.3.4"}]}},"leaves":{}}"#)?
+    let wrong = Diff { joins: foreign.joins, leaves: valid_update.leaves.clone() }
+    assert (try r.apply_owned("room", move wrong)).err() == .Some(.Origin)
+    assert r.count() == 1 && r.departure_json("room", 1000) == valid
+    r.apply_owned("room", move valid_update)?
+    assert r.count() == 1 && r.departure_json("room", 1000) != valid
+}

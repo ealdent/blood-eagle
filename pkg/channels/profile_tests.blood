@@ -1,0 +1,228 @@
+namespace channels
+
+priv fn profile_rows(key: str, label: str, field: str = "label") -> Map<str, presence.Profile> {
+    let rows: Map<str, presence.Profile> = Map.new()
+    let profile = presence.Profile {}
+    profile.fields.insert(field.clone(), .Str { value: label.clone() })
+    rows.insert(key.clone(), move profile)
+    rows
+}
+
+priv fn managed_room(limits: ProfileLimits = ProfileLimits {}, bytes: u64 = 2048,
+    messages: u64 = 8) -> Hub {
+    let h = Hub.new(Limits {})
+    assert h.watch_presence(PresenceWatch {
+        topics: ["room:1", "room:2"], profiles: .Some(limits), messages, state_bytes: bytes,
+    })
+    move h
+}
+
+test "profile tickets require a configured, complete and flushed public topic" {
+    let basic = Hub.new(Limits {})
+    assert (try basic.profile_ticket("room:1")).err() == .Some(.Unhandled)
+    let limits = ProfileLimits { keys: 0 }
+    assert !basic.watch_presence(PresenceWatch { topics: ["room:1"], profiles: .Some(limits) })
+    let eager = Hub.new(Limits { fetch: .Some(labels("active")) })
+    assert !eager.watch_presence(PresenceWatch { topics: ["room:1"], profiles: .Some(ProfileLimits {}) })
+    provide { Rooms } {
+        let h = managed_room()
+        let id = h.connect(Connect { target: "sam" })?
+        assert h.receive(id, JOIN_ROOM, false) == .Accepted
+        assert (try h.profile_ticket("room:1")).err() == .Some(.Busy)
+        assert observed(mut h).len() == 1
+        assert (try h.profile_ticket("other")).err() == .Some(.Unhandled)
+        assert (try h.profile_ticket("room:1", 8)).err() == .Some(.TooLarge)
+        let valid = h.profile_ticket("room:1", 9)?
+        assert valid.topic() == "room:1" && valid.keys().len() == 1 && valid.keys()[0] == "sam"
+        let bad = profile_rows("other", "denied")
+        assert (try valid.resolve(move bad)).err() == .Some(.Invalid)
+        let reserved = h.profile_ticket("room:1")?
+        assert (try reserved.resolve(profile_rows("sam", "bad", "metas"))).err() == .Some(.Invalid)
+        let cancelled = h.profile_ticket("room:1")?
+        h.set_fetch(.None)
+        let response = cancelled.resolve(profile_rows("sam", "late"))?
+        assert (try h.apply_profiles(move response)).err() == .Some(.Unhandled)
+    }
+}
+
+test "background profiles change only affected groups and never replace device references" {
+    provide { Rooms } {
+        let h = managed_room()
+        assert h.replicate(5, 8) && h.attach(7, 3)
+        let a = h.connect(Connect { target: "sam" })?
+        assert h.receive(a, JOIN_ROOM, false) == .Accepted
+        assert next_text(mut h, a).contains("phx_reply")
+        let state = next_text(mut h, a)
+        assert state.contains("5.8.1") && !state.contains("label")
+        assert observed(mut h).len() == 1
+        let ticket = h.profile_ticket("room:1")?
+        let b = h.connect(Connect { target: "sam" })?
+        assert h.receive(b, JOIN_ROOM, false) == .Accepted
+        let stale = ticket.resolve(profile_rows("sam", "obsolete"))?
+        assert (try h.apply_profiles(move stale)).err() == .Some(.Stale)
+        assert observed(mut h).len() == 1
+        assert next_text(mut h, a).contains("5.8.2")
+        let _ = h.pop(b)
+        let _ = h.pop(b)
+        let sent = h.publications() ?? []
+        assert sent.len() == 2
+        let older = h.profile_ticket("room:1")?
+        let newer = h.profile_ticket("room:1")?
+        let late = older.resolve(profile_rows("sam", "old"))?
+        let current = newer.resolve(profile_rows("sam", "first"))?
+        assert h.apply_profiles(move current)?.delivered == 2
+        assert (try h.apply_profiles(move late)).err() == .Some(.Stale)
+        for peer in [a, b] {
+            let text = next_text(mut h, peer)
+            assert text.contains("presence_diff") && text.contains("first") && !text.contains("old")
+            assert text.contains("5.8.1") && text.contains("5.8.2")
+        }
+        assert !h.has_publications() && !h.has_presence_events()
+        assert !std.json.encode(h.presence_state("room:1")).contains("first")
+        let again = h.profile_ticket("room:1")?
+        assert h.apply_profiles(again.resolve(profile_rows("sam", "first"))?)?.delivered == 0
+        assert h.pop(a).is_none() && h.pop(b).is_none()
+        let (group, details) = h.presence_details("room:1", "sam")
+        assert group.metas.len() == 2 && details.is_some()
+        let viewer = h.connect(Connect { target: "jo" })?
+        assert h.receive(viewer, JOIN_ROOM, false) == .Accepted
+        let _ = h.pop(viewer)
+        let initial = next_text(mut h, viewer)
+        assert initial.contains("first") && initial.contains("5.8.1")
+        let journal = observed(mut h)
+        assert journal.len() == 1 && !journal[0].state.contains("first")
+        let remove = h.profile_ticket("room:1")?
+        assert h.apply_profiles(remove.resolve(Map.new())?)?.delivered == 3
+        let removed = next_text(mut h, viewer)
+        assert removed.contains("sam") && !removed.contains("jo\"") && !removed.contains("label")
+        assert !(h.presence_json("room:1", 2048) ?? "").contains("first")
+    }
+}
+
+test "profile limits reject incomplete keys and oversized updates without damaging mailboxes" {
+    provide { Rooms } {
+        let h = managed_room(ProfileLimits { keys: 1 }, 96)
+        let a = h.connect(Connect { target: "sam" })?
+        assert h.receive(a, JOIN_ROOM, false) == .Accepted
+        let _ = h.pop(a)
+        let _ = h.pop(a)
+        let _ = observed(mut h)
+        let initial = h.profile_ticket("room:1")?
+        let name = ""
+        for _ in 0..100 { name.push("x") }
+        let update = initial.resolve(profile_rows("sam", name))?
+        assert (try h.apply_profiles(move update)).err() == .Some(.TooLarge)
+        assert h.pop(a).is_none() && !h.full(a)
+        assert !(h.presence_json("room:1", 1024) ?? "").contains("label")
+        // The complete projection fits but the diff envelope would not.
+        let raw = h.presence_json("room:1", 1024) ?? ""
+        h.metadata.state_bytes = raw.len() + 12
+        let envelope = h.profile_ticket("room:1")?
+        assert (try h.apply_profiles(envelope.resolve(profile_rows("sam", "a"))?)).err() == .Some(.TooLarge)
+        assert h.pop(a).is_none() && !h.full(a) && h.metadata.profiles[0].used == 0
+        h.metadata.state_bytes = 96
+        let b = h.connect(Connect { target: "bea" })?
+        assert h.receive(b, JOIN_ROOM, false) == .Accepted
+        let _ = observed(mut h)
+        assert (try h.profile_ticket("room:1")).err() == .Some(.TooLarge)
+        let tiny = managed_room(ProfileLimits {}, 2)
+        let viewer = tiny.connect(Connect { target: "sam" })?
+        assert tiny.receive(viewer, JOIN_ROOM, false) == .Accepted
+        let _ = observed(mut tiny)
+        assert (try tiny.profile_ticket("room:1")).err() == .Some(.TooLarge)
+    }
+}
+
+test "prepared cache accounting isolates rooms and releases the last device's fields" {
+    provide { Rooms } {
+        let h = managed_room(ProfileLimits { profile_bytes: 24, cache_bytes: 32 })
+        let a = h.connect(Connect { target: "sam" })?
+        let b = h.connect(Connect { target: "bea" })?
+        assert h.receive(a, JOIN_ROOM, false) == .Accepted
+        assert h.receive(b, JOIN_OTHER, false) == .Accepted
+        let _ = observed(mut h)
+        let invalid = h.profile_ticket("room:1")?
+        assert (try invalid.resolve(profile_rows("sam", "this field is too long"))).err() == .Some(.TooLarge)
+        let first = h.profile_ticket("room:1")?
+        let second = h.profile_ticket("room:2")?
+        assert h.apply_profiles(first.resolve(profile_rows("sam", "one"))?)?.delivered == 1
+        let denied = second.resolve(profile_rows("bea", "two"))?
+        assert (try h.apply_profiles(move denied)).err() == .Some(.TooLarge)
+        assert (h.presence_json("room:1", 256) ?? "").contains("one")
+        assert !(h.presence_json("room:2", 256) ?? "").contains("two")
+        assert h.disconnect(a)
+        let _ = observed(mut h)
+        assert h.metadata.profiles[0].used == 0
+        let waiting = h.profile_ticket("room:2")?
+        assert h.apply_profiles(waiting.resolve(profile_rows("bea", "two"))?)?.delivered == 1
+        assert (h.presence_json("room:2", 256) ?? "").contains("two")
+        let again = h.connect(Connect { target: "sam" })?
+        assert h.receive(again, JOIN_ROOM, false) == .Accepted
+        let _ = h.pop(again)
+        assert !next_text(mut h, again).contains("one")
+    }
+}
+
+test "an overflow or a detached owner fences the previous work before observer resync" {
+    provide { Rooms } {
+        let h = managed_room(ProfileLimits {}, 128, 1)
+        assert h.replicate(1, 11)
+        let old = h.profile_ticket("room:1")?
+        let a = h.connect(Connect { target: "one" })?
+        let b = h.connect(Connect { target: "two" })?
+        assert h.receive(a, JOIN_ROOM, false) == .Accepted
+        assert h.receive(b, JOIN_ROOM, false) == .Accepted
+        assert (try h.apply_profiles(old.resolve(Map.new())?)).err() == .Some(.Stale)
+        assert (try h.profile_ticket("room:1")).err() == .Some(.Busy)
+        let reset = observed(mut h)
+        assert reset.len() == 1 && reset[0].source.is_none()
+        assert h.profile_ticket("room:1")?.keys().len() == 2
+        let remote = Hub.new(Limits {})
+        assert remote.replicate(2, 22) && h.attach(2, 22) && remote.attach(1, 11)
+        let c = remote.connect(Connect { target: "three" })?
+        assert remote.receive(c, JOIN_OTHER, false) == .Accepted
+        transfer(mut h, 2, 22, remote.publications() ?? [])
+        let _ = observed(mut h)
+        // Even without a local recipient to receive a diff, a profile
+        // must fit in a complete snapshot before entering the cache.
+        let large = h.profile_ticket("room:2")?
+        let label = ""
+        for _ in 0..100 { label.push("x") }
+        assert (try h.apply_profiles(large.resolve(profile_rows("three", label))?)).err() == .Some(.TooLarge)
+        assert h.metadata.profiles[0].used == 0
+        let job = h.profile_ticket("room:2")?
+        assert job.keys().len() == 1 && job.keys()[0] == "three"
+        assert h.detach(2, 22)
+        let stale = job.resolve(profile_rows("three", "remote"))?
+        assert (try h.apply_profiles(move stale)).err() == .Some(.Stale)
+        let _ = observed(mut h)
+        assert h.profile_ticket("room:2")?.keys().is_empty()
+    }
+}
+
+test "a full profile recipient cannot delay a different client or reset the directory" {
+    provide { Rooms } {
+        let h = Hub.new(Limits { queue_packets: 3 })
+        assert h.watch_presence(PresenceWatch {
+            topics: ["room:1"], profiles: .Some(ProfileLimits {}),
+        })
+        let slow = h.connect(Connect { target: "stalled" })?
+        let fast = h.connect(Connect { target: "reader" })?
+        assert h.receive(slow, JOIN_ROOM, false) == .Accepted
+        assert h.receive(fast, JOIN_ROOM, false) == .Accepted
+        // The first reader has a reply, an initial snapshot and a join
+        // diff queued. The second reader has drained its initial state.
+        assert !h.full(slow)
+        let _ = h.pop(fast)
+        let _ = h.pop(fast)
+        let _ = observed(mut h)
+        let job = h.profile_ticket("room:1")?
+        let change = job.resolve(profile_rows("reader", "online"))?
+        let receipt = h.apply_profiles(move change)?
+        assert receipt.delivered == 1 && receipt.refused == 1
+        assert h.full(slow) && !h.full(fast)
+        assert next_text(mut h, fast).contains("online")
+        assert (h.presence_json("room:1", 1024) ?? "").contains("online")
+        assert observed(mut h).is_empty()
+    }
+}

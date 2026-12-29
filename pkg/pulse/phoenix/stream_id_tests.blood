@@ -1,0 +1,117 @@
+namespace phxview
+
+test "the stream row ID round trips through a hyphenated container and every allowed key" {
+    let stream = Stream.new("weather", "observations", "field-log")?
+    let long = ""
+    for _ in 0..128 { long.push("z") }
+    for key in ["a", "0", "_", "-", "entry-007", "-site_A--2", long.clone()] {
+        let id = stream.dom_id(key)?
+        assert id == "field-log-$key"
+        assert stream.key_from_dom_id(id)? == key
+    }
+    for key in ["", "a/b", "unsafe\"id", "a.b", "a b", "é", "${long}z"] {
+        assert (try stream.dom_id(key)) is .Err(.InvalidStream)
+    }
+    for invalid in [
+        "", "field", "field-log", "field-log-", "field-log-1/2", "field-log-#row",
+        "field-log-row ", "FIELD-log-0", "field-logx-0", "field-log/1", "#field-log-id",
+        "weather-observations", "other-log-1", "field-log-${long}z",
+    ] { assert (try stream.key_from_dom_id(invalid)) is .Err(.InvalidStream) }
+}
+
+test "a row ID deletes the same item and consumes the same budget as its key" {
+    let stream = Stream.new("weather", "observations", "regional-log", StreamOptions { rows: 2, bytes: 6 })?
+    let batch = stream.batch()
+    batch.delete_by_dom_id("regional-log-N-1")?
+    assert batch.len() == 1 && batch.bytes() == 3
+    assert (try batch.delete("N-1")) is .Err(.DuplicateItem)
+    assert (try batch.insert("N-1", html.Html.empty())) is .Err(.DuplicateItem)
+    assert (try batch.delete_by_dom_id("foreign-N-2")) is .Err(.InvalidStream)
+    assert (try batch.delete_by_dom_id("regional-log-N-22")) is .Err(.StreamCapacity)
+    assert batch.len() == 1 && batch.bytes() == 3
+    batch.delete("N-2")?
+    assert (try batch.delete_by_dom_id("regional-log-N-2")) is .Err(.DuplicateItem)
+    assert (try batch.delete_by_dom_id("regional-log-x")) is .Err(.StreamCapacity)
+    assert batch.len() == 2 && batch.bytes() == 6
+    let page = stream_fixture(stream)?
+    let wire = Projection.mount("weather", page)?
+    let plain = stream.batch()
+    plain.delete("N-1")?
+    plain.delete("N-2")?
+    let encoded = wire.encode_stream(page, [batch.clone()])?
+    assert encoded == wire.stream_reply(page, [plain])?.encode()
+    assert encoded.contains(r#"["regional-log",[],["regional-log-N-1","regional-log-N-2"]]"#)
+    assert (try wire.join_with_streams(page, [batch.clone()])) is .Err(.InvalidStream)
+    batch.reset()
+    batch.delete_by_dom_id("regional-log-N-1")?
+    assert batch.len() == 1 && batch.bytes() == 3
+}
+
+test "a browser row ID survives a move, deletes only its own row and can be seeded again" {
+    for kind in [StreamKind.List, .Ordered, .Group] {
+        let stream = Stream.new("weather", "observations", "regional-log", StreamOptions { kind })?
+        let page = stream_fixture(stream)?
+        let wire = Projection.mount("weather", page)?
+        let client = TestClient.new("weather")?
+        let id = stream.dom_id("cold-front")?
+        let seed = stream.batch()
+        seed.insert("cold", html.strict"<p>Cold</p>"?)?
+        seed.insert("cold-front", html.strict"<p>Front</p>"?)?
+        let native = wire.document_with_streams(page, [seed.clone()])?
+        assert native.as_str().contains("id=\"$id\"")
+        let join = wire.join_stream_payload(page, [seed])?
+        let _ = client.accept(channels.Join { accept: true, response: join.clone() })?
+        assert client.render()? == native.as_str()
+        let reorder = stream.batch()
+        reorder.move_to("cold-front", html.strict"<p>Moved</p>"?, .Some(0))?
+        let _ = client.reply(wire.stream_payload(page, [reorder])?)?
+        let current = client.stream("observations") ?? fail Error.UnknownTarget
+        assert current.keys()[0] == "cold-front"
+        assert client.row_by_dom_id("observations", id) == .Some("<p>Moved</p>")
+        assert client.row_by_dom_id("observations", "other-cold-front").is_none()
+        assert client.row_by_dom_id("observations", "regional-log-").is_none()
+        assert client.row_by_dom_id("heading", id).is_none()
+        assert client.row_by_dom_id("missing", id).is_none()
+        let hide = stream.batch()
+        hide.delete_by_dom_id(id)?
+        let payload = wire.stream_payload(page, [hide])?
+        for _ in 0..2 {
+            let _ = client.reply(payload)?
+            assert client.row("observations", "cold-front").is_none()
+            assert client.row_by_dom_id("observations", id).is_none()
+            assert client.row("observations", "cold") == .Some("<p>Cold</p>")
+            assert !client.render()?.contains("id=\"$id\"")
+        }
+        let _ = client.accept(channels.Join { accept: true, response: move join })?
+        assert client.render()? == native.as_str()
+    }
+}
+
+test "a malformed replay after a valid deletion preserves all previously received rows" {
+    let stream = Stream.new("weather", "observations", "north")?
+    let page = stream_fixture(stream)?
+    let wire = Projection.mount("weather", page)?
+    let client = TestClient.new("weather")?
+    let seed = stream.batch()
+    seed.insert("first", html.strict"<p>First</p>"?)?
+    seed.insert("next", html.strict"<p>Next</p>"?)?
+    client.mount(wire.join_with_streams(page, [seed])?.get("rendered")?)?
+    let original = client.render()?
+    let changes = stream.batch()
+    changes.delete("first")?
+    changes.update("next", html.strict"<p>Changed</p>"?)?
+    let expected = wire.stream_reply(page, [changes])?.get("diff")?.encode()
+    for (part, replacement) in [
+        ("north-next", "foreign-next"), ("north-first", "north-"),
+        (r#""0":"north-next""#, r#""0":"north-first""#),
+    ] {
+        let malformed = std.text.replace(expected, part, replacement)
+        assert malformed != expected
+        let edits = std.json.Value.parse(malformed)?
+        assert (try client.apply(edits)) is .Err(.InvalidStream)
+        assert client.render()? == original
+    }
+    client.apply(std.json.Value.parse(expected)?)?
+    assert client.row_by_dom_id("observations", "north-first").is_none()
+    assert client.row_by_dom_id("observations", "north-next") == .Some("<p>Changed</p>")
+}

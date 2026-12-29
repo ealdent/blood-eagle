@@ -1,0 +1,75 @@
+namespace layers
+
+/// Model one worker offer and one collected result. The caller parses
+/// the same request and reuses the same completion buffer in both modes.
+priv layer PayloadLane: http.WorkerLane needs { http.WorkerLane } {
+    fn is_active() -> bool { true }
+    fn claim_reactor(_id: u64, move wake: http.OffloadWake) -> bool {
+        wake.release()
+        true
+    }
+    fn try_submit(_id: u64, _conn: http.ConnId, meta: http.RequestMeta, move req: http.Request,
+        move _body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        if meta.route_id.black_box() == 1 { return .Ok(()) }
+        .Err((http.Overloaded { in_flight: 8, max_in_flight: 8, retry_after_secs: .Some(1) }, move req))
+    }
+    fn drain_into(_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        out.push(http.OffloadResult<http.Outcome> { conn: http.ConnId { slot: 3, gen: 2 }, value: .Abort })
+        1
+    }
+    ..
+}
+
+priv fn payload_cycles(mut b: std.perf.Bencher, wire: str, length: u64, rejected: bool, busy: bool)
+    -> u64 needs { http.WorkerLane } {
+    if !http.WorkerLane.claim_reactor(4, http.OffloadWake.none()) { return 0 }
+    defer http.WorkerLane.release_reactor(4)
+    let conn = http.ConnId { slot: 3, gen: 2 }
+    let meta = http.RequestMeta { conn_id: conn, route_id: if busy { 2 } else { 1 } }
+    let out: Vec<http.OffloadResult<http.Outcome>> = []
+    let total = 0u64
+    while b.step() {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(wire)
+        let scan = 0u64
+        let .Whole { req } = http.next_request(bytes.view_of(), mut scan, 8192) else { return 0 }
+        let request = http.Request.from_wire(req, move bytes)
+        let body: http.CompletedBody = if length == 0 { .Empty } else { .Buffered }
+        match http.WorkerLane.try_submit(4, conn, meta, move request, move body) {
+            .Ok(()) => {
+                if rejected || http.WorkerLane.drain_into(4, mut out) != 1 { return 0 }
+                let result = out.try_pop() ?? return 0
+                total = total.wrapping_add(result.conn.slot.to_u64())
+            },
+            .Err((_, original)) => {
+                if !rejected || original.body_bytes().len() != length { return 0 }
+                total = total.wrapping_add(original.body_bytes().len())
+            },
+        }
+    }
+    total
+}
+
+priv fn payload_case(mut b: std.perf.Bencher, length: u64, limit: u64, busy: bool = false) -> u64 {
+    let wire = "POST /echo HTTP/1.1\r\nHost: local\r\nContent-Length: $length\r\n\r\n"
+    wire.push(std.text.repeat("a", length))
+    provide { http.WorkerLane.None, PayloadLane } {
+        if limit == 0 { return payload_cycles(mut b, wire, length, busy, busy) }
+        let budget = endpoint.BodyBudget.new(limit) ?? return 0
+        defer budget.release()
+        provide { endpoint.LimitBodies(budget, endpoint.Limits { max_in_flight: 8 }) } {
+            let total = payload_cycles(mut b, wire, length, busy || length > limit, busy)
+            let counts = budget.snapshot()
+            if counts.held_bytes != 0 || (counts.refused > 0) != (length > limit) { return 0 }
+            total
+        }
+    }
+}
+
+pub fn bench_payload_empty(mut b: std.perf.Bencher) -> u64 { payload_case(mut b, 0, 0) }
+pub fn bench_payload_empty_capped(mut b: std.perf.Bencher) -> u64 { payload_case(mut b, 0, 4096) }
+pub fn bench_payload_full(mut b: std.perf.Bencher) -> u64 { payload_case(mut b, 4096, 0) }
+pub fn bench_payload_full_capped(mut b: std.perf.Bencher) -> u64 { payload_case(mut b, 4096, 4096) }
+pub fn bench_payload_busy(mut b: std.perf.Bencher) -> u64 { payload_case(mut b, 4096, 0, true) }
+pub fn bench_payload_rollback(mut b: std.perf.Bencher) -> u64 { payload_case(mut b, 4096, 4096, true) }
+pub fn bench_payload_reject(mut b: std.perf.Bencher) -> u64 { payload_case(mut b, 4096, 4095) }

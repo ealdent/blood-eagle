@@ -1,0 +1,79 @@
+namespace socketlog
+
+priv fn sample() -> channels.Batch {
+    channels.Batch { counts: channels.Counts {}, dropped: 7, events: [
+        channels.Observation { operation: .Connect, transport: .WebSocket, peer: 9 },
+        channels.Observation { operation: .Join, transport: .WebSocket, peer: 9, channel: 17 },
+        channels.Observation { operation: .Dispatch, transport: .WebSocket, peer: 9, channel: 17 },
+        channels.Observation { operation: .Failure, transport: .LongPoll, cause: .Denied },
+        channels.Observation { operation: .Overload, transport: .Application, cause: .MessageBytes },
+    ] }
+}
+
+priv fn normal(queue: telemetry.Buffer) {
+    provide { Policy.Normal, Observe(queue) } {
+        diagnostics.Hooks.events(500, sample())
+    }
+}
+
+priv fn verbose(queue: telemetry.Buffer) {
+    provide { Policy.Verbose, Observe(queue) } {
+        diagnostics.Hooks.events(500, sample())
+        assert queue.stats().full == 3 && queue.stats().queued == 4
+        queue.close()
+        diagnostics.Hooks.events(501, sample())
+        assert queue.stats().closed == 6
+    }
+}
+
+priv fn drain(queue: telemetry.Buffer) {
+    provide { Policy.Normal, Observe(queue) } {
+        diagnostics.Hooks.draining(socket.DrainProgress { phase: .Started, total: 5 })
+        diagnostics.Hooks.draining(socket.DrainProgress { phase: .Complete, total: 5, released: 5 })
+        diagnostics.Hooks.draining(socket.DrainProgress {
+            phase: .Deadline, total: 6, released: 5, forced: 1, groups: 2, elapsed_ms: 80,
+        })
+    }
+}
+
+test "default logs preserve lifecycle order, failures and observer loss, skipping dispatches" {
+    let queue = telemetry.Buffer.new(8)?
+    defer queue.release()
+    normal(queue)
+    queue.close()
+    assert queue.take() is .Some(telemetry.Record { event: "socket.connect", level: .Info,
+        context: .Socket { peer: 9, channel: 0, transport: .WebSocket, at_ms: 500 }, .. })
+    assert queue.take() is .Some(telemetry.Record { event: "channel.join", level: .Info,
+        context: .Socket { peer: 9, channel: 17, transport: .WebSocket, at_ms: 500 }, .. })
+    assert queue.take() is .Some(telemetry.Record { event: "socket.failure", level: .Warn, stage: "denied",
+        context: .Socket { transport: .LongPoll, .. }, .. })
+    assert queue.take() is .Some(telemetry.Record { event: "socket.overload", level: .Warn, stage: "message_bytes",
+        context: .Socket { transport: .Application, .. }, .. })
+    assert queue.take() is .Some(telemetry.Record { event: "socket.dropped", level: .Warn,
+        context: .Loss { at_ms: 500, missed: 7 }, .. })
+    assert queue.take().is_none()
+}
+
+test "verbose dispatches share the request budget and shed excess records" {
+    let queue = telemetry.Buffer.new(4)?
+    defer queue.release()
+    assert queue.record(telemetry.Record { event: "endpoint.start" }) == .Accepted
+    verbose(queue)
+    assert queue.take() is .Some(telemetry.Record { event: "endpoint.start", context: .Http, .. })
+    assert queue.take() is .Some(telemetry.Record { event: "socket.connect", .. })
+    assert queue.take() is .Some(telemetry.Record { event: "channel.join", .. })
+    assert queue.take() is .Some(telemetry.Record { event: "channel.dispatch", level: .Debug, .. })
+    assert queue.take().is_none()
+}
+
+test "drain records distinguish normal completion and a deadline" {
+    let queue = telemetry.Buffer.new(3)?
+    defer queue.release()
+    drain(queue)
+    queue.close()
+    assert queue.take() is .Some(telemetry.Record { event: "socket.drain", stage: "started", level: .Info, .. })
+    assert queue.take() is .Some(telemetry.Record { event: "socket.drain", stage: "complete", level: .Info, .. })
+    assert queue.take() is .Some(telemetry.Record { event: "socket.drain", stage: "deadline", level: .Warn,
+        context: .Drain { total: 6, released: 5, forced: 1, groups: 2, elapsed_ms: 80 }, .. })
+    assert queue.take().is_none()
+}

@@ -1,0 +1,69 @@
+namespace cluster_chat
+
+@derive(Copy, Eq)
+priv enum Chapter { Plain, Intercepted, Addressed, Renewal }
+
+priv fn chapter_member(mut hub: channels.Hub, peer: u64, index: u64, mode: Chapter)
+    -> bool needs { channels.SocketHandler } {
+    let join = if mode == .Plain {
+        r#"["1","1","room:books","phx_join",{"observe":true}]"#
+    } else if mode == .Addressed {
+        r#"["1","1","room:books","phx_join",{"observe":true,"delivery":"private"}]"#
+    } else if mode == .Renewal && index < 8 {
+        r#"["1","1","room:books","phx_join",{"observe":true,"delivery":"once"}]"#
+    } else if mode == .Renewal && index < 16 {
+        r#"["1","1","room:books","phx_join",{"observe":true,"delivery":"refresh"}]"#
+    } else {
+        r#"["1","1","room:books","phx_join",{"observe":true,"delivery":"normal"}]"#
+    }
+    if hub.receive(peer, join, false) != .Accepted { return false }
+    hub.joined(peer, "room:books") && hub.pop(peer).is_some() && hub.pop(peer).is_some()
+}
+
+// Ordinary publications measure delivery and draining. The chapter end
+// case also measures the sixteen replacement joins with empty snapshots.
+// Reusing a client tag still creates a new owner generation every time.
+priv fn chapter_publish(mut b: std.perf.Bencher, mode: Chapter) -> u64 {
+    let renew = mode == .Renewal
+    let routes = room_routes() ?? return 0
+    provide { Rooms(routes) } {
+        let hub = channels.Hub.new(channels.Limits {})
+        let readers: Vec<u64> = []
+        for i in 0..64 {
+            let target = if mode == .Addressed { "?name=long-public-reader-identifier-$i" }
+                else { "?name=reader$i" }
+            let id = hub.connect(channels.Connect { target: move target }) ?? return 0
+            if !chapter_member(mut hub, id, i, mode) { return 0 }
+            readers.push(id)
+        }
+        hub.acknowledge()
+        let event = channels.Push { event: if renew { "chapter_end" } else { "message" } }
+        if mode == .Addressed {
+            let text = r#"{"body":"Please put this title back on the reading list","tags":["book","review"],"status":{"read":true,"page":42}}"#
+            let value = std.json.decode<std.json.Value>(text) ?? return 0
+            event.payload = channels.Payload.json(value)
+        }
+        let endings = if renew { 16u64 } else { 0u64 }
+        let total = 0u64
+        while b.step() {
+            let receipt = hub.publish("room:books", .None, event) ?? return 0
+            if receipt.filtered != endings || receipt.delivered != 64 - endings { return 0 }
+            for id in readers {
+                let .Some(packet) = hub.pop(id) else { return 0 }
+                total = total.wrapping_add(packet.bytes.len().black_box())
+            }
+            for i in 0..endings {
+                if hub.joined(readers[i], "room:books") || !chapter_member(mut hub, readers[i], i, mode) {
+                    return 0
+                }
+            }
+            hub.acknowledge()
+        }
+        total
+    }
+}
+
+pub fn bench_chapter_send_plain(mut b: std.perf.Bencher) -> u64 { chapter_publish(mut b, .Plain) }
+pub fn bench_chapter_send_intercepted(mut b: std.perf.Bencher) -> u64 { chapter_publish(mut b, .Intercepted) }
+pub fn bench_chapter_end(mut b: std.perf.Bencher) -> u64 { chapter_publish(mut b, .Renewal) }
+pub fn bench_addressed_room(mut b: std.perf.Bencher) -> u64 { chapter_publish(mut b, .Addressed) }

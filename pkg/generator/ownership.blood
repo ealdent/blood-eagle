@@ -1,0 +1,260 @@
+namespace generator
+
+priv fn scope_capable(kind: str) -> bool {
+    kind == "schema" || kind == "context" || kind == "resource" || kind == "pulse" ||
+        web_feature(kind) || socket_feature(kind)
+}
+
+priv fn requested_scope(f: Feature) -> bool {
+    scope_capable(f.kind) && f.options.contains("scope")
+}
+
+/// A schema fixes ownership once. All of its presentations and later
+/// contexts inherit that choice, even when no flags are supplied.
+priv fn owned(p: Project, f: Feature) -> bool {
+    for item in p.features {
+        if item.kind == "schema" && item.model == f.model { return requested_scope(item) }
+    }
+    false
+}
+
+/// A validated project fixes a scope for all presentations of a model.
+/// Reuse it for the whole registry pass, including JSON and HTML siblings.
+priv fn scoped_models(p: Project) -> Set<str> {
+    let models: Set<str> = Set.new()
+    for f in p.features {
+        if f.kind == "schema" && requested_scope(f) { let _ = models.insert(f.model.clone()) }
+    }
+    models
+}
+
+priv fn scoped_web(p: Project) -> bool {
+    let models = scoped_models(p)
+    for f in p.features {
+        if (f.kind == "pulse" || web_feature(f.kind)) && models.contains(f.model) { return true }
+    }
+    false
+}
+
+priv fn scoped_socket(p: Project) -> bool {
+    for f in p.features {
+        if f.kind == "socket" { return requested_scope(f) }
+    }
+    false
+}
+
+priv fn principal_name(p: Project) -> str {
+    for f in p.features {
+        if f.kind == "auth" { return snake(f.model) }
+    }
+    ""
+}
+
+priv fn validate_scope_options(p: Project, f: Feature) fails { Error } {
+    if f.kind == "notifier" || f.kind == "auth" || f.options.is_empty() { return }
+    let conditional = (f.kind == "json" || f.kind == "resource") && f.options.contains("conditional")
+    if conditional {
+        if by_model(p, "json", f.model).is_some() { fail reject("a JSON handler already exists for ${f.model}") }
+        if f.options == ["conditional"] { return }
+    }
+    if f.kind == "pulse" && !requested_scope(f) && pulse_browser_options(f) { return }
+    if f.kind == "release" && f.options == ["docker"] { return }
+    if report_options(f) { return }
+    if socket_feature(f.kind) && f.options == ["worker"] { return }
+    let reactive = f.kind == "pulse" && pulse_browser_options(f)
+    let worker = socket_feature(f.kind) && f.options == ["scope", "worker"]
+    let scoped_json = conditional && f.options == ["scope", "conditional"]
+    if !requested_scope(f) || (f.options != ["scope"] && !reactive && !worker && !scoped_json) {
+        fail reject("unexpected feature options")
+    }
+    if !library(p) && !contains_kind(p, "auth") { fail reject("generate authentication before adding an account scope") }
+    if socket_feature(f.kind) {
+        if contains_kind(p, "socket") && !scoped_socket(p) {
+            fail reject("an existing public socket cannot be converted in place")
+        }
+    } else if by_model(p, "schema", f.model) is .Some(schema) {
+        if !requested_scope(schema) { fail reject("an existing public schema cannot be converted in place") }
+    }
+}
+
+/// The auth feature is the application-wide default for future requests.
+/// Installed schemas and sockets always keep their own explicit scope.
+pub fn default_scope(p: Project) -> bool {
+    for f in p.features {
+        if f.kind == "auth" { return f.options.contains("default_scope") }
+    }
+    false
+}
+
+priv fn append_for_scope(mut p: Project, f: Feature, policy: Reuse) fails { Error } {
+    if policy.no_scope || !scope_capable(f.kind) || requested_scope(f) || !default_scope(p) {
+        append_features(mut p, f)?
+        return
+    }
+    // A default must never expose a public schema because an auth
+    // directive was added later. Require the caller to opt out explicitly.
+    let prior = if socket_feature(f.kind) {
+        contains_kind(p, "socket") && !scoped_socket(p)
+    } else if by_model(p, "schema", f.model) is .Some(schema) {
+        !requested_scope(schema)
+    } else { false }
+    if prior { fail reject("the existing declaration is public, use --no-scope to keep it public") }
+    let scoped = f.clone()
+    // CLI and typed requests share the same option order after expansion.
+    if f.options == ["worker"] { scoped.options = ["scope", "worker"] }
+    else if f.options == ["conditional"] { scoped.options = ["scope", "conditional"] }
+    else { scoped.options.push("scope") }
+    validate_scope_options(p, scoped)?
+    append_features(mut p, scoped)?
+}
+
+priv fn test_repository(source: str, scoped: bool) -> str {
+    if !scoped { return source.clone() }
+    let sample = r#"            let reader = auth.Scope {
+                user: auth.User {
+                    id: 1, email: "one@example.test", subject: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                },
+                authenticated_at: 1, expires_at: 300,
+            }
+            provide { @model@Repository(sender, reader)"#
+    source.replace("            provide { @model@Repository(sender)", sample)
+}
+
+priv fn isolation_test(schema: Feature) -> str {
+    let other = if has_references(schema) {
+        r#"                let .Err(Failure.Invalid(issue)) = try @store@.create(draft) else { fail Failure.Unavailable }
+                assert issue.code == "reference"
+"#
+    } else {
+        r#"                let own = @store@.create(draft)?
+                assert @store@.list(@first_page@)? == [own.clone()]
+"#
+    }
+    let source = r#"
+test "@table@ operations are private to one account subject" {
+    provide { std.sys.Clock.Live@random_clock@, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _ = migrate()?
+@seed@        let queue = repo.Queue.new<Command, Result<Reply, Failure>>(8)?
+        defer queue.release()
+        let sender = queue.sender()
+        defer sender.release()
+        let one = auth.Scope {
+            user: auth.User { id: 1, email: "one@example.test", subject: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" },
+            authenticated_at: 1, expires_at: 300,
+        }
+        // A new account directory can reuse the same local ID or email.
+        let another = one.clone()
+        another.user.subject = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+        scope {
+            let owner = fork { database_owner(queue) }
+            defer { queue.close(); std.tasks.Task.join_ok<()>(move owner) }
+            let .Ok(draft) = validate_@key@([@examples@]) else { fail Failure.Unavailable }
+            let row = provide { @model@Repository(sender, one) } {
+                @store@.create(draft)?
+            }
+@other_key@            provide { @model@Repository(sender, another) } {
+                assert @store@.list(@first_page@)?.is_empty()
+                assert (try @store@.get(@row_key@)) == .Err(Failure.Missing)
+                assert (try @store@.update(@row_key@, row.version, draft)) == .Err(Failure.Missing)
+                assert (try @store@.delete(@row_key@, row.version)) == .Err(Failure.Missing)
+@other@            }
+            provide { @model@Repository(sender, one) } {
+                assert @store@.get(@row_key@)? == row
+                assert @store@.list(@first_page@)? == [row.clone()]
+            }
+        }
+    }
+}
+"#
+    source.replace("@other@", other)
+}
+
+priv fn account_entry(p: Project) -> bool { scoped_web(p) || scoped_socket(p) }
+
+priv fn scope_route(p: Project, f: Feature, first: u64) -> str {
+    let code = r#"    table.push(routes.Route {
+        id: @index@, method: .Get, pattern: "@mount_prefix@/@table@/scope", handler: "@table@.scope",
+        pipelines: ["accounts"], middleware: ["headers"], presentation: "json", max_body: .Some(0),
+        services: ["session", "auth.Accounts"], source: "@file@",
+        sources: [routes.Source { stage: "authorization", file: "@file@", symbol: "request_account" }],
+        focused_test: "blood test -k @table@",
+    })
+"#
+    template(code.replace("@index@", "${first + 15}").replace("@file@", p.file("registry.blood")), p, f)
+}
+
+priv fn scoped_helpers(p: Project) -> str {
+    let public_scope = account_entry(p)
+    if !public_scope && !contains_kind(p, "vitals") { return "" }
+    let fields = if public_scope { r#"@derive(std.Json)
+priv struct AccountInfo {
+    subject: str,
+    csrf_token: str,
+}
+
+"# } else { "" }
+    let source = r#"priv struct VerifiedAccount {
+    actor: auth.Scope,
+    state: session.Session,
+    now: u64,
+}
+
+@fields@/// Resolve the grant before each request. No URL, form field or caller-
+/// supplied header supplies an ownership key to the repository.
+priv fn request_account(req: http.Request, config: session.Config, keys: session.Keys, api: bool)
+    -> Result<VerifiedAccount, u16> needs { auth.Accounts, std.sys.Clock, std.sys.Random } {
+    if req.header("Origin") is .Some(origin) {
+        if config.origin != .Some(origin) { return .Err(403) }
+    }
+    let time = std.sys.Clock.wall().ns
+    if time < 0 { return .Err(503) }
+    let now = time.to_u64() / 1000000000
+    let state = session.load(req, config, keys, now) ?? return .Err(503)
+    let actor = current_@account@(state, now) catch {
+        auth.Error.Expired | auth.Error.InvalidCredentials => return .Err(401),
+        _ => return .Err(503),
+    }
+    // HTML and Pulse handlers check their form token when decoding the body.
+    if api { state.protect(config, req) ?? return .Err(403) }
+    .Ok(VerifiedAccount { actor, state, now })
+}
+
+"#
+    if public_scope {
+        source.push(r#"priv fn account_response(req: http.Request, config: session.Config, keys: session.Keys)
+    -> http.Response needs { auth.Accounts, std.sys.Clock, std.sys.Random } {
+    let result = request_account(req, config, keys, true)
+    let response = match result {
+        .Err(status) => controller.problem(.Json, status),
+        .Ok(access) => http.Response.json(200, AccountInfo {
+            subject: access.actor.user.subject.clone(), csrf_token: access.state.csrf(),
+        }),
+    }
+    response.with_header("Cache-Control", "private, no-store").with_header("Cross-Origin-Resource-Policy", "same-origin")
+}
+
+"#)
+    }
+    source.replace("@fields@", fields).replace("@account@", principal_name(p))
+}
+
+priv fn scoped_call(p: Project, f: Feature, name: str, args: str, first: u64) -> str {
+    let is_api = f.kind == "json"
+    let more = if is_api { "" } else if f.kind == "pulse" { ", access" } else { ", access.state, access.now" }
+    let kind = if is_api { ".Json" } else { ".Html" }
+    let source = r#"        if route.id >= @start@ && route.id < @end@ {
+            let access = match request_account(req, config, keys, @api@) {
+                .Err(status) => return controller.problem(@kind@, status).with_header("Cache-Control", "private, no-store"),
+                .Ok(checked) => checked,
+            }
+            return provide { @data@@model@Repository(sender, access.actor) } {
+                let response = @name@(@args@@more@)
+                response.with_header("Cache-Control", "private, no-store")
+            }
+        }
+"#
+    let text = source.replace("@start@", "$first").replace("@end@", "${first + 16}")
+        .replace("@api@", "$is_api").replace("@kind@", kind).replace("@name@", name)
+        .replace("@args@", args).replace("@more@", more)
+    template(text, p, f)
+}

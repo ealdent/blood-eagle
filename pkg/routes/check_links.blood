@@ -1,0 +1,175 @@
+namespace routes
+
+/// An encoded local link in a page, template or redirect fixture. A source
+/// is a public label such as "templates/header.blood:23", never request data.
+pub struct LinkExample {
+    pub target: str,
+    pub method: http.Method = .Get,
+    pub expected: Option<u32> = .None,
+    pub source: str = "",
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum LinkProblem {
+    BadTarget, Missing, WrongMethod, UnexpectedRoute, WarnOnVerify, WrongMount, MissingChild,
+}
+
+/// A report contains the location of the example and public route metadata.
+/// It omits captured fields, query values, fragments and host header values.
+@derive(Eq, Show, std.Json)
+pub struct LinkIssue {
+    pub index: u64,
+    pub source: str,
+    pub depth: u64,
+    pub method: str,
+    pub problem: LinkProblem,
+    pub expected: Option<u32>,
+    pub actual: Option<u32> = .None,
+    pub pattern: str = "",
+    pub handler: str = "",
+    pub route_source: str = "",
+    pub focused_test: str = "",
+    @std.Json(omit_empty: true) pub metadata: Map<str, str> = Map.new(),
+    pub allow: str = "",
+}
+
+/// A terminal declaration matched, but the application's dynamic route
+/// rule did not accept that particular path. An ordinary miss has no ID.
+pub fn LinkIssue.declined(problem: LinkIssue) -> bool {
+    problem.problem == .Missing && problem.actual.is_some()
+}
+
+priv fn issue(
+    example: LinkExample, index: u64, depth: u64, problem: LinkProblem, route: Option<view Route> = .None,
+) -> LinkIssue {
+    let report = LinkIssue {
+        index, source: example.source.clone(), depth, method: http.method_name(example.method),
+        problem, expected: example.expected,
+    }
+    if route is .Some(item) {
+        report.actual = .Some(item.id)
+        report.pattern = item.pattern.clone()
+        report.handler = item.handler.clone()
+        report.route_source = item.source.clone()
+        report.focused_test = item.focused_test.clone()
+        report.metadata = inspection_metadata(item.metadata)
+    }
+    report
+}
+
+priv fn check_example(
+    root: CheckTable, example: LinkExample, index: u64, through: [CheckMount],
+    accepts: |RouteInfo| -> bool, visit: |RouteInfo| -> (),
+) -> Option<LinkIssue> {
+    let target = example.target
+    if !target.starts_with("/") || target.starts_with("//") || !encoded_bytes(target, true) {
+        return .Some(issue(example, index, 0, .BadTarget))
+    }
+    // A fragment is never sent to the HTTP server. The raw query still
+    // goes through native target validation before selecting the first mount.
+    let end = target.find("#") ?? target.len()
+    let stop = 0u64
+    let size = 0u64
+    for depth in 0..through.len() + 1 {
+        let matched = if depth == 0 {
+            recognize(root.router, root.table, root.slots, example.method, target[0..end], root.host)
+        } else {
+            suffix_lookup(through[depth - 1].child, example.method, target, stop, size)
+        }
+        match matched {
+            .Missing => return .Some(issue(example, index, depth, .Missing)),
+            .BadTarget | .Options { .. } => return .Some(issue(example, index, depth, .BadTarget)),
+            .WrongMethod { allow } => {
+                let report = issue(example, index, depth, .WrongMethod)
+                report.allow = allow.to_owned()
+                return .Some(move report)
+            },
+            .Matched(hit) => {
+                let route = hit.route
+                visit(hit)
+                if route.warn_on_verify {
+                    return .Some(issue(example, index, depth, .WarnOnVerify, .Some(route)))
+                }
+                if depth < through.len() {
+                    let level = level_table(root, through, depth)
+                    let .Path(length) = child_path(level, hit, through[depth].first_id) else {
+                        return .Some(issue(example, index, depth, .WrongMount, .Some(route)))
+                    }
+                    if depth == 0 { stop = hit.path.len() }
+                    size = length
+                    continue
+                }
+                if !route.forward_prefix.is_empty() {
+                    return .Some(issue(example, index, depth, .MissingChild, .Some(route)))
+                }
+                if example.expected is .Some(id) {
+                    if route.id != id {
+                        return .Some(issue(example, index, depth, .UnexpectedRoute, .Some(route)))
+                    }
+                }
+                if !accepts(hit) {
+                    return .Some(issue(example, index, depth, .Missing, .Some(route)))
+                }
+                return .None
+            },
+        }
+    }
+    .None
+}
+
+priv fn check_examples(
+    root: CheckTable, examples: [LinkExample], through: [CheckMount], accepts: |RouteInfo| -> bool,
+) -> Vec<LinkIssue> {
+    let issues: Vec<LinkIssue> = []
+    for i in 0..examples.len() {
+        if check_example(root, examples[i], i, through, accepts, { _ => () }) is .Some(problem) {
+            issues.push(move problem)
+        }
+    }
+    issues
+}
+
+/// Check all examples without dispatching a handler. Pass the expected
+/// mounts in outer-to-inner order. Each issue identifies the first failing
+/// level for that example. An empty result means every example matched.
+pub fn Matcher.check_links(
+    compiled: Matcher, examples: [LinkExample], through: [CheckMount] = [],
+) -> Vec<LinkIssue> {
+    compiled.check_links_where(examples, { _ => true }, through)
+}
+
+/// After the complete native chain and expected ID pass, let the terminal
+/// application check its dynamic path rules. This can narrow a broad
+/// declaration. It cannot approve a missing, shadowed or warned route.
+pub fn Matcher.check_links_where(
+    compiled: Matcher, examples: [LinkExample], accepts: |RouteInfo| -> bool, through: [CheckMount] = [],
+) -> Vec<LinkIssue> {
+    check_examples(local_check_table(compiled), examples, through, accepts)
+}
+
+/// Check local examples on one selected virtual host. SNI and host errors
+/// fail the whole lookup before any route metadata can be inspected.
+pub fn Hosts.check_links(
+    sites: Hosts, host: str, examples: [LinkExample], through: [CheckMount] = [], sni: Option<[u8]> = .None,
+) -> Vec<LinkIssue> fails { HostError } {
+    sites.check_links_where(host, examples, { _ => true }, through, sni)?
+}
+
+/// Check the selected site's local examples or their terminal forwarded
+/// matches. Forwarded children have their own local matchers.
+pub fn Hosts.check_links_where(
+    sites: Hosts, host: str, examples: [LinkExample], accepts: |RouteInfo| -> bool,
+    through: [CheckMount] = [], sni: Option<[u8]> = .None,
+) -> Vec<LinkIssue> fails { HostError } {
+    check_examples(hosted_check_table(sites, host, sni)?, examples, through, accepts)
+}
+
+/// Apply the same terminal rule as check_links_where when matching a
+/// request outside the HTTP adapter. Keep malformed targets and method
+/// errors distinct. A declined path is missing and never falls through.
+pub fn RouteLookup.filter(move result: RouteLookup, accepts: |RouteInfo| -> bool) -> RouteLookup {
+    if result is .Matched(hit) {
+        if !accepts(hit) { return .Missing }
+    }
+    move result
+}

@@ -1,0 +1,80 @@
+namespace socket
+
+test "protocol preference is server ordered, exact and independent of the auth token" {
+    let ordinary = Options {}
+    assert ordinary.select_protocol(.None)?.is_none()
+    assert ordinary.select_protocol(.Some("other"))?.is_none()
+    assert ordinary.select_protocol(.Some("other, phoenix"))? == .Some("phoenix")
+    let options = Options { subprotocols: ["shelf.v2", "phoenix"] }
+    options.validate()?
+    assert options.select_protocol(.None)?.is_none()
+    assert options.select_protocol(.Some("phoenix, shelf.v2"))? == .Some("shelf.v2")
+    assert options.select_protocol(.Some("phoenix, base64url.bearer.phx.YQ"))? == .Some("phoenix")
+    assert (try options.select_protocol(.Some("Shelf.v2"))).err() == .Some(.Unsupported)
+    assert (try options.select_protocol(.Some("base64url.bearer.phx.YQ"))).err() == .Some(.Unsupported)
+    assert (try options.select_protocol(.Some("phoenix, phoenix"))).err() == .Some(.Malformed)
+    assert (try options.select_protocol(.Some("a b, phoenix"))).err() == .Some(.Malformed)
+    options.require_subprotocol = true
+    assert (try options.select_protocol(.None)).err() == .Some(.Missing)
+    let required = Options { require_subprotocol: true }
+    assert required.select_protocol(.Some("phoenix"))? == .Some("phoenix")
+    assert (try required.select_protocol(.Some("other"))).err() == .Some(.Unsupported)
+}
+
+test "metadata is declared with bounded unique names before startup" {
+    for name in ["", "*", "x reader", "X-Reader", "host", "cookie", "authorization",
+        "sec-websocket-key", "x-phoenix-longpoll-token", "connection", "te", "bad\r\n"] {
+        let options = Options { connect_headers: [name.clone()] }
+        assert (try options.validate()).err() == .Some(.InvalidHeader)
+    }
+    let repeat = Options { connect_headers: ["traceparent", "traceparent"] }
+    assert (try repeat.validate()).err() == .Some(.InvalidHeader)
+    let zero = Options { connect_headers: ["x-reader"], connect_header_bytes: 0 }
+    assert (try zero.validate()).err() == .Some(.InvalidHeader)
+    for name in ["", "*", "not a token", "x,other", "bad\n", "base64url.bearer.phx.token"] {
+        let options = Options { subprotocols: [name.clone()] }
+        assert (try options.validate()).err() == .Some(.InvalidSubprotocol)
+    }
+    let duplicate = Options { subprotocols: ["z", "z"] }
+    assert (try duplicate.validate()).err() == .Some(.InvalidSubprotocol)
+}
+
+priv fn marked_request(extra: str) -> http.Request fails { std.Malformed } {
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("GET /socket/longpoll?token=t HTTP/1.1\r\nHost: localhost\r\n")
+    wire.push_str("X-Ignore: private\r\n$extra\r\n")
+    let at = 0u64
+    let .Whole { req } = http.next_request(wire.view_of(), mut at, 4096) else { fail std.Malformed { at: 0 } }
+    http.Request.from_wire(req, move wire)
+}
+
+priv layer HeaderGuard: channels.Guard {
+    fn active(_identity: str) -> bool { true }
+    fn resume(_identity: str, req: channels.Connect) -> bool {
+        req.headers.get_view("x-reader") == .Some("ada") && !req.headers.contains("x-ignore")
+            && req.subprotocol.is_none()
+    }
+}
+
+test "guarded poll resumption checks one private copy of a declared header" {
+    provide { Accepted, HeaderGuard, std.sys.Random.Fixed } {
+        let options = Options { connect_headers: ["x-reader"], connect_header_bytes: 11 }
+        options.validate()?
+        let server = start(options)
+        server.guarded = true
+        let id = server.hub.connect(channels.Connect { target: "/", transport: .LongPoll })?
+        add_session(mut server, "t", Session { peer: id, audience: "localhost", until_ms: 100 })
+        for extra in ["X-Reader: ada\r\nx-reader: ada\r\n", "X-Reader: four\r\n"] {
+            let .Reply(bad) = server.begin_poll(1, marked_request(extra)?, tick(5))
+                else { fail std.Malformed { at: 1 } }
+            assert bad.status == 400
+        }
+        let .Reply(denied) = server.begin_poll(2, marked_request("X-Reader: bob\r\n")?, tick(6))
+            else { fail std.Malformed { at: 2 } }
+        assert std.bytes.to_str(denied.body.as_bytes())?.contains("403")
+        let .Waiting(wait) = server.begin_poll(3, marked_request("X-READER: ada\r\n")?, tick(7))
+            else { fail std.Malformed { at: 3 } }
+        server.cancel_poll(move wait)
+        assert server.hub.connected(id) && waiting_for(server, id).is_none()
+    }
+}

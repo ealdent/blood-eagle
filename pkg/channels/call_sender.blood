@@ -1,0 +1,103 @@
+namespace channels
+
+/// A private result returned to one waiting task, never a wire envelope.
+pub enum CallResponse { Answer(std.json.Value), Failed(CallError), Timeout, Closed }
+
+/// A trusted adapter must return this single-use handle or take ownership
+/// of its eventual result and cancellation. It carries no application data.
+pub linear struct CallSender {
+    priv sink: std.sync.Sink<CallResponse>
+    priv cancelled: std.sync.Shared<std.sync.WaitFlag>
+    priv limit: u64
+}
+
+pub fn CallSender.new(move sink: std.sync.Sink<CallResponse>, move cancelled: std.sync.Shared<std.sync.WaitFlag>,
+    limit: u64) -> CallSender {
+    CallSender { sink, cancelled, limit }
+}
+
+pub fn CallSender.abandoned(port: CallSender) -> bool {
+    port.cancelled.with({ flag => flag.is_set() })
+}
+
+pub fn CallSender.release(move port: CallSender) {
+    let CallSender { sink, cancelled, .. } = move port
+    sink.release()
+    std.sync.Shared.release<std.sync.WaitFlag>(move cancelled)
+}
+
+priv fn CallSender.finish(move port: CallSender, move result: CallResponse) {
+    let _ = port.sink.try_send(move result)
+    port.release()
+}
+
+/// End this request without applying a channel action.
+pub fn CallSender.reject(move port: CallSender, reason: CallError) { port.finish(.Failed(reason)) }
+pub fn CallSender.timeout(move port: CallSender) { port.finish(.Timeout) }
+pub fn CallSender.close(move port: CallSender) { port.finish(.Closed) }
+
+/// Inline and Busy return the handle. Deferred transfers it to an adapter.
+pub enum CallStart { Inline(CallSender), Busy(CallSender), Deferred }
+
+/// Admission outcome on the owner. The caller reads its private result
+/// separately, including when a worker finishes on a later turn.
+@derive(Copy, Eq, Show)
+pub enum CallStatus { Answered, Deferred, Failed(CallError) }
+
+priv fn call_failed(move port: CallSender, error: CallError) -> CallStatus {
+    port.finish(.Failed(error))
+    .Failed(error)
+}
+
+/// Schedule a local request, or answer on this turn when no adapter opts in.
+/// A worker can only be selected for a live, authorized membership.
+pub fn Hub.request_call(mut h: Hub, peer: u64, reference: Message, event: Push, move port: CallSender)
+    -> CallStatus needs { SocketHandler, Guard, Calls } {
+    if port.abandoned() { port.release(); return .Failed(.Stale) }
+    let message = try { call_message(mut h, peer, reference, event)? } catch {
+        error => return call_failed(move port, error),
+    }
+    let .Some(connection) = h.mail.peers.get_view(peer) else { return call_failed(move port, .Stale) }
+    let slots = lend_fields(mut h.connection_data, mut h.states, peer, mut message)
+    let plan = Calls.start_call(peer, connection.identity, message, move port)
+    let delivery: Option<Answer> = if plan is .Inline(_) {
+        Calls.handle_call(peer, connection.identity, message)
+    } else { .None }
+    exchange_fields(mut h.connection_data, mut h.states, slots, mut message)
+    match move plan {
+        .Deferred => .Deferred,
+        .Busy(sender) => {
+            observe(mut h.mail, .Overload, peer, message.topic, .Capacity)
+            call_failed(move sender, .Busy)
+        },
+        .Inline(sender) => answer_request(mut h, peer, message, move delivery, move sender),
+    }
+}
+
+priv fn answer_request(mut h: Hub, peer: u64, message: Message, move delivery: Option<Answer>,
+    move port: CallSender) -> CallStatus needs { SocketHandler, Guard } {
+    let value = try { apply_answer(mut h, peer, message, move delivery, port.limit)? } catch {
+        error => return call_failed(move port, error),
+    }
+    port.finish(.Answer(move value))
+    .Answered
+}
+
+/// Complete an authorized call only for the same live membership. Retain
+/// the submitted state revision so intervening changes reject stale writes.
+pub fn Hub.complete_call(mut h: Hub, peer: u64, message: Message, move delivery: Option<Answer>,
+    move port: CallSender) -> CallStatus needs { SocketHandler, Guard } {
+    if port.abandoned() { port.release(); return .Failed(.Stale) }
+    let .Some(connection) = h.mail.peers.get_view(peer) else { return call_failed(move port, .Stale) }
+    if connection.full { return call_failed(move port, .Busy) }
+    if !h.current(peer, message) { return call_failed(move port, .Stale) }
+    if message.reply_ref.is_some() { return call_failed(move port, .Invalid) }
+    answer_request(mut h, peer, message, move delivery, move port)
+}
+
+/// A result stays within the worker budget before crossing the queue.
+/// The owner separately enforces the caller's private answer limit.
+pub fn Answer.fits(answer: Answer, bytes: u64, events: u64) -> bool {
+    let content = wire_size(answer.value)
+    content <= bytes && answer.action.fits(bytes - content, events)
+}

@@ -1,0 +1,175 @@
+namespace routes
+
+/// One public POST endpoint and the exact write actions it can invoke.
+/// Allow an ordinary POST only when that action also has a real handler.
+pub struct FormPost {
+    pub id: u32,
+    pub targets: Vec<u32>,
+    pub allow_post: bool = false,
+}
+
+/// PUT and PATCH for update, DELETE for delete, with any excluded slots omitted.
+/// A singleton may already have a create POST at this path.
+pub fn ResourceActions.form_targets(actions: ResourceActions) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    if actions.id(.Update) is .Some(id) { ids.push(id) }
+    if actions.id(.Update, .Some(.Put)) is .Some(id) { ids.push(id) }
+    if actions.id(.Delete) is .Some(id) { ids.push(id) }
+    ids
+}
+
+@derive(Copy)
+priv struct FormChoice {
+    id: u32 = http.NO_ROUTE,
+    limit: u64 = std.u64.MAX,
+}
+
+@derive(Copy)
+priv struct PostRules {
+    post: FormChoice = FormChoice {},
+    patch: FormChoice = FormChoice {},
+    put: FormChoice = FormChoice {},
+    delete: FormChoice = FormChoice {},
+}
+
+priv fn choice(rules: PostRules, method: http.Method) -> FormChoice {
+    match method {
+        .Patch => rules.patch,
+        .Put => rules.put,
+        .Delete => rules.delete,
+        .Post => rules.post,
+        _ => FormChoice {},
+    }
+}
+
+/// Build once for the same complete table that admitted the request.
+/// Each host or mounted application uses its own policy.
+pub struct FormMethods {
+    priv router: http.Router,
+    priv posts: Map<u32, PostRules>,
+}
+
+pub fn FormMethods.new(table: [Route], posts: [FormPost])
+    -> FormMethods fails { DeclarationError, http.RouteConflict } {
+    let by_post: Map<u32, PostRules> = Map.new()
+    let ids = index(table)
+    for post in posts {
+        let slot = ids.find(post.id) ?? fail invalid("", "unknown form POST ID ${post.id}")
+        let source = table[slot]
+        if source.method != .Post || !source.forward_prefix.is_empty() {
+            fail invalid(source.pattern, "expected a local POST action")
+        }
+        if by_post.lookup(post.id).is_some() || post.targets.is_empty() {
+            fail invalid(source.pattern, "expected a unique form POST with at least one target")
+        }
+        let rules = PostRules {}
+        let ceiling = source.max_body ?? std.u64.MAX
+        if post.allow_post { rules.post = FormChoice { id: post.id, limit: ceiling } }
+        for id in post.targets {
+            let dest = ids.find(id) ?? fail invalid(source.pattern, "unknown form target ID $id")
+            let action = table[dest]
+            if !action.forward_prefix.is_empty() || source.pattern != action.pattern
+                || source.encoding != action.encoding || source.inline_handler != action.inline_handler {
+                fail invalid(source.pattern, "form target $id must use the same local pattern, encoding and execution lane")
+            }
+            if choice(rules, action.method).id != http.NO_ROUTE {
+                fail invalid(source.pattern, "duplicate form method for target $id")
+            }
+            let target = FormChoice { id, limit: std.num.min(ceiling, action.max_body ?? std.u64.MAX) }
+            match action.method {
+                .Patch => rules.patch = target,
+                .Put => rules.put = target,
+                .Delete => rules.delete = target,
+                _ => fail invalid(source.pattern, "expected a PATCH, PUT or DELETE action"),
+            }
+        }
+        by_post.insert(post.id, rules)
+    }
+    FormMethods { router: compile(table)?, posts: move by_post }
+}
+
+/// Skip body inspection on every request except a matched form POST.
+@budget(max_heap_allocs: 0)
+pub fn FormMethods.applies(forms: FormMethods, req: http.Request) -> bool {
+    req.method() == .Post && req.match_status == 200 && forms.posts.lookup(req.route_id).is_some()
+}
+
+/// Inspect the declared mapping. Resolving a particular request also checks
+/// the effective route's precedence, captures and body limit.
+@budget(max_heap_allocs: 0)
+pub fn FormMethods.target(forms: FormMethods, post: u32, method: http.Method) -> Option<u32> {
+    let rules = forms.posts.lookup(post) ?? return .None
+    let id = choice(rules, method).id
+    if id == http.NO_ROUTE { .None } else { .Some(id) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FormError { Unbound, NotAllowed, Shadowed, TooLarge }
+
+pub fn FormError.status(reason: FormError) -> u16 {
+    match reason {
+        .Unbound => 500,
+        .NotAllowed | .Shadowed => 400,
+        .TooLarge => 413,
+    }
+}
+
+/// Keep transport and action identities available together inside an action.
+@derive(Copy, Eq, Show)
+pub struct FormSelection {
+    pub original_method: http.Method,
+    pub original_id: u32,
+    pub method: http.Method,
+    pub id: u32,
+}
+
+// http.Request stores absolute byte spans, including a special offset for
+// an empty wildcard. The native matcher reports spans relative to the path.
+priv fn same_captures(req: http.Request, spans: [http.ParamSpan], count: u8) -> bool {
+    if count != req.param_count { return false }
+    let start = if req.head.authority.len == 0 { req.head.target.off }
+        else { req.head.authority.off + req.head.authority.len }
+    for i in 0..count.to_u64() {
+        let off = if spans[i].len == 0 { start } else { start + spans[i].off }
+        if req.params[i].off != off || req.params[i].len != spans[i].len { return false }
+    }
+    true
+}
+
+/// Only use a method obtained from the body of this buffered POST. Match it
+/// against the full router so a more specific path never changes the action.
+@budget(max_heap_allocs: 0)
+pub fn FormMethods.select(forms: FormMethods, req: http.Request, method: http.Method)
+    -> FormSelection fails { FormError } {
+    if req.method() != .Post || req.match_status != 200 { fail .Unbound }
+    let rules = forms.posts.lookup(req.route_id) ?? fail FormError.Unbound
+    let pattern = forms.router.route_pattern(req.route_id) ?? fail FormError.Unbound
+    if pattern != req.pattern { fail .Unbound }
+    let target = choice(rules, method)
+    if target.id == http.NO_ROUTE { fail .NotAllowed }
+    if req.body_span.len.to_u64() > target.limit { fail .TooLarge }
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0, len: 0 }; 16]
+    match forms.router.match_bytes(method, req.path(), mut spans) {
+        .Found { index, param_count } => {
+            if index != target.id.to_u64() || !same_captures(req, spans, param_count) { fail .Shadowed }
+        },
+        _ => fail .Shadowed,
+    }
+    FormSelection { original_method: req.method(), original_id: req.route_id, method, id: target.id }
+}
+
+/// Borrow the request as the selected action for one synchronous dispatch.
+/// Keep the original bytes, query, headers, pattern and captures. The caller
+/// sees the original POST again on return, including on an error response.
+pub fn FormMethods.run<T>(
+    forms: FormMethods, mut req: http.Request, method: http.Method,
+    call_action: (http.Request, FormSelection) -> T from {},
+) -> T from {} fails { FormError } {
+    let selected = forms.select(req, method)?
+    req.head.method = selected.method
+    req.route_id = selected.id
+    let outcome = call_action(req, selected)
+    req.head.method = selected.original_method
+    req.route_id = selected.original_id
+    move outcome
+}

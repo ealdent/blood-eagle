@@ -1,0 +1,175 @@
+namespace controller
+
+test "file controls borrow their parts and preserve their order across unrelated fields" {
+    let data = b"--demo\r\nContent-Disposition: form-data; name=\"parcel[proofs][]\"; filename=\"one.bin\"\r\n\r\n\x00\xff\r\n--demo\r\nContent-Disposition: form-data; name=\"parcel[proof]\"; filename=\"slip.txt\"\r\n\r\nabc\r\n--demo\r\nContent-Disposition: form-data; name=\"parcel[proofs][]\"; filename=\"two.bin\"\r\n\r\n\r\n--demo\r\nContent-Disposition: form-data; name=\"parcel[note]\"\r\n\r\npostage\r\n--demo--"
+    let index = index_multipart(MEDIA, data)?
+    let cover = index.file("parcel[proof]")? ?? fail std.NotFound {}
+    assert cover.filename == "slip.txt" && std.bytes.eq(cover.bytes(data)?, b"abc")
+    let files = index.file_list("parcel[proofs]")?
+    assert files.present() && files.len() == 2
+    let first = files.get(0) ?? fail std.NotFound {}
+    let second = files.get(1) ?? fail std.NotFound {}
+    assert first.filename == "one.bin" && std.bytes.eq(first.bytes(data)?, b"\x00\xff")
+    assert second.filename == "two.bin" && second.bytes(data)?.is_empty()
+    assert files.get(2).is_none() && files.get(std.u64.MAX).is_none()
+    let owned = parse_multipart(MEDIA, data)?
+    let slip = owned.file("parcel[proof]")? ?? fail std.NotFound {}
+    assert std.bytes.eq(slip.data, b"abc")
+    let seen: Vec<str> = []
+    owned.file_list("parcel[proofs]")?.for_each({ part => seen.push(part.filename.clone()) })
+    assert seen == ["one.bin", "two.bin"]
+    assert owned.fields.require("parcel[note]")? == "postage" && owned.files.len() == 3
+}
+
+priv fn upload_part(name: str, filename: str, data: str = "") -> str {
+    "--demo\r\nContent-Disposition: form-data; name=\"$name\"; filename=\"$filename\"\r\n\r\n$data\r\n"
+}
+
+priv fn upload_message(parts: [str]) -> str {
+    let raw = ""
+    for part in parts { raw.push(part) }
+    raw.push("--demo--")
+    move raw
+}
+
+test "file controls distinguish an absent chooser, empty browser placeholder and zero-byte selection" {
+    let raw = upload_message([
+        upload_part("avatar", ""), upload_part("docs[]", ""),
+        upload_part("cover", "cover.txt"), upload_part("notes[]", "zero.bin"),
+    ])
+    let index = index_multipart(MEDIA, raw)?
+    let empty = index.file_list("docs")?
+    assert empty.present() && empty.len() == 0 && empty.get(0).is_none()
+    assert !index.file_list("missing")?.present() && index.file("missing")?.is_none()
+    assert index.file("avatar")?.is_none()
+    assert index.file("cover")? is .Some(file) && file.size() == 0
+    let notes = index.file_list("notes")?
+    assert notes.present() && notes.len() == 1 && notes.get(0) is .Some(item) && item.filename == "zero.bin"
+    assert index.files.len() == 4 && index.files[0].filename.is_empty()
+    assert (try index_multipart(MEDIA, raw, Limits { files: 3 })) is .Err(.TooLarge)
+    let owned = parse_multipart(MEDIA, raw)?
+    assert !owned.file_list("missing")?.present() && owned.file("avatar")?.is_none()
+    assert owned.file_list("docs")?.present() && owned.file_list("docs")?.len() == 0
+    assert owned.file_list("notes")?.len() == 1 && owned.file("cover")?.is_some()
+}
+
+test "file controls reject ambiguous shapes without changing the raw body" {
+    let part = upload_part("box[parts][]", "slip")
+    for name in ["box", "box[]", "box[][parts]", "box[parts]", "box[parts][0]", "box[parts][][]", "box[parts][][id]"] {
+        let text = "--demo\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\ntitle\r\n"
+        for other in [text, upload_part(name, "unexpected")] {
+            let raw = "$part$other--demo--"
+            let index = index_multipart(MEDIA, raw)?
+            assert (try index.file_list("box[parts]")) is .Err(.BadInput)
+            let owned = parse_multipart(MEDIA, raw)?
+            assert (try owned.file_list("box[parts]")) is .Err(.BadInput)
+            assert owned.files[0].filename == "slip"
+        }
+    }
+    let mixed = "$part--demo\r\nContent-Disposition: form-data; name=\"box[parts][]\"\r\n\r\ntext\r\n--demo--"
+    let invalid = index_multipart(MEDIA, mixed)?
+    assert (try invalid.file_list("box[parts]")) is .Err(.BadInput)
+    assert (try invalid.file("box[parts]")) is .Err(.BadInput)
+    let siblings = upload_message([part, upload_part("box[part]", "other"), upload_part("boxes[]", "other")])
+    let valid = index_multipart(MEDIA, siblings)?
+    assert valid.file_list("box[parts]")?.len() == 1 && valid.file("box[part]")?.is_some()
+    assert (try valid.file("box[parts]")) is .Err(.BadInput)
+    assert (try valid.file_list("box[part]")) is .Err(.BadInput)
+    for key in ["", "[field]", "box[]", "box][key]", "box[field", "box[key]field", "box[[proof]]", "box[][field]"] {
+        assert (try valid.file_list(key)) is .Err(.BadInput)
+        assert (try valid.file(key)) is .Err(.BadInput)
+    }
+}
+
+test "file controls reject extra singular parts and placeholder mixtures in either order" {
+    let part = upload_part("docs[]", "slip")
+    let blank = upload_part("docs[]", "")
+    for pair in ["$part$blank", "$blank$part", "$blank$blank"] {
+        let raw = "$pair--demo--"
+        let data = index_multipart(MEDIA, raw)?
+        assert (try data.file_list("docs")) is .Err(.Duplicate)
+        assert data.files.len() == 2
+    }
+    let single = upload_message([upload_part("doc", "a"), upload_part("doc", "a")])
+    let data = parse_multipart(MEDIA, single)?
+    assert (try data.file("doc")) is .Err(.Duplicate)
+    let unnamed = upload_message([upload_part("docs[]", "", "bytes"), upload_part("doc", "", "bytes")])
+    let bad = index_multipart(MEDIA, unnamed)?
+    assert (try bad.file_list("docs")) is .Err(.BadInput)
+    assert (try bad.file("doc")) is .Err(.BadInput)
+}
+
+test "file controls preserve arrival order and repeated names in several disjoint runs" {
+    let raw = ""
+    for i in 0..6 {
+        raw.push(upload_part("rows[2][files][]", "same.txt", "$i"))
+        if i == 1 || i == 4 { raw.push(upload_part("rows[1][files][]", "same.txt", "x")) }
+    }
+    raw.push("--demo--")
+    let data = index_multipart(MEDIA, raw)?
+    let files = data.file_list("rows[2][files]")?
+    assert files.len() == 6 && data.file_list("rows[1][files]")?.len() == 2
+    for i in 0..files.len() {
+        let file = files.get(i) ?? fail std.NotFound {}
+        assert std.bytes.to_str(file.bytes(raw)?)? == "$i"
+    }
+    let text = ""
+    let visited = try files.for_each({ file =>
+        if text.len() == 4 { fail Error.TooLarge }
+        let part = file.bytes(raw)?
+        text.push(std.bytes.to_str(part) ?? fail Error.BadInput)
+    })
+    assert visited is .Err(.TooLarge) && text == "0123"
+}
+
+test "file controls count the list suffix in the form depth bound" {
+    let parts = MultipartIndex {}
+    let key = "document"
+    for _ in 0..15 { key.push("[nested]") }
+    assert !parts.file_list(key)?.present()
+    key.push("[nested]")
+    assert parts.file(key)?.is_none()
+    assert (try parts.file_list(key)) is .Err(.TooLarge)
+    key.push("[nested]")
+    assert (try parts.file(key)) is .Err(.TooLarge)
+}
+
+priv fn action_attachments(req: http.Request) -> u16 fails { Error } {
+    let data = ActionParams.new(req, Params { pairs: [("doc", "cover")] })?
+    let front = data.file("doc")?
+    let rest = data.file_list("docs")?
+    if data.query.require("docs")? != "query" || data.path.require("doc")? != "cover" { return 500 }
+    if front.is_none() && !rest.present() { return 204 }
+    if front is .Some(cover) {
+        if !std.bytes.eq(cover.bytes(req.body_bytes())?, b"front") { return 500 }
+        if rest.len() == 2 && rest.get(1) is .Some(page) && page.filename == "second" { return 201 }
+    }
+    422
+}
+
+priv layer FileControlApp: http.App {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        builder.add(.Post, "/", 1)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let code = action_attachments(req) catch { err => err.status() }
+        http.Response.empty(code)
+    }
+}
+
+test "file controls in actions read only body parts and reject a JSON value" {
+    let mime = "Content-Type: multipart/form-data; boundary=demo"
+    let head = upload_part("doc", "cover", "front")
+    let pages = upload_message([head.clone(), upload_part("docs[]", "first"), upload_part("docs[]", "second")])
+    let target = "/?docs=query"
+    provide { FileControlApp } {
+        assert http.call(.Post, target, mime, pages).status == 201
+        assert http.call(.Post, target, mime, "$head$head--demo--").status == 400
+        assert http.call(.Post, target, mime, upload_message([upload_part("docs[]", "")])).status == 422
+        assert http.call(.Post, target, "Content-Type: application/json", "{}").status == 415
+        let form = "Content-Type: application/x-www-form-urlencoded"
+        assert http.call(.Post, target, form, "title=ok").status == 204
+        assert http.call(.Post, target, form, "docs%5B%5D=plain").status == 400
+        assert http.call(.Post, target, form, "doc=cover").status == 400
+    }
+}

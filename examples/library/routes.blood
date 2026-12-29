@@ -1,0 +1,189 @@
+namespace library
+
+priv fn books_resource(first: u32, json: bool) -> routes.Resource {
+    let file = if json { "examples/library/api.blood" } else { "examples/library/browser.blood" }
+    routes.Resource {
+        path: "/books", first_id: first, controller: "books", source: file,
+        except: if json { [.New, .Edit] } else { [] },
+        focused_test: "blood test examples/library",
+        sources: [
+            routes.Source { stage: "dispatch", file: file.clone(), symbol: if json { "api" } else { "browser" } },
+            routes.Source { stage: "validation", file: "examples/library/books.blood", symbol: "validate" },
+            routes.Source { stage: "storage", file: "examples/library/repository.blood", symbol: "Repository" },
+        ],
+    }
+}
+
+priv fn table() -> Vec<routes.Route> fails { routes.DeclarationError } {
+    let pages = routes.Scope {
+        presentation: "html", max_body: .Some(65536),
+        through: [routes.Pipeline {
+            name: "browser", steps: ["secure_headers", "accept_html", "session"], services: ["Books", "Sessions"],
+        }],
+    }
+    let json = routes.Scope {
+        prefix: "/api", presentation: "json", max_body: .Some(65536),
+        through: [routes.Pipeline { name: "api", steps: ["nosniff", "accept_json"], services: ["Books"] }],
+    }
+    let page = books_resource(1, false)
+    let records = pages.resources(page)?
+    records.push(pages.route(author_route(13, "author_page"))?)
+    let authors = author_route(32, "api")
+    authors.operation.status = .Some(200)
+    authors.operation.response_type = "Vec<Author>"
+    records.push(json.route(authors)?)
+    // Browsers submit PATCH and DELETE forms as POST with a hidden method.
+    records.push(pages.route(routes.Route {
+        id: 9, method: .Post, pattern: "/books/{id}", handler: "books.mutate",
+        source: page.source.clone(), sources: page.sources.clone(), focused_test: page.focused_test.clone(),
+    })?)
+    records.push(routes.Route {
+        id: 10, method: .Get, pattern: "/", handler: "home", presentation: "redirect",
+        inline_handler: true, max_body: .Some(0), source: "examples/library/routes.blood",
+    })
+    for route in move json.resources(books_resource(21, true))? {
+        let item = move route
+        record_contract(mut item)
+        if item.handler == "books.index" {
+            item.operation.summary = "List books in a stable order. Follow the Link header for the next or previous page."
+            for (name, kind) in [("author", "str"), ("from", "i64"), ("to", "i64"), ("order", "str"),
+                ("limit", "u64"), ("after", "i64"), ("after_year", "i64"), ("before", "i64"), ("before_year", "i64")] {
+                item.operation.params.push(http.ParamContract {
+                    name: name.clone(), wire_name: name.clone(), location: .Query, type_name: kind.clone(), required: false,
+                })
+            }
+        }
+        records.push(move item)
+    }
+    // Keep ordinary writes small while allowing a page of escaped fields.
+    let batches = pages.clone()
+    batches.max_body = .Some(262144)
+    let bulk_api = json.clone()
+    bulk_api.max_body = .Some(262144)
+    for (id, method, handler) in [(11u32, http.Method.Get, "books.batch"), (12u32, http.Method.Post, "books.revise")] {
+        records.push(batches.route(routes.Route {
+            id, method, pattern: "/books/batch/edit", handler: handler.clone(),
+            source: "examples/library/batch_form.blood", focused_test: "blood test examples/library",
+            sources: batch_sources("examples/library/batch_form.blood", "revise_form"),
+            max_body: .Some(if method == .Get { 0 } else { 262144 }),
+        })?)
+    }
+    records.push(bulk_api.route(routes.Route {
+        operation: routes.Operation {
+            status: .Some(200), params: [json_input("Submission")], response_type: "Saved",
+            summary: "Apply one to fifty versioned edits together. Any failure cancels the entire batch.",
+        },
+        id: 31, method: .Post, pattern: "/books/batch/edit", handler: "books.revise",
+        source: "examples/library/revisions.blood", focused_test: "blood test examples/library",
+        sources: batch_sources("examples/library/revisions.blood", "revise_json"), max_body: .Some(262144),
+    })?)
+    records
+}
+
+priv fn batch_sources(file: str, action: str) -> Vec<routes.Source> {
+    [
+        routes.Source { stage: "dispatch", file: file.clone(), symbol: action.clone() },
+        routes.Source { stage: "validation", file: "examples/library/revisions.blood", symbol: "revisions" },
+        routes.Source { stage: "storage", file: "examples/library/revisions.blood", symbol: "apply_revisions" },
+    ]
+}
+
+priv fn render_error(format: controller.Format, err: Failure) -> http.Response {
+    let status: u16 = match err { .Missing => 404, .Stale => 409, .Unavailable => 503 }
+    controller.problem(format, status)
+}
+
+priv fn member(req: http.Request) -> i64 fails { controller.Error } {
+    let value = std.num.parse_i64(req.param(0) ?? "") ?? fail controller.Error.BadInput
+    if value <= 0 { fail controller.Error.BadInput }
+    value
+}
+
+priv struct Inputs {
+    session: Option<session.Session> = .None
+    seconds: u64 = 0
+}
+
+priv fn enter(step: str, req: http.Request, mut ctx: endpoint.Context<Inputs>,
+    config: session.Config, keys: session.Keys) -> bool needs { std.sys.Clock, std.sys.Random } {
+    if step == "nosniff" || step == "secure_headers" { return true }
+    if step == "accept_json" || step == "accept_html" {
+        let fmt: controller.Format = if step == "accept_json" { .Json } else { .Html }
+        ctx.tx.stage = "accept"
+        if (try controller.accepts(req, [fmt])) is .Err(err) {
+            ctx.tx.response = controller.problem(fmt, err.status())
+            return false
+        }
+        return true
+    }
+    if step == "session" {
+        ctx.tx.stage = "session"
+        let now = std.sys.Clock.wall().ns
+        if now < 0 { return false }
+        ctx.assigns.seconds = now.to_u64() / 1000000000
+        let state = session.load(req, config, keys, ctx.assigns.seconds) ?? return false
+        ctx.assigns.session = .Some(move state)
+        return true
+    }
+    ctx.tx.stage = "missing_middleware"
+    false
+}
+
+priv fn action(route: routes.Route, req: http.Request, mut ctx: endpoint.Context<Inputs>,
+    config: session.Config, links: routes.Links) needs { Books } {
+    ctx.tx.stage = "dispatch"
+    if route.handler == "home" {
+        ctx.tx.response = controller.redirect("/books") ?? http.Response.status(500)
+    } else if route.presentation == "json" {
+        ctx.tx.response = api(route.handler, req, links)
+    } else {
+        let saved = std.mem.replace<Option<session.Session>>(mut ctx.assigns.session, .None)
+        let .Some(state) = move saved else { return }
+        ctx.tx.response = browser(route.handler, req, mut state, config, links)
+        ctx.assigns.session = .Some(move state)
+    }
+    if ctx.tx.response.status == 422 { ctx.tx.stage = "validation" }
+    if ctx.tx.response.status == 409 || ctx.tx.response.status == 503 { ctx.tx.stage = "storage" }
+    if ctx.tx.response.status == 403 { ctx.tx.stage = "csrf" }
+}
+
+priv fn leave(step: str, mut ctx: endpoint.Context<Inputs>, config: session.Config,
+    keys: session.Keys) needs { std.sys.Random } {
+    if step == "session" && !ctx.halted && ctx.tx.response.status != 403 {
+        if ctx.assigns.session is .Some(state) {
+            ctx.tx.response = state.commit(config, keys, ctx.assigns.seconds, move ctx.tx.response) ?? controller.problem(.Html, 500)
+        }
+    }
+    if step == "secure_headers" {
+        ctx.tx.response = controller.browser_headers(move ctx.tx.response)
+    }
+    if step == "nosniff" {
+        ctx.tx.response = ctx.tx.response.with_header("X-Content-Type-Options", "nosniff")
+    }
+    if step == "accept_json" || step == "accept_html" {
+        ctx.tx.response = controller.vary_accept(move ctx.tx.response)
+    }
+}
+
+priv layer Site(move config: session.Config, move keys: session.Keys, move links: routes.Links,
+    sender: repo.Sender<Command, Result<Reply, Failure>>, reads: repo.Sender<Command, Result<Reply, Failure>>,
+    clients: endpoint.Links): endpoint.Site needs { std.sys.Random, std.sys.Clock } {
+    fn middleware() -> endpoint.Middleware { .Explicit }
+    fn handle(route: routes.Route, req: http.Request, mut tx: endpoint.Exchange) {
+        let client = tx.client
+        provide { Repository(sender, reads, clients, client) } {
+            endpoint.pipeline<Inputs>(
+                route, req, mut tx, Inputs {},
+                { step, request, mut ctx => enter(step, request, mut ctx, config, keys) },
+                { matched, request, mut ctx => action(matched, request, mut ctx, config, links) },
+                { step, _, mut ctx => leave(step, mut ctx, config, keys) },
+            )
+        }
+        if client is .Some(id) {
+            if tx.response.status == 503 && !clients.connected(id) {
+                tx.stage = "storage.abandoned"
+                tx.response = http.Response.empty(499)
+            }
+        }
+    }
+}

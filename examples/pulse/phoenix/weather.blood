@@ -1,0 +1,268 @@
+/// /survey mounts a second LiveView for field conditions. Its revision,
+/// membership and forms can change independently of the sightings list.
+namespace phxboard
+
+priv struct Weather {
+    root: str
+    csrf: str
+    revision: u64 = 0
+    sky: str = ""
+    observer: bool = false
+    notes: SurveyNotes = SurveyNotes {}
+    guide: Option<Guide> = .None
+    team: Option<CensusView> = .None
+}
+
+priv struct Station {
+    gate: phxview.Child
+    session: pulse.Session<Weather>
+    projection: phxview.Projection
+    target: Option<publisher.Target> = .None
+    control_epoch: u64 = 0
+    pending: pulse.ComponentTasks<DelayedReport>
+    printing: Option<PendingPrint> = .None
+}
+
+priv fn weather_button(sky: str, value: str) -> html.Html fails { html.Error } {
+    let current = if sky == value { "true" } else { "false" }
+    html.strict"<button type=\"submit\" name=\"sky\" value=\"$value\" aria-pressed=\"$current\">$value</button>"?
+}
+
+priv fn conditions_form(state: Weather) -> html.Html fails { html.Error } {
+    let route = html.Url.parse_local("/log/${state.root}/weather")?
+    let observer = if state.observer {
+        let dest = html.Url.parse_local("/log/${state.root}/observer")?
+        html.strict"""
+            <a class="observer-link" href="$dest" target="_blank" rel="noopener">Open observer in a new tab</a>
+            """?
+    } else { html.Html.empty() }
+    let sun = weather_button(state.sky, "Clear")?
+    let clouds = weather_button(state.sky, "Cloudy")?
+    let rain = weather_button(state.sky, "Rain")?
+    let message = if state.sky.is_empty() { "Conditions unrecorded" } else { "Recorded ${state.sky}" }
+    html.strict"""
+        <form id="weather" action="$route" method="post" phx-submit="weather" phx-hook="Station">
+          <input type="hidden" name="_csrf_token" value="${state.csrf}">
+          <input type="hidden" name="revision" value="${state.revision}">
+          <fieldset>
+            <legend>Field conditions</legend>
+            <div>$sun$clouds$rain</div>
+          </fieldset>
+          <span role="status">$message</span>
+          $observer
+        </form>
+        """?
+}
+
+priv fn weather_frame(state: Weather) -> pulse.Frame fails { html.Error, pulse.Error } {
+    let frame = if state.observer { pulse.Frame.new() } else { pulse.Frame.new(pulse.Limits { max_slots_per_region: 0 }) }
+    frame.add("conditions", conditions_form(state)?)?
+    let details = survey_form(state) ?? fail pulse.Error.InvalidPatch
+    frame.add("details", details)?
+    if state.team.is_some() {
+        frame.add("census", census_card(state)?)?
+        frame.add("tally-draft", census_form(state) ?? fail pulse.Error.InvalidPatch)?
+    }
+    if state.guide.is_some() {
+        let stream = guide_list(state.root) ?? fail pulse.Error.InvalidPatch
+        frame.add_rendered("guide", guide_form(state)?)?
+        frame.add("matches", stream.placeholder())?
+    }
+    frame
+}
+
+priv fn install_station(
+    mut board: Board, ticket: str, mode: Mode, lifetime: phxview.ChildMode = .Nested, guide: bool = false,
+    move team: Option<SwiftCount> = .None,
+) fails { html.Error, pulse.Error, phxview.Error } {
+    let model = board.log.state().model
+    let id = "weather-${model.root}"
+    let gate = phxview.Child.new(model.root, id, ticket, lifetime)?
+    let data = Weather { root: model.root.clone(), csrf: model.csrf.clone(), observer: mode != .Native }
+    if guide { data.guide = .Some(empty_guide()?) }
+    if team is .Some(first) { data.team = .Some(tally_view(move first)) }
+    let session = pulse.Session.mount<Weather>(move data, { state => weather_frame(state)? })?
+    let projection = phxview.Projection.mount(id, session)?
+    let pending = pulse.ComponentTasks.new<DelayedReport>(1)?
+    let slot = gate.placeholder(mode != .Native)?
+    apply_detached(mut board, .Station(move slot))?
+    board.station = .Some(Station { gate, session, projection, pending })
+}
+
+priv fn restore(mut board: Board, move station: Station) {
+    board.station = .Some(move station)
+}
+
+/// Only a full page needs the child's rendered body inside its parent.
+/// Connected clients obtain it through the separate weather channel.
+priv fn weather_panel(
+    board: Board, mode: Mode, summary: bool = false,
+) -> Vec<phxview.ChildSeed> fails { html.Error, phxview.Error } {
+    let .Some(station) = board.station else { return [] }
+    if summary && !station.gate.sticky() { return [] }
+    let batches = guide_seed(station.session.state())?
+    [station.gate.seed("station", station.projection, station.session, mode != .Native, batches.view_of())?]
+}
+
+priv fn save_weather(
+    mut station: Station, form: controller.Params, connected: bool = false,
+) -> Outcome fails { pulse.Error } {
+    let token = form.require("_csrf_token") ?? fail .InvalidToken
+    if !equal_token(station.session.state().csrf, token) { fail .InvalidToken }
+    let expected = std.num.parse_u64(form.require("revision") ?? "") ?? fail .InvalidPatch
+    let value = form.require("sky") ?? fail .InvalidPatch
+    let current = station.session.state()
+    if connected && expected < current.revision && valid_weather(value) {
+        // An observer may publish while this form is locked. A channel
+        // error would leave the stock submit controls disabled. Confirm
+        // the latest report without applying the stale selection.
+        let events: Vec<pulse.Command> = []
+        if current.sky != value {
+            events.push(pulse.Command.event("field:weather-conflict", station.projection.root()))
+        }
+        let payload = station.projection.refresh_payload(station.session, "conditions", events.view_of()) ?? fail .InvalidPatch
+        return .Encoded(move payload)
+    }
+    let response = update_station(mut station.session, mut station.projection, "conditions", { current =>
+        weather_cell(current, expected, value)?
+    }) ?? fail pulse.Error.InvalidPatch
+    .Json(move response)
+}
+
+priv fn valid_weather(value: str) -> bool { value == "Clear" || value == "Cloudy" || value == "Rain" }
+
+priv fn weather_cell(
+    current: Weather, expected: u64, value: str,
+) -> pulse.Component<Weather> fails { pulse.Error } {
+    if !valid_weather(value) || expected != current.revision { fail .InvalidPatch }
+    let next = current.clone()
+    next.sky = value.clone()
+    next.revision += 1
+    pulse.Component.render<Weather>(move next, { state => conditions_form(state)? }) ?? fail .InvalidPatch
+}
+
+priv fn update_station(
+    mut session: pulse.Session<Weather>, mut wire: phxview.Projection, key: str,
+    change: Weather -> pulse.Component<Weather> from {} fails E,
+) -> std.json.Value fails { pulse.Error, phxview.Error, E } {
+    let version = session.version()
+    if version != wire.version() { fail .InvalidPatch }
+    session.dispatch_region_with(version, key, change, { proposed, patch =>
+        wire.reply(proposed, patch)?
+    })?
+}
+
+priv fn native_weather(mut board: Board, form: controller.Params) -> http.Response {
+    let station = board.station.take() ?? return http.Response.empty(404)
+    defer restore(mut board, move station)
+    let model = board.log.state().model
+    if !equal_token(model.csrf, form.require("_csrf_token") ?? "") { return http.Response.empty(403) }
+    if !form.all("find").is_empty() {
+        guide_native(board, mut station, form) ?? return http.Response.text(409, "Review the saved sighting search.")
+    } else if form.all("notes_revision").is_empty() {
+        let _ = save_weather(mut station, form) ?? return http.Response.text(409, "Review field conditions")
+    } else {
+        let before = station.session.state().notes.revision
+        let _ = notes_event(mut station, form, .Save) ?? return http.Response.text(409, "Review survey details")
+        if station.session.state().notes.revision != before && (form.require("sheet") ?? "") == "print" {
+            return http.Response.empty(303).with_header("Location", print_path(model.root))
+        }
+    }
+    if station.gate.sticky() && (form.require("_from") ?? "") == "summary" {
+        return http.Response.empty(303).with_header("Location", summary_path(model.root))
+    }
+    http.Response.empty(303).with_header("Location", path(model.root, model.stars))
+}
+
+/// After replacing the main view the stock client can rejoin its older
+/// sticky channel first. Authenticate that independent root by its exact
+/// owner, ticket and form token. Every edit still needs the main membership.
+priv fn join_weather(
+    store: view pulse.Owners<Board>, owner: str, parent: str, id: u64, message: channels.Message, now: u64,
+) -> channels.Join fails { pulse.Error } {
+    if message.payload.get_view("sticky") is .Some(value) {
+        if value.as_bool() == .Some(true) {
+            return store.with(owner, now, { mut board =>
+                let .Some(station) = board.station else { fail pulse.Error.MissingKey }
+                if !station.gate.sticky() { fail pulse.Error.InvalidToken }
+                bind_weather(mut board, id, parent, message)?
+            })?
+        }
+    }
+    store.handle(owner, id, now, { mut board => bind_weather(mut board, id, parent, message)? })?
+}
+
+priv fn bind_weather(
+    mut board: Board, id: u64, parent: str, message: channels.Message,
+) -> channels.Join fails { pulse.Error } {
+    let station = board.station.take() ?? fail .MissingKey
+    defer restore(mut board, move station)
+    if board.outline.is_some() || (board.summary.is_some() && !station.gate.sticky()) { fail .InvalidToken }
+    let streams = guide_seed(station.session.state()) ?? fail .InvalidPatch
+    let events = [pulse.Command.event("field:station", station.projection.root())]
+    let response = station.gate.join_stream_payload(id, parent, message,
+        station.projection, station.session, streams.view_of(), { params =>
+            let csrf = params.get_view("_csrf_token") ?? return false
+            equal_token(board.log.state().model.csrf, csrf.as_str() ?? "")
+        }, events) ?? fail .InvalidToken
+    station.printing = .None
+    let groups: Vec<str> = if station.session.state().team.is_some() { [CENSUS_GROUP] } else { [] }
+    channels.Join { accept: true, response, info_groups: move groups }
+}
+
+priv fn weather_event(
+    mut board: Board, id: u64, parent: str, message: channels.Message,
+) -> channels.Action fails { pulse.Error } {
+    let station = board.station.take() ?? fail .MissingKey
+    defer restore(mut board, move station)
+    if board.outline.is_some() || (board.summary.is_some() && !station.gate.sticky()) { fail .InvalidToken }
+    let event = station.gate.read(id, parent, message, station.projection) ?? fail .InvalidToken
+    let reply = match event {
+        .Acknowledge(answer) => Outcome.Json(answer.clone()),
+        .Event(submit) => {
+            let weather = submit.name == "weather"
+            let events = if weather { phxview.FormEvents { submit: "weather" } } else { survey_events() }
+            let post = events.read_path(submit) ?? fail pulse.Error.InvalidPatch
+            let form = controller.parse(post.body, text_limits()) ?? fail pulse.Error.InvalidPatch
+            if weather {
+                save_weather(mut station, form, true)?
+            } else {
+                let action = match post.phase {
+                    .Submit => NoteAction.Submit,
+                    .Recover => NoteAction.Recover,
+                    .Change => {
+                        if post.path.len() == 1 && post.path[0] == "discard_notes" { NoteAction.Discard }
+                        else if post.path.len() == 2 && post.path[0] == "survey" &&
+                            (post.path[1] == "site" || post.path[1] == "recorder") { NoteAction.Check }
+                        else { fail pulse.Error.InvalidPatch }
+                    },
+                }
+                Outcome.Json(notes_event(mut station, form, action)?)
+            }
+        },
+        _ => fail .InvalidPatch,
+    }
+    channels.Action { reply: .Ok(channel_payload(move reply)) }
+}
+
+priv fn reset_weather(mut board: Board, continuing: Option<u64> = .None) {
+    if continuing is .Some(id) {
+        if board.station is .Some(current) {
+            if current.gate.sticky() && current.gate.bound(id) { return }
+        }
+    }
+    let station = board.station.take() ?? return
+    station.gate.reset()
+    let _ = station.pending.clear()
+    station.target = .None
+    restore(mut board, move station)
+}
+
+priv fn leave_weather(mut board: Board, id: u64, topic: str) {
+    let station = board.station.take() ?? return
+    if station.gate.leave(id, topic) {
+        station.target = .None
+        let _ = station.pending.clear()
+    }
+    restore(mut board, move station)
+}

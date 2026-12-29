@@ -1,0 +1,120 @@
+namespace controller
+
+/// Map an application error to an HTTP response only at the controller boundary.
+/// Supply a typed fallback and keep the domain operation independent of HTTP.
+pub fn action<E>(move result: Result<http.Response, E>, fallback: (E) -> http.Response) -> http.Response {
+    match move result {
+        .Ok(reply) => move reply,
+        .Err(err) => fallback(err),
+    }
+}
+
+/// Only the public status reaches the HTML, JSON or plain-text renderer.
+pub fn problem(format: Format, status: u16) -> http.Response {
+    let code: u16 = if status >= 400 && status < 600 { status } else { 500 }
+    match format {
+        .Json => http.Response.status_json(code),
+        .Html => {
+            let page = views.error_page(code) ?? return http.Response.status(code)
+            http.Response.html(code, move page)
+        },
+        _ => http.Response.status(code),
+    }
+}
+
+/// Add common browser response headers, respecting values supplied by the app.
+pub fn browser_headers(move response: http.Response) -> http.Response {
+    let headers: Vec<(str, str)> = [
+        ("X-Content-Type-Options", "nosniff"),
+        ("X-Frame-Options", "SAMEORIGIN"),
+        ("Referrer-Policy", "strict-origin-when-cross-origin"),
+        ("Content-Security-Policy", "base-uri 'self'; frame-ancestors 'self'; object-src 'none'"),
+    ]
+    for (name, value) in headers {
+        if response.header(name).is_none() {
+            response = response.with_added_header(name, value)
+        }
+    }
+    move response
+}
+
+priv fn safe_location(target: str) -> bool {
+    let bytes: [u8] = target
+    for b in bytes {
+        if b <= 32 || b == 127 || b == '\\' { return false }
+    }
+    !target.is_empty()
+}
+
+pub fn local_path(target: str) -> bool {
+    target.starts_with("/") && !target.starts_with("//") &&
+        !target.contains("/%09") && safe_location(target)
+}
+
+priv fn location(target: str, status: u16, page: Option<view RedirectPage>) -> http.Response fails { Error } {
+    if status != 301 && status != 302 && status != 303 && status != 307 && status != 308 {
+        fail Error.InvalidStatus
+    }
+    if page is .Some(content) {
+        let body = follow_link(content, target) ?? fail Error.InvalidLocation
+        return http.Response.html(status, move body).with_added_header("Location", target)
+    }
+    http.Response.empty(status).with_header("Location", target)
+}
+
+priv fn local_location(target: str, status: u16, page: Option<view RedirectPage>) -> http.Response fails { Error } {
+    if !local_path(target) { fail Error.InvalidLocation }
+    location(target, status, page)?
+}
+
+priv fn external_location(
+    target: str, origins: [str], status: u16, page: Option<view RedirectPage>,
+) -> http.Response fails { Error } {
+    if !safe_location(target) { fail Error.InvalidLocation }
+    let url = std.url.parse(target) ?? fail Error.InvalidLocation
+    if !url.userinfo.is_empty() || (url.scheme != "http" && url.scheme != "https") {
+        fail Error.InvalidLocation
+    }
+    let actual = url.origin()
+    for allowed in origins {
+        if actual == allowed { return location(url.text, status, page)? }
+    }
+    fail Error.InvalidLocation
+}
+
+/// Only origin-relative paths are accepted. POST actions usually use a 303.
+pub fn redirect(target: str, status: u16 = 302) -> http.Response fails { Error } {
+    local_location(target, status, .None)?
+}
+
+/// Restrict external redirects to an application-supplied list of canonical
+/// HTTP(S) origins. The response uses the parsed, normalized URL.
+pub fn redirect_external(target: str, origins: [str], status: u16 = 302) -> http.Response fails { Error } {
+    external_location(target, origins, status, .None)?
+}
+
+/// Read from the request target, independent of any proxy or Host header.
+pub fn current_path(req: http.Request, replacement: Option<Params> = .None) -> str fails { Error } {
+    let path = std.bytes.to_str(req.path()) ?? fail Error.BadInput
+    if !local_path(path) { fail Error.BadInput }
+    if replacement is .Some(params) {
+        for i in 0..params.pairs.len() {
+            let (name, value) = params.pairs[i]
+            path.push(if i == 0 { "?" } else { "&" })
+            std.url.push_query(mut path, name, value, .Percent)
+        }
+        return move path
+    }
+    let raw = std.bytes.to_str(req.query()) ?? fail Error.BadInput
+    if !raw.is_empty() { path.push("?"); path.push(raw) }
+    path
+}
+
+pub fn current_url(req: http.Request, public_origin: str, replacement: Option<Params> = .None) -> str fails { Error } {
+    let url = std.url.parse(public_origin) ?? fail Error.InvalidLocation
+    if (url.scheme != "http" && url.scheme != "https") || public_origin != url.origin() {
+        fail Error.InvalidLocation
+    }
+    let path = current_path(req, replacement)?
+    "$public_origin$path"
+}

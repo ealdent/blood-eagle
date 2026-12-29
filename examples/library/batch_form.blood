@@ -1,0 +1,94 @@
+namespace library
+
+priv fn batch_field(path: views.Path, label: str, value: str, kind: views.Input,
+    errors: [changes.Issue]) -> html.Html fails { html.Error } {
+    let field = views.Field {
+        path: path.clone(), label: label.clone(), value: value.clone(), required: true,
+    }
+    formdata.issues(move field, errors).input(kind)?
+}
+
+priv fn batch_page(rows: [(u64, EditRow)], errors: [changes.Issue], query: Search,
+    state: session.Session, links: routes.Links) -> http.Response fails { views.Error, html.Error, routes.LinkError } {
+    let back = html.Url.parse_local(page_link(query, links, 1)?)?
+    let return_link = html.strict"<p><a href=\"$back\">Back to books</a></p>"?
+    if rows.is_empty() {
+        return page(200, "Edit books", html.strict"<p>There are no books on this page.</p>$return_link"?, state)?
+    }
+    let books = views.Path.root("books")?
+    let children = books.inputs_for<EditRow>(rows, { path, edit, index =>
+        let title = batch_field(path.child("title")?, "Title", edit.title, .Text, errors)?
+        let author = batch_field(path.child("author")?, "Author", edit.author, .Text, errors)?
+        let year = batch_field(path.child("year")?, "Year", edit.year, .Number, errors)?
+        let version = path.child("version")?.hidden("${edit.version}")?
+        html.strict"""
+          <fieldset><legend>Book ${index + 1}</legend>$version
+            <div class="batch-row">$title$author$year</div>
+          </fieldset>
+          """?
+    })?
+    let action = page_link(query, links, 12)?
+    let form = views.form(views.Form { action, method: .Post, csrf: state.csrf() },
+        html.strict"$children<button type=\"submit\">Save all books</button>"?)?
+    let intro = if errors.is_empty() {
+        html.strict"<p>Saving updates every book on this page together.</p>"?
+    } else {
+        html.strict"<p role=\"alert\">No books were saved. Correct the highlighted fields.</p>"?
+    }
+    page(if errors.is_empty() { 200 } else { 422 }, "Edit books", html.strict"$intro$form$return_link"?, state)?
+}
+
+priv fn posted(rows: [views.NestedRow]) -> Vec<(u64, EditRow)> fails { controller.Error } {
+    let result: Vec<(u64, EditRow)> = Vec.with_capacity(rows.len())
+    for row in rows {
+        let value = row.optional("version") ?? fail controller.Error.BadInput
+        let n = std.num.parse_i64(value) ?? fail controller.Error.BadInput
+        if n < 1 { fail controller.Error.BadInput }
+        let edit = EditRow {
+            version: n,
+            title: row.optional("title") ?? fail controller.Error.BadInput,
+            author: row.optional("author") ?? fail controller.Error.BadInput,
+            year: row.optional("year") ?? fail controller.Error.BadInput,
+        }
+        result.push((row.key, move edit))
+    }
+    result
+}
+
+priv fn revise_form(handler: str, req: http.Request, mut state: session.Session, config: session.Config,
+    links: routes.Links) -> http.Response needs { Books }
+    fails { Failure, controller.Error, session.Error, html.Error, views.Error, routes.LinkError } {
+    let query = browse(req)?
+    if handler == "books.batch" {
+        let result = Books.list(query)?
+        let rows: Vec<(u64, EditRow)> = Vec.with_capacity(result.entries.len())
+        for book in result.entries { rows.push((book.id.to_u64(), edit_values(book))) }
+        return batch_page(rows, [], query, state, links)?
+    }
+    let form = controller.form(req, controller.Limits { bytes: 262144 })?
+    state.protect(config, req, form.optional("_csrf_token")?)?
+    if controller.method(req.method(), form)? != .Post { fail controller.Error.BadInput }
+    // Only the current page is editable. The submitted order alone cannot
+    // authorize a row. The transaction also checks each posted version.
+    let current = Books.list(query)?
+    if current.entries.is_empty() { fail Failure.Stale }
+    let allowed: Vec<u64> = Vec.with_capacity(current.entries.len())
+    for book in current.entries { allowed.push(book.id.to_u64()) }
+    let books = views.Path.root("books")?
+    let result = books.read_for(allowed, [
+        views.FieldRule { name: "version" }, views.FieldRule { name: "title" },
+        views.FieldRule { name: "author" }, views.FieldRule { name: "year" },
+    ], form.pairs) catch {
+        views.NestedError.InvalidOrder => fail Failure.Stale,
+        _ => fail controller.Error.BadInput,
+    }
+    let rows = posted(result)?
+    let edits = match revisions(rows) {
+        .Ok(ok) => ok,
+        .Err(errors) => return batch_page(rows, errors, query, state, links)?,
+    }
+    let target = page_link(query, links, 1)?
+    let count = Books.revise(edits)?
+    state.put_flash("info", if count == 1 { "Saved one book." } else { "Saved $count books." })
+    controller.redirect(target, 303)?
+}

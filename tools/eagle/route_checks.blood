@@ -1,0 +1,258 @@
+namespace eagle
+
+@derive(std.Json)
+priv struct RouteFinding {
+    code: str,
+    id: Option<u32> = .None,
+    handler: str = "",
+    file: str = "",
+    symbol: str = "",
+    conflicting_id: Option<u32> = .None,
+    reason: str = "",
+}
+
+@derive(std.Json)
+priv struct RouteReport {
+    checked: u64,
+    verified: u64 = 0,
+    errors: Vec<RouteFinding> = [],
+    warnings: Vec<RouteFinding> = [],
+    @std.Json(omit_empty: true) cases: Option<CaseTotals> = .None,
+}
+
+priv fn finding(row: RouteRow, code: str, file: str = "", symbol: str = "") -> RouteFinding {
+    RouteFinding { id: row.id, handler: row.handler.clone(), code: code.clone(), file: file.clone(), symbol: symbol.clone() }
+}
+
+priv fn inventory_method(input: str) -> Option<http.Method> {
+    let method: http.Method = match input {
+        "GET" => .Get, "HEAD" => .Head, "POST" => .Post, "PATCH" => .Patch,
+        "PUT" => .Put, "DELETE" => .Delete, "OPTIONS" => .Options, "TRACE" => .Trace,
+        "QUERY" => .Query, "CONNECT" => .Connect,
+        _ => return .None,
+    }
+    .Some(method)
+}
+
+priv fn as_declaration(row: RouteRow) -> Option<routes.Route> {
+    let .Some(id) = row.id else { return .None }
+    if row.status != 200 || row.handler.trim().is_empty() || !row.pattern.starts_with("/") { return .None }
+    let route = routes.Route {
+        id, method: .Get, pattern: row.pattern.clone(), handler: row.handler.clone(),
+        inline_handler: row.inline_handler, max_body: row.max_body,
+        encoding: if row.encoded_params { .Encoded } else { .Strict },
+    }
+    route.method = inventory_method(row.method) ?? return .None
+    .Some(move route)
+}
+
+/// Let the installed link codec name its own fields and verify the
+/// generated path. Try other values if a literal route shadows a sample.
+priv fn verified_sample(links: routes.Links, id: u32) -> bool {
+    for value in ["1", "42", "eagle-sample"] {
+        let params: Vec<(str, str)> = []
+        while params.len() <= 16 {
+            match try links.path(id, params) {
+                .Ok(_) => return true,
+                .Err(.MissingParam { name, .. }) => params.push((name.clone(), value.clone())),
+                .Err(.Shadowed { .. }) | .Err(.InvalidParam { .. }) => break,
+                .Err(_) => return false,
+            }
+        }
+    }
+    false
+}
+
+priv fn conflict(site: routes.Host, code: str, index: u64, other: Option<u64> = .None,
+    reason: str = "") -> RouteFinding {
+    let finding = RouteFinding { code: code.clone(), reason: reason.clone() }
+    if index < site.table.len() {
+        finding.id = .Some(site.table[index].id)
+        finding.handler = site.table[index].handler.clone()
+    }
+    if other is .Some(prior) && prior < site.table.len() {
+        finding.conflicting_id = .Some(site.table[prior].id)
+    }
+    finding
+}
+
+priv fn inventory_groups(rows: [RouteRow], mut report: RouteReport) -> Vec<routes.Host> {
+    let ids: Set<u32> = Set.new()
+    let groups: Map<str, u64> = Map.new()
+    let hosts: Vec<routes.Host> = []
+    for row in rows {
+        let .Some(route) = as_declaration(row) else {
+            report.errors.push(finding(row, "invalid_declaration"))
+            continue
+        }
+        if !ids.insert(route.id) {
+            report.errors.push(finding(row, "duplicate_id"))
+            continue
+        }
+        let key = row.host_pattern
+        let i = groups.get_str(key) ?? {
+            let index = hosts.len()
+            hosts.push(routes.Host { pattern: key.clone(), table: [] })
+            groups.insert(key.clone(), index)
+            index
+        }
+        hosts[i].table.push(move route)
+    }
+    hosts
+}
+
+priv fn verify_inventory(rows: [RouteRow], mut report: RouteReport, examples: [RouteCase] = []) {
+    let hosts = inventory_groups(rows, mut report)
+    for site in hosts {
+        let built = try routes.links(site.table)
+        let .Ok(links) = built else {
+            let .Err(problem) = built else { continue }
+            let issue = match problem {
+                .Duplicate { first, second, .. } => conflict(site, "duplicate_route", second, .Some(first)),
+                .AmbiguousParam { first, second, .. } => conflict(site, "ambiguous_param", second, .Some(first)),
+                .AmbiguousAffix { first, second, .. } => conflict(site, "ambiguous_affix", second, .Some(first)),
+                .InvalidPattern { index, reason, .. } => conflict(site, "invalid_pattern", index, .None, reason),
+                .DuplicateRouteId { id } => RouteFinding { code: "duplicate_id", id: .Some(id) },
+                .BacktrackLimitExceeded { .. } => RouteFinding { code: "route_complexity" },
+            }
+            report.errors.push(move issue)
+            continue
+        }
+        for route in site.table {
+            if verified_sample(links, route.id) { report.verified += 1 }
+            else {
+                report.errors.push(RouteFinding {
+                    code: "unverified_link", id: .Some(route.id), handler: route.handler.clone(),
+                })
+            }
+        }
+    }
+    if examples.len > 0 { report.cases = .Some(CaseTotals { checked: examples.len, verified: 0 }) }
+    if (!hosts.is_empty() || examples.len > 0) && report.errors.is_empty() {
+        let sites: Option<routes.Hosts> = try routes.hosts(move hosts)
+        if sites is .Some(router) {
+            if examples.len > 0 { check_cases(router, rows, examples, mut report) }
+        } else { report.errors.push(RouteFinding { code: "invalid_host_table" }) }
+    }
+}
+
+priv fn declaration(line: str) -> Option<str> {
+    let tokens = line.trim().replace("\t", " ").split(" ")
+    let kind = false
+    for part in tokens {
+        if part.is_empty() { continue }
+        if kind {
+            let end: u64 = 0
+            while end < part.len() {
+                let ch = part.byte(end)
+                if !std.text.is_ascii_alnum(ch) && ch != '_' && ch != '.' { break }
+                end += 1
+            }
+            if end == 0 { return .None }
+            return .Some(part[0..end].clone())
+        }
+        if part == "priv" || part == "pub" || part == "shareable" || part == "linear" { continue }
+        if part == "fn" || part == "struct" || part == "service" || part == "layer" ||
+            part == "type" || part == "enum" || part == "const" || part == "trait" {
+            kind = true
+        } else { return .None }
+    }
+    .None
+}
+
+priv struct SourceIndex {
+    root: str,
+    prefix: str,
+    loaded: Set<str>,
+    invalid: Set<str>,
+    // One-based declaration lines. Zero marks an ambiguous name.
+    symbols: Map<str, u64>,
+}
+
+/// Never follow a source hint outside this project or interpret a source
+/// line as a shell command. A relative app.blood is supported in workspaces.
+priv fn index_source(mut index: SourceIndex, file: str) -> bool needs { std.sys.Fs } {
+    if index.loaded.contains(file) { return true }
+    if !index.invalid.insert(file.clone()) || !focus_path(file) || !file.ends_with(".blood") { return false }
+    let path = source_path(index, file)
+    let resolved = std.sys.Fs.resolve(path) ?? return false
+    if !resolved.ends_with(".blood") { return false }
+    // The in-memory filesystem resolves relative keys under a literal dot.
+    // In either case check the resolved target before reading any source.
+    if index.root == "." {
+        if !focus_path(resolved) { return false }
+    } else if !std.path.is_under_in(std.path.host_flavor(), resolved, index.root) { return false }
+    let meta = std.sys.Fs.stat(resolved) ?? return false
+    if meta.kind != .File || meta.len > 4_194_304 { return false }
+    let content = std.sys.Fs.read_text(resolved) ?? return false
+    let number: u64 = 0
+    for line in content.split("\n") {
+        number += 1
+        if declaration(line) is .Some(symbol) {
+            let key = "$file/$symbol"
+            let position: u64 = if index.symbols.contains_str(key) { 0 } else { number }
+            index.symbols.insert(move key, position)
+        }
+    }
+    let _ = index.loaded.insert(file.clone())
+    true
+}
+
+priv fn check_inventory(rows: [RouteRow], prefix: str, examples: [RouteCase] = []) -> RouteReport needs { std.sys.Fs } fails { std.sys.IoError } {
+    let report = RouteReport { checked: rows.len() }
+    verify_inventory(rows, mut report, examples)
+    let index = source_index(prefix)?
+    for row in rows {
+        if row.source.is_empty() { report.warnings.push(finding(row, "missing_source")) }
+        else if !index_source(mut index, row.source) { report.errors.push(finding(row, "unreadable_source", row.source)) }
+        for trace in row.sources {
+            if trace.stage.trim().is_empty() { report.errors.push(finding(row, "missing_stage", trace.file)) }
+            if !index_source(mut index, trace.file) {
+                report.errors.push(finding(row, "unreadable_source", trace.file))
+            } else if !index.symbols.contains_str("${trace.file}/${trace.symbol}") {
+                report.errors.push(finding(row, "missing_symbol", trace.file, trace.symbol))
+            }
+        }
+        if row.focused_test.is_empty() { report.warnings.push(finding(row, "missing_test")) }
+        else if (try focus_command(row)).is_err() { report.errors.push(finding(row, "unsupported_test")) }
+    }
+    report
+}
+
+priv fn count_text(n: u64, label: str) -> str {
+    if n == 1 { "1 $label" } else { "$n ${label}s" }
+}
+
+priv fn report_item(mut out: str, level: str, item: RouteFinding) {
+    out.push("$level  ${item.code}")
+    if item.id is .Some(id) { out.push("  #$id") }
+    if !item.handler.is_empty() { out.push("  ${item.handler}") }
+    if !item.file.is_empty() { out.push("  ${item.file}") }
+    if !item.symbol.is_empty() { out.push("  ${item.symbol}") }
+    if item.conflicting_id is .Some(id) { out.push("  conflicts with route #$id") }
+    if !item.reason.is_empty() { out.push("  ${item.reason}") }
+    out.push("\n")
+}
+
+priv fn check_text(report: RouteReport) -> str {
+    let out = std.text.join([
+        count_text(report.checked, "route"),
+        count_text(report.verified, "verified link"),
+        count_text(report.errors.len(), "error"),
+        count_text(report.warnings.len(), "warning"),
+    ], ", ")
+    if report.cases is .Some(stats) { out.push(", ${stats.verified}/${stats.checked} cases verified") }
+    out.push("\n")
+    for item in report.errors { report_item(mut out, "Error  ", item) }
+    for item in report.warnings { report_item(mut out, "Warning", item) }
+    out
+}
+
+priv fn check_application(rows: [RouteRow], table: bool, examples: [RouteCase], view: Display) -> u8 needs {
+    std.sys.Fs, std.sys.Stdio
+} fails { std.sys.IoError, generator.Error } {
+    let report = check_inventory(rows, source_prefix()?, examples)?
+    if table { write_table(check_text(report), view)? }
+    else { write_json("${std.json.encode(report)}\n", "route check", view)? }
+    if report.errors.is_empty() { 0 } else { 1 }
+}

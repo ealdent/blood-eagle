@@ -1,0 +1,112 @@
+namespace phxview
+
+priv fn async_client() -> TestClient fails { Error, pulse.Error, html.Error } {
+    let session = mounted()?
+    let wire = Projection.mount("shelf", session)?
+    let client = TestClient.new("shelf")?
+    let _ = client.joined(channels.Join { accept: true, response: wire.join_payload(session, "Books")? })?
+    client
+}
+
+test "async snapshot applies ordered private pushes and leaves work started during delivery queued" {
+    let session = mounted()?
+    let wire = Projection.mount("shelf", session)?
+    let client = TestClient.new("shelf")?
+    let _ = client.joined(channels.Join { accept: true, response: wire.join_payload(session, "Books")? })?
+    let jobs = pulse.Jobs.new<u64, u64>(3, 100)?
+    defer jobs.release()
+    let first = jobs.start(1, 1)?
+    let second = jobs.start(2, 1)?
+    let called = 0u64
+    let report = client.render_async(jobs, [second, first], 2, { _, n => n + 10 }, { ticket =>
+        let value = jobs.take(ticket, 2)? ?? fail pulse.Error.Gone
+        let delta = step_forward(mut session)?
+        delta.commands.push(pulse.Command.event("count", value))
+        let push = wire.push(session, delta)?
+        called += 1
+        if called == 1 { let _ = jobs.start(3, 2)? }
+        channels.Action { pushes: [move push] }
+    })?
+    assert called == 2 && report.steps == 2 && report.delivered.len() == 2
+    assert report.delivered[0].0 == second && report.delivered[1].0 == first
+    let left = report.delivered[0].1.event("count") ?? fail Error.InvalidMessage
+    let right = report.delivered[1].1.event("count") ?? fail Error.InvalidMessage
+    assert left.as_u64() == .Some(12) && right.as_u64() == .Some(11)
+    assert client.id("first").is_none() && jobs.len() == 1
+    assert jobs.step({ _, n => n })
+}
+
+test "async snapshot fails before notifying on a short budget and rechecks cancellation at delivery" {
+    let client = async_client()?
+    let jobs = pulse.Jobs.new<u64, u64>(2, 100)?
+    defer jobs.release()
+    let first = jobs.start(1, 1)?
+    let second = jobs.start(2, 1)?
+    let delivered = 0u64
+    let short = try {
+        let _ = client.render_async(jobs, [first, second], 1, { _, n => n }, { _ =>
+            delivered += 1
+            channels.Action {}
+        })?
+        false
+    } catch { pulse.StepError.Limit => true, _ => ? }
+    assert short
+    assert delivered == 0 && jobs.state(first) == .Ready && jobs.state(second) == .Queued
+    let report = client.render_async(jobs, [first, second], 1, { _, n => n }, { ticket =>
+        delivered += 1
+        assert ticket == first && jobs.take(ticket, 2)? == .Some(1)
+        assert jobs.cancel(second)
+        channels.Action { pushes: [push_patch("/books?page=2")?] }
+    })?
+    assert report.steps == 1 && delivered == 1 && jobs.len() == 0
+    let visit = report.delivered[0].1.visit ?? fail Error.InvalidRoute
+    assert visit.path == "/books?page=2" && client.connected()
+}
+
+test "async snapshot stops delivery after navigation and refuses disconnected views before work" {
+    let client = async_client()?
+    let jobs = pulse.Jobs.new<u64, u64>(3, 100)?
+    defer jobs.release()
+    let first = jobs.start(1, 1)?
+    let second = jobs.start(2, 1)?
+    let pending = jobs.start(3, 1)?
+    let report = client.render_async(jobs, [first, second], 3, { _, n => n }, { ticket =>
+        assert ticket == first && jobs.take(ticket, 2)? == .Some(1)
+        channels.Action { pushes: [push_navigate("/elsewhere")?] }
+    })?
+    assert report.delivered.len() == 1 && !client.connected() && jobs.state(second) == .Ready
+    let detached = try {
+        let _ = client.render_async(jobs, [pending], 1, { _, n => n }, { _ => channels.Action {} })?
+        false
+    } catch { Error.NotJoined => true, _ => ? }
+    assert detached && jobs.state(pending) == .Queued
+}
+
+test "async snapshot preserves a retryable result and current projection on failed delivery" {
+    let client = async_client()?
+    let jobs = pulse.Jobs.new<u64, u64>(1, 100)?
+    defer jobs.release()
+    let ticket = jobs.start(23, 1)?
+    let invalid = try {
+        let _ = client.render_async(jobs, [ticket], 1, { _, n => n }, { _ =>
+            let bad = channels.Push { event: "diff", payload: channels.Payload.json(member("e", string("invalid"))) }
+            channels.Action { pushes: [move bad] }
+        })?
+        false
+    } catch { Error.InvalidMessage => true, _ => ? }
+    assert invalid
+    assert jobs.state(ticket) == .Ready && client.markup("first") == .Some("<p>&lt;One&gt;</p>")
+    let denied = try {
+        let _ = client.render_async(jobs, [ticket], 0, { _, n => n }, { id =>
+            if id == ticket { fail pulse.Error.InvalidToken }
+            channels.Action {}
+        })?
+        false
+    } catch { pulse.Error.InvalidToken => true, _ => ? }
+    assert denied
+    let ok = client.render_async(jobs, [ticket], 0, { _, n => n }, { id =>
+        assert jobs.take(id, 2)? == .Some(23)
+        channels.Action { close: true }
+    })?
+    assert ok.steps == 0 && !client.connected()
+}

@@ -1,0 +1,265 @@
+/// Drive application handlers without a browser, HTTP server or JavaScript.
+/// Use the actual channel replies, including their numeric component targets.
+namespace phxboard
+
+test "rendered links reach the same summary from an ordinary page and a connected log" {
+    let board = mount("private", "csrf", "ticket")?
+    let document = page(board, .Native)?
+    let plain = phxview.read_link(document, "summary-link")?
+    assert plain.kind == .Redirect && plain.path == "/log/private/summary"
+    let client = phxview.TestClient.new("private")?
+    client.mount(board.wire.join(board.log)?.get("rendered")?)?
+    let link = client.link("summary-link")?
+    assert link.kind == .Navigate(.Push) && link.path == plain.path
+    let origin = "https://field.test"
+    let params = std.json.Value.parse(r#"{"_csrf_token":"csrf"}"#)?
+    let join = client.follow(link, "ticket", origin, params)?
+    let request = phxview.join_request(join, origin, true)?
+    authorize_root(board, request)?
+    let peer = pulse.Connection { id: 4, peers: 0, phase: .First }
+    let _ = client.joined(connected(mut board, request, peer)?)?
+    assert client.title() == summary_title()
+    assert (try client.link("summary-link")) is .Err(.UnknownTarget)
+}
+
+test "a Blood client reviews a sticky survey, receives a count and follows the live redirect" {
+    let board = mount("private", "csrf", "ticket")?
+    install_station(mut board, "weather-ticket", .Socket, .Sticky)?
+    let client = phxview.TestClient.new("private")?
+    let origin = "https://field.test"
+    let params = std.json.Value.parse(r#"{"_csrf_token":"csrf"}"#)?
+    let visit = client.join("ticket", "$origin/log/private/summary", params)?
+    let request = phxview.join_request(visit, origin)?
+    authorize_root(board, request)?
+    let peer = pulse.Connection { id: 4, peers: 0, phase: .First }
+    let _ = client.joined(connected(mut board, request, peer)?)?
+    assert client.title() == summary_title() && client.id("station").is_some()
+    let initial = client.stream("review") ?? fail pulse.Error.MissingKey
+    assert initial.len() == 3
+    let unstar = phxview.ElementQuery { tag: "button", component: "review", row: "bird-2",
+        text: .Some("Unstar"), exact: true }
+    let toggle = phxview.FormFill { submitter_query: .Some(unstar) }
+    let _ = client.submit_form("summary-mark", toggle)?
+    let control = phxview.ElementQuery { tag: "button", component: "review", text: .Some("Hide"), exact: true }
+    assert client.count_elements(control)? == 3
+    control.row = "bird-2"
+    let hide = client.trigger_element(control)?
+    assert hide.payload.get("cid")?.as_u64() == client.id("review")
+    let row_id = hide.payload.get("value")?.get("row")?.as_str() ?? fail pulse.Error.MissingKey
+    assert row_id == "queue-bird-2" && client.row_by_dom_id("review", row_id).is_some()
+    assert hide.payload.get("value")?.get_view("key").is_none()
+    let _ = client.reply(summary_event(mut board, hide, origin)?)?
+    assert !client.has_element(control)? && client.row_by_dom_id("review", row_id).is_none()
+    let stale_button = try {
+        let _ = client.submit_form("summary-mark", toggle)?
+        false
+    } catch { phxview.TestFormError.InvalidSubmitter => true, _ => ? }
+    assert stale_button
+    let add_star = phxview.ElementQuery { tag: "button", component: "review", row: "bird-1",
+        text: .Some("Star"), exact: true }
+    let edit = phxview.FormFill { submitter_query: .Some(add_star) }
+    let star = client.submit_form("summary-mark", edit)?
+    let _ = client.reply(summary_event(mut board, star, origin)?)?
+    let saved = client.stream("review") ?? fail pulse.Error.MissingKey
+    let edited = saved.get("bird-1") ?? fail pulse.Error.MissingKey
+    assert edited.contains("Unstar") && saved.len() == 2 && saved.get("bird-2").is_none()
+
+    let jobs = pulse.Jobs.new<SurveyWork, SurveyAnswer>(1, 100)?
+    defer jobs.release()
+    let tally = client.submit_form("species-form", phxview.FormFill { submitter: .Some(("tally", "start")) })?
+    let _ = client.reply(count_submit(mut board, jobs, tally, .None, 1)?)?
+    let pending = client.markup("tally") ?? fail pulse.Error.MissingKey
+    assert pending.contains("Counting species")
+    let ticket = pending_count(board) ?? fail pulse.Error.MissingKey
+    let results = client.render_async(jobs, [ticket], 1, { _, input => survey_run(input) }, { _ =>
+        count_ready(mut board, jobs, count_notice(1), 2)?
+    })?
+    assert results.delivered.len() == 1 && jobs.len() == 0
+    assert results.delivered[0].0 == ticket
+    assert results.delivered[0].1.reply is .None && !results.delivered[0].1.closed
+    let panel = client.markup("tally") ?? fail pulse.Error.MissingKey
+    assert panel.contains("3 distinct species across 3 sightings.")
+    let preserved = client.stream("review") ?? fail pulse.Error.MissingKey
+    assert preserved.len() == 2 && preserved.get("bird-2").is_none()
+
+    let reset = client.trigger("review-reset")?
+    assert reset.payload.get("cid")?.as_u64() == client.id("review")
+    assert reset.payload.get("value")?.get("value")?.as_str() == .Some("")
+    let _ = client.reply(summary_event(mut board, reset, origin)?)?
+    let restored = client.stream("review") ?? fail pulse.Error.MissingKey
+    assert restored.len() == 3 && restored.get("bird-2").is_some()
+    assert client.has_element(control)?
+
+    let finish = phxview.ElementQuery { tag: "form", component: "report", attrs: [("phx-submit", "summary-return")] }
+    let back_button = phxview.ElementQuery { tag: "button", text: .Some("Back to sightings"), exact: true }
+    let return_to = phxview.FormFill { submitter_query: .Some(back_button) }
+    let handoff = client.native_form_element(finish, return_to)?
+    assert handoff.method == "POST" && handoff.action == "/log/private/finish"
+    let done = client.submit_form_element(finish, return_to)?
+    assert done.payload.get("value")?.as_str() == .Some(handoff.encoded()?)
+    let receipt = "1fca30e6d949ba5b509f8f9756b5b1a2"
+    let reply = summary_event(mut board, done, origin, 3, receipt)?
+    let result = client.action(channels.Action { reply: .Ok(move reply) })?
+    let destination = result.visit ?? fail pulse.Error.InvalidPatch
+    assert destination.kind == .Navigate(.Push) && destination.flash == .Some(receipt)
+    let back = client.follow(destination, "ticket", origin, params)?
+    let next = phxview.join_request(back, origin, true)?
+    authorize_root(board, next)?
+    let replacement = pulse.Connection { id: 4, peers: 0, phase: .Reconnect }
+    let _ = client.joined(connected(mut board, next, replacement, 4)?)?
+    assert client.stream("review").is_none() && client.id("tally").is_none()
+    assert (try client.trigger("review-reset")) is .Err(.UnknownTarget)
+    assert !client.has_element(finish)?
+    assert (try client.hook("review-first", "review-first")) is .Err(.UnknownTarget)
+    let notice = client.markup("navigation") ?? fail pulse.Error.MissingKey
+    assert notice.contains("Review complete. 2 of 3 sightings starred.")
+    let bird = client.markup("bird-1") ?? fail pulse.Error.MissingKey
+    assert bird.contains("Unstar")
+}
+
+test "the first sighting hook accepts only distinct marks from the current log" {
+    let board = mount("private", "csrf", "ticket")?
+    let client = phxview.TestClient.new("private")?
+    let _ = client.accept(summary_join(mut board)?)?
+    for payload in [
+        "{}", "true", r#"["bird-999"]"#, r#"["bird-1",false]"#, r#"["bird-1","bird-1"]"#,
+        r#"["bird-1","bird-2","bird-3","bird-4"]"#,
+    ] {
+        let bad = client.hook("review-first", "review-first", std.json.Value.parse(payload)?)?
+        assert (try summary_event(mut board, bad, "")) is .Err(.InvalidPatch)
+    }
+    let marks = std.json.Value.parse(r#"["bird-3","bird-1"]"#)?
+    let wrong = client.event("hook", "review-first", "report", marks)?
+    assert (try summary_event(mut board, wrong, "")) is .Err(.InvalidPatch)
+    for _ in 0..2 {
+        let show = client.hook("review-first", "review-first", marks)?
+        let _ = client.reply(summary_event(mut board, show, "")?)?
+        let rows = client.stream("review") ?? fail pulse.Error.MissingKey
+        assert rows.len() == 3 && rows.keys()[0] == "bird-1"
+        let first = rows.get("bird-1") ?? fail pulse.Error.MissingKey
+        assert first.contains("review-reopen") && first.contains("star:true:bird-1")
+    }
+    assert board.log.version() == 0 && summarize(board).stars == 1
+}
+
+test "rendered form uses the same Field log values over HTTP, recovery and targeted LiveView events" {
+    let native = mount("private", "csrf", "ticket", false, false)?
+    let local = phxview.FormFill { values: [("species", "Héron & tern")], touched: .Some([]) }
+    let post = phxview.read_form(page(native, .Native)?, "entry", local)?
+    assert post.method == "POST" && post.action == "/log/private"
+    let params = controller.parse(post.encoded()?, text_limits())?
+    assert visit(mut native, 4, params, .Native).status == 303
+    assert visit(mut native, 4, params, .Native).status == 409
+    let saved = native.log.state().items.get("bird-4") ?? fail pulse.Error.MissingKey
+    assert saved.species == "Héron & tern"
+
+    let board = mount("private", "csrf", "ticket")?
+    let client = phxview.TestClient.new("private")?
+    client.mount(board.wire.join(board.log)?.get("rendered")?)?
+    let draft = client.capture_form("entry", local)?
+    let ignored_upload = try {
+        let _ = client.capture_form("import")?
+        false
+    } catch { phxview.Error.InvalidCommand => true, _ => ? }
+    assert ignored_upload
+    client.mount(board.wire.join(board.log)?.get("rendered")?)?
+    let recovery = client.recover_form(draft)?
+    assert recovery.payload.get("value")?.as_str() ==
+        .Some("_csrf_token=csrf&next=4&action=record&_unused_species=&species=H%C3%A9ron+%26+tern")
+    let reply = handle_packet(mut board, 9, recovery, "", 1, [])?
+    let _ = client.reply(channel_payload(move reply))?
+    assert board.log.state().model.draft == saved.species && board.log.state().items.len() == 3
+    let stale = client.capture_form("entry")?
+    let save = client.submit_form("entry")?
+    assert save.payload.get("value")?.as_str() == .Some(post.encoded()?)
+    // The server saved the entry before the connection dropped. A new
+    // mount has a new sequence. Replay must keep the previous one.
+    let live = client.clone()
+    let source = live.id("bird-1") ?? fail pulse.Error.MissingKey
+    let stored = handle_packet(mut board, 9, save, "", 2, [])?
+    let response = live.reply(channel_payload(move stored))?
+    let inserted = live.id("bird-4") ?? fail pulse.Error.MissingKey
+    let card = response.get("diff")?.get("c")?.get("$inserted")?
+    assert card.get("s")?.as_i64() == .Some(-source.to_i64())
+    assert live.render("bird-4")?.contains("Héron &amp; tern") && !card.encode().contains("_csrf_token")
+    assert client.id("bird-4").is_none()
+    client.mount(board.wire.join(board.log)?.get("rendered")?)?
+    assert live.checked_render()? == client.checked_render()?
+    let old = client.recover_form(stale)?
+    let received = handle_packet(mut board, 9, old, "", 3, [])?
+    let _ = client.reply(channel_payload(move received))?
+    assert board.log.state().model.draft.is_empty() && board.log.state().items.len() == 4
+    let mark = phxview.FormFill { submitter: .Some(("action", "star")) }
+    let request = client.submit_form("activity-bird-4", mark)?
+    let result = handle_packet(mut board, 9, request, "", 4, [])?
+    let _ = client.reply(channel_payload(move result))?
+    let bird = board.log.state().items.get("bird-4") ?? fail pulse.Error.MissingKey
+    assert bird.starred && bird.species == saved.species
+    let changed_star = try {
+        let _ = client.submit_form("activity-bird-4", mark)?
+        false
+    } catch { phxview.TestFormError.InvalidSubmitter => true, _ => ? }
+    assert changed_star
+    let species = phxview.ElementQuery { tag: "input", attrs: [("id", "species")] }
+    let edits = phxview.FormFill { values: [("species", "Curlew")] }
+    let change = client.change_input("entry", species, edits)?
+    assert change.payload == client.change_form("entry", "species", edits)?.payload
+    assert change.payload.get("value")?.as_str() == .Some(client.native_form("entry", edits)?.encoded()?)
+    let checked = handle_packet(mut board, 9, change, "", 5, [])?
+    let _ = client.reply(channel_payload(move checked))?
+    assert board.log.state().model.draft == "Curlew" && board.log.state().model.next == 5
+}
+
+test "a native snapshot matches the Field log after moving a row and editing a retained control" {
+    let board = mount("private", "csrf", "ticket")?
+    let client = phxview.TestClient.new("private")?
+    client.mount(board.wire.join(board.log)?.get("rendered")?)?
+    let form = phxview.ElementQuery { tag: "form", attrs: [("id", "activity-bird-3")] }
+    let initial = phxview.read_element_source(page(board, .Native)?, form)?
+    assert client.render_element(form)? == initial
+    assert client.render()? == board.wire.document(board.log)?.as_str()
+    let target = client.id("bird-3")
+    for action in ["first", "star"] {
+        let edit = phxview.FormFill { submitter: .Some(("action", action.clone())) }
+        let request = client.submit_form_element(form, edit)?
+        let reply = handle_packet(mut board, 9, request, "", 1, [])?
+        let _ = client.reply(channel_payload(move reply))?
+        let current = client.render()?
+        let item = client.render("bird-3")?
+        let source = client.render_element(form)?
+        assert current == board.wire.document(board.log)?.as_str()
+        assert client.id("bird-3") == target && current.contains(item) && item.contains(source)
+        assert !item.contains("Brown pelican")
+        if action == "first" { assert source == initial }
+        else { assert source != initial && source.contains("Unstar") }
+    }
+}
+
+test "targeting two sighting forms resolves each current owner before either reply arrives" {
+    let board = mount("private", "csrf", "ticket")?
+    let client = phxview.TestClient.new("private")?
+    client.mount(board.wire.join(board.log)?.get("rendered")?)?
+    // The requested selector order is reversed. On the wire, the
+    // browser sends the requests in the document's order.
+    let ids = ["activity-bird-3", "activity-bird-1"]
+    let keys = ["bird-1", "bird-3"]
+    for action in ["star", "unstar"] {
+        let messages = client.event_targets("click", action, ids)?
+        assert messages.len() == 2
+        for i in 0..2 {
+            let message = messages[i]
+            assert message.payload.get("cid")?.as_u64() == client.id(keys[i])
+            let direct = phxview.FormFill { submitter: .Some(("action", action.clone())) }
+            let plain = phxview.read_form(page(board, .Native)?, "activity-${keys[i]}", direct)?
+            assert plain.method == "POST" && plain.encoded()?.contains("action=$action")
+            let reply = handle_packet(mut board, 9, message, "", i + 1, [])?
+            let _ = client.reply(channel_payload(move reply))?
+            let row = board.log.state().items.get(keys[i]) ?? fail pulse.Error.MissingKey
+            assert row.starred == (action == "star")
+            let next = if action == "star" { "unstar" } else { "star" }
+            assert client.render(keys[i])?.contains("phx-click=\"$next\"")
+        }
+        let other = board.log.state().items.get("bird-2") ?? fail pulse.Error.MissingKey
+        assert other.starred && client.render()? == board.wire.document(board.log)?.as_str()
+    }
+}

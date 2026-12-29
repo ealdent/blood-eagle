@@ -1,0 +1,285 @@
+/// Compose the concrete commands interpreted by the optional browser
+/// client. Actions contain data, never executable source. Insert the
+/// resulting JSON through a normal escaped attribute in a trusted template.
+namespace phxview
+
+@derive(Copy, Eq, Show)
+pub enum Visibility { Show, Hide, Toggle }
+
+@derive(Copy, Eq, Show)
+pub enum ClassChange { Add, Remove, Toggle }
+
+pub enum Attribute {
+    Set(str),
+    Remove,
+    Toggle(str),
+    Switch { first: str, second: str },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Visit { Patch, Navigate }
+
+/// Id names one document ID. Source uses the invoking element. Closest
+/// and Inside take a single class name relative to that element.
+@derive(Copy, Eq, Show)
+pub enum Scope { Id, Source, Closest, Inside }
+
+/// Mark another element as loading for a server push. The stock client
+/// also locks this element until it processes the response.
+pub struct Loading {
+    pub id: str = ""
+    pub page: bool = false
+}
+
+/// DOM defaults depend on the event target. A blocking custom event must
+/// call detail.done() to release pending LiveSocket DOM updates.
+@derive(Copy)
+pub struct Dispatch {
+    pub bubbles: Option<bool> = .None
+    pub blocking: bool = false
+}
+
+pub struct Actions {
+    priv ops: Vec<std.json.Value>
+}
+
+pub fn Actions.new() -> Actions { Actions { ops: [] } }
+
+pub fn Actions.encode(actions: Actions) -> str { std.json.encode(actions.ops) }
+
+priv fn append(
+    mut actions: Actions, name: str, move opts: std.json.ObjectBuilder,
+) fails { Error } {
+    if actions.ops.len() == 32 { fail .CounterLimit }
+    actions.ops.push(pair(name, opts.finish()))
+}
+
+priv fn selector(id: str) -> std.json.Value fails { Error } {
+    if !valid_root(id) { fail .InvalidCommand }
+    .Str { value: "#$id" }
+}
+
+priv fn target(id: str, scope: Scope) -> std.json.ObjectBuilder fails { Error } {
+    let opts = std.json.object()
+    match scope {
+        .Id => put(mut opts, "to", selector(id)?),
+        .Source => { if !id.is_empty() { fail Error.InvalidCommand } },
+        .Closest | .Inside => {
+            if !valid_root(id) { fail Error.InvalidCommand }
+            let relation = if scope == .Closest { "closest" } else { "inner" }
+            put(mut opts, "to", member(relation, .Str { value: ".$id" }))
+        },
+    }
+    opts
+}
+
+pub fn Actions.focus(mut actions: Actions, id: str, first: bool = false, scope: Scope = .Id) fails { Error } {
+    let name = if first { "focus_first" } else { "focus" }
+    append(mut actions, name, target(id, scope)?)?
+}
+
+pub fn Actions.push_focus(mut actions: Actions, id: str, scope: Scope = .Id) fails { Error } {
+    append(mut actions, "push_focus", target(id, scope)?)?
+}
+
+pub fn Actions.pop_focus(mut actions: Actions) fails { Error } {
+    append(mut actions, "pop_focus", std.json.object())?
+}
+
+pub fn Actions.visibility(
+    mut actions: Actions, id: str, how: Visibility, motion: Option<Motion> = .None,
+    scope: Scope = .Id,
+) fails { Error } {
+    let name = match how { .Show => "show", .Hide => "hide", .Toggle => "toggle" }
+    let opts = target(id, scope)?
+    if motion is .Some(effect) { motion_fields(mut opts, effect, how == .Toggle)? }
+    append(mut actions, name, move opts)?
+}
+
+pub fn Actions.classes(
+    mut actions: Actions, id: str, how: ClassChange, names: [str], motion: Option<Motion> = .None,
+    scope: Scope = .Id,
+) fails { Error } {
+    let name = match how { .Add => "add_class", .Remove => "remove_class", .Toggle => "toggle_class" }
+    let opts = target(id, scope)?
+    put(mut opts, "names", class_tokens(names)?)
+    if motion is .Some(effect) { motion_fields(mut opts, effect)? }
+    append(mut actions, name, move opts)?
+}
+
+priv fn presentation(name: str) -> bool {
+    if name == "title" || name == "role" || name == "open" || name == "hidden" ||
+        name == "inert" || name == "disabled" || name == "tabindex" { return true }
+    if !name.starts_with("aria-") || name.len() <= 5 || name.len() > 64 { return false }
+    for i in 5..name.len() {
+        let b = name.byte(i)
+        if b != '-' && !(b >= 'a' && b <= 'z') { return false }
+    }
+    true
+}
+
+/// Only presentation and accessibility attributes are eligible. In
+/// particular these calls cannot set a handler, URL, style or target ID.
+pub fn Actions.attr(
+    mut actions: Actions, id: str, name: str, update: Attribute, scope: Scope = .Id,
+) fails { Error } {
+    if !presentation(name) { fail .InvalidCommand }
+    let opts = target(id, scope)?
+    let kind = match update {
+        .Set(_) => "set_attr", .Remove => "remove_attr",
+        .Toggle(_) | .Switch { .. } => "toggle_attr",
+    }
+    let value = match update {
+        .Set(text) | .Toggle(text) => pair(name, string(text)),
+        .Remove => string(name),
+        .Switch { first, second } => {
+            let items = std.buf.new<std.json.Value>()
+            items.push(string(name))
+            items.push(string(first))
+            items.push(string(second))
+            std.json.Value.List { items }
+        },
+    }
+    put(mut opts, "attr", move value)
+    append(mut actions, kind, move opts)?
+}
+
+pub fn Actions.visit(
+    mut actions: Actions, path: str, kind: Visit, how: pulse.History = .Push,
+) fails { Error } {
+    if how == .Traverse { fail .InvalidCommand }
+    let destination = html.Url.parse_local(path) ?? fail .InvalidCommand
+    let opts = std.json.object()
+    put(mut opts, "href", .Str { value: destination.into_str() })
+    put(mut opts, "replace", .Bool { value: how == .Replace })
+    append(mut actions, if kind == .Patch { "patch" } else { "navigate" }, move opts)?
+}
+
+priv fn event_opts(
+    mut opts: std.json.ObjectBuilder, event: str, key: str, move data: std.json.Value,
+) fails { Error } {
+    if event.is_empty() || event.len() > 128 { fail .InvalidCommand }
+    put(mut opts, "event", string(event))
+    if !data.is_null() {
+        if !data.is_object() { fail .InvalidCommand }
+        put(mut opts, key, move data)
+    }
+}
+
+/// Send a server event. An empty destination uses the control's normal
+/// binding. A supplied ID resolves to the component owning that element.
+pub fn Actions.push(
+    mut actions: Actions, event: str, id: str = "", move value: std.json.Value = .Null,
+    loading: Loading = Loading {},
+) fails { Error } {
+    let opts = std.json.object()
+    if !id.is_empty() { put(mut opts, "target", selector(id)?) }
+    push_command(mut actions, move opts, event, move value, loading)?
+}
+
+/// Send one independent push per selected element in document order.
+/// For one atomic change, submit one event to the owning component.
+pub fn Actions.push_targets(
+    mut actions: Actions, event: str, ids: [str], move value: std.json.Value = .Null,
+    loading: Loading = Loading {},
+) fails { Error } {
+    let opts = std.json.object()
+    put(mut opts, "target", .Str { value: target_selector(ids)? })
+    push_command(mut actions, move opts, event, move value, loading)?
+}
+
+/// Send directly to a live component. Use the current projection's
+/// ID, never a DOM ID or a position in the displayed list.
+pub fn Actions.push_component(
+    mut actions: Actions, event: str, cid: u64, move value: std.json.Value = .Null,
+    loading: Loading = Loading {},
+) fails { Error } {
+    if !valid_cid(cid) { fail .InvalidCommand }
+    let opts = std.json.object()
+    put(mut opts, "target", std.json.Value.from_u64(cid))
+    push_command(mut actions, move opts, event, move value, loading)?
+}
+
+priv fn push_command(
+    mut actions: Actions, move opts: std.json.ObjectBuilder, event: str, move value: std.json.Value,
+    loading: Loading,
+) fails { Error } {
+    if !loading.id.is_empty() { put(mut opts, "loading", selector(loading.id)?) }
+    if loading.page { put(mut opts, "page_loading", .Bool { value: true }) }
+    event_opts(mut opts, event, "value", move value)?
+    append(mut actions, "push", move opts)?
+}
+
+/// Dispatch a local DOM event to the selected elements. Use an application-owned event
+/// name and an optional JSON object for detail.
+pub fn Actions.dispatch(
+    mut actions: Actions, id: str, event: str, move detail: std.json.Value = .Null,
+    scope: Scope = .Id, options: Dispatch = Dispatch {},
+) fails { Error } {
+    // LiveSocket emits "click" as a MouseEvent. Its detail is a number,
+    // so it cannot deliver custom data or the transition completion hook.
+    if event == "click" && (!detail.is_null() || options.blocking) { fail .InvalidCommand }
+    let opts = target(id, scope)?
+    if options.bubbles is .Some(bubble) { put(mut opts, "bubbles", .Bool { value: bubble }) }
+    if options.blocking {
+        if detail.get_view("done").is_some() { fail .InvalidCommand }
+        put(mut opts, "blocking", .Bool { value: true })
+    }
+    event_opts(mut opts, event, "detail", move detail)?
+    append(mut actions, "dispatch", move opts)?
+}
+
+/// Preserve local presentation attributes through a subsequent DOM patch.
+/// A later call replaces the earlier list. Pass [] to restore patching.
+pub fn Actions.ignore_attrs(mut actions: Actions, id: str, names: [str], scope: Scope = .Id) fails { Error } {
+    if names.len() > 32 { fail .InvalidCommand }
+    let opts = target(id, scope)?
+    let entries = std.buf.new<std.json.Value>()
+    for name in names {
+        if !presentation(name) { fail .InvalidCommand }
+        entries.push(string(name))
+    }
+    put(mut opts, "attrs", .List { items: entries })
+    append(mut actions, "ignore_attrs", move opts)?
+}
+
+/// Append a reusable sequence without consuming it. Check the combined
+/// command budget before changing either sequence.
+pub fn Actions.concat(mut actions: Actions, other: Actions) fails { Error } {
+    if actions.ops.len() + other.ops.len() > 32 { fail .CounterLimit }
+    for op in other.ops { actions.ops.push(op.clone()) }
+}
+
+priv fn named_action(key: str) -> str fails { Error } {
+    if key.is_empty() || key.len() > 64 { fail .InvalidCommand }
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+            fail .InvalidCommand
+        }
+    }
+    "action-$key"
+}
+
+/// Place a named sequence on its owner. Disallow nested exec calls so
+/// sequences created through this API cannot call each other recursively.
+pub fn Actions.named(actions: Actions, key: str) -> html.Attrs fails { Error } {
+    let name = named_action(key)?
+    if actions.ops.is_empty() { fail .InvalidCommand }
+    for op in actions.ops {
+        let kind = op.at_view(0) ?? fail Error.InvalidCommand
+        if kind.as_str() == .Some("exec") { fail Error.InvalidCommand }
+    }
+    html.Attrs.new().data(name, actions.encode())
+}
+
+/// Run a named sequence against each selected owner. LiveSocket treats
+/// that element as the source of the stored commands.
+pub fn Actions.exec(
+    mut actions: Actions, id: str, key: str, scope: Scope = .Id,
+) fails { Error } {
+    let name = named_action(key)?
+    let opts = target(id, scope)?
+    put(mut opts, "attr", .Str { value: "data-$name" })
+    append(mut actions, "exec", move opts)?
+}

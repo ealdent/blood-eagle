@@ -1,0 +1,146 @@
+/// Optional form attributes for the stock LiveSocket client. Handing a
+/// validated form to HTTP produces one reply and leaves no trigger in
+/// the disconnected render or a subsequent join.
+namespace phxview
+
+pub enum FormRecovery { Auto, Ignore, Event(str) }
+
+pub struct FormEvents {
+    pub submit: str = ""
+    pub change: str = ""
+    pub recovery: FormRecovery = .Auto
+    pub target_id: str = ""
+    pub target_cid: Option<u64> = .None
+}
+
+pub struct FormBinding {
+    priv values: Vec<(str, str)>
+}
+
+priv fn binding_event(event: str) fails { Error } {
+    if event.is_empty() || event.len() > 128 { fail .InvalidCommand }
+    for i in 0..event.len() {
+        let b = event.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { continue }
+        if b != '-' && b != '_' && b != ':' && b != '.' { fail .InvalidCommand }
+    }
+}
+
+priv fn validate_form(events: FormEvents, submit_now: bool) fails { Error } {
+    if !events.submit.is_empty() { binding_event(events.submit)? }
+    else if submit_now || events.change.is_empty() { fail .InvalidCommand }
+    if !events.change.is_empty() { binding_event(events.change)? }
+    else if !(events.recovery is .Auto) { fail .InvalidCommand }
+    if events.recovery is .Event(event) {
+        if event == "ignore" { fail .InvalidCommand }
+        binding_event(event)?
+    }
+    validate_target(events.target_id, events.target_cid)?
+}
+
+priv fn bind_form(events: FormEvents, submit_now: bool) -> FormBinding fails { Error } {
+    validate_form(events, submit_now)?
+    let values: Vec<(str, str)> = []
+    if !events.submit.is_empty() { values.push(("phx-submit", events.submit.clone())) }
+    if !events.change.is_empty() { values.push(("phx-change", events.change.clone())) }
+    match events.recovery {
+        .Auto => (),
+        .Ignore => values.push(("phx-auto-recover", "ignore")),
+        .Event(event) => values.push(("phx-auto-recover", event.clone())),
+    }
+    put_target(mut values, events.target_id, events.target_cid)
+    if submit_now { values.push(("phx-trigger-action", "true")) }
+    FormBinding { values }
+}
+
+/// A stock LiveSocket timing hint goes on the individual control.
+pub fn timing_pair(timing: pulse.Timing) -> (str, str) fails { Error } {
+    if !timing.valid() { fail .InvalidCommand }
+    match timing {
+        .Debounce(ms) => ("phx-debounce", "$ms"),
+        .Blur => ("phx-debounce", "blur"),
+        .Throttle(ms) => ("phx-throttle", "$ms"),
+    }
+}
+
+/// Generate the ordinary attributes for initial HTML and ongoing edits.
+pub fn FormEvents.bind(events: FormEvents) -> FormBinding fails { Error } {
+    bind_form(events, false)?
+}
+
+/// Forward the attributes to a form renderer that accepts name/value pairs.
+pub fn FormBinding.pairs(binding: FormBinding) -> Vec<(str, str)> { binding.values.clone() }
+
+/// Interpolate the result on a form tag with html.strict.
+pub fn FormBinding.attributes(binding: FormBinding) -> html.Attrs fails { html.Error } {
+    let attrs = html.Attrs.new()
+    for (key, value) in binding.values { attrs = attrs.set(key, value) }
+    if attrs.error() is .Some(err) { fail err }
+    attrs
+}
+
+/// Interpolate only the one-time marker when the template already
+/// declares its own submit and target attributes. An ordinary binding
+/// returns an empty attribute list.
+pub fn FormBinding.trigger_attributes(binding: FormBinding) -> html.Attrs fails { html.Error } {
+    let attrs = html.Attrs.new()
+    for (key, value) in binding.values {
+        if key == "phx-trigger-action" { attrs = attrs.set(key, value) }
+    }
+    if attrs.error() is .Some(err) { fail err }
+    attrs
+}
+
+priv fn checked_trigger<S>(
+    p: Projection, session: pulse.Session<S>, key: str, events: FormEvents,
+    render: FormBinding -> html.Html from {} fails E,
+) -> (u64, str) from {} fails { Error, E } {
+    if p.version != session.version() { fail Error.OutOfSync }
+    let id = p.id(key) ?? fail Error.UnknownTarget
+    let frame = session.frame()
+    let budget = frame.replacement_budget(key) ?? fail Error.OutOfSync
+    let binding = bind_form(events, true)?
+    let body = render(binding)?
+    if body.as_str().len() > budget { fail Error.CounterLimit }
+    (id, body.into_str())
+}
+
+/// Use after validating a submit event. Render the same existing form
+/// and controls, including the submitter, with the provided attributes.
+/// The client unloads and submits the form to its native action. A new
+/// join must never contain this trigger. The HTTP handler must validate
+/// all values and is the only place to commit the requested operation.
+pub fn Projection.trigger_action<S>(
+    p: Projection, session: pulse.Session<S>, key: str, events: FormEvents,
+    render: FormBinding -> html.Html from {} fails E,
+) -> std.json.Value fails { Error, E } {
+    let (id, body) = checked_trigger(p, session, key, events, render)?
+    // A structured component uses a different wrapper. Supply a full
+    // replacement for that one component before handing control to HTTP.
+    // Equal HTML can adopt different field hints without a wire edit.
+    // The projection remembers the wrapper the client actually received.
+    let update = component_value(p.root, key, .Str { value: move body }, p.layouts.contains_str(key))
+    member("diff", member("c", member("$id", move update)))
+}
+
+/// Replace only the form owner's body for one HTTP handoff. The current
+/// wrapper, child references and all authoritative state remain intact.
+/// As with Projection.trigger_action, send this reply after authorization.
+pub fn TreeProjection.trigger_action<P, S>(
+    tree: TreeProjection, page: pulse.Session<pulse.ComponentTree<P, S>>, key: str, events: FormEvents,
+    render: FormBinding -> html.Html from {} fails E,
+) -> std.json.Value fails { Error, E } {
+    check_tree(tree, page)?
+    let (cid, body) = checked_trigger(tree.base, page, key, events, render)?
+    let markup = std.json.Value.Str { value: move body }
+    // A nested wrapper reserves another slot for its children. Keep
+    // both kinds of wrapper in place and replace just the body. A pair
+    // of empty literals resets an old field layout to one dynamic value.
+    let change = if tree.base.layouts.contains_str(key) {
+        let fields = std.json.object()
+        put(mut fields, "s", pair("", string("")))
+        put(mut fields, "0", move markup)
+        member("2", fields.finish())
+    } else { member("0", move markup) }
+    member("diff", member("c", member("$cid", move change)))
+}

@@ -1,0 +1,66 @@
+namespace outbox
+
+test "reopening a mail queue retains reviews and never prunes them" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        setup()?
+        let q = Queue.open("delivery", 3)?
+        let a = q.submit(example("a"))?
+        let b = q.submit(example("b"))?
+        let c = q.submit(example("c"))?
+        let .Ready(one) = q.poll(10, 5)? else { fail durable.Error.Missing }
+        let .Ready(two) = q.poll(10, 5)? else { fail durable.Error.Missing }
+        let .Ready(other) = q.poll(10, 5)? else { fail durable.Error.Missing }
+        assert one.lease.id == a && two.lease.id == b && other.lease.id == c
+        q.begin_effect(one.lease, 11)?
+        assert (try { q.begin_effect(one.lease, 11)?; false } catch { durable.Error.Stale => true, _ => ? })
+        assert !q.cancel(a, 12)?
+        q.begin_effect(two.lease, 12)?
+        assert q.finish(two.lease, .Unconfirmed, 13)? == .Review
+        assert q.finish(other.lease, .Complete, 13)? == .Completed
+        let again = Queue.open("delivery", 3)?
+        assert again.poll(15, 100)? is .Idle
+        assert again.next_due()?.is_none()
+        let first = durable.Review { id: a, attempt: 1 }
+        let second = durable.Review { id: b, attempt: 1 }
+        assert again.reviews()? == [first, second]
+        assert again.reviews(0, 1)? == [first]
+        assert again.reviews(a, 1)? == [second] && again.reviews(b)?.is_empty()
+        assert (try { let _ = again.reviews(0, 0)?; false } catch { durable.Error.Invalid => true, _ => ? })
+        assert (try { let _ = again.reviews(0, 4097)?; false } catch { durable.Error.Invalid => true, _ => ? })
+        let stored = again.lookup("a")? ?? fail durable.Error.Missing
+        assert stored.at == 15 && stored.started == 10 && stored.state == .Review
+        assert again.prune(9223372036854775807u64, 10)? == 1 && q.len()? == 2
+        let separate = Queue.open("other", 3)?
+        assert separate.reviews()?.is_empty()
+        assert (try { let _ = separate.resolve(first, .Delivered, 16)?; false } catch { durable.Error.Stale => true, _ => ? })
+        assert q.resolve(first, .Delivered, 16)? == .Completed
+        assert (try { let _ = again.resolve(first, .Retry, 17)?; false } catch { durable.Error.Stale => true, _ => ? })
+        assert again.resolve(second, .Retry, 17)? == .Pending
+        assert q.next_due()? == .Some(22)
+        let .Ready(retry) = q.poll(22, 20)? else { fail durable.Error.Missing }
+        assert retry.lease.id == b && retry.lease.attempt == 2
+        q.begin_effect(retry.lease, 23)?
+        assert again.poll(42, 20)? is .Idle
+        assert q.prune(100, 10)? == 1
+        assert (try { let _ = q.resolve(second, .Delivered, 43)?; false } catch { durable.Error.Stale => true, _ => ? })
+        assert q.resolve(durable.Review { id: b, attempt: 2 }, .Discard, 43)? == .Exhausted
+        assert q.prune(44, 10)? == 1 && q.len()? == 0
+    }
+}
+
+test "the SQL consumer writes the external handoff before returning and records uncertainty" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        setup()?
+        let q = Queue.open("relay", 3)?
+        let id = q.submit(example("proof"))?
+        provide { Consumer(q) } {
+            let .Ready(item) = durable.Consumer.poll(30000)? else { fail durable.Error.Missing }
+            durable.Consumer.begin_effect(item.lease)?
+            let current = q.lookup("proof")? ?? fail durable.Error.Missing
+            assert current.state == .Delivering && current.id == id
+            assert (try durable.Consumer.begin_effect(item.lease)).err() == .Some(.Stale)
+            assert durable.Consumer.finish(item.lease, .Unconfirmed)? == .Review
+        }
+        assert q.reviews()? == [durable.Review { id, attempt: 1 }]
+    }
+}

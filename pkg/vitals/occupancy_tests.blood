@@ -1,0 +1,133 @@
+namespace vitals
+
+/// One consumer per listener. A failed claim and a stale release must
+/// leave the other listener's admission counters alone.
+priv layer TicketLane(owner: u64): http.WorkerLane needs { http.WorkerLane } {
+    fn is_active() -> bool { true }
+    fn claim_reactor(id: u64, move wake: http.OffloadWake) -> bool {
+        wake.release()
+        id == owner
+    }
+    fn release_reactor(_id: u64) {}
+    fn try_submit(id: u64, conn: http.ConnId, _meta: http.RequestMeta, move req: http.Request,
+        move _body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        if id == owner && conn.slot < 3 { return .Ok(()) }
+        .Err((http.Overloaded { in_flight: 2, max_in_flight: 2, retry_after_secs: .Some(2) }, move req))
+    }
+    fn drain_into(id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        if id != owner { return 0 }
+        out.push(http.OffloadResult<http.Outcome> { conn: http.ConnId { slot: 1, gen: 1 }, value: .Abort })
+        1
+    }
+    ..
+}
+
+priv fn offer_ticket(id: u64, slot: u32, payload: str = "") -> bool needs { http.WorkerLane } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("POST /book/7 HTTP/1.1\r\nHost: localhost\r\nContent-Length: ${payload.len()}\r\n\r\n$payload")
+    let scan = 0u64
+    let .Whole { req } = http.next_request(bytes.view_of(), mut scan, 512) else { assert false; return false }
+    let request = http.Request.from_wire(req, move bytes)
+    request.pattern = "/book/{id}"
+    let conn = http.ConnId { slot, gen: 1 }
+    let meta = http.RequestMeta { conn_id: conn, start_ns: 1 }
+    let body: http.CompletedBody = if payload.is_empty() { .Empty } else { .Buffered }
+    http.WorkerLane.try_submit(id, conn, meta, move request, move body).is_ok()
+}
+
+priv fn check_tickets(meter: Meter, current: u64, peak: u64) {
+    let sample = meter.snapshot()
+    assert sample.total.requests == 0 && sample.active == 0
+    assert sample.admission.is_some()
+    let .Some(held) = sample.occupancy else { assert false; return }
+    assert held.in_flight == current && held.peak_in_flight == peak
+    let text = prometheus(sample)
+    assert text.contains("blood_eagle_worker_in_flight $current\n")
+    assert text.contains("blood_eagle_worker_peak_in_flight $peak\n")
+}
+
+test "admission tickets cover waiting work through collection and detach across listeners" {
+    let meter = Meter.configure(Options { route_limit: 8, occupancy: true })
+    defer meter.release()
+    let before = meter.snapshot()
+    assert before.admission.is_none() && before.occupancy.is_none()
+    provide { http.WorkerLane.None, TicketLane(17), ObserveAdmission(meter) } {
+        assert http.WorkerLane.claim_reactor(17, http.OffloadWake.none())
+        check_tickets(meter, 0, 0)
+        assert offer_ticket(17, 1) && offer_ticket(17, 2)
+        assert !offer_ticket(17, 3)
+        check_tickets(meter, 2, 2)
+        assert !http.WorkerLane.claim_reactor(81, http.OffloadWake.none())
+        http.WorkerLane.release_reactor(81)
+        assert http.WorkerLane.claim_reactor(17, http.OffloadWake.none())
+        check_tickets(meter, 2, 2)
+        provide { TicketLane(81), ObserveAdmission(meter) } {
+            assert http.WorkerLane.claim_reactor(81, http.OffloadWake.none())
+            assert offer_ticket(81, 1) && offer_ticket(81, 2)
+            check_tickets(meter, 4, 4)
+            let out: Vec<http.OffloadResult<http.Outcome>> = []
+            assert http.WorkerLane.drain_into(17, mut out) == 0
+            check_tickets(meter, 4, 4)
+            assert http.WorkerLane.drain_into(81, mut out) == 1 && out.len() == 1
+            check_tickets(meter, 3, 4)
+            http.WorkerLane.release_reactor(81)
+            http.WorkerLane.release_reactor(81)
+            check_tickets(meter, 2, 4)
+        }
+        check_tickets(meter, 2, 4)
+    }
+    check_tickets(meter, 0, 4)
+    let .Some(last) = meter.snapshot().admission else { assert false; return }
+    assert last.refused == 1
+}
+
+test "omitting occupancy preserves the admission-only representation" {
+    let meter = Meter.new()
+    defer meter.release()
+    provide { http.WorkerLane.None, TicketLane(1), ObserveAdmission(meter) } {
+        assert http.WorkerLane.claim_reactor(1, http.OffloadWake.none()) && offer_ticket(1, 1)
+        let sample = meter.snapshot()
+        assert sample.admission.is_some() && !std.json.encode(sample).contains("occupancy")
+        assert !prometheus(sample).contains("worker_in_flight")
+        http.WorkerLane.release_reactor(1)
+    }
+}
+
+test "observe the actual payload budget without counting slot refusals twice" {
+    let meter = Meter.new()
+    defer meter.release()
+    assert !std.json.encode(meter.snapshot()).contains("body_budget")
+    assert !prometheus(meter.snapshot()).contains("worker_body_")
+    exercise_body_admission(meter)?
+    let after = meter.snapshot().body_budget ?? fail std.NotFound {}
+    assert after.refused == 1 && after.held_bytes == 0
+}
+
+priv fn exercise_body_admission(meter: Meter) fails { endpoint.InvalidLimits, std.NotFound } {
+    let budget = endpoint.BodyBudget.new(4)?
+    defer budget.release()
+    meter.watch_bodies(budget)?
+    assert (try meter.watch_bodies(budget)).is_err()
+    provide { http.WorkerLane.None, TicketLane(17), endpoint.LimitBodies(budget, endpoint.Limits {}), ObserveAdmission(meter) } {
+        assert http.WorkerLane.claim_reactor(17, http.OffloadWake.none())
+        assert !offer_ticket(17, 3, "123")
+        assert offer_ticket(17, 1, "1234")
+        assert !offer_ticket(17, 2, "5")
+        assert offer_ticket(17, 2)
+        let full = meter.snapshot()
+        let a = full.admission ?? fail std.NotFound {}
+        let b = full.body_budget ?? fail std.NotFound {}
+        assert a.refused == 2 && b.refused == 1
+        assert b.maximum_bytes == 4 && b.held_bytes == 4
+        let text = prometheus(full)
+        assert text.contains("blood_eagle_worker_body_held_bytes 4\n")
+        assert text.contains("blood_eagle_worker_body_limit_bytes 4\n")
+        assert text.contains("blood_eagle_worker_body_refusals_total 1\n")
+        assert std.json.encode(full).contains("\"body_budget\":{")
+        let out: Vec<http.OffloadResult<http.Outcome>> = []
+        assert http.WorkerLane.drain_into(17, mut out) == 1
+        assert (meter.snapshot().body_budget ?? fail std.NotFound {}).held_bytes == 0
+        assert b.held_bytes == 4
+        http.WorkerLane.release_reactor(17)
+    }
+}

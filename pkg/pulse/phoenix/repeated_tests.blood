@@ -1,0 +1,146 @@
+namespace phxview
+
+priv fn sightings(
+    entries: [(str, str, u64)], heading: str = "Counts", tracked: bool = true, mixed: bool = false,
+) -> pulse.Rendered fails { html.Error, pulse.Error } {
+    let list = pulse.KeyedRows.new()
+    for (key, species, count) in entries {
+        if mixed && count == 0 {
+            list.add(key, pulse.rendered"<li><em>$species</em></li>"?)?
+        } else {
+            list.add(key, pulse.rendered"<li data-n=\"$count\">$species</li>"?)?
+        }
+    }
+    let body = pulse.rendered"<h2>$heading</h2><ul>$list</ul>"?
+    if tracked { assert body.track_rows(list) }
+    body
+}
+
+priv fn first_sightings(_n: u64) -> pulse.Frame fails { html.Error, pulse.Error } {
+    let frame = pulse.Frame.new()
+    frame.add_rendered("counts", sightings([("k1", "Hérons & cranes", 1), ("k2", "Kites", 2), ("k3", "Owls", 3)])?)?
+    frame
+}
+
+priv fn replace_sightings(
+    mut page: pulse.Session<u64>, entries: [(str, str, u64)], heading: str = "Counts",
+    tracked: bool = true, mixed: bool = false,
+) -> pulse.Patch fails { html.Error, pulse.Error } {
+    page.dispatch_region(page.version(), "counts", { n =>
+        pulse.Component.rendered<u64>(n + 1, { _ => sightings(entries, heading, tracked, mixed)? })?
+    })?
+}
+
+priv fn assert_sightings(
+    mut wire: Projection, mut client: TestClient, page: pulse.Session<u64>, patch: pulse.Patch,
+) -> std.json.Value fails { Error, html.Error } {
+    let mapped = wire.clone()
+    let direct = wire.clone()
+    let reply = mapped.reply(page, patch)?
+    assert direct.encode_reply(page, patch)? == reply.encode()
+    let decoded = client.reply(wire.reply_payload(page, patch)?)?
+    assert decoded == reply
+    let expected = page.frame().body("counts") ?? fail Error.OutOfSync
+    assert client.markup("counts") == .Some(expected.as_str())
+    assert client.render()? == wire.document(page)?.as_str()
+    assert wire.encode_join(page)? == wire.join(page)?.encode()
+    assert mapped.encode_join(page)? == wire.encode_join(page)?
+    reply
+}
+
+test "retained keyed rows share statics and move by old index with sparse field updates" {
+    let page = pulse.Session.mount<u64>(0, first_sightings)?
+    let wire = Projection.mount("desk", page)?
+    let client = TestClient.new("desk")?
+    let join = client.accept(channels.Join { accept: true, response: wire.join_payload(page)? })?
+    assert join == wire.join(page)? && join.encode() == wire.encode_join(page)?
+    let list = join.get("rendered")?.get("c")?.get("1")?.get("2")?.get("1")?
+    assert list.get("s")?.len() == 3 && !list.encode().contains("k1")
+    assert list.get("k")?.get("0")?.get("1")?.as_str() == .Some("Hérons &amp; cranes")
+    assert wire.layout_slots() == 11
+    let patch = replace_sightings(mut page, [("k1", "Hérons & cranes", 1), ("k2", "Kites", 7), ("k3", "Owls", 3)])?
+    let update = assert_sightings(mut wire, mut client, page, patch)?
+    assert update.encode() == r#"{"diff":{"c":{"1":{"2":{"1":{"k":{"kc":3,"1":{"0":"7"}}}}}}}}"#
+    let shifted = replace_sightings(mut page, [("k3", "Owls", 8), ("k4", "<Snipe>", 9), ("k1", "Hérons & cranes", 1)])?
+    let edits = assert_sightings(mut wire, mut client, page, shifted)?
+    let moved = edits.get("diff")?.get("c")?.get("1")?.get("2")?.get("1")?.get("k")?
+    assert moved.encode() == r#"{"kc":3,"0":[2,{"0":"8"}],"1":{"0":"9","1":"&lt;Snipe&gt;"},"2":0}"#
+    let reduced = replace_sightings(mut page, [("k3", "Owls", 8)])?
+    let removed = assert_sightings(mut wire, mut client, page, reduced)?
+    assert removed.get("diff")?.get("c")?.get("1")?.get("2")?.get("1")?.encode() == r#"{"k":{"kc":1}}"#
+    let cleared = replace_sightings(mut page, [])?
+    let empty = assert_sightings(mut wire, mut client, page, cleared)?
+    assert empty.get("diff")?.get("c")?.get("1")?.get("2")?.get("1")?.encode() == r#"{"k":{"kc":0}}"#
+    assert wire.layout_slots() == 2
+    let reset = replace_sightings(mut page, [("k2", "Kites", 1)])?
+    let added = assert_sightings(mut wire, mut client, page, reset)?
+    assert added.get("diff")?.get("c")?.get("1")?.get("2")?.get("1")?.get("s")?.len() == 3
+    let again = TestClient.new("desk")?
+    let _ = again.accept(channels.Join { accept: true, response: wire.join_payload(page)? })?
+    assert again.markup("counts") == client.markup("counts")
+}
+
+test "retained keyed rows switch shapes and tracking even when the list bytes stay identical" {
+    let page = pulse.Session.mount<u64>(0, first_sightings)?
+    let wire = Projection.mount("desk", page)?
+    let client = TestClient.new("desk")?
+    client.mount(wire.join(page)?.get("rendered")?)?
+    let initial: Vec<(str, str, u64)> = [("k1", "Hérons & cranes", 1), ("k2", "Kites", 2), ("k3", "Owls", 3)]
+    let flat = replace_sightings(mut page, initial, "New", false)?
+    let text = assert_sightings(mut wire, mut client, page, flat)?
+    assert text.get("diff")?.get("c")?.get("1")?.get("2")?.get("1")?.as_str().is_some()
+    let tracked = replace_sightings(mut page, initial, "Active")?
+    let keyed = assert_sightings(mut wire, mut client, page, tracked)?
+    assert keyed.get("diff")?.get("c")?.get("1")?.get("2")?.get("1")?.get("k")?.len() == 4
+    let off = replace_sightings(mut page, initial, "Active", false)?
+    assert off.changes.write.is_empty()
+    let _ = assert_sightings(mut wire, mut client, page, off)?
+    let refresh = client.reply(wire.refresh_payload(page, "counts")?)?
+    assert refresh.get("diff")?.get("c")?.get("1")?.get("2")?.get("1")?.get("k")?.len() == 4
+    let change = replace_sightings(mut page, [("k1", "Gull", 0), ("k2", "Kites", 2)], "Active", true, true)?
+    let mixed = assert_sightings(mut wire, mut client, page, change)?
+    let rows = mixed.get("diff")?.get("c")?.get("1")?.get("2")?.get("1")?
+    assert rows.get("s")?.len() == 2 && rows.get("k")?.get("0")?.get("0")?.as_str() == .Some("<li><em>Gull</em></li>")
+    let edit = replace_sightings(mut page, [("k1", "Gull", 0), ("k2", "Hawk", 2)], "Active", true, true)?
+    let reply = assert_sightings(mut wire, mut client, page, edit)?
+    assert reply.encode().contains("Hawk") && !reply.encode().contains("Gull")
+}
+
+test "retained keyed replay rejects malformed moves and stale edits without mutating the previous list" {
+    let page = pulse.Session.mount<u64>(0, first_sightings)?
+    let wire = Projection.mount("desk", page)?
+    let client = TestClient.new("desk")?
+    client.mount(wire.join(page)?.get("rendered")?)?
+    let current = client.markup("counts") ?? fail Error.UnknownTarget
+    let before = current.to_owned()
+    for bad in [
+        r#"{"kc":3,"0":9}"#, r#"{"kc":3,"0":[1,{}],"2":1}"#, r#"{"kc":3,"1":[0]}"#,
+        r#"{"kc":4}"#, r#"{"kc":1,"1":0}"#, r#"{"kc":2,"1":{"1":12}}"#, r#"{"kc":257}"#,
+    ] {
+        let body = member("1", member("k", std.json.Value.parse(bad)?))
+        let diff = member("c", member("1", member("2", move body)))
+        assert (try client.apply(diff)) is .Err(_)
+        assert client.markup("counts") == .Some(before)
+    }
+    let shifted = replace_sightings(mut page, [("k2", "Kites", 2), ("k3", "Owls", 3)])?
+    let _ = assert_sightings(mut wire, mut client, page, shifted)?
+}
+
+test "retained keyed rows resize fields, change shapes and replace identities on the same projection" {
+    let page = pulse.Session.mount<u64>(0, first_sightings)?
+    let wire = Projection.mount("desk", page)?
+    let client = TestClient.new("desk")?
+    client.mount(wire.join(page)?.get("rendered")?)?
+    for n in [10u64, 1000000, 0, 1, 20] {
+        let rows: Vec<(str, str, u64)> = [("k1", "Héron & gull", n), ("k2", "Kites", 4), ("k3", "Owls", 3)]
+        let patch = replace_sightings(mut page, rows, "Counts", true, true)?
+        let _ = assert_sightings(mut wire, mut client, page, patch)?
+        let expected = if n == 0 { 10u64 } else { 11u64 }
+        assert wire.layout_slots() == expected
+    }
+    let swap = replace_sightings(mut page, [("k1", "Héron & gull", 9), ("k3", "Owls", 3), ("k2", "Kites", 4)])?
+    let _ = assert_sightings(mut wire, mut client, page, swap)?
+    let edit = replace_sightings(mut page, [("k1", "Héron & gull", 9), ("k3", "Owls", 12), ("k2", "Kites", 4)])?
+    let result = assert_sightings(mut wire, mut client, page, edit)?
+    assert result.encode() == r#"{"diff":{"c":{"1":{"2":{"1":{"k":{"kc":3,"1":{"0":"12"}}}}}}}}"#
+}

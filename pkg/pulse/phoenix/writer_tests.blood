@@ -1,0 +1,91 @@
+namespace phxview
+
+test "a single writer sees only joined binary chunks and waits for acknowledged progress" {
+    let input = FileInput.new("shelf", "list", pulse.UploadLimits {
+        storage: .Writer, chunk_bytes: 2, file_bytes: 4, total_bytes: 4, idle_ms: 50, accepted: ["text/plain"],
+    })?
+    input.select(7, selected()?, 0)?
+    let _ = input.allow(7, preflight()?, "ticket", 1)?
+    let calls = 0u64
+    let denied = try {
+        let _ = input.write_chunk(7, bytes_message(b"ab"), 2, { _, _, _, _ => calls += 1 })?
+        false
+    } catch { Error.InvalidMessage => true, _ => ? }
+    assert denied && calls == 0
+    input.join(7, file_join()?, 3)?
+    let wrong = try {
+        let _ = input.chunk(7, bytes_message(b"ab"), 3)?
+        false
+    } catch { pulse.UploadError.WrongStorage => true, _ => ? }
+    assert wrong && input.state().received == 0
+    let first = input.write_chunk(7, bytes_message(b"ab"), 4, { entry, file, offset, bytes =>
+        assert entry == "0" && file.name == "list.txt" && file.size == 3
+        assert offset == 0 && bytes.len() == 2
+        calls += 1
+    })?
+    assert first.received == 2 && !first.complete
+    let last = input.write_chunk(7, bytes_message(b"c"), 5, { _, _, offset, _ =>
+        assert offset == 2
+        calls += 1
+    })?
+    assert last.complete && calls == 2 && input.reserved() == 3
+    let early = try {
+        let _ = input.consume_written(7, 6, { _, metadata => metadata.size })?
+        false
+    } catch { pulse.UploadError.Incomplete => true, _ => ? }
+    assert early
+    input.progress(7, packet("progress", r#"{"ref":"list","entry_ref":"0","progress":100}"#)?, 7)?
+    let saved = input.consume_written(7, 8, { key, metadata => "$key=${metadata.size}" })?
+    assert saved == "0=3" && input.reserved() == 0 && input.state().file.is_none()
+}
+
+test "component writers preserve selection order after retries, out-of-order progress and a failed commit" {
+    let p = Projection.mount("shelf", mounted()?)?
+    let input = FileSet.new(p, "list", pulse.UploadLimits {
+        storage: .Writer, files: 2, total_bytes: 5, file_bytes: 4, chunk_bytes: 2, idle_ms: 30,
+    }, "first")?
+    input.select(p, 7, two_files(.Some("first"))?, 1)?
+    let allow = packet("allow_upload", r#"{"ref":"list","cid":1,"entries":[{"name":"next.txt","ref":"1","size":2,"type":"text/plain"},{"name":"list.txt","ref":"0","size":3,"type":"text/plain"}]}"#)?
+    let _ = input.allow(p, 7, allow, ["other", "ticket"], 2)?
+    let second = file_join()?
+    second.topic = "lvu:1"
+    second.payload = std.json.Value.parse(r#"{"token":"other"}"#)?
+    input.join(p, 7, second, 3)?
+    input.join(p, 7, file_join()?, 4)?
+    let chunk = bytes_message(b"de")
+    chunk.topic = "lvu:1"
+    let calls = 0u64
+    let wrong = try {
+        let _ = input.write_chunk(p, 8, chunk, 5, { _, _, _, _ => calls += 1 })?
+        false
+    } catch { Error.InvalidMessage => true, _ => ? }
+    assert wrong && calls == 0
+    let failed = try {
+        let _ = input.write_chunk(p, 7, chunk, 5, { _, _, _, _ => fail pulse.UploadError.InvalidName })?
+        false
+    } catch { pulse.UploadError.InvalidName => true, _ => ? }
+    assert failed && input.state().entries[1].received == 0
+    let a = input.write_chunk(p, 7, chunk, 6, { entry, file, offset, bytes =>
+        assert entry == "1" && file.name == "next.txt" && offset == 0 && bytes.len() == 2
+        calls += 1
+    })?
+    assert a.complete && !input.interrupted(7, "lvu:1")
+    input.progress(p, 7, packet("progress", r#"{"ref":"list","cid":1,"entry_ref":"1","progress":100}"#)?, 7)?
+    let _ = input.write_chunk(p, 7, bytes_message(b"ab"), 8, { _, _, _, _ => calls += 1 })?
+    let _ = input.write_chunk(p, 7, bytes_message(b"c"), 9, { _, _, _, _ => calls += 1 })?
+    input.progress(p, 7, packet("progress", r#"{"ref":"list","cid":1,"entry_ref":"0","progress":100}"#)?, 10)?
+    let refused = try {
+        let _ = input.consume_written(p, 7, 11, { files =>
+            if files.len() > 1 { fail pulse.UploadError.InvalidName }
+            files.len()
+        })?
+        false
+    } catch { pulse.UploadError.InvalidName => true, _ => ? }
+    assert refused && calls == 3 && input.reserved() == 5
+    let saved = input.consume_written(p, 7, 12, { files =>
+        let order = ""
+        files.for_each { key, file => order = "$order/$key=${file.size}" }
+        order
+    })?
+    assert saved == "/0=3/1=2" && input.reserved() == 0 && input.state().entries.is_empty()
+}

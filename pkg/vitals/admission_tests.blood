@@ -1,0 +1,50 @@
+namespace vitals
+
+priv fn refuse_once(path: str) needs { http.WorkerLane } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("GET /private-name?q=private-value HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let scan = 0u64
+    let .Whole { req } = http.next_request(bytes.view_of(), mut scan, 512) else { assert false; return }
+    let request = http.Request.from_wire(req, move bytes)
+    request.pattern = path.clone()
+    let conn = http.ConnId { slot: 1, gen: 1 }
+    let meta = http.RequestMeta { conn_id: conn, start_ns: 42 }
+    let result = http.WorkerLane.try_submit(1, conn, meta, move request, .Empty)
+    let .Err((why, original)) = move result else { assert false; return }
+    assert why.max_in_flight == 0 && why.in_flight == 0 && why.retry_after_secs.is_none()
+    assert original.pattern == path && original.path() == b"/private-name"
+}
+
+test "worker refusals return the original request and stay separate from application errors and overflow" {
+    let meter = Meter.new(1)
+    defer meter.release()
+    let initial = meter.snapshot()
+    assert initial.admission.is_none() && !prometheus(initial).contains("refusals")
+    assert !std.json.encode(initial).contains("admission")
+    provide { http.WorkerLane.None, ObserveAdmission(meter) } {
+        assert !http.WorkerLane.is_active()
+        refuse_once("/books/{name}")
+        refuse_once("")
+        refuse_once("/other")
+        refuse_once("/books/{name}")
+    }
+    let sample = meter.snapshot()
+    let .Some(a) = sample.admission else { assert false; return }
+    assert a.refused == 4 && a.unlabelled == 2
+    assert sample.active == 0 && sample.total.requests == 0 && sample.transport.overflow == 0
+    assert sample.routes.len() == 1 && sample.routes[0].refused == .Some(2)
+    assert sample.routes[0].counts.requests == 0 && sample.total.server_errors == 0
+    assert !std.json.encode(sample).contains("private-")
+    let text = prometheus(sample)
+    assert !text.contains("private-")
+    assert text.contains("blood_eagle_worker_refusals_total 4\n")
+    assert text.contains("blood_eagle_worker_refusals_unlabelled_total 2\n")
+    assert text.contains("blood_eagle_route_worker_refusals_total{method=\"GET\",route=\"/books/{name}\"} 2\n")
+    provide { std.sys.Clock.Live, endpoint.Silent, Observe(meter) } {
+        endpoint.Observer.start(4, "GET", "/books/{name}")
+        endpoint.Observer.finish(sample_event("/books/{name}", 503, 1700))
+    }
+    let end = meter.snapshot()
+    assert end.routes.len() == 1 && end.routes[0].refused == .Some(2)
+    assert end.routes[0].counts.requests == 1 && end.total.server_errors == 1
+}

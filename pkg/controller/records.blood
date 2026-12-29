@@ -1,0 +1,107 @@
+/// The HTTP Query implementation for a record still owns its aliases,
+/// scalar parsing, required fields, defaults and repeated values.
+namespace controller
+
+priv struct IndexedRecord {
+    pairs: Vec<(str, str)> = [],
+    lists: bool = false,
+}
+
+// Only explicit, canonical decimal positions are meaningful. An
+// application can declare a tighter row cap than its form field cap.
+priv fn row_position(text: str, max_rows: u64) -> u64 fails { Error } {
+    if text.is_empty() || text.len() > 20 || (text.len() > 1 && text.byte(0) == '0') { fail Error.BadInput }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' { fail Error.BadInput }
+    }
+    let index = std.num.parse_u64(text) ?? fail Error.BadInput
+    if index >= max_rows { fail Error.TooLarge }
+    index
+}
+
+priv fn record_field(mut row: IndexedRecord, raw: str, value: str, columns: [str]) fails { Error } {
+    if !raw.starts_with("[") || !raw.ends_with("]") { fail Error.BadInput }
+    let list = raw.ends_with("[]")
+    if (list && raw.len() < 5) || raw.len() < 3 { fail Error.BadInput }
+    let close = if list { raw.len() - 3 } else { raw.len() - 1 }
+    if raw.byte(close) != ']' { fail Error.BadInput }
+    let key: view str = raw[1..close]
+    if key.contains("[") || key.contains("]") { fail Error.BadInput }
+    if list { row.lists = true }
+    let name = if list { "${key}[]" } else { key.to_owned() }
+    if !columns.is_empty() {
+        let allowed = for column in columns {
+            if column == name { break true }
+        } else { false }
+        if !allowed { fail Error.BadInput }
+    }
+    row.pairs.push((name, value.clone()))
+}
+
+priv fn record_groups(
+    params: Params, root: str, max_rows: u64, columns: [str], limits: Limits,
+) -> Vec<IndexedRecord> fails { Error } {
+    if root.is_empty() || root.contains("[") || root.contains("]") { fail Error.BadInput }
+    if params.pairs.len() > limits.fields || root.len() > limits.name_bytes { fail Error.TooLarge }
+    let remaining = limits.bytes
+    let groups: Vec<IndexedRecord> = []
+    for (name, value) in params.pairs {
+        if name == root { fail Error.BadInput }
+        if !name.starts_with(root) || name.byte(root.len()) != '[' { continue }
+        if name.len() > limits.name_bytes || value.len() > limits.field_bytes ||
+            name.len() > remaining || value.len() > remaining - name.len() { fail Error.TooLarge }
+        remaining -= name.len() + value.len()
+        let rest: view str = name[root.len() + 1..]
+        let end = rest.find("]") ?? fail Error.BadInput
+        let index = row_position(rest[0..end], max_rows)?
+        // Bound growth by real input even when max_rows is very high.
+        if index >= params.pairs.len() { fail Error.BadInput }
+        let needed = index + 1
+        if groups.len() < needed {
+            groups.reserve(needed - groups.len())
+            while groups.len() < needed { groups.push(IndexedRecord {}) }
+        }
+        record_field(mut groups[index], rest[end + 1..], value, columns)?
+    }
+    // Validate every row before calling an application decoder. Plain
+    // keys can repeat, but a plain and a [] spelling of one column cannot
+    // coexist. Only groups with list markers need the shared name index.
+    let shapes: Map<str, bool> = Map.new()
+    for group in groups {
+        if group.pairs.is_empty() { fail Error.BadInput }
+        if !group.lists { continue }
+        shapes.clear()
+        for (name, _) in group.pairs {
+            let list = name.ends_with("[]")
+            let end = if list { name.len() - 2 } else { name.len() }
+            let key: view str = name[0..end]
+            if shapes.lookup_str(key) is .Some(previous) {
+                if previous != list { fail Error.BadInput }
+            } else {
+                shapes.insert_str_view(key, list)
+            }
+        }
+    }
+    groups
+}
+
+/// Read a collection of root[0][field] pairs from one decoded source.
+/// The output is dense and ordered by numeric position, independent of
+/// the order in which rows were submitted. Repeated fields retain wire
+/// order. Supply an explicit allowlist when extra columns must fail.
+pub fn Params.records<T: http.Query>(
+    params: Params, root: str, max_rows: u64, columns: [str] = [], limits: Limits = Limits {},
+) -> Vec<T> fails { Error } {
+    let groups = record_groups(params, root, max_rows, columns, limits)?
+    let result: Vec<T> = Vec.with_capacity(groups.len())
+    for group in groups {
+        let row = try { http.Query.from_query_pairs<T>(group.pairs)? } catch {
+            http.QueryError.DuplicateField { .. } => fail Error.Duplicate,
+            http.QueryError.MissingField { .. } => fail Error.Missing,
+            _ => fail Error.BadInput,
+        }
+        result.push(move row)
+    }
+    result
+}

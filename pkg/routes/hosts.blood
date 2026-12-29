@@ -1,0 +1,143 @@
+namespace routes
+
+/// Exact DNS names and IP addresses beat single-label wildcards such as
+/// "*.example.org". A single empty pattern can catch other valid hosts.
+pub struct Host {
+    pub pattern: str,
+    pub table: Vec<Route>,
+    /// Other exact or single-label wildcard hosts serving this same table.
+    pub aliases: Vec<str> = [],
+}
+
+@derive(Copy)
+priv struct Alias { site: u32, pattern: u64 }
+
+pub struct Hosts {
+    priv router: http.HostRouter,
+    priv sites: Vec<Host>,
+    priv slots: Index,
+    priv aliases: Vec<Alias>,
+}
+
+/// Require globally unique IDs so downstream handlers can distinguish the
+/// same method and path served on different hosts without reparsing Host.
+pub fn hosts(move sites: Vec<Host>) -> Hosts fails { http.RouteConflict, http.HostConflict } {
+    let builder = http.HostRouterBuilder.new()
+    // Global IDs identify local declaration slots after host selection.
+    // Keep the uniqueness map for route_info instead of discarding it.
+    let slots = Index { dense: [], sparse: Map.new() }
+    for site in sites {
+        for i in 0..site.table.len() {
+            let id = site.table[i].id
+            if slots.find(id).is_some() { fail http.RouteConflict.DuplicateRouteId { id } }
+            slots.sparse.insert(id, i)
+        }
+        let router = compile(site.table)?
+        if site.pattern.is_empty() {
+            let _ = builder.set_default(move router)?
+        } else {
+            let _ = builder.add_host(site.pattern, move router)?
+        }
+    }
+    // Keep primary slots equal to declaration order. The native selector
+    // owns one router per hostname. Register empty routers for aliases and
+    // redirect the selected slot before path matching, sharing all leaves.
+    let aliases: Vec<Alias> = []
+    for i in 0..sites.len() {
+        if sites[i].aliases.is_empty() { continue }
+        let empty = compile([])?
+        for j in 0..sites[i].aliases.len() {
+            let _ = builder.add_host(sites[i].aliases[j], empty.clone())?
+            aliases.push(Alias { site: i.to_u32(), pattern: j })
+        }
+    }
+    Hosts { router: builder.compile(), sites, slots, aliases }
+}
+
+@derive(Copy, Eq, Show)
+pub struct HostError {
+    pub status: u16,
+}
+
+@budget(max_heap_allocs: 0)
+priv fn select_host_slot(sites: Hosts, host: str, sni: Option<[u8]>) -> u32 fails { HostError } {
+    match sites.router.select_host(sni, host) {
+        .Exact { index } | .Wildcard { index } | .Default { index } => index,
+        .InvalidHost => fail HostError { status: 400 },
+        .Mismatch => fail HostError { status: 421 },
+        .NotFound => fail HostError { status: 404 },
+    }
+}
+
+/// Returns the site's declaration slot. A mismatched TLS server name (SNI)
+/// never falls back to another host, even when both names are aliases.
+@budget(max_heap_allocs: 0)
+pub fn Hosts.select(sites: Hosts, host: str, sni: Option<[u8]> = .None) -> u32 fails { HostError } {
+    let entry = select_host_slot(sites, host, sni)?
+    if entry.to_u64() < sites.sites.len() { return entry }
+    sites.aliases[entry.to_u64() - sites.sites.len()].site
+}
+
+/// Preserve the configured matching pattern for diagnostics and outbound
+/// checks. This is never a copy of an unrecognized host or a tenant label.
+@derive(Copy)
+pub struct SelectedHost {
+    pub site: u32,
+    pub pattern: view str,
+}
+
+@budget(max_heap_allocs: 0)
+pub fn Hosts.matched_host(
+    sites: Hosts, host: str, sni: Option<[u8]> = .None,
+) -> SelectedHost from { sites } fails { HostError } {
+    let entry = select_host_slot(sites, host, sni)?
+    if entry.to_u64() < sites.sites.len() {
+        return SelectedHost { site: entry, pattern: sites.sites[entry.to_u64()].pattern }
+    }
+    let alias = sites.aliases[entry.to_u64() - sites.sites.len()]
+    SelectedHost { site: alias.site, pattern: sites.sites[alias.site.to_u64()].aliases[alias.pattern] }
+}
+
+pub fn Hosts.resolve(
+    sites: Hosts, host: str, method: http.Method, target: str, sni: Option<[u8]> = .None,
+) -> Resolution fails { HostError } {
+    let slot = sites.select(host, sni)?
+    let router = sites.router.router(slot) ?? fail HostError { status: 404 }
+    resolve(router, method, target)
+}
+
+/// Match a request against its selected site, then invoke the supplied app.
+/// Use a catch-all outer route to receive every path on a shared listener.
+pub fn Hosts.dispatch(
+    sites: Hosts, mut req: http.Request, sni: Option<[u8]> = .None,
+) -> http.Response needs { http.App } {
+    let host = req.header("Host") ?? return http.Response.status(400)
+    let slot = sites.select(host, sni) catch { HostError { status } => return http.Response.status(status) }
+    let router = sites.router.router(slot) ?? return http.Response.status(404)
+    dispatch_checked(router, mut req)
+}
+
+/// Only registered patterns appear in inspection. Neither tenant labels nor
+/// the values of invalid or unrecognized Host headers are returned.
+pub fn Hosts.inspect(
+    sites: Hosts, host: str, method: http.Method, target: str, sni: Option<[u8]> = .None,
+) -> str {
+    let selected = sites.matched_host(host, sni) catch {
+        HostError { status } => return std.json.encode(Inspection { status, method: http.method_name(method) }),
+    }
+    let router = sites.router.router(selected.site) ?? return std.json.encode(Inspection { status: 404, method: http.method_name(method) })
+    let site = sites.sites[selected.site.to_u64()]
+    describe(site.table, router, method, target, selected.pattern, .Some(sites.slots))
+}
+
+pub fn Hosts.inventory(sites: Hosts) -> str {
+    let rows: Vec<Inspection> = []
+    for site in sites.sites {
+        for route in site.table {
+            let row = info(route, route.method, site.pattern)
+            if !site.aliases.is_empty() { row.host_aliases = site.aliases.clone() }
+            rows.push(move row)
+        }
+    }
+    std.json.encode(rows)
+}

@@ -1,0 +1,96 @@
+/// A bounded mailbox for sharing a single-owner resource across worker tasks.
+/// Send one domain operation, including any transaction, per request.
+namespace repo
+
+@derive(Copy, Eq, Show)
+pub enum Error { InvalidCapacity, Busy, Closed }
+
+priv linear struct Job<Q, R> {
+    command: Q,
+    reply: std.sync.Sink<R>,
+    permit: Option<std.sync.Shared<std.sync.Atomic<bool>>> = .None,
+}
+
+pub struct Queue<Q, R> {
+    priv channel: std.sync.Channel<Job<Q, R>>,
+}
+
+pub struct Sender<Q, R> {
+    priv sink: std.sync.Sink<Job<Q, R>>,
+}
+
+pub fn Queue.new<Q: std.Portable, R: std.Portable>(capacity: u64) -> Queue<Q, R> fails { Error } {
+    if capacity == 0 || capacity > 65536 { fail Error.InvalidCapacity }
+    Queue { channel: std.sync.Channel.new<Job<Q, R>>(capacity) }
+}
+
+pub fn Queue.sender<Q: std.Portable, R: std.Portable>(queue: Queue<Q, R>) -> Sender<Q, R> {
+    Sender { sink: queue.channel.sink() }
+}
+
+pub fn Sender.release<Q: std.Portable, R: std.Portable>(move sender: Sender<Q, R>) {
+    let Sender { sink } = move sender
+    sink.release()
+}
+
+pub fn Queue.close<Q: std.Portable, R: std.Portable>(queue: Queue<Q, R>) {
+    queue.channel.close()
+}
+
+pub fn Queue.pending<Q: std.Portable, R: std.Portable>(queue: Queue<Q, R>) -> u64 {
+    queue.channel.len()
+}
+
+priv fn reject<Q: std.Portable, R: std.Portable>(move job: Job<Q, R>) {
+    let Job { command: _, reply, permit } = move job
+    match move permit {
+        .Some(token) => std.sync.Shared.release_atomic(move token),
+        .None => (),
+    }
+    reply.release()
+}
+
+pub fn Queue.release<Q: std.Portable, R: std.Portable>(move queue: Queue<Q, R>) {
+    let Queue { channel } = move queue
+    channel.close_drain(|move job: Job<Q, R>| { reject<Q, R>(move job) })
+}
+
+/// Submit without waiting for space. Only admitted requests wait for a reply.
+/// Each caller owns its reply channel, so a departed caller cannot stall the owner.
+pub fn call<Q: std.Portable, R: std.Portable>(sender: Sender<Q, R>, move command: Q) -> R fails { Error } {
+    let channel = std.sync.Channel.new<R>(1)
+    defer channel.release()
+    let job = Job { command, reply: channel.sink() }
+    match sender.sink.try_send(move job) {
+        .Ok(()) => (),
+        .Err(.Full { item }) => { reject<Q, R>(move item); fail Error.Busy },
+        .Err(.Closed { item }) => { reject<Q, R>(move item); fail Error.Closed },
+    }
+    channel.recv() ?? fail Error.Closed
+}
+
+// Cancellation may interrupt recv before buffered calls have run. Release
+// their reply sinks to wake any callers still waiting.
+priv fn finish<Q: std.Portable, R: std.Portable>(queue: Queue<Q, R>) {
+    queue.close()
+    let pending = Vec.new_linear<Job<Q, R>>()
+    let _ = queue.channel.drain(mut pending)
+    for item in move pending { reject<Q, R>(move item) }
+}
+
+/// Run in an application-owned task with the resource's services in scope.
+/// On normal close, complete all queued calls before returning.
+pub fn run<Q: std.Portable, R: std.Portable>(queue: Queue<Q, R>, process: (Q) -> R) {
+    defer finish<Q, R>(queue)
+    loop {
+        let job = queue.channel.recv() ?? break
+        let Job { command, reply, permit } = move job
+        if !begin(move permit) {
+            reply.release()
+            continue
+        }
+        let result = process(command)
+        let _ = reply.try_send(move result)
+        reply.release()
+    }
+}

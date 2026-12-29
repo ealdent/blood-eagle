@@ -1,0 +1,147 @@
+namespace generator
+
+/// GET, reconnect and history navigation resolve the same four panels.
+/// Account and pagination are fixed when the HTTP request opens the page.
+priv fn phoenix_bookmarks(p: Project, schema: Feature) -> str {
+    let source = r##"
+priv fn @key@_select_panel(current: PulseCursor, path: str, query: controller.Params)
+    -> PulseCursor fails { controller.Error } {
+    let base = "@mount_prefix@/@ui@/@table@"
+    let next = current.clone()
+    next.editing = .None
+    next.creating = false
+    next.showing = .None
+    next.back = false
+    if path == base { return next }
+    if path == "$base/new" {
+        next.creating = true
+        return next
+    }
+    if !path.starts_with("$base/") { fail controller.Error.BadInput }
+    let start = base.len() + 1
+    if path.ends_with("/edit") {
+        if path.len() <= start + 5 { fail controller.Error.BadInput }
+        next.editing = .Some(@key@_@ui@_id(path[start..path.len() - 5])?)
+        next.back = query.optional("return_to")? == .Some("show")
+    } else {
+        next.showing = .Some(@key@_@ui@_id(path[start..path.len()])?)
+    }
+    next
+}
+
+priv fn @key@_bookmark(current: PulseCursor, target: str) -> PulseCursor fails { controller.Error } {
+    let end = target.find("#") ?? target.len()
+    let local = target[0..end]
+    let mark = local.find("?") ?? end
+    let query = if mark == end { controller.Params {} } else { controller.parse(local[mark + 1..end])? }
+    if query.optional("after")? is .Some(after) {
+        if @after@ != current.after { fail controller.Error.BadInput }
+    }
+    @key@_select_panel(current, local[0..mark], query)?
+}
+
+priv fn @key@_selected(page: PulseCursor) -> Option<html.Html> needs { @store@ }
+    fails { @data@Failure, html.Error, views.Error } {
+    if page.creating { return .Some(@key@_@ui@_panel("new", .None, false, page)?) }
+    if page.editing.is_some() { return .Some(@key@_@ui@_panel("edit", page.editing, page.back, page)?) }
+    if page.showing.is_some() { return .Some(@key@_@ui@_panel("show", page.showing, false, page)?) }
+    .None
+}
+
+priv fn @key@_visit(target: str, page: PulseCursor, previous: @ui_package@.Frame, ctx: channelwork.Context)
+    -> @ui_package@.Transition<PulseCursor> needs { @store@, std.sys.Clock }
+    fails { @ui_package@.Error, controller.Error, html.Error, views.Error, @data@Failure } {
+    if ctx.cancelled() || page.draft_revision == std.u64.MAX { fail controller.Error.BadInput }
+    let next = @key@_bookmark(page, target)?
+    next.draft_revision += 1
+    let panel = @key@_selected(next) catch {
+        @data@Failure.Missing => return @key@_editing(next, previous, @key@_@ui@_notice("Record unavailable.")?, "Record unavailable.")?,
+        err => fail err,
+    }
+    if ctx.cancelled() { fail @data@Failure.Unavailable }
+    let .Some(body) = panel else { return @key@_editing(next, previous, @key@_@ui@_add()?, "Closed.")? }
+    let message = if next.showing.is_some() { "Showing @singular@." } else { "Editing @singular@." }
+    // LiveSocket owns this history entry. A second patch would duplicate it.
+    @key@_editing(next, previous, body, message)?.send(@ui_package@.Command.focus("@key@-editor")?)
+}
+"##
+    let after = if binary_ids(p) { "(@data@parse_resource_id(after, true) ?? fail controller.Error.BadInput)" }
+        else { "(std.num.parse_i64(after) ?? fail controller.Error.BadInput)" }
+    let panel = pulse_page_source(p, schema).replace("state: session.Session", "state: PulseCursor")
+    panel = panel.replace(r#"data-live-click="edit" data-live-click-value="$id" data-pulse-return="show""#, phoenix_patch_link())
+        .replace(r#"data-live-click="cancel""#, phoenix_patch_link())
+    panel.push(source.replace("@after@", after))
+    panel
+}
+
+priv fn phoenix_bookmark_test(p: Project) -> str {
+    let source = r#"
+test "@ui@ @table@ rejoins the selected address and rejects other selections" {
+    let path = "@mount_prefix@/@ui@/@table@"
+    let page = PulseCursor { after: @initial@, csrf: "example", stream: "sample" }
+    let input = phxview.JoinRequest {
+        root: @key@_root(page.csrf, page.stream), token: page.stream.clone(), path: "$path/new",
+        params: std.json.Value.parse("{\"_csrf_token\":\"example\"}")?,
+    }
+    assert !@key@_join(input, "", page)
+    let adding = @key@_bookmark(page, input.path)?
+    assert adding.creating && @key@_join(input, "", adding)
+    input.path = "$path/@id@/edit?return_to=show#form"
+    let edit = @key@_bookmark(adding, input.path)?
+    assert edit.editing.is_some() && !edit.creating && edit.back && @key@_join(input, "", edit)
+    input.path = "$path/@id@/edit"
+    assert !@key@_join(input, "", edit)
+    let show = @key@_bookmark(edit, "$path/@id@")?
+    assert show.showing == edit.editing && show.editing.is_none() && !show.back
+    assert (try @key@_bookmark(show, "$path/@id@/elsewhere")).is_err()
+    assert (try @key@_bookmark(show, "$path//edit")).is_err()
+    assert (try @key@_bookmark(show, "$path?after=@id@")).is_err()
+}
+"#
+    source.replace("@id@", if binary_ids(p) { "018f3c77-253c-7441-92e1-264171580006" } else { "7" })
+}
+
+priv fn phoenix_patch_link() -> str {
+    r#"data-phx-link="patch" data-phx-link-state="push""#
+}
+
+priv fn phoenix_select_panel() -> str {
+    r#"    cursor = @key@_select_panel(cursor, path, query)?
+    let panel = @key@_selected(cursor)?
+"#
+}
+
+priv fn phoenix_bookmark_join() -> str {
+    r#"    let selected = @key@_bookmark(page, input.path) ?? return false
+    if selected.creating != page.creating || selected.editing != page.editing ||
+        selected.showing != page.showing || selected.back != page.back { return false }
+"#
+}
+
+priv fn phoenix_bookmark_refresh() -> str {
+    r#"    if page.showing.is_some() {
+        let panel = @key@_selected(page) catch {
+            @data@Failure.Missing => .Some(@key@_@ui@_notice("Record unavailable.")?),
+            err => fail err,
+        }
+        return @ui_package@.Transition.render<PulseCursor>(page.clone(), { state =>
+            @key@_frame(rows, state, panel.clone())?
+        })?
+    }
+"#
+}
+
+priv fn phoenix_bookmark_reply() -> str {
+    r#"    let address = "@mount_prefix@/@ui@/@table@"
+    let panel: Option<html.Html> = .None
+    if page.back && event.name == "update" && page.editing is .Some(id) {
+        next.showing = .Some(id)
+        panel = @key@_selected(next) ?? return fallback
+        address = "$address/$id"
+    }
+    let command = @ui_package@.Command.navigate(address, .Replace) ?? return fallback
+    let done = @ui_package@.Transition.render<PulseCursor>(move next, { state =>
+        @key@_frame(rows, state, panel.clone())?
+    }) ?? return fallback
+    done.send(@ui_package@.Command.announce(saved)).send(command)"#
+}

@@ -1,0 +1,199 @@
+namespace generator
+
+// Canonical option order is shared by the CLI, typed requests and the
+// ledger validator. A ledger records scope on the schema and socket.
+priv fn pulse_options(mut expected: Vec<str>, f: Feature) {
+    if f.options.contains("forms") {
+        expected.push("forms")
+        if checks_drafts(f) { expected.push("validate_on_change") }
+        if pulse_pages(f) { expected.push("pages") }
+    }
+    if phoenix_page(f) { expected.push("phoenix") }
+    if f.options.contains("push") { expected.push("push") }
+}
+
+priv fn pulse_browser_options(f: Feature) -> bool {
+    let expected: Vec<str> = ["javascript"]
+    pulse_options(mut expected, f)
+    if requested_scope(f) { expected.push("scope") }
+    f.options == expected
+}
+
+priv fn pulse_owner_options(f: Feature) -> bool {
+    if f.options == ["links"] || f.options == ["javascript", "links"] || f.options == ["concurrent", "links"] { return true }
+    let expected: Vec<str> = ["concurrent", "javascript"]
+    pulse_options(mut expected, f)
+    if f.options.contains("links") { expected.push("links") }
+    f.options == expected
+}
+
+priv fn push_resource(f: Feature) -> bool { f.kind == "pulse" && f.options.contains("push") }
+
+priv fn pushes_updates(p: Project) -> bool {
+    for f in p.features { if push_resource(f) { return true } }
+    false
+}
+
+// Watch keys follow resolved schema names, including mapped tables.
+// The schema validator already requires equal ownership across references.
+priv fn refresh_models(p: Project, page: Feature) -> Vec<str> {
+    let models: Vec<str> = [page.model.clone()]
+    if page.labels.is_empty() { return models }
+    let child = by_model(p, "schema", page.model) ?? return models
+    let parents: Map<str, u64> = Map.new()
+    for i in 0..p.features.len() {
+        if p.features[i].kind == "schema" { remember_parent(mut parents, p.features[i], i) }
+    }
+    for label in page.labels {
+        for field in child.fields {
+            if field.name != label.reference { continue }
+            let table = reference(field) ?? continue
+            let slot = parents.get_str(table) ?? continue
+            let model = p.features[slot].model
+            if !models.contains(model) { models.push(model.clone()) }
+        }
+    }
+    models
+}
+
+priv fn push_models(p: Project) -> Vec<str> {
+    let targets: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for f in p.features {
+        if !push_resource(f) { continue }
+        for model in refresh_models(p, f) {
+            if seen.insert(model.clone()) { targets.push(model.clone()) }
+        }
+    }
+    targets
+}
+
+priv fn push_limit(p: Project) -> u64 {
+    let sources = 0u64
+    for f in p.features {
+        if push_resource(f) { sources = std.num.max(sources, refresh_models(p, f).len()) }
+    }
+    sources
+}
+
+priv fn validate_push(p: Project, previous: Project, f: Feature) fails { Error } {
+    if !contains_kind(previous, "socket") || !routed_socket(p) {
+        fail reject("Pulse push requires a routed socket on the application listener")
+    }
+    if owned(p, f) && !scoped_socket(previous) {
+        fail reject("a private Pulse page cannot send changes through a public socket")
+    }
+}
+
+// Data tests and independently wired consumers keep their original entry
+// point. A fork must receive the default explicitly at its service boundary.
+priv fn plain_database_owner(p: Project) -> str {
+    let code = r#"priv fn database_owner(queue: repo.Queue<Command, Result<Reply, Failure>>) needs { @services@ } {
+    provide { WriteEvents.Ignore } { observed_database_owner(queue) }
+}
+
+"#
+    code.replace("@services@", owner_services(p))
+}
+
+priv fn observed_library_owner(p: Project) -> str {
+    let code = r#"/// Run with the application's WriteEvents layer. Use run for a quiet owner.
+pub fn Owner.run_observed(owner: Owner) needs { @services@, WriteEvents } { observed_database_owner(owner.queue) }
+"#
+    code.replace("@services@", owner_services(p))
+}
+
+/// Emit after a successful statement, inside the owner. A deadline may
+/// have expired at the caller by then. A read or failed write stays silent.
+/// Only this service crosses the data package boundary.
+priv fn change_service() -> str {
+    r#"/// A successful write can wake readers after the requesting client leaves.
+/// Application callbacks must return immediately and tolerate a missed hint.
+pub shareable service WriteEvents default WriteEvents.Ignore {
+    fn committed(resource: str, subject: str)
+}
+
+pub layer WriteEvents.Ignore: WriteEvents {
+    fn committed(_resource: str, _subject: str) {}
+}
+
+"#
+}
+
+priv fn observed_dispatch(f: Feature, scoped: bool) -> str {
+    let source = r#"        .@model@@args@ => {
+            let result = execute_@key@(@owner@cmd@sequence@)?
+            if cmd is .Create(_) || cmd is .Update { .. } || cmd is .Delete { .. } {
+                WriteEvents.committed("@key@", @subject@)
+            }
+            .@model@(move result)
+        },
+"#
+    source.replace("@model@", f.model).replace("@key@", snake(f.model))
+        .replace("@args@", if scoped { " { subject, cmd }" } else { "(cmd)" })
+        .replace("@owner@", if scoped { "subject, " } else { "" })
+        .replace("@subject@", if scoped { "subject" } else { "\"\"" })
+}
+
+priv fn observed_services(p: Project, targets: Vec<str>) -> str {
+    let services = owner_services(p)
+    if !targets.is_empty() { services.push(", WriteEvents") }
+    services
+}
+
+priv fn publish_changes(p: Project) -> str {
+    let source = r#"/// Resource names are fixed by the database owner. Only that owner
+/// supplies the account scope. No row data goes through this queue.
+priv layer PulseBroadcast(bus: publisher.Publisher): @data@WriteEvents {
+    fn committed(resource: str, subject: str) {
+        let source = if subject.is_empty() { "changes/$resource" } else { "changes/$resource/$subject" }
+        // Delivery is best effort. Each page periodically reconciles with
+        // the database, even if admission fails or this process restarts.
+        let _ = bus.broadcast(.Local, source, channels.Push { event: "refresh" })
+    }
+}
+
+priv fn pulse_refresh(_who: channels.Recipient, notice: channels.Message) -> channels.Outgoing {
+    if notice.event != "refresh" { return .Suppress }
+    .Replace(channels.Push { event: "refresh" })
+}
+
+"#
+    source.replace("@data@", domain_prefix(p))
+}
+
+priv fn join_updates(p: Project, f: Feature) -> str {
+    let topic = r#""changes/@key@@suffix@""#
+    let names: Vec<str> = []
+    let suffix = if owned(p, f) { r#"/$identity"# } else { "" }
+    for model in refresh_models(p, f) {
+        names.push(topic.replace("@key@", snake(model)).replace("@suffix@", suffix))
+    }
+    let source = r#"        if message.topic == "pulse/@key@" {
+            return channels.Join {
+                accept: true,
+                subscriptions: .Some(channels.Subscriptions { topics: [@sources@], handle: pulse_refresh }),
+            }
+        }
+"#
+    source.replace("@key@", snake(f.model)).replace("@sources@", std.text.join(names, ", "))
+}
+
+priv fn has_private_updates(p: Project) -> bool {
+    let models = scoped_models(p)
+    for f in p.features { if push_resource(f) && models.contains(f.model) { return true } }
+    false
+}
+
+priv fn observed_owner(p: Project) -> str {
+    // Borrow the publisher via a parameter. A layer cannot hold an alias
+    // to a local with interior mutability across the worker's lifetime.
+    let queue = if split_layout(p) { "${domain_prefix(p)}Owner" } else { "repo.Queue<Command, Result<Reply, Failure>>" }
+    let source = r#"priv fn run_observed_owner(bus: publisher.Publisher, queue: @queue@) needs { @services@ } {
+    provide { PulseBroadcast(bus) } { @run@ }
+}
+
+"#
+    source.replace("@queue@", queue).replace("@services@", owner_services(p))
+        .replace("@run@", if split_layout(p) { "queue.run_observed()" } else { "observed_database_owner(queue)" })
+}

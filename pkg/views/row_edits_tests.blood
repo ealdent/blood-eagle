@@ -1,0 +1,145 @@
+namespace views
+
+priv fn row_pairs(button: str) -> Vec<(str, str)> {
+    [
+        ("set[_order][]", "17"), ("set[_order][]", "0"),
+        ("set[0][label]", ""), ("set[17][label]", "A & B"),
+        ("set[17][tag][]", "one"), ("set[17][tag][]", "two"),
+        ("set[_edit]", button.clone()), ("other[_edit]", "drop:17"),
+    ]
+}
+
+priv fn row_rules() -> Vec<FieldRule> {
+    [FieldRule { name: "label" }, FieldRule { name: "tag", values: .Many }]
+}
+
+priv fn row_policy() -> RowPolicy {
+    RowPolicy { max_rows: 3, next_key: .Some(42), allow_drop: true, order: .Buttons }
+}
+
+test "named row buttons reserve their action and skip native constraints only for draft edits" {
+    let group = Path.scoped("editor", "shipment")?.child("items")?
+    assert group.row_action_name() == "shipment[items][_edit]"
+    let edit = group.row_button(.Earlier(37), "Move <earlier>", Globals {
+        attrs: [("class", "arrow"), ("aria-label", "A & B")], flags: ["disabled"],
+    })?
+    assert edit.as_str().contains("type=\"submit\" name=\"shipment[items][_edit]\" value=\"earlier:37\"")
+    assert edit.as_str().contains("formnovalidate") && edit.as_str().contains("disabled")
+    assert edit.as_str().contains("Move &lt;earlier&gt;") && edit.as_str().contains("aria-label=\"A &amp; B\"")
+    let save = group.row_button(.Save, "Apply")?
+    assert save.as_str().contains("value=\"save\"") && !save.as_str().contains("formnovalidate")
+    for attr in ["value", "name", "formmethod", "type", "onclick"] {
+        let conflict = Globals { attrs: [(attr.clone(), "other")] }
+        assert (try group.row_button(.Drop(55), "Drop", conflict)).is_err()
+    }
+}
+
+test "structural edits keep stable keys, path IDs and submitted values on their original rows" {
+    let group = Path.scoped("editor", "set")?
+    let rules = row_rules()
+    let changes = row_policy()
+    let original = group.read_edit([17, 0], rules, row_pairs("save"), changes)?
+    assert original.action == .Save && original.inserted.is_none()
+    assert original.rows.len() == 2 && original.rows[0].key == 17 && original.rows[1].key == 0
+    let actions: Vec<RowAction> = [.Earlier(0), .Later(17)]
+    for action in actions {
+        let moved = group.read_edit([17, 0], rules, row_pairs(action.value()), changes)?
+        assert moved.action == action && moved.inserted.is_none()
+        assert moved.rows[0].key == 0 && moved.rows[0].require("label")? == ""
+        assert moved.rows[1].key == 17 && moved.rows[1].path.id() == "editor--f-set-17"
+        assert moved.rows[1].require("label")? == "A & B"
+        assert moved.rows[1].all("tag") == ["one", "two"]
+    }
+    let dropped = group.read_edit([17, 0], rules, row_pairs("drop:0"), changes)?
+    assert dropped.action == .Drop(0) && dropped.inserted.is_none()
+    assert dropped.rows.len() == 1 && dropped.rows[0].key == 17
+    for (name, index) in [("prepend", 0u64), ("append", 2u64)] {
+        let edited = group.read_edit([17, 0], rules, row_pairs(name), changes)?
+        assert edited.rows.len() == 3 && edited.inserted == .Some(42)
+        assert edited.rows[index].key == 42 && edited.rows[index].path == group.at(42)
+        assert edited.rows[index].optional("label").is_none()
+        assert edited.rows[if index == 0 { 1u64 } else { 0u64 }].require("label")? == "A & B"
+    }
+    let swapped = row_pairs("save")
+    swapped.swap(0, 1)
+    assert (try group.read_edit([17, 0], rules, swapped, changes)) is .Err(.Reordered)
+    let drag = RowPolicy { max_rows: 2, order: .Markers }
+    let ordered = group.read_edit([17, 0], rules, swapped, drag)?
+    assert ordered.rows[0].key == 0 && ordered.rows[1].key == 17
+}
+
+test "all rows may be removed and only a supplied fresh key can create a new row" {
+    let group = Path.root("set")?
+    let last = std.u64.MAX
+    let policy = RowPolicy { max_rows: 1, allow_drop: true, next_key: .Some(last) }
+    let added = group.read_edit([], row_rules(), [("set[_edit]", "append")], policy)?
+    assert added.inserted == .Some(last) && added.rows[0].key == last
+    let sent = [("set[_order][]", "$last"), ("set[$last][label]", ""), ("set[_edit]", "drop:$last")]
+    let removed = group.read_edit([last], row_rules(), sent, RowPolicy { max_rows: 1, allow_drop: true })?
+    assert removed.rows.is_empty() && removed.action == .Drop(last)
+    let saved = group.read_edit([], row_rules(), [("set[_edit]", "save")], policy)?
+    assert saved.rows.is_empty() && saved.action == .Save
+}
+
+test "invalid actions and incomplete snapshots cannot bypass a field rule or delete by omission" {
+    let group = Path.root("set")?
+    let rules = row_rules()
+    let policy = row_policy()
+    let keys = [17u64, 0]
+    let pairs = row_pairs("save")
+    assert (try group.read_for(keys, rules, pairs)) is .Err(.UnexpectedField)
+    assert (try group.read_edit(keys, rules, pairs[0..6], policy)) is .Err(.MissingAction)
+    pairs.push(("set[_edit]", "save"))
+    assert (try group.read_edit(keys, rules, pairs, policy)) is .Err(.DuplicateAction)
+    for raw in ["drop:-1", "drop:00", "drop: 1", "later:", "append:8", "save:0", "unknown:1",
+        "earlier:18446744073709551616", "drop:17:0", "drop:+17", ""] {
+        assert (try group.read_edit(keys, rules, row_pairs(raw), policy)) is .Err(.InvalidAction)
+    }
+    assert (try group.read_edit(keys, rules, row_pairs("drop:3"), policy)) is .Err(.UnknownRow)
+    assert (try group.read_edit(keys, rules, row_pairs("earlier:17"), policy)) is .Err(.InvalidMove)
+    assert (try group.read_edit(keys, rules, row_pairs("later:0"), policy)) is .Err(.InvalidMove)
+    let locked = RowPolicy { max_rows: 3 }
+    for name in ["prepend", "append", "drop:17", "earlier:0", "later:17"] {
+        assert (try group.read_edit(keys, rules, row_pairs(name), locked)) is .Err(.Disallowed)
+    }
+    let exact = RowPolicy { max_rows: 2, min_rows: 2, allow_drop: true, next_key: .Some(51) }
+    assert (try group.read_edit(keys, rules, row_pairs("append"), exact)) is .Err(.AtLimit)
+    assert (try group.read_edit(keys, rules, row_pairs("drop:0"), exact)) is .Err(.AtLimit)
+    let alias = RowPolicy { max_rows: 4, next_key: .Some(17) }
+    assert (try group.read_edit(keys, rules, row_pairs("prepend"), alias)) is .Err(.InvalidPolicy)
+    let missing = row_pairs("drop:17")
+    let _ = missing.remove(3)?
+    assert (try group.read_edit(keys, rules, missing, policy)) is .Err(.Fields(.Missing))
+    let extra = row_pairs("append")
+    extra.push(("set[42][label]", "invented"))
+    assert (try group.read_edit(keys, rules, extra, policy)) is .Err(.Fields(.UnexpectedField))
+    let omitted = row_pairs("save")
+    let _ = omitted.remove(0)?
+    assert (try group.read_edit(keys, rules, omitted, policy)) is .Err(.Fields(.InvalidOrder))
+}
+
+test "insertion across a full row buffer retains the existing paths and field values" {
+    let path = Path.scoped("manifest", "cargo")?
+    let keys: Vec<u64> = []
+    let pairs: Vec<(str, str)> = []
+    for key in 1..65 {
+        keys.push(key)
+        pairs.push(("cargo[_order][]", "$key"))
+        pairs.push(("cargo[$key][label]", "Item $key"))
+    }
+    let policy = RowPolicy { min_rows: 64, max_rows: 65, next_key: .Some(80) }
+    let rules = [FieldRule { name: "label" }]
+    let original = path.read_for(keys, rules, pairs)?
+    for (button, at) in [("prepend", 0u64), ("append", 64u64)] {
+        let form = pairs.clone()
+        form.push((path.row_action_name(), button.clone()))
+        let edit = path.read_edit(keys, rules, form, policy)?
+        assert edit.rows.len() == 65 && edit.rows[at].path == path.at(80)
+        assert edit.rows[at].optional("label").is_none()
+        let offset = if at == 0 { 1u64 } else { 0u64 }
+        for i in 0..64 {
+            assert edit.rows[i + offset].path == original[i].path
+            assert edit.rows[i + offset].require("label")? == original[i].require("label")?
+        }
+    }
+}

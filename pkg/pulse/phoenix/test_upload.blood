@@ -1,0 +1,222 @@
+/// Build LiveSocket upload messages in native tests. The application still
+/// authorizes each selection and owns the server-side upload state.
+namespace phxview
+
+/// Optional browser hints for one file. Preserve absent and explicitly
+/// null metadata separately. Supply details in the same order as the files.
+pub struct TestFileDetails {
+    pub last_modified: Option<i64> = .None
+    pub relative_path: Option<str> = .None
+    pub meta: Option<std.json.Value> = .None
+}
+
+pub struct TestUpload {
+    priv root: str
+    priv generation: u64
+    priv reference: str
+    priv key: str
+    priv cid: Option<u64>
+    priv entries: std.json.Value
+    priv sizes: Map<u64, u64>
+    priv grants: std.json.Value = .Null
+    priv chunk_bytes: u64 = 0
+    priv picker: Option<PickerIdentity> = .None
+}
+
+/// Numbers are the browser's entry references. File metadata is shared
+/// by the change event and the preflight, in selection order.
+pub fn TestClient.files(
+    client: TestClient, reference: str, entries: [(u64, pulse.File)], key: str = "",
+    details: [TestFileDetails] = [],
+) -> TestUpload fails { Error } {
+    if !client.mounted { fail .NotJoined }
+    if !details.is_empty() && entries.len() != details.len() { fail .InvalidMessage }
+    if !valid_root(reference) || reference == client.root || entries.is_empty() { fail .InvalidMessage }
+    let cid: Option<u64> = if key.is_empty() { .None } else {
+        let id = client.id(key) ?? fail Error.UnknownTarget
+        .Some(id)
+    }
+    let sizes = Map.with_capacity<u64, u64>(entries.len())
+    for (number, file) in entries {
+        if sizes.get_view(number).is_some() { fail .DuplicateItem }
+        sizes.insert(number, file.size)
+    }
+    TestUpload {
+        root: client.root.clone(), generation: client.generation, reference: reference.clone(),
+        key: key.clone(), cid, entries: test_file_values(entries, "", details), sizes,
+    }
+}
+
+/// The change event associates each entry with a form field. The
+/// allow_upload request uses the input reference and omits that path.
+priv fn test_file_values(entries: [(u64, pulse.File)], path: str, details: [TestFileDetails]) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    let i = 0u64
+    for (number, file) in entries {
+        let entry = std.json.object()
+        if !details.is_empty() {
+            let hints: view TestFileDetails = details[i]
+            if hints.last_modified is .Some(ms) { put(mut entry, "last_modified", std.json.Value.from_i64(ms)) }
+            if hints.relative_path is .Some(label) { put(mut entry, "relative_path", .Str { value: label.clone() }) }
+            if hints.meta is .Some(value) { put(mut entry, "meta", value.clone()) }
+            i += 1
+        }
+        if !path.is_empty() { put(mut entry, "path", string(path)) }
+        put(mut entry, "name", string(file.name))
+        put(mut entry, "type", string(file.media))
+        put(mut entry, "size", std.json.Value.from_u64(file.size))
+        put(mut entry, "ref", string("$number"))
+        items.push(entry.finish())
+    }
+    .List { items }
+}
+
+priv fn verify_selection(upload: TestUpload, client: TestClient) fails { Error } {
+    if !client.mounted { fail .NotJoined }
+    if client.root != upload.root || client.generation != upload.generation { fail .OutOfSync }
+    if !upload.key.is_empty() && client.id(upload.key) != upload.cid { fail .UnknownTarget }
+}
+
+pub fn TestUpload.change(
+    upload: TestUpload, client: TestClient, name: str, fields: [(str, str)], changed: str = "",
+) -> channels.Message fails { Error } {
+    verify_selection(upload, client)?
+    let target = if changed.is_empty() { upload.reference.clone() } else { changed.clone() }
+    let selected = member(upload.reference, upload.entries.clone())
+    client.form(name, fields, upload.key, target, selected)?
+}
+
+priv fn owner_fields(upload: TestUpload, cid: Option<u64>) -> std.json.ObjectBuilder {
+    let payload = std.json.object()
+    put(mut payload, "ref", string(upload.reference))
+    if cid is .Some(id) { put(mut payload, "cid", std.json.Value.from_u64(id)) }
+    move payload
+}
+
+pub fn TestUpload.preflight(upload: TestUpload, client: TestClient) -> channels.Message fails { Error } {
+    verify_selection(upload, client)?
+    let cid = if upload.picker is .Some(picker) { picker_target(upload, client, picker, .Grant)? }
+        else { upload.cid }
+    let payload = owner_fields(upload, cid)
+    put(mut payload, "entries", upload.entries.clone())
+    test_message(client, "allow_upload", payload.finish())
+}
+
+/// Pass the decoded preflight response from client.reply. A failed or
+/// incomplete grant leaves the selection available for another attempt.
+pub fn TestUpload.accept(
+    mut upload: TestUpload, client: TestClient, response: std.json.Value,
+) fails { Error } {
+    verify_selection(upload, client)?
+    if upload.chunk_bytes != 0 { fail .Occupied }
+    if response.get_view("error").is_some() || field(response, "ref")? != upload.reference { fail .InvalidMessage }
+    let config = response.get_view("config") ?? fail .InvalidMessage
+    let width = config.get_view("chunk_size") ?? fail .InvalidMessage
+    let bytes = width.as_u64() ?? fail .InvalidMessage
+    let entries = response.get_view("entries") ?? fail .InvalidMessage
+    if bytes == 0 || !entries.is_object() || entries.len() != upload.sizes.len() { fail .InvalidMessage }
+    for number in upload.sizes.keys_view() {
+        let grant = entries.get_view("$number") ?? fail Error.InvalidTicket
+        if grant.is_object() {
+            let name = field(grant, "uploader")?
+            let data = grant.get_view("data") ?? fail Error.InvalidMessage
+            if !valid_root(name) || !data.is_object() { fail Error.InvalidMessage }
+        } else {
+            let token = grant.as_str() ?? fail Error.InvalidTicket
+            if token.is_empty() { fail Error.InvalidTicket }
+        }
+    }
+    upload.grants = entries.to_owned()
+    upload.chunk_bytes = bytes
+}
+
+priv fn test_grant(
+    upload: TestUpload, client: TestClient, number: u64,
+) -> view std.json.Value from { upload } fails { Error } {
+    verify_selection(upload, client)?
+    upload.grants.get_view("$number") ?? fail .InvalidTicket
+}
+
+/// Read a named application uploader and its public metadata. The
+/// application test drives delivery and provider confirmation separately.
+pub fn TestUpload.provider(
+    upload: TestUpload, client: TestClient, number: u64,
+) -> (str, std.json.Value) fails { Error } {
+    let grant = test_grant(upload, client, number)?
+    if !grant.is_object() { fail .Unsupported }
+    let name = field(grant, "uploader")?
+    let data = grant.get_view("data") ?? fail Error.InvalidMessage
+    (name, data.to_owned())
+}
+
+pub fn TestUpload.join(
+    upload: TestUpload, client: TestClient, number: u64,
+) -> channels.Message fails { Error } {
+    let grant = test_grant(upload, client, number)?
+    let ticket = grant.as_str() ?? fail Error.Unsupported
+    channels.Message { topic: "lvu:$number", event: "phx_join", payload: member("token", string(ticket)) }
+}
+
+pub fn TestUpload.chunk(
+    upload: TestUpload, client: TestClient, number: u64, bytes: [u8],
+) -> channels.Message fails { Error } {
+    let grant = test_grant(upload, client, number)?
+    if grant.is_object() { fail .Unsupported }
+    if bytes.is_empty() || bytes.len() > upload.chunk_bytes { fail .InvalidMessage }
+    channels.Message { topic: "lvu:$number", event: "chunk", binary: .Some(bytes.to_vec()) }
+}
+
+/// Supply a complete file. Respect the negotiated chunk size, stop on
+/// the first callback error and avoid collecting all the binary messages.
+pub fn TestUpload.send_chunks(
+    upload: TestUpload, client: TestClient, number: u64, bytes: [u8],
+    send: channels.Message -> () from {} fails E,
+) -> u64 fails { Error, E } {
+    let size = upload.sizes.get(number) ?? fail Error.InvalidMessage
+    if size == 0 || size != bytes.len() || upload.chunk_bytes == 0 { fail Error.InvalidMessage }
+    let offset = 0u64
+    let sent = 0u64
+    while offset < size {
+        let remaining = size - offset
+        let count = if remaining > upload.chunk_bytes { upload.chunk_bytes } else { remaining }
+        let end = offset + count
+        send(upload.chunk(client, number, bytes[offset..end])?)?
+        sent += 1
+        offset = end
+    }
+    sent
+}
+
+pub fn TestUpload.progress(
+    upload: TestUpload, client: TestClient, number: u64, percent: u64 = 100,
+) -> channels.Message fails { Error } {
+    test_progress(upload, client, number, percent, .Progress)?
+}
+
+priv fn test_progress(
+    upload: TestUpload, client: TestClient, number: u64, percent: u64, phase: PickerPhase,
+) -> channels.Message fails { Error } {
+    let _ = test_grant(upload, client, number)?
+    if percent > 100 { fail .InvalidMessage }
+    test_file_report(upload, client, number, phase, std.json.Value.from_u64(percent))?
+}
+
+/// Send the stock uploader's error object on the parent topic. This is
+/// a browser report and cannot verify or discard a staged object by itself.
+pub fn TestUpload.client_error(
+    upload: TestUpload, client: TestClient, number: u64, reason: str = "failed",
+) -> channels.Message fails { Error } {
+    let _ = test_grant(upload, client, number)?
+    test_file_report(upload, client, number, .Progress, member("error", string(reason)))?
+}
+
+priv fn test_file_report(
+    upload: TestUpload, client: TestClient, number: u64, phase: PickerPhase, move value: std.json.Value,
+) -> channels.Message fails { Error } {
+    let cid = if upload.picker is .Some(picker) { picker_target(upload, client, picker, phase)? }
+        else { upload.cid }
+    let payload = owner_fields(upload, cid)
+    put(mut payload, "entry_ref", string("$number"))
+    put(mut payload, "progress", move value)
+    test_message(client, "progress", payload.finish())
+}

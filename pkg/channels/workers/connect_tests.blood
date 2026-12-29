@@ -1,0 +1,104 @@
+namespace channelwork
+
+priv fn start_client(pool: Pool, mut hub: channels.Hub, target: str)
+    -> channels.Connecting needs { channels.SocketHandler, std.sys.Clock } fails { channels.Access } {
+    provide { Dispatch(pool) } {
+        hub.begin_connect(channels.Connect { target: target.clone(), auth_token: .Some("private") })?
+    }
+}
+
+priv fn finish_client(pool: Pool, ticket: u64, move result: Outcome) {
+    let item = Finished { generation: ticket, connecting: true, result: move result }
+    assert pool.done.try_send(move item).is_ok()
+}
+
+test "connection work defaults off, respects its own bound and leaves capacity for other work" {
+    assert (try Config.validate(Config { max_connects: 3, workers: 2 })).err() == .Some(.Capacity)
+    let local = Pool.new()?
+    defer local.release()
+    let pool = Pool.new(Config { max_connects: 1, workers: 2, max_in_flight: 2, per_channel: 1 })?
+    defer pool.release()
+    let hub = channels.Hub.new(channels.Limits {})
+    provide { std.sys.Host, Reader, channels.Guard.Allow } {
+        assert start_client(local, mut hub, "first")? == .Ready(1)
+        assert local.stats().submitted == 0
+        assert hub.receive(1, r#"["1","1","room:local","phx_join",{}]"#, false) == .Accepted
+        let _ = hub.pop(1)
+        assert start_client(pool, mut hub, "second")? == .Pending(2)
+        assert (try start_client(pool, mut hub, "third")).err() == .Some(.Capacity)
+        assert pool.stats().connecting == 1 && pool.stats().rejected == 1
+        let .Ok(.Connect(job)) = pool.ready.try_recv() else { assert false; return }
+        assert job.ticket == 2 && job.request.auth_token == .Some("private")
+        assert offer(pool, 1, "first", message(1, "quick"), job.deadline_ms - 100)
+        assert !offer(pool, 1, "first", message(1, "full"), job.deadline_ms - 90)
+        finish_client(pool, job.ticket, .Connected(.Continue(Map.new())))
+        let _ = harvest(pool, mut hub, job.deadline_ms - 1)
+        assert pool.stats().pending == 1 && pool.stats().connecting == 0 && hub.count() == 1
+        assert hub.take_connect(2)? == .Some(2) && pool.stats().completed == 1
+    }
+}
+
+test "stream cancellation fences an unfinished task and frees admission only on return" {
+    let pool = Pool.new(Config { max_connects: 1 })?
+    defer pool.release()
+    let hub = channels.Hub.new(channels.Limits {})
+    provide { std.sys.Host, Reader, channels.Guard.Allow } {
+        assert start_client(pool, mut hub, "first")? == .Pending(1)
+        let .Ok(.Connect(job)) = pool.ready.try_recv() else { assert false; return }
+        let ctx = Context { peer: 0, generation: job.ticket, deadline_ms: job.deadline_ms, state: pool.state.share() }
+        defer { release_registry(move ctx.state) }
+        assert !ctx.cancelled()
+        assert hub.abort_connect(1)
+        let _ = harvest(pool, mut hub, job.deadline_ms - 1)
+        assert ctx.cancelled() && pool.stats().connecting == 1 && pool.stats().cancelled == 1
+        assert (try start_client(pool, mut hub, "second")).err() == .Some(.Capacity)
+        finish_client(pool, job.ticket, .Connected(.Continue(Map.new())))
+        let _ = harvest(pool, mut hub, job.deadline_ms)
+        assert hub.count() == 0 && hub.completed_connections().is_empty()
+        assert pool.stats().cancelled == 1 && pool.stats().connecting == 0
+        assert start_client(pool, mut hub, "second")? == .Pending(2)
+        assert pool.stats().pending == 1
+        close(pool)
+        assert pool.stats().pending == 0 && pool.stats().connecting == 0 && pool.stats().cancelled == 2
+    }
+}
+
+test "timeout and oversized connection results cannot grant access or double count late completion" {
+    let pool = Pool.new(Config { max_connects: 2, workers: 2 })?
+    defer pool.release()
+    let hub = channels.Hub.new(channels.Limits {})
+    provide { std.sys.Host, Reader, channels.Guard.Allow } {
+        assert start_client(pool, mut hub, "first")? == .Pending(1)
+        assert start_client(pool, mut hub, "second")? == .Pending(2)
+        let .Ok(.Connect(first)) = pool.ready.try_recv() else { assert false; return }
+        let .Ok(.Connect(second)) = pool.ready.try_recv() else { assert false; return }
+        finish_client(pool, second.ticket, .TooLarge)
+        assert harvest(pool, mut hub, first.deadline_ms - 1) == 1_000_000
+        assert (try hub.take_connect(2)).err() == .Some(.Capacity)
+        assert pool.stats().too_large == 1 && pool.stats().connecting == 1
+        assert harvest(pool, mut hub, first.deadline_ms) == std.u64.MAX
+        assert (try hub.take_connect(1)).err() == .Some(.Capacity)
+        assert pool.stats().timed_out == 1 && pool.stats().pending == 1
+        finish_client(pool, first.ticket, .Connected(.Continue(Map.new())))
+        let _ = harvest(pool, mut hub, first.deadline_ms + 1)
+        assert pool.stats().timed_out == 1 && pool.stats().cancelled == 0 && pool.stats().pending == 0
+        assert hub.count() == 0 && hub.pending_connects() == 0
+    }
+}
+
+test "an enabled connection worker without its own lookup policy rejects before the allowing owner" {
+    let pool = Pool.new(Config { max_connects: 1 })?
+    defer pool.release()
+    let hub = channels.Hub.new(channels.Limits {})
+    provide { std.sys.Host, Reader, channels.Guard.Allow, OnlyEvents } {
+        assert start_client(pool, mut hub, "first")? == .Pending(1)
+        let .Ok(work) = pool.ready.try_recv() else { assert false; return }
+        let .Connect(job) = work else { assert false; return }
+        let ctx = Context { peer: 0, generation: job.ticket, deadline_ms: job.deadline_ms, state: pool.state.share() }
+        defer { release_registry(move ctx.state) }
+        finish_client(pool, job.ticket, invoke_work(ctx, work, pool.config))
+        let _ = harvest(pool, mut hub, job.deadline_ms - 1)
+        assert (try hub.take_connect(1)).err() == .Some(.Denied)
+        assert hub.count() == 0 && pool.stats().completed == 1 && pool.stats().connecting == 0
+    }
+}

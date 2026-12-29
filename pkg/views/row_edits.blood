@@ -1,0 +1,161 @@
+/// Submit a complete nested draft with exactly one named submit button.
+/// Keys for new rows come from application state, never the submitted form.
+namespace views
+
+@derive(Copy, Eq, Show)
+pub enum RowAction {
+    Save, Prepend, Append, Drop(u64), Earlier(u64), Later(u64),
+}
+
+@derive(Copy, Eq, Show)
+pub enum RowOrder {
+    /// Every marker must appear in server order. No movement is allowed.
+    Fixed,
+    /// Require server order, then allow a single adjacent move.
+    Buttons,
+    /// Accept a complete marker permutation, then apply the submitted action.
+    Markers,
+}
+
+@derive(Copy)
+pub struct RowPolicy {
+    pub max_rows: u64,
+    pub min_rows: u64 = 0,
+    /// Enable insertion with one unused key chosen by the server.
+    pub next_key: Option<u64> = .None,
+    pub allow_drop: bool = false,
+    pub order: RowOrder = .Fixed,
+}
+
+@derive(Eq, Show)
+pub enum RowError {
+    InvalidPolicy, MissingAction, DuplicateAction, InvalidAction,
+    Disallowed, UnknownRow, Reordered, AtLimit, InvalidMove,
+    Fields(NestedError),
+}
+
+/// Rows are in display order. An inserted row is deliberately blank, with
+/// no submitted values. Check inserted when applying application defaults.
+pub struct RowEdit {
+    pub action: RowAction,
+    pub rows: Vec<NestedRow>,
+    pub inserted: Option<u64> = .None,
+}
+
+/// The name is shared by all submitters for this one nested group.
+pub fn Path.row_action_name(path: Path) -> str { "${path.name}[_edit]" }
+
+pub fn RowAction.value(action: RowAction) -> str {
+    match action {
+        .Save => "save",
+        .Prepend => "prepend",
+        .Append => "append",
+        .Drop(key) => "drop:$key",
+        .Earlier(key) => "earlier:$key",
+        .Later(key) => "later:$key",
+    }
+}
+
+/// Structural edits can preserve an incomplete draft. Only Save should
+/// trigger the browser's required and format constraints.
+pub fn Path.row_button(
+    path: Path, action: RowAction, label: str, rest: Globals = Globals {},
+) -> html.Html fails { html.Error } {
+    let extra = if rest.is_empty() { html.Attrs.new() }
+        else { rest.attributes(AttributePolicy { flags: ["disabled"] })? }
+    let attrs = extra.flag("formnovalidate", action != .Save)
+    if path.form_id() is .Some(owner) { attrs = attrs.set("form", owner) }
+    html.strict"""
+        <button type="submit" name="${path.row_action_name()}" value="${action.value()}" $attrs>$label</button>
+        """?
+}
+
+priv fn decode_row_action(text: str) -> RowAction fails { RowError } {
+    if text == "save" { return .Save }
+    if text == "prepend" { return .Prepend }
+    if text == "append" { return .Append }
+    let split = text.find(":") ?? fail RowError.InvalidAction
+    let raw: view str = text[split + 1..text.len()]
+    if raw.is_empty() || raw.len() > 20 { fail .InvalidAction }
+    let key = std.num.parse_u64(raw) ?? fail RowError.InvalidAction
+    if raw != "$key" { fail .InvalidAction }
+    match text[0..split] {
+        "drop" => .Drop(key),
+        "earlier" => .Earlier(key),
+        "later" => .Later(key),
+        _ => fail .InvalidAction,
+    }
+}
+
+priv fn submitted_action(button: str, pairs: [(str, str)]) -> RowAction fails { RowError } {
+    let selected: Option<RowAction> = .None
+    for (name, value) in pairs {
+        if name != button { continue }
+        if selected.is_some() { fail .DuplicateAction }
+        selected = .Some(decode_row_action(value)?)
+    }
+    selected ?? fail RowError.MissingAction
+}
+
+priv fn row_index(rows: [NestedRow], key: u64) -> u64 fails { RowError } {
+    for i in 0..rows.len() {
+        if rows[i].key == key { return i }
+    }
+    fail .UnknownRow
+}
+
+/// Apply one requested change after validating every original row, including
+/// the row being dropped. The caller owns request limits, forgery checks,
+/// current authorized keys, application validation and persistence.
+pub fn Path.read_edit(
+    path: Path, allowed: [u64], rules: [FieldRule], pairs: [(str, str)], policy: RowPolicy,
+) -> RowEdit fails { RowError } {
+    if allowed.len() < policy.min_rows || allowed.len() > policy.max_rows { fail .InvalidPolicy }
+    if policy.next_key is .Some(key) {
+        for current in allowed { if current == key { fail .InvalidPolicy } }
+    }
+    let button = path.row_action_name()
+    let action = submitted_action(button, pairs)?
+    // Reserve one more slot for an allowed insert so a full draft need
+    // not allocate a second buffer and relocate every existing row.
+    let capacity = allowed.len()
+    if capacity < policy.max_rows && policy.next_key.is_some()
+        && (action == .Append || action == .Prepend) { capacity += 1 }
+    let rows = try { nested_rows(path, allowed, rules, pairs, button, capacity)? } catch {
+        err => fail RowError.Fields(move err),
+    }
+    if policy.order != .Markers {
+        for i in 0..rows.len() {
+            if rows[i].key != allowed[i] { fail .Reordered }
+        }
+    }
+    let inserted: Option<u64> = .None
+    match action {
+        .Save => (),
+        .Prepend | .Append => {
+            let key = policy.next_key ?? fail RowError.Disallowed
+            if rows.len() >= policy.max_rows { fail .AtLimit }
+            let at = if action == .Prepend { 0u64 } else { rows.len() }
+            rows.insert(at, NestedRow { key, path: path.at(key), fields: [] }) ?? fail RowError.InvalidMove
+            inserted = .Some(key)
+        },
+        .Drop(key) => {
+            if !policy.allow_drop { fail .Disallowed }
+            let i = row_index(rows, key)?
+            if rows.len() <= policy.min_rows { fail .AtLimit }
+            let _ = rows.remove(i) ?? fail RowError.InvalidMove
+        },
+        .Earlier(key) | .Later(key) => {
+            if policy.order == .Fixed { fail .Disallowed }
+            let i = row_index(rows, key)?
+            if action is .Earlier {
+                if i == 0 { fail .InvalidMove }
+                rows.swap(i - 1, i)
+            } else {
+                if i + 1 >= rows.len() { fail .InvalidMove }
+                rows.swap(i, i + 1)
+            }
+        },
+    }
+    RowEdit { action, rows, inserted }
+}

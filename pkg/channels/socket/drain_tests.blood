@@ -1,0 +1,108 @@
+namespace socket
+
+priv fn draining_clients() -> Map<u64, Client> {
+    let clients: Map<u64, Client> = Map.new()
+    for id in 0..7 {
+        let mode: Mode = if id == 2 { .Authorizing } else if id == 4 { .Working } else { .WebSocket }
+        let c = Client { fd: -1, token: id, timer: id, mode, until_ms: 2000, buffered: true, again: true }
+        clients.insert(id, move c)
+    }
+    clients
+}
+
+test "the default stop fences already readable WebSockets on the signal turn" {
+    let clients = draining_clients()
+    let immediate = stage_drain(mut clients, Options {}, 100)
+    assert immediate.report.total == 5 && immediate.report.groups == 1
+    assert immediate.report.batch_size == 5 && immediate.report.interval_ms == 0
+    for c in clients.values_view() {
+        if c.mode == .WebSocket {
+            assert !wants_read(c) && !c.buffered && !c.again && deadline(c) == 100
+        } else {
+            assert deadline(c) == 2000 && c.buffered && c.again && wants_read(c)
+        }
+    }
+}
+
+test "only established WebSockets get staggered shutdown deadlines and no new input" {
+    let clients = draining_clients()
+    let paced = DrainBatches { size: 2, interval_ms: 125 }
+    let options = Options { websocket_drain: .Some(paced), drain_ms: 600 }
+    options.validate()?
+    let scheduled = stage_drain(mut clients, options, 100)
+    assert scheduled.report.groups == 3 && scheduled.report.interval_ms == 125
+    let offsets: Vec<u64> = []
+    for c in clients.values_view() {
+        if c.mode != .WebSocket {
+            assert deadline(c) == 2000 && c.buffered && c.again && wants_read(c)
+            continue
+        }
+        assert !wants_read(c) && !c.buffered && !c.again
+        offsets.push(deadline(c))
+    }
+    assert offsets == [100u64, 100u64, 225u64, 225u64, 350u64]
+}
+
+test "socket drain pacing fits the shared budget and never extends an earlier timer" {
+    let clients = draining_clients()
+    let paced = DrainBatches { size: 1, interval_ms: std.u64.MAX }
+    let options = Options { websocket_drain: .Some(paced), drain_ms: 104 }
+    options.validate()?
+    let entries = clients.values_view_mut()
+    entries[1].write_until = 108
+    entries[3].fragment_until = 105
+    entries[5].until_ms = 125
+    let bounded = stage_drain(mut clients, options, 100)
+    assert bounded.report.groups == 5 && bounded.report.interval_ms == 20
+    let due: Vec<u64> = []
+    for c in clients.values_view() {
+        if c.mode == .WebSocket { due.push(deadline(c)) }
+    }
+    assert due == [100u64, 108u64, 105u64, 125u64, 180u64]
+    let tiny = Options { websocket_drain: .Some(paced), drain_ms: 1 }
+    let rush = draining_clients()
+    let compressed = stage_drain(mut rush, tiny, 99)
+    assert compressed.report.groups == 5 && compressed.report.interval_ms == 0
+    for c in rush.values_view() { assert c.mode != .WebSocket || deadline(c) == 99 }
+    let empty: Map<u64, Client> = Map.new()
+    let none = stage_drain(mut empty, options, 100)
+    assert none.report.total == 0 && none.report.groups == 0
+    assert empty.is_empty()
+}
+
+test "socket pacing requires positive batch size, interval and shutdown budget" {
+    let options = Options { drain_ms: 0 }
+    options.validate()?
+    options.websocket_drain = .Some(DrainBatches { size: 1, interval_ms: 1 })
+    assert (try options.validate()).err() == .Some(.InvalidTimeout)
+    options.drain_ms = 100
+    options.websocket_drain = .Some(DrainBatches { size: 0, interval_ms: 10 })
+    assert (try options.validate()).err() == .Some(.InvalidLimit)
+    options.websocket_drain = .Some(DrainBatches { size: 1, interval_ms: 0 })
+    assert (try options.validate()).err() == .Some(.InvalidTimeout)
+}
+
+test "drain progress counts release turns and distinguishes clean, forced and deadline shutdown" {
+    let clients = draining_clients()
+    // Include an established peer already flushing its own close frame.
+    let closing = Client { fd: -1, token: 7, timer: 7, peer: 81, mode: .Closing, until_ms: 250 }
+    clients.insert(7, move closing)
+    let paced = DrainBatches { size: 2, interval_ms: 125 }
+    let plan = stage_drain(mut clients, Options { websocket_drain: .Some(paced) }, 100)
+    assert plan.report.phase == .Started
+    assert plan.report.total == 6 && plan.report.already_closing == 1 && plan.report.groups == 3
+    assert drain_progress(mut plan, 6, 100).is_none()
+    let .Some(first) = drain_progress(mut plan, 4, 101) else { fail std.Malformed { at: 1 } }
+    assert first.phase == .Progress && first.released == 2 && first.forced == 0
+    assert first.elapsed_ms == 1 && first.batch_size == 2
+    assert drain_progress(mut plan, 4, 199).is_none()
+    let .Some(second) = drain_progress(mut plan, 1, 226) else { fail std.Malformed { at: 2 } }
+    assert second.released == 5 && second.elapsed_ms == 126
+    let forced = drain_finished(plan, 1, true, 230)
+    assert forced.phase == .Interrupted && forced.released == 5 && forced.forced == 1
+    let deadline = drain_finished(plan, 1, false, 1101)
+    assert deadline.phase == .Deadline && deadline.forced == 1 && deadline.elapsed_ms == 1001
+    let complete = drain_finished(plan, 0, false, 355)
+    assert complete.phase == .Complete && complete.released == 6 && complete.forced == 0
+    assert complete.elapsed_ms == 255
+}

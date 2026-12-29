@@ -1,0 +1,108 @@
+namespace endpointtest
+
+priv fn selected_routes() -> Vec<routes.Route> {
+    [
+        routes.Route {
+            id: 1, method: .Get, pattern: "/ready/{id}", handler: "report",
+            middleware: ["require_auth", "format", "locale", "check", "mark"],
+        },
+        routes.Route {
+            id: 2, method: .Get, pattern: "/twice", handler: "report",
+            middleware: ["locale", "mark", "mark"], inline_handler: true,
+        },
+    ]
+}
+
+priv layer Report: endpoint.Site {
+    fn applies(step: str, route: routes.Route, req: http.Request, tx: endpoint.Exchange) -> bool {
+        assert route.handler == "report" && step != "require_auth"
+        if step == "format" {
+            // The test deliberately selected locale before format.
+            assert tx.stage == "locale"
+            return req.param(0) != .Some("skip")
+        }
+        true
+    }
+
+    fn enter(step: str, req: http.Request, mut tx: endpoint.Exchange) -> bool {
+        assert step != "require_auth"
+        if tx.stage == "routing" { tx.stage = step.clone() }
+        else { tx.stage.push(" $step") }
+        if step == "check" && req.param(0) == .Some("stop") {
+            tx.reject(http.Response.empty(403))
+            return false
+        }
+        true
+    }
+
+    fn handle(_route: routes.Route, _req: http.Request, mut _tx: endpoint.Exchange) {
+        assert false
+    }
+
+    fn leave(step: str, mut tx: endpoint.Exchange) {
+        tx.response = tx.response.with_added_header("X-Left", step)
+    }
+
+    fn before_send(_req: http.Request, mut tx: endpoint.Exchange) {
+        tx.response = tx.response.with_header("X-Stage", tx.stage)
+    }
+}
+
+priv layer ReportProbe: Probe {
+    fn reached(route: routes.Route, req: http.Request, mut tx: endpoint.Exchange) {
+        assert route.handler == "report"
+        tx.response = http.Response.text(200, req.param(0) ?? "inline")
+    }
+}
+
+test "run selected middleware through worker dispatch in test order with normal guards and unwind" {
+    provide { Report, ReportProbe, BypassOnly(["locale", "format", "check", "mark"]),
+              endpoint.Silent, endpoint.SharedSite(selected_routes()), endpoint.Inline, endpoint.Worker, Dispatch } {
+        let client = testkit.Client.new()?
+        let done = client.get("/ready/42")?
+        assert testkit.text(done, 200)? == "42"
+        assert done.header("X-Stage") == .Some("locale format check mark")
+        assert done.headers_all("X-Left") == ["mark", "check", "format", "locale"]
+        assert done.header("X-Request-Id") == .Some("1")
+        let skipped = client.get("/ready/skip")?
+        assert skipped.header("X-Stage") == .Some("locale check mark")
+        assert skipped.headers_all("X-Left") == ["mark", "check", "locale"]
+        let stopped = client.get("/ready/stop")?
+        assert stopped.status == 403 && stopped.header("X-Stage") == .Some("locale format check")
+        assert stopped.headers_all("X-Left") == ["check", "format", "locale"]
+        assert client.get("/missing")?.status == 404
+        assert client.send(http.TestReq.post("/ready/7"))?.status == 405
+        let other = client.get("/twice")?
+        assert other.status == 500 && other.header("X-Stage") == .Some("test.invalid_boundary")
+        assert !other.has_header("X-Left")
+    }
+}
+
+test "the selection checks all declarations and occurrence counts before entering any step" {
+    let selections: Vec<Vec<str>> = [[], ["locale", ""], ["locale", "missing"], ["locale", "locale"]]
+    for steps in selections {
+        provide { Report, ReportProbe, BypassOnly(steps), endpoint.Silent,
+                  endpoint.Adapter(selected_routes()), http.Exchange.FromApp } {
+            let client = testkit.Client.new()?
+            let result = client.get("/ready/42")?
+            assert result.status == 500 && result.header("X-Stage") == .Some("test.invalid_boundary")
+            assert !result.has_header("X-Left")
+        }
+    }
+    provide { Report, Manual, ReportProbe, BypassOnly(["locale"]), endpoint.Silent,
+              endpoint.Adapter(selected_routes()), http.Exchange.FromApp } {
+        let client = testkit.Client.new()?
+        assert client.get("/ready/42")?.status == 500
+    }
+}
+
+test "a repeated named step can run once per declaration on an inline route" {
+    provide { Report, ReportProbe, BypassOnly(["mark", "locale", "mark"]),
+              endpoint.Silent, endpoint.SharedSite(selected_routes()), endpoint.Inline, endpoint.Worker, Dispatch } {
+        let client = testkit.Client.new()?
+        let result = client.get("/twice")?
+        assert testkit.text(result, 200)? == "inline"
+        assert result.header("X-Stage") == .Some("mark locale mark")
+        assert result.headers_all("X-Left") == ["mark", "locale", "mark"]
+    }
+}

@@ -1,0 +1,101 @@
+namespace channeltest
+
+priv fn filter_notice(_peer: channels.Recipient, message: channels.Message) -> channels.Outgoing {
+    if message.event != "notice" { return .Suppress }
+    .Replace(channels.Push { event: "filtered", payload: channels.Payload.json(Body { value: "public" }) })
+}
+
+priv layer Filtered: channels.SocketHandler {
+    fn connect(request: channels.Connect) -> Option<str> { .Some(request.target.clone()) }
+    fn join(_id: u64, _identity: str, _m: channels.Message) -> channels.Join {
+        let rule = channels.Intercept { events: ["notice", "quiet"], handle: filter_notice }
+        channels.Join { accept: true, intercept: .Some(move rule) }
+    }
+    fn handle(_id: u64, _identity: str, m: channels.Message) -> channels.Action {
+        let push = channels.Push { event: m.event.clone(), payload: channels.Payload.json(m.payload) }
+        channels.Action { reply: .Ok(channels.Payload.empty()), broadcasts: [move push] }
+    }
+    fn leave(_id: u64, _identity: str, _topic: str) {}
+}
+
+test "the test owner reads the raw event independently of suppression and private replacements" {
+    provide { Filtered } {
+        for wire in [channels.Serializer.V1, channels.Serializer.V2] {
+            let hub = channels.Hub.new(channels.Limits {})
+            assert subscribe(mut hub, ["books"])
+            let client = Probe.connect(mut hub, channels.Connect { target: "reader", serializer: wire })?
+            let body = Body { value: "case" }
+            let joined = client.join<Body>(mut hub, "books", body)?
+            let _ = client.reply(mut hub, "books", joined)?
+            assert !hub.has_broadcasts()
+            for event in ["notice", "quiet"] {
+                let ref = client.push<Body>(mut hub, "books", event, body)?
+                assert has_broadcast(hub, "books", event)?
+                assert !has_broadcast(hub, "books", "filtered")?
+                assert broadcast_as<Body>(mut hub, "books", event)?.value == "case"
+                assert !hub.has_broadcasts()
+                let _ = client.reply(mut hub, "books", ref)?
+                if event == "notice" {
+                    assert client.event_as<Body>(mut hub, "books", "filtered")?.value == "public"
+                }
+                assert client.empty(hub)
+            }
+            assert broadcast_from<Body>(mut hub, "books", "notice", body)?.delivered == 1
+            assert broadcast_from<Body>(mut hub, "books", "quiet", body)?.filtered == 1
+            assert !hub.has_broadcasts()
+            assert client.event_as<Body>(mut hub, "books", "filtered")?.value == "public"
+            assert client.empty(hub) && client.close(mut hub)
+        }
+    }
+}
+
+test "broadcast_from the test owner still exercises the channel, binary path and peer fanout" {
+    provide { Rooms } {
+        let a = channels.Hub.new(channels.Limits {})
+        let b = channels.Hub.new(channels.Limits {})
+        assert a.replicate(1, 11) && b.replicate(2, 22)
+        assert subscribe(mut a, ["books"]) && subscribe(mut b, ["books"])
+        assert a.attach(2, 22) && b.attach(1, 11)
+        let client = Probe.connect(mut a, channels.Connect { target: "reader" })?
+        let _ = client.join_as<Body, Body>(mut a, "books", Body { value: "case" })?
+        assert broadcast_binary_from(mut a, "books", "chunk", [255u8, 0u8])?.delivered == 1
+        assert client.event_binary(mut a, "books", "chunk", .Broadcast)? == [255u8, 0u8]
+        assert !a.has_broadcasts()
+        let .Some(out) = a.publications() else { assert false; return }
+        assert out.len() == 1 && b.relay(1, 11, out[0].clone())
+        assert !has_broadcast(a, "books", "chunk")? && has_broadcast(b, "books", "chunk")?
+        let seen = next_broadcast(mut b)?
+        assert seen.remote == .Some(pubsub.Origin { node: 1, incarnation: 11 })
+        assert seen.publication.binary && seen.publication.body == [255u8, 0u8]
+        assert !b.has_publications() && !b.has_broadcasts()
+        let binary = channels.Push { event: "local", payload: channels.Payload.binary([1u8, 2u8]) }
+        let _ = a.broadcast_local("books", .Some(client.id), binary)?
+        assert broadcast_binary(mut a, "books", "local")? == [1u8, 2u8]
+        assert client.empty(a) && client.close(mut a)
+    }
+}
+
+test "raw broadcast checks consume exactly one event and expose bounded overflow" {
+    let hub = channels.Hub.new(channels.Limits {})
+    assert !subscribe(mut hub, ["books", "books"]) && !subscribe(mut hub, ["books"], 0)
+    assert subscribe(mut hub, ["books", "papers"], 1, 64)
+    assert !subscribe(mut hub, ["other"])
+    let bytes = channels.Push { event: "test", payload: channels.Payload.binary([255u8]) }
+    assert (try has_broadcast(hub, "else", "test")).err() == .Some(.Rejected)
+    assert (try broadcast_binary_from(mut hub, "else", "test", [255u8])).err() == .Some(.Rejected)
+    assert (try broadcast_binary_from(mut hub, "books", "phx_join", [255u8])).err() == .Some(.Rejected)
+    assert (try next_broadcast(mut hub)).err() == .Some(.Empty)
+    for name in ["books", "books", "papers"] { let _ = hub.broadcast(name, .None, bytes)? }
+    assert has_broadcast(hub, "books", "test")?
+    assert (try has_broadcast(hub, "papers", "test")).err() == .Some(.Gap(1))
+    assert (try has_broadcast(hub, "books", "other")).err() == .Some(.Gap(1))
+    assert (try broadcast_as<Body>(mut hub, "books", "test")).err() == .Some(.Binary)
+    assert (try has_broadcast(hub, "books", "test")).err() == .Some(.Gap(1))
+    assert hub.has_broadcasts() && (try next_broadcast(mut hub)).err() == .Some(.Gap(2))
+    assert !hub.has_broadcasts()
+    let _ = hub.broadcast("papers", .None, bytes)?
+    assert (try broadcast_binary(mut hub, "books", "test")).err() == .Some(.Unexpected)
+    let _ = hub.broadcast("books", .None, channels.Push { event: "test" })?
+    assert (try broadcast_as<Body>(mut hub, "books", "test")).err() == .Some(.Payload)
+    assert !hub.has_broadcasts()
+}

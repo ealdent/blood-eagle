@@ -1,0 +1,146 @@
+namespace intake_demo
+
+priv layer Ordinary(pool: intake.Pool, folder: uploads.Directory, compare: bool): socket.Requests
+    needs { intake.Handler, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Get, "/health", 1, .Worker {})?
+        b.add_with_plan(.Post, "/buffer", 2, .Worker {})?
+        if compare { b.add(.Post, "/buffered/{collection}", 6)? }
+        b.add_with_plan(.Post, "/forms/{collection}", 3, .Spool { max_bytes: 67_108_864 })?
+        b.add_with_plan(.Put, "/files/{name}", 4, .Spool { max_bytes: 67_108_864 })?
+        b.add_with_plan(.Put, "/small", 5, .Spool { max_bytes: 32 })?
+    }
+    fn reply(req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(response) { return move response }
+        if req.route_id == 2 { return http.Response.bytes(200, req.body_bytes().to_vec()) }
+        if req.route_id == 6 {
+            // Only enabled by the comparison harness. The same operation
+            // runs after this worker receives a complete body.
+            let plan = intake.Handler.authorize(req, .Buffer {})
+            let limits = match move plan { .Reject(reply) => return reply, .Form(config) => config, .File => return http.Response.empty(500) }
+            let batch = folder.receive(req, limits) catch {
+                std.sys.IoError { .. } => return http.Response.empty(500),
+                err => return http.Response.empty(err.status()),
+            }
+            let result = intake.Handler.form(req, mut batch)
+            if batch.close() > 0 { return http.Response.empty(500) }
+            return result
+        }
+        let stats = pool.stats()
+        http.Response.text(200, "ok")
+            .with_header("X-Active", "${stats.active}")
+            .with_header("X-High-Water", "${stats.high_water}")
+            .with_header("X-Full", "${stats.full}")
+            .with_header("X-Cancelled", "${stats.cancelled}")
+            .with_header("X-Cleanup-Errors", "${stats.cleanup_errors}")
+    }
+}
+
+priv layer Receive(token: str, delay: u64): intake.Handler needs { std.sys.Fs, std.tasks.Tasks } {
+    fn authorize(req: http.Request, _plan: http.BodyPlan) -> intake.Plan {
+        if !std.crypto.ct_eq(token, req.bearer() ?? "") { return .Reject(http.Response.empty(403)) }
+        if delay > 0 && req.header("X-Wait-Head").is_some() {
+            std.tasks.sleep(std.time.millis(delay.to_i64())) ?? return .Reject(http.Response.empty(503))
+        }
+        if req.route_id == 3 || req.route_id == 6 {
+            return .Form(controller.Limits {
+                bytes: 67_108_864, files: 3, fields: 4, file_bytes: 33_554_432, field_bytes: 512,
+            })
+        }
+        .File
+    }
+
+    fn form(req: http.Request, mut batch: uploads.Batch) -> http.Response {
+        let collection = req.param(0) ?? return http.Response.empty(400)
+        let title = batch.fields.require("title") ?? return http.Response.empty(422)
+        let total: u64 = 0
+        for entry in batch.files() {
+            let path = entry.path() ?? return http.Response.empty(500)
+            let stat = std.sys.Fs.stat(path) ?? return http.Response.empty(500)
+            if entry.size != stat.len { return http.Response.empty(500) }
+            total += entry.size
+        }
+        http.Response.text(201, "$collection/$title/${batch.files().len()}/$total")
+    }
+
+    fn file(req: http.Request, body: http.CompletedBody) -> http.Response {
+        let .Spooled { path, len } = body else { return http.Response.empty(500) }
+        if delay > 0 && req.header("X-Delay").is_some() {
+            std.tasks.sleep(std.time.millis(delay.to_i64())) ?? return http.Response.empty(503)
+        }
+        let stat = std.sys.Fs.stat(path) ?? return http.Response.empty(500)
+        if len != stat.len { return http.Response.empty(500) }
+        if req.route_id == 5 {
+            let value = std.sys.Fs.read_regular_bounded_nofollow(path, 32) ?? return http.Response.empty(500)
+            return http.Response.bytes(200, value.into_vec())
+        }
+        let name = req.param(0) ?? return http.Response.empty(400)
+        http.Response.text(201, "$name/$len")
+    }
+}
+
+// This application does not accept channel sessions.
+priv layer NoChannels: channels.SocketHandler {
+    fn connect(_req: channels.Connect) -> Option<str> { .None }
+    fn join(_id: u64, _identity: str, _msg: channels.Message) -> channels.Join {
+        channels.Join { accept: false }
+    }
+    fn handle(_id: u64, _identity: str, _msg: channels.Message) -> channels.Action { channels.Action {} }
+    fn leave(_id: u64, _identity: str, _topic: str) {}
+}
+
+priv fn serve(pool: intake.Pool, port: u16, token: str, delay: u64, options: socket.Options,
+    folder: uploads.Directory, compare: bool, args: Vec<str>) -> u8 needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Fs, std.tasks.Tasks,
+} fails { socket.Configuration, std.sys.IoError, http.RouteConflict, endpoint.InvalidLimits, http.WorkerLimitExceeded } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let listener = http.listen(port)?
+    defer std.sys.Net.close_quiet(move listener)
+    let wire = http.SocketTransport { listener: listener.borrow().raw_fd() }
+    provide {
+        socket.Attachment.None, channels.Guard.Allow, NoChannels,
+        Receive(token, delay), Ordinary(pool, folder, compare),
+    } {
+        if args.len() == 2 {
+            let identity = https.load("localhost", args[0], args[1], .Negotiate) ?? return 2
+            let owner = secure.Owner.negotiated(move identity)
+            defer owner.close()
+            encrypted(owner, pool, listener, signals, options)?
+        } else {
+            provide { socket.Wire.Tcp(wire) } {
+                if args.is_empty() {
+                    pool.serve_on(listener, signals, options, http.WorkerConfig { workers: 2 })?
+                } else { incoming(pool, listener, signals, options, false)? }
+            }
+        }
+        0
+    }
+}
+
+pub fn main() -> u8 fails {
+    intake.Invalid, http.RouteConflict, socket.Configuration, std.sys.IoError, endpoint.InvalidLimits, http.WorkerLimitExceeded,
+} {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let port = std.num.parse_u64(std.sys.Env.var("BLOOD_PORT") ?? "4158") ?? return 2
+        let token = std.sys.Env.var("BLOOD_UPLOAD_TOKEN") ?? return 2
+        let folder = uploads.Directory.open(std.sys.Env.var("BLOOD_UPLOAD_DIR") ?? return 2)?
+        let delay = std.num.parse_u64(std.sys.Env.var("BLOOD_DELAY_MS") ?? "0") ?? return 2
+        let writers = std.num.parse_u64(std.sys.Env.var("BLOOD_WRITERS") ?? "2") ?? return 2
+        let timeout = std.num.parse_u64(std.sys.Env.var("BLOOD_BODY_MS") ?? "15000") ?? return 2
+        let response = std.num.parse_u64(std.sys.Env.var("BLOOD_RESPONSE_MS") ?? "5000") ?? return 2
+        if port < 1 || port > 65535 || token.len() < 24 || delay > 10000 { return 2 }
+        let compare = (std.sys.Env.var("BLOOD_BUFFERED_COMPARE") ?? "") == "1"
+        let read = std.num.parse_u64(std.sys.Env.var("BLOOD_UPLOAD_READ_BYTES") ?? "65536") ?? return 2
+        let options = socket.Options {
+            http_body_bytes: if compare { 67_108_864 } else { 4096 },
+            http_input_bytes: read, http_chunk_overhead: 65_536, http_body_ms: timeout,
+            response_ms: response, connections: 256, longpoll: "",
+        }
+        let pool = intake.Pool.new(folder.clone(), intake.Options { writers })?
+        defer pool.release()
+        let args = std.os.args()
+        if args.len() > 2 || (args.len() == 1 && args[0] != "--h2") || (compare && !args.is_empty()) { return 2 }
+        serve(pool, port.to_u16(), token, delay, options, folder, compare, args)?
+    }
+}

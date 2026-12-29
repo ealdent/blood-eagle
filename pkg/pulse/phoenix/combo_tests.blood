@@ -1,0 +1,86 @@
+namespace phxview
+
+/// Check all three encoders against the same ordinary JSON projection.
+/// The fast branch must be selected rather than merely matching through
+/// the general fallback.
+priv fn compare_stream_edit(
+    mut wire: Projection, page: pulse.Session<u64>, patch: pulse.Patch, edit: StreamBatch,
+) fails { Error, std.NotFound } {
+    let direct = wire.clone()
+    let channel = wire.clone()
+    let server = wire.clone()
+    let specific = wire.clone()
+    let stream = [edit.clone()]
+    let full = wire.reply_with_streams(page, patch, stream)?
+    let encoded = full.encode()
+    let via = direct_change(mut specific, page, patch, true, { delta => std.json.encode(delta) }, stream)?
+    assert via == .Some(encoded.clone())
+    assert direct.encode_stream_reply(page, patch, stream)? == encoded
+    let packet = channel.reply_stream_payload(page, patch, stream)?
+    assert packet.size() == encoded.len()
+    let push = server.push_with_streams(page, patch, stream)?
+    let expected = full.get("diff")?.encode()
+    assert push.event == "diff" && push.payload.size() == expected.len()
+    assert channel.version() == wire.version() && server.version() == wire.version()
+    assert wire.layout_bytes() == direct.layout_bytes() && wire.layout_slots() == server.layout_slots()
+}
+
+test "a direct combined diff handles one heading, a keyed stream, reset and an ordinary no-op batch" {
+    let feed = Stream.new("weather", "observations", "records")?
+    let session = stream_fixture(feed)?
+    let wire = Projection.mount("weather", session)?
+    let client = TestClient.new("weather")?
+    let seed = feed.batch()
+    seed.insert("r1", html.strict"<p>One</p>"?)?
+    let _ = client.accept(channels.Join { accept: true, response: wire.join_stream_payload(session, [seed])? })?
+    for i in 1..5 {
+        let effect = pulse.Command.announce("New \"rain\" 🌦 $i")
+        let patch = session.dispatch_region(i - 1, "heading", { _ =>
+            pulse.Component.render<u64>(i, { n => html.strict"<h1>Count $n</h1>"? })?
+        }, [effect])?
+        let batch = feed.batch(i == 3)
+        if i == 1 {
+            let label = "🌦 & <sky> \""
+            batch.update("r1", html.strict"<p>$label</p>"?)?
+            batch.insert("r2", html.strict"<p>Two</p>"?)?
+        }
+        if i == 2 { batch.delete("r1")? }
+        let copy = wire.clone()
+        compare_stream_edit(mut wire, session, patch, batch)?
+        let payload = copy.reply_stream_payload(session, patch, [batch])?
+        let _ = client.reply(payload)?
+        let expected = "<h1>Count $i</h1>"
+        assert client.markup("heading") == .Some(expected)
+        let rows = client.stream("observations") ?? fail Error.InvalidStream
+        assert rows.len() == if i == 1 { 2u64 } else if i == 2 { 1u64 } else { 0u64 }
+    }
+}
+
+test "structured fields can share a direct diff with a viewport without publishing failed edits" {
+    let list = Stream.new("weather", "observations", "queue", StreamOptions {}, .Some(Viewport {}))?
+    let session = pulse.Session.mount<u64>(0, { state =>
+        let frame = pulse.Frame.new()
+        frame.add_rendered("visits", counter_fields(state)?)?
+        frame.add("observations", list.placeholder())?
+        frame
+    })?
+    let wire = Projection.mount("weather", session)?
+    let original = wire.layout_bytes()
+    let changed = count_one(mut session)?
+    let wrong = Stream.new("weather", "observations", "other")?
+    assert (try wire.reply_stream_payload(session, changed, [wrong.batch()])) is .Err(.InvalidStream)
+    let bad = changed.clone()
+    bad.changes.write[0].markup = "<h1>Corrupt</h1>"
+    assert (try wire.encode_stream_reply(session, bad, [list.batch()])) is .Err(.OutOfSync)
+    assert wire.version() == 0 && wire.layout_bytes() == original
+    let rows = list.batch()
+    rows.insert("r1", html.strict"<span>Readings</span>"?, .None, .Last(3))?
+    let fallback = wire.clone()
+    let clone = wire.clone()
+    let hook = std.json.Value.parse(r#"{"result":"ok"}"#)?
+    let expected = fallback.reply_with_streams(session, changed, [rows.clone()], .Some(hook.clone()))?
+    assert clone.encode_stream_reply(session, changed, [rows.clone()], .Some(hook))? == expected.encode()
+    compare_stream_edit(mut wire, session, changed, rows)?
+    let again = count_one(mut session)?
+    compare_stream_edit(mut wire, session, again, rows)?
+}

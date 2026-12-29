@@ -1,0 +1,167 @@
+namespace http2
+
+test "a declared body reuses the folded head and a bounded receive allocation across frames" {
+    let msg = example("POST", "/files/7?format=raw")
+    msg.headers.push(http.H2Field.new("cookie", "lang=fi"))
+    msg.headers.push(http.H2Field.new("content-length", "0131072"))
+    msg.headers.push(http.H2Field.new("cookie", "mode=raw"))
+    let buffer = opened(msg)?
+    assert held_bytes(buffer) == 0 && buffer.bytes.cap() < 1024
+    let piece = Vec.filled<u8>(16_384, 0u8)
+    let peer = std.bytes.Bytes.new()
+    for n in 0u64..8 {
+        piece[0] = n.to_u8()
+        if n % 2 == 0 {
+            peer.clear()
+            peer.push_bytes(piece.view_of())
+            accept_block(mut buffer, .Received { start: 0, stop: piece.len() }, peer)
+        } else { accept_block(mut buffer, .Owned(piece.clone()), peer) }
+        assert held_bytes(buffer) == (n + 1) * piece.len()
+        assert buffer.bytes.cap() <= buffer.prefix + 131_072 + 64
+    }
+    peer.clear()
+    let before = std.perf.heap_bytes()
+    let request = finish_buffer(move buffer, b"", [])?
+    let finished = std.perf.heap_bytes() - before
+    assert finished < 4096
+    assert request.header("Cookie") == .Some("lang=fi; mode=raw")
+    assert request.header("Content-Length") == .Some("131072")
+    assert std.bytes.eq(request.path(), "/files/7")
+    assert std.bytes.eq(request.query(), "format=raw")
+    assert request.body_bytes().len() == 131_072
+    for n in 0u64..8 { assert request.body_bytes()[n * 16_384] == n.to_u8() }
+}
+
+test "an unknown length ending at a growth boundary keeps space for its final header" {
+    for size in [1024u64, 2048u64, 8192u64, 65536u64] {
+        let staged = opened(example("POST", "/files/1"))?
+        let piece = Vec.filled<u8>(1024, 33)
+        for n in 0u64..(size / 1024) {
+            piece[0] = n.to_u8()
+            append_bytes(mut staged, piece.view_of())
+        }
+        assert held_bytes(staged) == size
+        assert staged.bytes.cap() == staged.prefix + size + LENGTH_ROOM
+        let before = std.perf.heap_bytes()
+        let req = finish_buffer(move staged, b"", [])?
+        assert std.perf.heap_bytes() - before < 1024
+        assert req.header("Content-Length") == .Some("$size")
+        assert req.body_bytes().len() == size
+        for n in 0u64..(size / 1024) {
+            assert req.body_bytes()[1024 * n] == n.to_u8()
+            assert req.body_bytes()[1024 * n + 1023] == 33
+        }
+    }
+}
+
+test "a short trailer does not copy an entire staged request into a larger allocation" {
+    for declared in [true, false] {
+        let msg = example("POST", "/files/1")
+        if declared { msg.headers.push(http.H2Field.new("content-length", "49152")) }
+        let buffer = opened(msg)?
+        for index in 0..3 {
+            let piece = Vec.filled<u8>(16_384, (index + 1).to_u8())
+            append_bytes(mut buffer, piece.view_of())
+        }
+        let before = std.perf.heap_bytes()
+        let req = finish_buffer(move buffer, b"", [http.H2Field.new("x-note", "complete")])?
+        assert std.perf.heap_bytes() - before < 4096
+        assert req.header("Content-Length") == .Some("49152")
+        assert req.header("x-note").is_none()
+        assert std.bytes.eq(req.rx.view_span(req.trailers), "x-note: complete\r\n")
+        assert req.body_bytes().len() == 49_152
+        for i in 0u64..49_152 { assert req.body_bytes()[i] == (i / 16_384 + 1).to_u8() }
+    }
+}
+
+test "long trailers allocate their exact wire bytes once and never enter the entity" {
+    let message = "x"
+    for _ in 0..10 { let previous = message.clone(); message.push(previous) }
+    let trailers: Vec<http.H2Field> = [http.H2Field.new("x-a", message), http.H2Field.new("x-a", message)]
+    for declared in [true, false] {
+        let msg = example("PUT", "/data")
+        if declared { msg.headers.push(http.H2Field.new("content-length", "16384")) }
+        let data = opened(msg)?
+        let body = Vec.filled<u8>(16_384, 17)
+        append_bytes(mut data, body.view_of())
+        let before = std.perf.heap_bytes()
+        let req = finish_buffer(move data, b"", trailers.view_of())?
+        assert std.perf.heap_bytes() - before <= body.len() + 4096
+        assert std.bytes.eq(req.body_bytes(), body.view_of())
+        assert std.bytes.eq(req.rx.view_span(req.trailers), "x-a: $message\r\nx-a: $message\r\n")
+    }
+}
+
+test "a reused head and a late length produce identical bodies with binary data and trailers" {
+    let trailers: Vec<http.H2Field> = [http.H2Field.new("x-note", "ok")]
+    for declared in [false, true] {
+        for n in [1u64, 2, 9, 10, 11, 99, 100, 101, 255, 256, 257, 1024, 4096] {
+            let msg = example("PUT", "/store")
+            if declared { msg.headers.push(http.H2Field.new("content-length", "$n")) }
+            let bytes = std.bytes.Bytes.new()
+            for i in 0u64..n { bytes.push_byte((i % 251).to_u8()) }
+            for cut in [0u64, n / 2, n] {
+                let data = opened(msg)?
+                append_bytes(mut data, bytes.view_range(0, cut))
+                let req = finish_buffer(move data, bytes.view_range(cut, n), trailers.view_of())?
+                assert req.header("Content-Length") == .Some("$n")
+                assert std.bytes.eq(req.body_bytes(), bytes.view_of())
+                assert req.header("x-note").is_none()
+                assert std.bytes.eq(req.rx.view_span(req.trailers), "x-note: ok\r\n")
+            }
+        }
+    }
+}
+
+test "explicit and absent empty lengths agree whether the client ends on HEADERS or empty DATA" {
+    for method in ["POST", "PUT", "PATCH", "GET", "HEAD", "DELETE"] {
+        for explicit in [true, false] {
+            let msg = example(method, "/empty")
+            if explicit { msg.headers.push(http.H2Field.new("content-length", "0")) }
+            let early = decode(msg, true)?
+            let buffer = opened(msg)?
+            let later = finish_buffer(move buffer, b"", [])?
+            assert std.bytes.eq(early.rx.view_of(), later.rx.view_of())
+            assert later.body_bytes().is_empty()
+            if method == "POST" || method == "PUT" || method == "PATCH" {
+                assert later.header("Content-Length") == .Some("0")
+            } else { assert later.header("Content-Length").is_none() }
+        }
+    }
+}
+
+test "only staged entity bytes consume the shared connection allowance" {
+    let inputs = Inputs {}
+    let rx = std.bytes.Bytes.new()
+    let msg = example("POST", "/echo")
+    msg.headers.push(http.H2Field.new("content-length", "4"))
+    for id in [1u32, 3u32] {
+        let body = buffered_input(20)
+        body.data = opened(msg)?
+        retain(mut inputs, id, move body)
+    }
+    assert inputs.held == 0
+    assert stage_data(mut inputs, 1, .Owned([7, 8, 9]), false, rx, 1, 5) == .Grant(3)
+    assert stage_data(mut inputs, 3, .Owned([1, 2]), false, rx, 2, 5) == .Grant(2)
+    assert inputs.held == 5
+    assert stage_data(mut inputs, 1, .Owned([10]), true, rx, 3, 5) == .Refuse(413)
+    let _ = take_body(mut inputs, 1)
+    assert inputs.held == 2
+    let last = stage_data(mut inputs, 3, .Owned([3, 4]), true, rx, 4, 5)
+    let .Dispatch(.Owned(tail)) = move last else { assert false; return }
+    let body = take_body(mut inputs, 3) ?? fail std.NotFound {}
+    let Body { data, .. } = move body
+    let req = finish_buffer(move data, tail.view_of(), [])?
+    let wanted: Vec<u8> = [1, 2, 3, 4]
+    assert std.bytes.eq(req.body_bytes(), wanted.view_of())
+    assert inputs.held == 0
+}
+
+test "short and long declarations never produce a truncated complete request" {
+    let msg = example("POST", "/data")
+    msg.headers.push(http.H2Field.new("content-length", "3"))
+    for tail in ["ab", "abcd"] {
+        let data = opened(msg)?
+        assert (try finish_buffer(move data, tail, [])) is .Err(Refusal { code: 400 })
+    }
+}

@@ -1,0 +1,711 @@
+namespace generator
+
+priv fn sql_name(name: str) -> bool {
+    if !identifier(name) || name.starts_with("sqlite_") { return false }
+    !reserved_name(SQL_WORDS, name)
+}
+
+priv fn allowed_type(name: str) -> bool {
+    type_name(name) && !reserved_name(TYPE_WORDS, name)
+}
+
+priv fn fields(args: [str], start: u64) -> Vec<Field> fails { Error } {
+    let result: Vec<Field> = []
+    for i in start..args.len {
+        let field = args[i]
+        let split = field.find(":") ?? field.len()
+        let kind = if split < field.len() { requested_field(field[split + 1..field.len()].clone())? } else { "str" }
+        result.push(Field { name: field[0..split].clone(), kind })
+    }
+    result
+}
+
+/// CLI-shaped input. A typed caller may instead construct a Feature directly.
+pub fn feature(kind: str, args: [str]) -> Feature fails { Error } {
+    // Older automation may still send the previous generator name.
+    if kind == "live" { return feature("pulse", args)? }
+    if kind == "links" {
+        if args.len != 1 || !allowed_type(args[0]) { fail reject("expected gen.links MODEL") }
+        return Feature { kind: "links", model: args[0].clone() }
+    }
+    if kind == "auth" {
+        if args.len != 3 { fail reject("expected CONTEXT MODEL URL_PREFIX") }
+        return Feature { kind: "auth", context: args[0].clone(), model: args[1].clone(), plural: args[2].clone() }
+    }
+    if socket_feature(kind) { return socket_request(kind, args)? }
+    if kind == "release" || kind == "assets" || kind == "logger" || kind == "https" || kind == "vitals" || kind == "migration_status" || kind == "replies" {
+        if args.len != 0 { fail reject("gen.$kind takes no arguments") }
+        return Feature { kind: kind.clone() }
+    }
+    if kind == "notifier" {
+        if args.len < 2 { fail reject("expected CONTEXT MODEL [EVENT ...]") }
+        let events: Vec<str> = []
+        for i in 2..args.len { events.push(args[i].clone()) }
+        if events.is_empty() { events.push("welcome") }
+        return Feature { kind: "notifier", context: args[0].clone(), model: args[1].clone(), options: events }
+    }
+    if kind == "embedded" {
+        if args.len < 2 { fail reject("expected MODEL FIELD[:TYPE] ...") }
+        return Feature { kind: kind.clone(), model: args[0].clone(), fields: fields(args, 1)? }
+    }
+    if kind == "schema" {
+        if args.len < 3 { fail reject("expected MODEL PLURAL FIELD[:TYPE] ...") }
+        return Feature {
+            kind: kind.clone(), model: args[0].clone(), plural: args[1].clone(), fields: fields(args, 2)?,
+        }
+    }
+    if kind == "context" || web_feature(kind) || kind == "resource" || kind == "pulse" {
+        if args.len < 3 { fail reject("expected CONTEXT MODEL PLURAL [FIELD[:TYPE] ...]") }
+        return Feature {
+            kind: kind.clone(), context: args[0].clone(), model: args[1].clone(), plural: args[2].clone(),
+            fields: fields(args, 3)?,
+        }
+    }
+    fail reject("unknown generator $kind")
+}
+
+priv fn contains_kind(p: Project, kind: str) -> bool {
+    for f in p.features { if f.kind == kind { return true } }
+    false
+}
+
+priv fn by_model(p: Project, kind: str, model: str) -> Option<Feature> {
+    for f in p.features {
+        if f.kind == kind && f.model == model { return .Some(f.clone()) }
+    }
+    .None
+}
+
+priv fn validate_fields(f: Feature) fails { Error } {
+    if f.fields.is_empty() || f.fields.len() > 32 { fail reject("supply 1 to 32 fields") }
+    let names: Set<str> = Set.new()
+    for field in f.fields {
+        if !sql_name(field.name) || !names.insert(field.name.clone()) {
+            fail reject("invalid, reserved or repeated field ${field.name}")
+        }
+        if scalar(field.kind)? != field.kind { fail reject("field types in eagle.json must be canonical") }
+    }
+}
+
+priv fn validate_features(p: Project) fails { Error } {
+    if p.features.len() > 4096 { fail reject("too many features") }
+    let models: Set<str> = Set.new()
+    let names: Set<str> = Set.new()
+    let tables: Set<str> = Set.new()
+    // Keep original slot numbers and never match a declaration that
+    // occurs later. A generated resource has four to five entries.
+    let schemas: Map<str, u64> = Map.new()
+    let contexts: Map<str, u64> = Map.new()
+    let actions: Set<str> = Set.new()
+    let parents: Map<str, u64> = Map.new()
+    // Only service-level declarations need the earlier service list.
+    let state = Project { name: p.name.clone() }
+    let custom_paths = !p.api_prefix.is_empty() || contains_kind(p, "vitals")
+    let pages: Map<str, u64> = Map.new()
+    let static_files = contains_kind(p, "assets")
+    let has_json = false
+    // A promoted library's migrations keep their original positions.
+    // Its new account service follows them and precedes every private route.
+    let authenticated_data = !p.context_app.is_empty() && contains_kind(p, "auth")
+    if p.welcome.is_some() {
+        let _ = names.insert("PublicPages")
+        let _ = names.insert("PublicErrors")
+    }
+    if p.runtime >= 2 && (contains_kind(p, "html") || contains_kind(p, "json")) {
+        let _ = names.insert("ResourceURL")
+    }
+    if p.runtime >= 3 && !library(p) {
+        let _ = names.insert("WorkerLimit")
+        let _ = names.insert("HttpBudget")
+        let _ = names.insert("RouteCapacity")
+    }
+    if p.route_workers.is_some() { let _ = names.insert("RouteKeys") }
+    if reserves_vitals(p) { let _ = names.insert("VitalsWorkers") }
+    if contains_kind(p, "logger") { let _ = names.insert("AccessLog") }
+    if contains_kind(p, "socket_logger") { let _ = names.insert("SocketLog") }
+    if contains_kind(p, "replies") { let _ = names.insert("EagleReplyPolicy") }
+    if contains_kind(p, "migration_status") {
+        let _ = names.insert("EagleAppliedMigration")
+        let _ = names.insert("EagleMigrationState")
+    }
+    if uses_external_tables(p) {
+        for name in ["EagleColumn", "EagleIndex", "EagleTerm", "EagleForeignKey"] {
+            let _ = names.insert(name.clone())
+        }
+    }
+    if library(p) {
+        let _ = names.insert("Owner")
+        let _ = names.insert("Sender")
+        for f in p.features {
+            if f.kind != "schema" && f.kind != "embedded" && f.kind != "context" &&
+                f.kind != "migration" && f.kind != "migration_status" {
+                fail reject("a library accepts only schemas, embedded records, migrations, migration status and contexts")
+            }
+        }
+    }
+    if phoenix_pages(p) {
+        for name in ["PulseCursor", "PulseRooms", "PulsePages", "PulseWorker", "PulseSocket"] {
+            let _ = names.insert(name.clone())
+        }
+    }
+    if pushes_updates(p) {
+        let _ = names.insert("WriteEvents")
+        let _ = names.insert("PulseBroadcast")
+    }
+    if account_entry(p) || contains_kind(p, "vitals") {
+        let _ = names.insert("VerifiedAccount")
+        let _ = names.insert("AccountInfo")
+    }
+    if scoped_socket(p) {
+        if socket_session_reads(p) { let _ = names.insert("SocketGrant") }
+        if socket_session_grants(p) {
+            for name in ["SocketProof", "SocketGrants", "SocketAccounts", "SocketTestRoom", "SocketTestJournal"] {
+                let _ = names.insert(name.clone())
+            }
+        }
+        for name in ["SocketSessions", "SocketLookup", "SocketGuard", "TestSocketSessions"] {
+            let _ = names.insert(name.clone())
+        }
+    }
+    if channel_workers(p) {
+        if socket_session_reads(p) {
+            let _ = names.insert("ObserveSocketReads")
+            let _ = names.insert("ObserveSocketActions")
+        }
+        if p.name == "channelwork" { fail reject("channelwork is reserved for the socket worker package") }
+        let _ = names.insert("SocketWorker")
+    }
+    if contains_kind(p, "socket") {
+        if mounted_socket(p) {
+            if p.runtime == 0 { fail reject("socket mounts need a current application startup") }
+            let _ = names.insert("EagleSocketRoute")
+        }
+        if routed_socket(p) && p.name == "channelhttp" { fail reject("channelhttp is reserved for HTTP and socket dispatch") }
+        for name in ["SocketRegistry", "SocketPages", "SocketTopic"] { let _ = names.insert(name.clone()) }
+    }
+    for i in 0..p.features.len() {
+        let f = p.features[i]
+        validate_delivery(p, f)?
+        validate_preview_options(f)?
+        validate_page_size(f, true)?
+        if !f.summary_field.is_empty() && f.kind != "context" {
+            fail reject("only a context can own a summary")
+        }
+        if f.kind == "channel" && snake(f.model) == "lvu" && phoenix_uploads(p) {
+            fail reject("the lvu: topic prefix is used by connected file controls")
+        }
+        if (!f.preload.is_empty() || !f.summary_parents.is_empty()) && f.kind != "context" {
+            fail reject("preloads require a generated context")
+        }
+        if !f.uploads.is_empty() && f.kind != "html" { fail reject("file controls require an HTML resource") }
+        if !f.labels.is_empty() && f.kind != "pulse" && f.kind != "html" { fail reject("parent labels require an HTML or Pulse index") }
+        if f.storage.is_some() {
+            if f.kind != "schema" { fail reject("only schema declarations carry storage settings") }
+            validate_storage(p, f)?
+        }
+        if !f.actions.is_empty() {
+            validate_actions(f)?
+            if !f.options.contains("links") { fail reject("selected actions require generated links") }
+        }
+        if !f.api_prefix.is_empty() || !f.web_prefix.is_empty() {
+            validate_mount(f)?
+            custom_paths = true
+        }
+        if static_files && f.plural == "assets" && (f.kind == "auth" || f.kind == "html") && web_base(f).is_empty() {
+            fail reject("public files reserve /assets")
+        }
+        if f.kind == "migration" {
+            if schemas.is_empty() { fail reject("add a schema before a custom migration") }
+            if f.options.len() != 1 { fail reject("expected one migration label") }
+            let label = f.options[0]
+            let expected = Feature { kind: "migration", options: [label.clone()] }
+            if !identifier(label) || f != expected || !actions.insert("migration/$label") {
+                fail reject("expected a unique lowercase migration label")
+            }
+            continue
+        }
+        if f.kind == "auth" {
+            validate_auth(state, f)?
+            state.features.push(f.clone())
+            continue
+        }
+        if socket_feature(f.kind) {
+            validate_socket(state, f)?
+            if f.kind == "channel" && !names.insert("${f.model}Post") { fail reject("generated channel name collision") }
+            state.features.push(f.clone())
+            continue
+        }
+        if f.kind == "socket_logger" {
+            if !contains_kind(state, "logger") || !contains_kind(state, "socket") {
+                fail reject("install gen.socket or gen.channel before requesting gen.logger --sockets")
+            }
+            let expected = Feature { kind: "socket_logger" }
+            if f != expected || contains_kind(state, f.kind) {
+                fail reject("invalid or repeated socket log declaration")
+            }
+            state.features.push(f.clone())
+            continue
+        }
+        if f.kind == "socket_vitals" {
+            if !contains_kind(state, "vitals") || !contains_kind(state, "socket") {
+                fail reject("install gen.auth and gen.socket before requesting gen.vitals --sockets")
+            }
+            let expected = Feature { kind: "socket_vitals" }
+            if f != expected || contains_kind(state, f.kind) {
+                fail reject("invalid or repeated socket dashboard declaration")
+            }
+            state.features.push(f.clone())
+            continue
+        }
+        if f.kind == "release" || f.kind == "assets" || f.kind == "logger" || f.kind == "https" || f.kind == "vitals" || f.kind == "migration_status" || f.kind == "replies" {
+            if f.kind == "https" && p.runtime == 0 {
+                fail reject("HTTPS requires a current application startup")
+            }
+            if f.kind == "vitals" && !contains_kind(state, "auth") {
+                fail reject("install gen.auth before adding a private Vitals dashboard")
+            }
+            if f.kind == "replies" && (!typed_docs(p) || !has_json) {
+                fail reject("install replies after adding a JSON presentation to a --typed application")
+            }
+            if f.kind == "migration_status" && schemas.is_empty() {
+                fail reject("add a schema before installing migration status")
+            }
+            let expected = Feature { kind: f.kind.clone() }
+            if f.kind == "vitals" { expected.options = vitals_options(f, true) }
+            if f.kind == "release" && f.options == ["docker"] {
+                if p.runtime == 0 { fail reject("container bindings need a current application startup") }
+                expected.options.push("docker")
+            }
+            if contains_kind(state, f.kind) || f != expected { fail reject("invalid or repeated ${f.kind} declaration") }
+            state.features.push(f.clone())
+            continue
+        }
+        if f.kind == "notifier" {
+            validate_notifier(state, f)?
+            state.features.push(f.clone())
+            continue
+        }
+        if f.kind == "schema" && f.options == ["scope"] {
+            if !library(p) && !authenticated_data && !contains_kind(state, "auth") {
+                fail reject("scoped schemas need authentication")
+            }
+            for field in f.fields {
+                if field.name == "owner_subject" { fail reject("owner_subject is supplied by the verified account") }
+            }
+        } else if web_feature(f.kind) &&
+            (f.options == ["links"] || (f.kind == "json" && f.options == ["links", "conditional"])) {
+            if !names.insert(link_type(p, f)) { fail reject("generated route name collision") }
+        } else if !f.options.is_empty() && !(f.kind == "context" && f.options == ["constraints"]) {
+            let known = f.options == ["javascript"] || f.options == ["concurrent"] || f.options == ["concurrent", "javascript"]
+            if f.kind != "pulse" || (!known && !pulse_owner_options(f)) {
+                fail reject("unexpected feature options")
+            }
+            if f.options.contains("links") && !names.insert(link_type(p, f)) {
+                fail reject("generated route name collision")
+            }
+        }
+        if !allowed_type(f.model) { fail reject("model must be an UpperCamelCase identifier") }
+        if f.kind == "schema" || f.kind == "embedded" {
+            if !models.insert(snake(f.model)) { fail reject("model ${f.model} already exists") }
+            for suffix in ["", "Draft", "Command", "Reply", "Input", "Page", "Problems", "Repository", "JsonTest", "HtmlTest"] {
+                if !names.insert("${f.model}$suffix") { fail reject("generated type name collision") }
+            }
+            if f.kind == "schema" && needs_json_storage(f) && !names.insert("${f.model}SqlRow") {
+                fail reject("generated database row name collision")
+            }
+            if !library(p) && f.kind == "schema" && has_redacted(f) && !names.insert("${f.model}Output") {
+                fail reject("generated JSON projection name collision")
+            }
+            if library(p) && f.kind == "schema" && !names.insert("${f.model}Fields") {
+                fail reject("generated field projection name collision")
+            }
+            if !f.context.is_empty() { fail reject("schemas have no context") }
+            if f.kind == "schema" {
+                if !sql_name(f.plural) || !tables.insert(f.plural.clone()) {
+                    fail reject("invalid, reserved or repeated table ${f.plural}")
+                }
+                if f.storage.is_some() {
+                    let name = sql_table(f)
+                    if name != f.plural && !tables.insert(name.clone()) { fail reject("repeated table name $name") }
+                }
+                if requested_scope(f) && !tables.insert("${sql_table(f)}_by_owner") {
+                    fail reject("duplicate owner index name")
+                }
+            } else if !f.plural.is_empty() { fail reject("embedded schemas have no table") }
+            validate_fields(f)?
+            if postgres(p) && f.kind == "schema" { verify_postgres_names(f)? }
+            verify_keys(p, parents, f)?
+            if f.kind == "schema" {
+                schemas.insert(f.model.clone(), i)
+                remember_parent(mut parents, f, i)
+            }
+        } else if f.kind == "context" {
+            let slot = schemas.get_str(f.model) ?? fail reject("missing schema ${f.model}")
+            let model = p.features[slot]
+            if !f.summary_parents.is_empty() {
+                validate_summary_parents(p, parents, model, f)?
+                for label in f.summary_parents {
+                    if !names.insert(parent_summary_type(f, label.reference)) {
+                        fail reject("generated parent summary name collision")
+                    }
+                }
+            }
+            if !f.summary_field.is_empty() {
+                validate_summary(model, f)?
+                if !names.insert("${f.model}Summary") || (!f.preload.is_empty() && !names.insert("${f.model}SummaryWithParents")) {
+                    fail reject("generated summary name collision")
+                }
+            }
+            if !f.preload.is_empty() {
+                validate_preloads(model, f.preload)?
+                if !names.insert("${f.model}WithParents") { fail reject("generated association name collision") }
+            }
+            if (has_unique(model) || has_references(model)) && !f.options.contains("constraints") {
+                fail reject("this context needs constraint handling")
+            }
+            if model.plural != f.plural || !f.fields.is_empty() { fail reject("inconsistent schema ${f.model}") }
+            if !allowed_type(f.context) { fail reject("context must be an UpperCamelCase identifier") }
+            if contexts.contains_str(f.model) { fail reject("context already exists for ${f.model}") }
+            contexts.insert(f.model.clone(), i)
+            if !names.insert("${f.context}${f.model}Store") { fail reject("generated service name collision") }
+        } else if web_feature(f.kind) || f.kind == "pulse" {
+            if f.kind == "json" { has_json = true }
+            if f.kind == "html" && f.plural == "health" && web_base(f).is_empty() { fail reject("the home app reserves /health") }
+            let slot = contexts.get_str(f.model) ?? fail reject("missing context ${f.model}")
+            let store = p.features[slot]
+            if f.kind == "pulse" {
+                let index = pages.get_str(f.model) ?? fail reject("Pulse resources require an HTML index")
+                let html = p.features[index]
+                if !exposes(html, "index") { fail reject("Pulse resources require an HTML index") }
+                if phoenix_page(f) { validate_phoenix(p, state, f)? }
+                for field in f.image_previews {
+                    if !html.uploads.contains(field) { fail reject("--image-previews requires a file control for $field") }
+                }
+                if f.options.contains("push") { validate_push(p, state, f)? }
+                if checks_drafts(f) {
+                    let source = schemas.get_str(f.model) ?? fail reject("missing schema ${f.model}")
+                    if checked_fields(p.features[source], html.uploads).is_empty() {
+                        fail reject("--validate-on-change needs at least one non-redacted field without a file control")
+                    }
+                }
+                if pulse_pages(f) && !exposes(html, "show") {
+                    fail reject("Pulse pages require the HTML show action")
+                }
+                if f.options.contains("forms") && (!exposes(html, "create") || !exposes(html, "update") ||
+                    !exposes(html, "delete") || !html.options.contains("links") || !store.options.contains("constraints")) {
+                    fail reject("Pulse forms require an HTML index, create, update and delete with current links and constraints")
+                }
+            }
+            if authenticated_data || !f.labels.is_empty() || !f.uploads.is_empty() {
+                let index = schemas.get_str(f.model) ?? fail reject("missing schema ${f.model}")
+                let child = p.features[index]
+                if authenticated_data && requested_scope(child) && !contains_kind(state, "auth") {
+                    fail reject("generate authentication before a scoped presentation")
+                }
+                if !f.labels.is_empty() { validate_labels(p, parents, child, store, f)? }
+                if !f.uploads.is_empty() { validate_uploads(child, f)? }
+            }
+            if store.context != f.context || store.plural != f.plural || !f.fields.is_empty() {
+                fail reject("inconsistent context for ${f.model}")
+            }
+            if f.kind == "html" {
+                if pages.contains_str(f.model) { fail reject("html actions already exist for ${f.model}") }
+                pages.insert(f.model.clone(), i)
+            } else if !actions.insert("${f.kind}/${f.model}") {
+                fail reject("${f.kind} actions already exist for ${f.model}")
+            }
+        } else { fail reject("unsupported feature in eagle.json") }
+    }
+    if custom_paths { verify_mounts(p)? }
+}
+
+/// Requests carry the socket switch. A saved manifest records sockets as
+/// another feature and can retain an older dashboard without activity.
+priv fn vitals_options(f: Feature, persisted: bool) -> Vec<str> {
+    let flags: Vec<str> = []
+    if !persisted && f.options.contains("sockets") { flags.push("sockets") }
+    if f.options.contains("admission") {
+        flags.push("admission")
+        let active = persisted && f.options.contains("activity")
+        if active { flags.push("activity") }
+        if (!persisted || active) && f.options.contains("reserve_worker") { flags.push("reserve_worker") }
+    }
+    if f.options.contains("failures") { flags.push("failures") }
+    flags
+}
+
+priv fn report_options(f: Feature) -> bool {
+    if f.kind == "logger" { return f.options == ["sockets"] }
+    f.kind == "vitals" && !f.options.is_empty() && f.options == vitals_options(f, false)
+}
+
+priv fn reports_failures(p: Project) -> bool {
+    for item in p.features {
+        if item.kind == "vitals" { return item.options.contains("failures") }
+    }
+    false
+}
+
+/// Older admission dashboards use the one-argument constructor. Keep
+/// reproducing their registry until an application requests an upgrade.
+priv fn route_activity(p: Project) -> bool {
+    for item in p.features {
+        if item.kind == "vitals" { return item.options.contains("activity") }
+    }
+    false
+}
+
+priv fn admission_report(p: Project) -> bool {
+    for item in p.features {
+        if item.kind == "vitals" { return item.options.contains("admission") }
+    }
+    false
+}
+
+priv fn append_features(mut next: Project, f: Feature) fails { Error } {
+    if report_options(f) {
+        let request = Feature { kind: f.kind.clone(), options: f.options.clone() }
+        if f != request { fail reject("unexpected fields for gen.${f.kind}") }
+        if !contains_kind(next, f.kind) { next.features.push(Feature { kind: f.kind.clone() }) }
+        let admission = f.options.contains("admission")
+        let failures = f.options.contains("failures")
+        if admission || failures {
+            let reserve = f.options.contains("reserve_worker")
+            if reserve && reserves_vitals(next) { fail reject("a worker is already reserved for Vitals") }
+            if admission && !reserve && route_activity(next) { fail reject("worker admission reporting is already enabled") }
+            let keep_failures = reports_failures(next)
+            if failures && keep_failures { fail reject("failure reporting is already enabled") }
+            for i in 0..next.features.len() {
+                if next.features[i].kind != "vitals" { continue }
+                if admission {
+                    next.features[i].options = ["admission", "activity"]
+                    if reserve { next.features[i].options.push("reserve_worker") }
+                }
+                if failures || (admission && keep_failures) { next.features[i].options.push("failures") }
+            }
+        }
+        if f.options.contains("sockets") { next.features.push(Feature { kind: "socket_${f.kind}" }) }
+        return
+    }
+    if f.kind == "auth" {
+        add_account_features(mut next, f)
+        return
+    }
+    if socket_feature(f.kind) {
+        append_socket(mut next, f)
+        return
+    }
+    if f.kind == "context" || web_feature(f.kind) || f.kind == "resource" || f.kind == "pulse" {
+        if by_model(next, "schema", f.model) is .Some(prior) {
+            if f.storage is .Some(policy) {
+                if (!policy.table.is_empty() && policy.table != sql_table(prior)) ||
+                    (!policy.primary_key.is_empty() && policy.primary_key != sql_primary(prior)) ||
+                    (timestamps(f) && !timestamps(prior)) || (policy.external && !external_table(prior)) {
+                    fail reject("existing schema ${f.model} has different storage settings")
+                }
+            }
+            if prior.plural != f.plural || (!f.fields.is_empty() && f.fields != prior.fields) {
+                fail reject("existing schema ${f.model} has different fields or table")
+            }
+        } else {
+            next.features.push(Feature {
+                kind: "schema", model: f.model.clone(), plural: f.plural.clone(), fields: f.fields.clone(),
+                options: if requested_scope(f) { ["scope"] } else { [] }, storage: f.storage.clone(),
+            })
+        }
+        if f.kind == "context" || by_model(next, "context", f.model).is_none() {
+            next.features.push(Feature {
+                kind: "context", context: f.context.clone(), model: f.model.clone(), plural: f.plural.clone(),
+                options: ["constraints"], preload: f.preload.clone(), page_size: f.page_size,
+                summary_field: f.summary_field.clone(), summary_parents: f.summary_parents.clone(),
+            })
+        }
+        if web_feature(f.kind) || f.kind == "resource" || f.kind == "pulse" {
+            let start = next.features.len()
+            for kind in ["json", "html"] {
+                if f.kind == "pulse" {
+                    if kind != "html" || by_model(next, "html", f.model).is_some() { continue }
+                } else if f.kind == "resource" {
+                    if by_model(next, kind, f.model).is_some() { continue }
+                } else if f.kind != kind { continue }
+                next.features.push(Feature {
+                    kind: kind.clone(), context: f.context.clone(), model: f.model.clone(), plural: f.plural.clone(),
+                    actions: f.actions.clone(),
+                    labels: if kind == "html" { f.labels.clone() } else { [] },
+                    uploads: if kind == "html" { f.uploads.clone() } else { [] },
+                    options: if kind == "json" && f.options.contains("conditional") {
+                        ["links", "conditional"]
+                    } else { ["links"] },
+                })
+            }
+            if f.kind == "pulse" {
+                let options: Vec<str> = ["concurrent"]
+                if f.options.contains("javascript") { options.push("javascript") }
+                pulse_options(mut options, f)
+                if next.legacy_ui.is_none() { options.push("links") }
+                if phoenix_page(f) || f.options.contains("push") {
+                    if !contains_kind(next, "socket") {
+                        let scope: Vec<str> = if owned(next, f) { ["scope"] } else { [] }
+                        append_socket(mut next, Feature { kind: "socket", model: "User", options: scope })
+                    }
+                }
+                if phoenix_page(f) { install_phoenix(mut next) }
+                next.features.push(Feature {
+                    kind: "pulse", context: f.context.clone(), model: f.model.clone(), plural: f.plural.clone(),
+                    options, labels: f.labels.clone(), image_previews: f.image_previews.clone(),
+                })
+            }
+            if next.features.len() == start { fail reject("resource is already installed") }
+        }
+    } else {
+        next.features.push(f.clone())
+    }
+}
+
+priv fn template(text: str, p: Project, f: Feature) -> str {
+    let prefix = domain_prefix(p)
+    text.replace("@app@", p.name).replace("@model@", f.model).replace("@key@", snake(f.model))
+        .replace("@data@", prefix)
+        .replace("@mount_prefix@", route_prefix(p, f))
+        .replace("@table@", f.plural).replace("@context@", f.context)
+        .replace("@store@", "$prefix${f.context}${f.model}Store")
+        .replace("@module@", "${snake(f.context)}_${f.plural}")
+}
+
+/// Plan only new source modules and the exact corresponding changes to
+/// compiler dependencies, the startup registry and the project manifest.
+pub fn extend(p: Project, f: Feature) -> Plan fails { Error } {
+    extend_with(p, f, Reuse {})?
+}
+
+/// Apply optional schema and context prerequisites before planning edits.
+pub fn extend_with(p: Project, f: Feature, policy: Reuse) -> Plan fails { Error } {
+    p.validate()?
+    validate_extension(p, f, policy)?
+    if f.kind == "links" { return install_links(p, f)? }
+    if f.kind == "release" && f.options == ["docker"] && contains_kind(p, "release") {
+        return extend_release(p, f)?
+    }
+    let next = next_project(p, f, policy)?
+    let plan = Plan {}
+    add_modules(mut plan, p, next)?
+    shared_files(mut plan, p, next)
+    plan
+}
+
+priv fn validate_extension(p: Project, f: Feature, policy: Reuse) fails { Error } {
+    validate_delivery(p, f)?
+    validate_preview_options(f)?
+    validate_page_size(f, false)?
+    request_summary(p, f)?
+    if f.page_size is .Some(size) && by_model(p, "context", f.model) is .Some(context) &&
+        size != (context.page_size ?? DEFAULT_PAGE_SIZE) {
+        fail reject("existing context for ${f.model} has a different page size")
+    }
+    verify_reuse(p, f, policy)?
+    if f.kind == "resource" && !f.actions.is_empty() &&
+        (by_model(p, "html", f.model).is_some() || by_model(p, "json", f.model).is_some()) {
+        fail reject("a shared action list requires two new presentations, use the generator for the missing one")
+    }
+    if !f.uploads.is_empty() {
+        if f.kind != "html" && f.kind != "resource" && !(f.kind == "pulse" && f.options.contains("forms")) {
+            fail reject("file controls require a browser form")
+        }
+        if (f.kind == "resource" || f.kind == "pulse") && by_model(p, "html", f.model).is_some() {
+            fail reject("file controls cannot replace an existing HTML editor")
+        }
+    }
+    if !f.labels.is_empty() {
+        if f.kind != "html" && f.kind != "resource" && f.kind != "pulse" {
+            fail reject("parent labels require a browser list")
+        }
+        if f.kind == "resource" && by_model(p, "html", f.model).is_some() {
+            fail reject("labels cannot replace an existing HTML index")
+        }
+    }
+    if (!f.preload.is_empty() || !f.summary_parents.is_empty()) && f.kind != "context" {
+        fail reject("preloads require a generated context")
+    }
+    if f.storage.is_some() { validate_storage(p, f)? }
+    if f.kind == "migration" { fail reject("provide migration SQL through generator.migration") }
+    validate_actions(f)?
+    if f.kind == "links" { return }
+    if mount_request(f) { validate_scope_options(p, plain_socket_request(f)?)? }
+    else { validate_scope_options(p, f)? }
+    validate_mount(f)?
+}
+
+priv fn next_project(p: Project, f: Feature, policy: Reuse) -> Project fails { Error } {
+    let next = p.clone()
+    if mount_request(f) { install_mounts(mut next, f, policy)? }
+    else { append_for_scope(mut next, f, policy)? }
+    if postgres(next) && f.storage.is_some() { select_reference_match(mut next, p.features.len()) }
+    mount_presentations(p, mut next, f)?
+    next.validate()?
+    next
+}
+
+priv fn add_modules(mut plan: Plan, p: Project, next: Project) fails { Error } {
+    let data: Option<Project> = if split_layout(next) { .Some(domain_project(next)) } else { .None }
+    for i in p.features.len()..next.features.len() {
+        let item = next.features[i]
+        if item.kind == "auth" {
+            add_auth(mut plan, next, item, first_id(i))
+        } else if socket_feature(item.kind) {
+            add_transport(mut plan, next, item)
+        } else if item.kind == "notifier" {
+            add_notifier(mut plan, next, item)
+        } else if item.kind == "replies" {
+            add_replies(mut plan, next)
+        } else if item.kind == "migration_status" {
+            // Its compiled inventory follows the generated migration list.
+            continue
+        } else if item.kind == "https" {
+            add_https(mut plan, next)
+        } else if item.kind == "logger" {
+            add_logging(mut plan, next)
+        } else if item.kind == "socket_logger" {
+            add_socket_logging(mut plan, next)
+        } else if item.kind == "socket_vitals" {
+            add_socket_vitals(mut plan, next, first_id(i))
+        } else if item.kind == "vitals" {
+            add_vitals(mut plan, next, first_id(i))
+        } else if item.kind == "assets" {
+            add_public(mut plan, next, first_id(i))
+        } else if item.kind == "release" {
+            add_release(mut plan, next)
+            if container_release(next) { add_container(mut plan, next) }
+        } else if item.kind == "schema" || item.kind == "embedded" {
+            if data is .Some(pkg) { add_schema(mut plan, pkg, item, i + 1) }
+            else { add_schema(mut plan, next, item, i + 1) }
+        } else {
+            let schema = by_model(next, "schema", item.model) ?? fail reject("missing schema")
+            if item.kind == "context" {
+                if data is .Some(pkg) { add_context(mut plan, pkg, item, schema) }
+                else { add_context(mut plan, next, item, schema) }
+            }
+            domain_fixture(mut plan, next, item, schema, i)
+            if item.options.contains("links") && (web_feature(item.kind) || item.kind == "pulse") {
+                add_links(mut plan, next, item, first_id(i))
+            }
+            if item.kind == "json" { add_json(mut plan, next, item, schema, first_id(i)) }
+            if item.kind == "html" { add_html(mut plan, next, item, schema, first_id(i)) }
+            if item.kind == "pulse" { add_pulse(mut plan, next, item, schema, first_id(i)) }
+        }
+    }
+    if !phoenix_pages(p) && phoenix_pages(next) { add_phoenix_guide(mut plan) }
+    if !channel_workers(p) && channel_workers(next) { add_workers(mut plan, next) }
+    if !mounted_socket(p) && mounted_socket(next) { add_mounts(mut plan, next) }
+}
+
+priv fn shared_files(mut plan: Plan, p: Project, next: Project) {
+    if workspace(p) { plan.update("workspace.blood", workspace_text(p), workspace_text(next)) }
+    if split_layout(p) { update_domain(mut plan, p, next) }
+    if (!contains_kind(p, "replies") && contains_kind(next, "replies")) ||
+        (!mounted_socket(p) && mounted_socket(next)) || (!reserves_vitals(p) && reserves_vitals(next)) {
+        plan.update(p.file("main.blood"), entry_text(p), entry_text(next))
+    }
+    plan.update(p.file("package.blood"), package_text(p), package_text(next))
+    plan.update(p.file("registry.blood"), registry(p), registry(next))
+    plan.update(MANIFEST.clone(), metadata(p), metadata(next))
+}

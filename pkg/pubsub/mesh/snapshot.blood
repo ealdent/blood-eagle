@@ -1,0 +1,58 @@
+namespace mesh
+
+pub fn Mesh.snapshot_limits(m: Mesh) -> pubsub.BufferLimits { m.config.snapshot }
+
+/// Admit the entire initial sequence before exposing any bytes to send().
+/// A later publication has the normal live budget even while these bytes
+/// are still in flight. The prefix cannot be used a second time on a link.
+priv fn prefix(mut link: Link, source: Origin, config: Config,
+    packets: [pubsub.Publication], mut stats: Stats) -> bool {
+    if link.failed || link.started { return false }
+    let .Some(order) = link.order else { return false }
+    let scoped = config.routes.restricted()
+    if packets.len() > 65_536 || (!scoped && packets.len() > config.snapshot.messages) {
+        stats.overflow += 1
+        link.failed = true
+        return false
+    }
+    let bytes: u64 = 0
+    let admitted: u64 = 0
+    for packet in packets {
+        if scoped && !config.routes.permits(order.origin.node, packet) { continue }
+        let n = packet.size()
+        if admitted == config.snapshot.messages || admitted == std.u64.MAX - link.sent_sequence ||
+            n > config.max_publication_bytes || n > config.snapshot.bytes - bytes {
+            stats.overflow += 1
+            link.failed = true
+            return false
+        }
+        bytes += n
+        admitted += 1
+    }
+    link.tx.reserve(bytes + admitted * HEADER_BYTES)
+    for packet in packets {
+        if scoped && !config.routes.permits(order.origin.node, packet) { continue }
+        if (try encode(mut link.tx, source, link.sent_sequence + 1, packet, config.max_publication_bytes)).is_err() {
+            stats.rejected += 1
+            link.failed = true
+            return false
+        }
+        link.sent_sequence += 1
+    }
+    link.started = true
+    link.snapshot_end = link.tx.len()
+    stats.queued += admitted
+    stats.excluded_out = stats.excluded_out.saturating_add(packets.len() - admitted)
+    true
+}
+
+/// Call once after Up, before publishing any regular messages on this link.
+/// All publications remain subject to the per-frame size and wire checks.
+pub fn Mesh.send_snapshot(mut m: Mesh, origin: Origin, packets: [pubsub.Publication]) -> bool {
+    let .Some(target) = m.targets.lookup(origin.node) else { return false }
+    let .Some(i) = m.links.index_of_opt(target.token) else { return false }
+    let links = m.links.values_view_mut()
+    let .Some(order) = links[i].order else { return false }
+    if order.origin != origin { return false }
+    prefix(mut links[i], m.source, m.config, packets, mut m.stats)
+}

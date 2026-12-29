@@ -1,0 +1,190 @@
+namespace generator
+
+/// File selection and transfer progress change independently of a form's
+/// text inputs. Associate each picker with the native form by its HTML ID.
+priv fn phoenix_files(p: Project, f: Feature) -> bool {
+    phoenix_page(f) && f.options.contains("forms") && !html_uploads(p, f.model).is_empty()
+}
+
+priv fn phoenix_uploads(p: Project) -> bool {
+    for item in p.features { if phoenix_files(p, item) { return true } }
+    false
+}
+
+priv fn phoenix_file_refs(uploads: Vec<str>) -> str {
+    let refs: Vec<str> = []
+    for name in uploads { refs.push("pulse-upload-$name") }
+    std.json.encode(refs)
+}
+
+/// Only request a browser-local preview for selected image fields.
+/// The media type is a display hint. It never changes storage policy.
+priv fn phoenix_previews(fields: Vec<str>) -> str {
+    if fields.is_empty() { return "" }
+    let controls: Vec<str> = []
+    for name in fields { controls.push("state.reference == \"pulse-upload-$name\"") }
+    let source = r#"    let preview = @controls@
+    let image = if preview && (file.media == "image/png" || file.media == "image/jpeg" ||
+        file.media == "image/gif" || file.media == "image/webp") && (try state.preview_attrs()) is .Ok(attrs) {
+        html.strict"""
+          <img $attrs alt="Preview of $label" width="72" height="72">
+          """?
+    } else { html.Html.empty() }
+"#
+    source.replace("@controls@", std.text.join(controls, " || "))
+}
+
+priv fn phoenix_file_inputs(schema: Feature, uploads: Vec<str>, previews: Vec<str>) -> str {
+    let controls = ""
+    let inputs = ""
+    let targets = ""
+    let names = ""
+    let clear: Vec<str> = []
+    for i in 0..uploads.len() {
+        let name = uploads[i]
+        let optional = false
+        for field in schema.fields {
+            if field.name == name { optional = optional_field(field) }
+        }
+        if optional { clear.push("_clear_$name") }
+        let control = r#"    let slot_@name@ = if selected.is_empty() { phxview.FileState { reference: "pulse-upload-@name@" } }
+        else { selected[@index@].clone() }
+    let attrs_@name@ = slot_@name@.attrs()@required@
+    let info_@name@ = @key@_selection(slot_@name@, page, "choose-@name@", "@label@")?
+"#
+        let element = r#"        <label for="pulse-upload-@name@">@label@@optional@</label>
+        <input type="file" name="@key@[@name@]" form="@key@-save" phx-change="choose-@name@" phx-update="ignore" ${attrs_@name@}>
+        ${info_@name@}
+"#
+        let required = if optional { "" } else { r#".flag("required", page.creating && slot_@name@.file.is_none())"# }
+        controls.push(control.replace("@required@", required).replace("@name@", name).replace("@index@", "$i").replace("@label@", label(name)))
+        inputs.push(element.replace("@name@", name).replace("@label@", label(name))
+            .replace("@optional@", if optional { " (optional)" } else { "" }))
+        targets.push("        \"choose-$name\" => \"pulse-upload-$name\",\n")
+        names.push("        \"pulse-upload-$name\" => \"@key@[$name]\",\n")
+    }
+    let source = r#"
+priv fn @key@_pickers(page: PulseCursor, selected: [phxview.FileState]) -> html.Html fails { html.Error } {
+    if !page.creating && page.editing.is_none() { return html.Html.empty() }
+@controls@    let keep = if page.creating { "" } else { " Leave blank to keep the current file." }
+    html.strict"""
+      <fieldset>
+        <legend>Files</legend>
+        <p>Choose 1 to 12288 bytes per file.$keep</p>
+@inputs@      </fieldset>
+      """?
+}
+
+priv fn @key@_selection(state: phxview.FileState, page: PulseCursor, action: str, label: str)
+    -> html.Html fails { html.Error } {
+    let .Some(file) = state.file else { return html.Html.empty() }
+    let amount = if state.preflighted { "${state.received} of ${file.size} bytes received" }
+        else { "${file.size} bytes selected" }
+    let remove = if state.preflighted { html.Html.empty() } else {
+        html.strict"""
+          <button type="button" phx-click="$action" phx-value-token="${page.csrf}"
+                  phx-value-revision="${page.draft_revision}" phx-value-field="${state.reference}">Unselect $label</button>
+          """?
+    }
+@preview@    html.strict"<output for=\"${state.reference}\">@image@$amount</output> $remove"?
+}
+
+priv fn @key@_file_errors(field: views.Field) -> html.Html fails { html.Error } {
+    if field.errors.is_empty() { return html.Html.empty() }
+    let errors = html.each<str>(field.errors, { issue => html.strict"<li>$issue</li>"? })?
+    html.strict"""
+      <div role="alert">${field.label}<ul>$errors</ul></div>
+      """?
+}
+
+// A progress update may never overwrite a browser's draft or re-read rows.
+priv fn @key@_file_patch(page: PulseCursor, previous: @ui_package@.Frame, states: [phxview.FileState])
+    -> @ui_package@.Transition<PulseCursor> fails { @ui_package@.Error, html.Error } {
+    @ui_package@.Transition.render<PulseCursor>(page.clone(), { current =>
+        let frame = @key@_rows_frame()
+        for key in previous.keys() {
+            if key == "files" { frame.add("files", @key@_pickers(current, states)?)? }
+            else { let _ = frame.reuse(previous, key)? }
+        }
+        frame
+    })?
+}
+
+priv fn @key@_file_reply(files: phxview.FormFiles, mut wire: phxview.Projection,
+    mut session: @ui_package@.Session<PulseCursor>) -> std.json.Value
+    fails { @ui_package@.Error, phxview.Error, html.Error } {
+    let refs: Vec<str> = @refs@
+    let states: Vec<phxview.FileState> = []
+    for reference in refs { states.push(files.state(reference)?.to_owned()) }
+    let version = session.version()
+    session.dispatch_with(version, { page, previous => @key@_file_patch(page, previous, states)? },
+        { next, patch => wire.reply(next, patch)? })?
+}
+
+priv fn @key@_file_name(reference: str) -> str fails { controller.Error } {
+    match reference {
+@names@        _ => fail controller.Error.BadInput,
+    }
+}
+
+priv fn @key@_file_intent(meta: std.json.Value, page: PulseCursor, field: str, expected: str)
+    fails { controller.Error } {
+    let token = meta.get_view("token") ?? fail controller.Error.BadInput
+    let revision = meta.get_view("revision") ?? fail controller.Error.BadInput
+    let target = meta.get_view(field) ?? fail controller.Error.BadInput
+    if !std.crypto.ct_eq(page.csrf, token.as_str() ?? "") ||
+        revision.as_str() != .Some("${page.draft_revision}") || target.as_str() != .Some(expected.clone()) {
+        fail controller.Error.BadInput
+    }
+}
+
+priv fn @key@_choose(mut files: phxview.FormFiles, id: u64, now: u64, event: phxview.Event, page: PulseCursor)
+    fails { @ui_package@.UploadError, phxview.Error, controller.Error } {
+    if event.target.is_some() || (!page.creating && page.editing.is_none()) {
+        fail controller.Error.BadInput
+    }
+    let reference = match event.name {
+@targets@        _ => fail controller.Error.BadInput,
+    }
+    if event.kind == "click" {
+        @key@_file_intent(event.value, page, "field", reference)?
+        if files.state(reference)?.preflighted { fail controller.Error.BadInput }
+        let _ = files.cancel(id, reference)
+        return
+    }
+    if event.kind != "form" { fail controller.Error.BadInput }
+    @key@_file_intent(event.meta, page, "_target", @key@_file_name(reference)?)?
+    if event.uploads.is_null() { let _ = files.cancel(id, reference) }
+    else { files.select(id, reference, event, now)? }
+}
+
+// Only acknowledged bytes can supply a file field. The same record writer
+// handles presence, validation, account scope, retention and row versions.
+priv fn @key@_collect(mut files: phxview.FormFiles, id: u64, action: str, mut form: controller.Params)
+    needs { std.sys.Clock } fails { controller.Error } {
+    let refs: Vec<str> = @refs@
+    let clear: Vec<str> = @clear@
+    for reference in refs {
+        if form.optional(@key@_file_name(reference)?)?.is_some() { fail controller.Error.BadInput }
+    }
+    for (name, value) in form.pairs {
+        if !name.starts_with("_clear_") { continue }
+        if action != "update" || value != "true" || !clear.contains(name) { fail controller.Error.BadInput }
+        let _ = form.require(name)?
+        let field = name[7..name.len()]
+        let selected = files.state("pulse-upload-$field") ?? fail controller.Error.BadInput
+        if selected.file.is_some() { fail controller.Error.BadInput }
+    }
+    if action == "delete" || files.len() == 0 { return }
+    files.consume(id, std.sys.Clock.now() / 1000000, { complete =>
+        complete.for_each { reference, _, bytes =>
+            form.pairs.push((@key@_file_name(reference)?, std.enc.base64_str(bytes, .Standard)))
+        }?
+    }) ?? fail controller.Error.BadInput
+}
+"#
+    source.replace("@controls@", controls).replace("@inputs@", inputs).replace("@targets@", targets)
+        .replace("@preview@", phoenix_previews(previews)).replace("@image@", if previews.is_empty() { "" } else { r#"$image "# })
+        .replace("@refs@", phoenix_file_refs(uploads)).replace("@names@", names)
+        .replace("@clear@", std.json.encode(clear))
+}

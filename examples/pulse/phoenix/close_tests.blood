@@ -1,0 +1,90 @@
+namespace phxboard
+
+priv fn close_form() -> controller.Params {
+    controller.Params { pairs: [("_csrf_token", "csrf"), ("confirm", "close")] }
+}
+
+test "closing a connected log cancels the pending count only after verifying its current token" {
+    let board = mount("private", "csrf", "ticket")?
+    let _ = summary_join(mut board)?
+    let jobs = pulse.Jobs.new<SurveyWork, SurveyAnswer>(1, 100)?
+    defer jobs.release()
+    let controls = jobs.control()
+    defer controls.release()
+    let _ = count_submit(mut board, jobs, count_request("start"), .None, 1)?
+    let ticket = pending_count(board) ?? fail pulse.Error.MissingKey
+    let store = pulse.Owners.new<Board>(1, 10, 1)?
+    defer store.release()
+    store.open("log", 1, move board)?
+    store.join("log", 7, 2, { _, _ => () })?
+    let duplicate = close_form()
+    duplicate.pairs.push(("_csrf_token", "csrf"))
+    assert (try retire_log(store, "log", 3, duplicate)) is .Err(.InvalidToken)
+    let mixed = close_form()
+    mixed.pairs.push(("action", "delete"))
+    assert (try retire_log(store, "log", 4, mixed)) is .Err(.InvalidPatch)
+    assert store.handle("log", 7, 5, { mut current => pending_count(current) })? == .Some(ticket)
+    assert controls.state(ticket) == .Queued && store.metrics().clients == 1
+    let retired = retire_log(store, "log", 6, close_form())?
+    cancel_log_tasks(retired, controls)
+    assert controls.state(ticket) == .Gone && store.metrics().clients == 0
+    assert store.metrics().closed == 1 && store.metrics().sessions == 0
+    assert (try retire_log(store, "log", 7, close_form())) is .Err(.Gone)
+    assert (try store.handle("log", 7, 8, { mut current => pending_count(current) })) == .Err(.Gone)
+}
+
+test "closing a nested survey discards an unread search result" {
+    let (board, client) = survey_fixture()?
+    let jobs = pulse.Jobs.new<SurveyWork, SurveyAnswer>(1, 100)?
+    defer jobs.release()
+    let controls = jobs.control()
+    defer controls.release()
+    let request = search_form(client, "egret")?
+    submit_search(mut board, mut client, jobs, request, 1)?
+    let ticket = search_state(board)?.task ?? fail pulse.Error.MissingKey
+    assert jobs.step({ _, input => survey_run(input) })
+    let store = pulse.Owners.new<Board>(1, 10)?
+    defer store.release()
+    store.open("log", 1, move board)?
+    assert jobs.state(ticket) == .Ready
+    let retired = retire_log(store, "log", 2, close_form())?
+    cancel_log_tasks(retired, controls)
+    assert jobs.len() == 0 && (try jobs.take(ticket, 3)) is .Err(.Gone)
+}
+
+test "an event after expiry redirects without rendering, other failures remain refused" {
+    let action = event_response(.Err(.Gone))
+    let .Ok(reply) = action.reply else { fail pulse.Error.InvalidPatch }
+    let message = channels.Message { topic: "lv:missing", event: "event", payload: .Null }
+    let packet = channels.encode_reply(message, true, reply)?
+    let body = channels.decode(packet.bytes.view_of(), false, packet.bytes.len())?.payload.get("response")?
+    assert body.encode() == r#"{"redirect":{"to":"/expired"}}"#
+    assert event_response(.Err(.InvalidToken)).reply is .Error(_)
+    assert event_response(.Err(.NotJoined)).reply is .Error(_)
+    assert event_response(.Err(.Busy)).reply is .Error(_)
+}
+
+test "a visit beyond the idle deadline retains a pending count for cleanup at the next admission" {
+    let board = mount("private", "csrf", "ticket")?
+    let _ = summary_join(mut board)?
+    let jobs = pulse.Jobs.new<SurveyWork, SurveyAnswer>(1, 100)?
+    defer jobs.release()
+    let controls = jobs.control()
+    defer controls.release()
+    let _ = count_submit(mut board, jobs, count_request("start"), .None, 1)?
+    let ticket = pending_count(board) ?? fail pulse.Error.MissingKey
+    let store = pulse.Owners.new<Board>(1, 10, 1, .Collect)?
+    defer store.release()
+    store.open("log", 1, move board)?
+    store.join("log", 7, 2, { _, _ => () })?
+    assert (try store.handle("log", 7, 12, { mut current => pending_count(current) })) == .Err(.Gone)
+    assert controls.state(ticket) == .Queued && store.pending_expired() == 1
+    let closed = store.collect_expired(13)
+    assert closed.len() == 1 && closed[0].peers == [7u64]
+    let bus = publisher.Publisher.new()?
+    defer bus.release()
+    for old in closed { release_log(old.session, controls, bus, true) }
+    assert controls.state(ticket) == .Gone
+    store.open("next", 13, mount("next", "new", "ticket")?)?
+    assert store.pending_expired() == 0 && store.metrics().sessions == 1
+}

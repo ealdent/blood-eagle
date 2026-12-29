@@ -1,0 +1,116 @@
+namespace mesh
+
+priv fn private_config() -> Config {
+    Config {
+        node: 2, port: 4002, peers: [Peer { node: 1, port: 4001, poll_frames: true }],
+        security: .Authenticated, max_publication_bytes: 8,
+        queue: pubsub.BufferLimits { messages: 1, bytes: 42 },
+        poll_queue: pubsub.BufferLimits { messages: 1, bytes: 42 },
+    }
+}
+
+priv fn private_link(config: Config) -> Link {
+    let link = live_sender()
+    link.protected.peer = 1
+    link.protected.slot = 2
+    enable_polls(mut link, config)
+    move link
+}
+
+test "poll frames require explicit trust and an authenticated peer matching the hello" {
+    let config = private_config()
+    config.validate()?
+    config.security = .TrustedLoopback
+    assert (try config.validate()).err() == .Some(.Security)
+    assert private_link(config).poll_frames.is_empty()
+    config.security = .Authenticated
+    let link = live_sender()
+    link.protected.peer = 3
+    enable_polls(mut link, config)
+    assert link.poll_frames.is_empty()
+    config.peers[0].poll_frames = false
+    assert private_link(config).poll_frames.is_empty()
+    config.peers[0].poll_frames = true
+    config.poll_queue.bytes = HEADER_BYTES
+    assert (try config.validate()).err() == .Some(.Capacity)
+}
+
+test "poll admission is separate from public pressure through partial writes and prefix compaction" {
+    let config = private_config()
+    let link = private_link(config)
+    let stats = Stats {}
+    let source = Origin { node: 2, incarnation: 12 }
+    let message = pubsub.Publication { topic: "room", event: "say", body: [7u8] }
+    assert !enqueue_poll(mut link, source, config, 3, b"private!")
+    assert !enqueue_poll(mut link, source, config, 1, b"too long!")
+    assert !enqueue_poll(mut link, source, config, 1, b"")
+    assert enqueue(mut link, source, config, message, mut stats)
+    for _ in 0..128 {
+        assert enqueue_poll(mut link, source, config, 1, b"private!")
+        assert !enqueue_poll(mut link, source, config, 1, b"private!")
+        assert !link.failed && link.tx.len() - link.sent == 84
+        sent(mut link, 43)
+        assert in_flight(link.poll_frames[0]) == 41
+        assert enqueue(mut link, source, config, message, mut stats)
+        sent(mut link, 41)
+        assert in_flight(link.poll_frames[0]) == 0 && link.tx.len() <= 168
+    }
+    sent(mut link, 42)
+    assert link.tx.is_empty() && link.queued == 0 && link.poll_frames[0].outgoing.is_empty()
+    assert stats.queued == 129 && stats.overflow == 0
+}
+
+test "private input preserves public sequence and never enters public notices even at capacity" {
+    let source = Origin { node: 1, incarnation: 1 }
+    let config = private_config()
+    let link = private_link(config)
+    let stats = Stats {}
+    let state: Map<u64, Target> = Map.new()
+    let visible: Vec<Notice> = []
+    for sequence in [1u64, 1u64, 2u64] {
+        header(mut link.rx, 42, POLL_FRAME, 0, 0, source, sequence)
+        link.rx.push_str("private!")
+    }
+    assert (try decode(link.rx.view_of(), 8)).err() == .Some(.Shape)
+    assert (try decode_link(link.rx.view_of(), 8, 41)).err() == .Some(.Oversize)
+    let packet = pubsub.Publication { topic: "room", event: "say", body: [7u8] }
+    encode(mut link.rx, source, 3, packet, 8)?
+    assert consume(mut link, config, 100, mut state, mut stats, mut visible)
+    assert link.rx.is_empty() && stats.duplicates == 1 && stats.overflow == 1 && stats.received == 1
+    assert visible.len() == 1 && link.poll_frames[0].incoming.len() == 1
+    let .Some(body) = link.poll_frames[0].incoming.pop_front() else { assert false; return }
+    assert std.bytes.eq(body, b"private!")
+    let .Message { publication, .. } = visible[0] else { assert false; return }
+    assert publication.topic == "room" && publication.event == "say"
+}
+
+test "both protected hellos must offer polls before any private payload can cross" {
+    let source = Origin { node: 1, incarnation: 45 }
+    for local in [false, true] {
+        for remote in [false, true] {
+            let config = private_config()
+            config.peers[0].poll_frames = local
+            let link = Link { fd: -1, token: 14, expected: 0, connecting: false, last_rx: 0, last_tx: 0 }
+            link.protected.peer = 1
+            link.protected.slot = 0
+            let other = private_config()
+            other.node = 1
+            other.peers[0].node = 2
+            other.peers[0].poll_frames = remote
+            let sender = Link { fd: -1, token: 11, expected: 2, connecting: false, last_rx: 0, last_tx: 0 }
+            sender.protected.peer = 2
+            hello(mut sender.tx, source)
+            assert offer_polls(mut sender, other, source)
+            assert (try decode(sender.tx.view_of(), 8)).is_err() == remote
+            link.rx.push_bytes(sender.tx.view_of())
+            let targets: Map<u64, Target> = Map.new()
+            targets.insert(1, Target {})
+            let visible: Vec<Notice> = []
+            let stats = Stats {}
+            assert consume(mut link, config, 1, mut targets, mut stats, mut visible)
+            assert visible.len() == 1 && visible[0] is .Up(_)
+            assert stats.connected == 1 && stats.rejected == 0
+            assert (!link.poll_frames.is_empty()) == (local && remote)
+        }
+    }
+}

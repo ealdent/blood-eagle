@@ -1,0 +1,252 @@
+namespace phxview
+
+priv fn tree_feed() -> Stream fails { Error } { Stream.new("weather", "observations", "records")? }
+
+priv fn tree_weather() -> Child fails { Error } { Child.new("weather", "shelf", "station-token")? }
+
+priv fn tree_seed(feed: Stream) -> StreamBatch fails { Error, html.Error } {
+    let seed = feed.batch()
+    let text = "<Fog> & snow"
+    seed.insert_rendered("a", pulse.rendered"<span>$text</span>"?)?
+    seed.insert("b", html.strict"<span>Sun</span>"?)?
+    seed
+}
+
+priv fn feed_plan(key: str, label: str, _count: u64) -> Vec<pulse.Assign<str>> {
+    if key == "map" {
+        let moved = label == "Moved"
+        return [
+            scope_card("west", if moved { "Closed" } else { "Open" }),
+            scope_card("east", if moved { "Open" } else { "Closed" }),
+            scope_card("station", if label == "Paper" { "Paper" } else { "Online" }),
+        ]
+    }
+    if label == "Open" { return [scope_card("observations", "List")] }
+    []
+}
+
+priv fn feed_level(
+    _depth: u64, batch: pulse.Batch<str, u64>,
+) -> Vec<pulse.Replacement<u64>> from {} fails { Error, html.Error } {
+    let items = Vec.with_capacity<pulse.Replacement<u64>>(batch.len())
+    for i in 0..batch.len() {
+        let key = batch.key(i)
+        let title = batch.assign(i)
+        let node = if key == "observations" {
+            let feed = tree_feed()?
+            pulse.Component.render<u64>(0, { _ => feed.placeholder() })
+        } else if key == "station" {
+            let child = tree_weather()?
+            pulse.Component.render<u64>(0, { _ => child.placeholder(title == "Online")? })?
+        } else { tree_item(title.to_owned(), 0)? }
+        items.push(batch.replace(i, move node))
+    }
+    items
+}
+
+priv fn feed_page(
+    online: bool = true,
+) -> pulse.Session<pulse.ComponentTree<str, u64>> fails { pulse.Error, Error, html.Error } {
+    let empty = pulse.ComponentTree.new<str, u64>(5)?
+    let root = scope_card("map", if online { "Map" } else { "Paper" })
+    let plan = empty.plan([root], feed_level, feed_plan)?
+    pulse.Session.mount<pulse.ComponentTree<str, u64>>(move plan.next, draw_tree)?
+}
+
+test "nested stream and child seeds fill their HTTP regions while reconnect uses separate joins" {
+    let feed = tree_feed()?
+    let rows = tree_seed(feed)?
+    let child = tree_weather()?
+    let reading = mounted()?
+    let inner = Projection.mount("shelf", reading)?
+    for online in [false, true] {
+        let page = feed_page(online)?
+        let wire = TreeProjection.mount("weather", page)?
+        let seed = child.seed("station", inner, reading, online)?
+        let token = if online { "weather-token" } else { "" }
+        let html_doc = wire.document_seeded(page, [rows.clone()], [seed.clone()], token)?
+        let part = wire.fragment_seeded(page, [rows.clone()], [seed.clone()], token)?
+        let wrapper = html.strict"<main>$part</main>"?
+        assert wrapper.as_str() == "<main>${html_doc.as_str()}</main>"
+        let body = html_doc.as_str()
+        assert body.contains(r#"id="weather-observations" data-live-key="observations"><ul id="records""#)
+        assert body.contains("&lt;Fog&gt; &amp; snow") && body.contains("&lt;One&gt;")
+        assert body.contains("station-token") == online && body.contains("data-phx-main") == online
+        let report = wire.document_with_streams(page, [rows.clone()], token)?
+        assert report.as_str().contains("Sun") && !report.as_str().contains("&lt;One&gt;")
+        assert !wire.document(page, token)?.as_str().contains("Sun")
+        if !online { continue }
+        let rejected: Option<html.Html> = try wire.document_seeded(page, [], [seed.clone()])
+        assert rejected.is_none()
+        let complete = wire.join_with_streams(page, [rows.clone()], "Weather", "/today")?
+        let direct = wire.join_stream_payload(page, [rows.clone()], "Weather", "/today")?
+        assert complete.encode() == direct.json_body() && !direct.json_body().contains("&lt;One&gt;")
+        let client = TestClient.new("weather")?
+        let _ = client.accept(channels.Join { accept: true, response: direct })?
+        assert client.parent("observations") == .Some("west") && client.parent("station") == .Some("map")
+        let current = client.stream("observations") ?? fail Error.InvalidStream
+        assert current.len() == 2 && current.keys()[1] == "b"
+        assert !wire.join_payload(page)?.json_body().contains("records-a")
+    }
+}
+
+test "nested stream operations and a related leaf reply preserve shape and require a fresh seed on rejoin" {
+    let feed = tree_feed()?
+    let page = feed_page()?
+    let wire = TreeProjection.mount("weather", page)?
+    let client = TestClient.new("weather")?
+    let initial = wire.join_stream_payload(page, [tree_seed(feed)?])?
+    let _ = client.accept(channels.Join { accept: true, response: initial.clone() })?
+    let cid = client.id("observations") ?? fail Error.UnknownTarget
+    let change = feed.batch()
+    change.update("a", html.strict"Rain"?)?
+    change.move_to("b", html.strict"Clear"?, .Some(0))?
+    let encoded = wire.stream_payload(page, [change.clone()])?
+    assert encoded.json_body() == wire.stream_reply(page, [change.clone()])?.encode()
+    let _ = client.reply(encoded)?
+    let moved = client.stream("observations") ?? fail Error.InvalidStream
+    assert moved.keys()[0] == "b" && (moved.get("a") ?? fail Error.InvalidStream) == "Rain"
+    let prune = feed.batch()
+    prune.insert("c", html.strict"Sun"?, .None, .Last(2))?
+    let _ = client.push(wire.stream_push(page, [prune])?)?
+    let limited = client.stream("observations") ?? fail Error.InvalidStream
+    assert limited.keys().to_vec() == ["a", "c"] && wire.version() == 0 && page.version() == 0
+    let delta = feed.batch()
+    delta.delete("a")?
+    let reply = page.dispatch_leaf_with(0, "east", { title, n => tree_item(title, n + 1)? }, { next, patch =>
+        wire.reply_stream_payload(next, patch, [delta.clone()])?
+    })?
+    let _ = client.reply(reply)?
+    assert client.markup("east") == .Some("<p>Closed 1</p>") && wire.version() == 1
+    assert client.parent("observations") == .Some("west") && client.id("observations") == .Some(cid)
+    assert (client.stream("observations") ?? fail Error.InvalidStream).len() == 1
+    let _ = client.push(wire.stream_push(page, [feed.batch(true)])?)?
+    assert (client.stream("observations") ?? fail Error.InvalidStream).len() == 0
+    let again = wire.join_stream_payload(page, [tree_seed(feed)?])?
+    let _ = client.accept(channels.Join { accept: true, response: again })?
+    assert (client.stream("observations") ?? fail Error.InvalidStream).len() == 2
+    assert client.id("observations") == .Some(cid)
+}
+
+test "nested stream travels between parents with a fresh reset in the same reply" {
+    let feed = tree_feed()?
+    let page = feed_page()?
+    let wire = TreeProjection.mount("weather", page)?
+    let editable = wire.clone()
+    let server = wire.clone()
+    let client = TestClient.new("weather")?
+    let first = wire.join_stream_payload(page, [tree_seed(feed)?])?
+    let _ = client.accept(channels.Join { accept: true, response: first })?
+    let active = client.id("observations") ?? fail Error.UnknownTarget
+    let edit = page.assign_node(0, scope_card("map", "Moved"), feed_level, feed_plan,
+        { _, patch => patch.clone() })?
+    let invalid = [feed.batch(), feed.batch()]
+    assert (try wire.reply_stream_payload(page, edit.output, invalid)) is .Err(.InvalidStream)
+    assert wire.version() == 0 && wire.id("observations") == .Some(active)
+    let reset = feed.batch(true)
+    reset.insert("tide", html.strict"High"?)?
+    let expected = editable.reply_with_streams(page, edit.output, [reset.clone()])?
+    let via = server.push_with_streams(page, edit.output, [reset.clone()])?
+    let packet = wire.reply_stream_payload(page, edit.output, [reset])?
+    assert expected.encode() == packet.json_body()
+    assert expected.get("diff")?.encode() == via.payload.json_body()
+    let _ = client.reply(packet)?
+    assert client.parent("observations") == .Some("east") && client.id("observations") == .Some(active)
+    let rows = client.stream("observations") ?? fail Error.InvalidStream
+    assert rows.len() == 1 && rows.keys()[0] == "tide"
+    assert wire.layout_bytes() == editable.layout_bytes() && wire.layout_slots() == server.layout_slots()
+}
+
+test "nested stream rejects edits to a new shell and commits the full replacement with history" {
+    let feed = tree_feed()?
+    let page = feed_page()?
+    let wire = TreeProjection.mount("weather", page)?
+    let client = TestClient.new("weather")?
+    let first = wire.join_stream_payload(page, [tree_seed(feed)?])?
+    let _ = client.accept(channels.Join { accept: true, response: first })?
+    let old = client.id("observations") ?? fail Error.UnknownTarget
+    let parent = client.id("west") ?? fail Error.UnknownTarget
+    let hide = wire.send_node_assign(mut page, parent, "Closed", feed_level, feed_plan)?
+    let _ = client.push(hide.output)?
+    assert client.stream("observations").is_none() && wire.id("observations").is_none()
+    assert (try wire.stream_payload(page, [feed.batch()])) is .Err(.UnknownTarget)
+    let before = page.snapshot()
+    let delta = feed.batch()
+    delta.delete("a")?
+    let rejected = try {
+        let _ = page.assign_node(1, scope_card("west", "Open"), feed_level, feed_plan,
+            { next, patch => wire.reply_stream_payload(next, patch, [delta.clone()])? })?
+        false
+    } catch { Error.InvalidStream => true, _ => ? }
+    assert rejected && page.snapshot() == before && wire.id("observations").is_none() && wire.version() == 1
+    let seed = tree_seed(feed)?
+    let commands: Vec<pulse.Command> = [pulse.Command.navigate("/survey?site=west")?]
+    let show = page.assign_node(1, scope_card("west", "Open"), feed_level, feed_plan,
+        { next, patch => wire.pushes(next, patch, [seed.clone()])? }, move commands)?
+    let location = client.pushes(show.output.view_of())? ?? fail Error.InvalidMessage
+    assert location.path == "/survey?site=west" && location.kind == .Patch(.Push)
+    assert client.parent("observations") == .Some("west") && client.id("observations") != .Some(old)
+    let rows = client.stream("observations") ?? fail Error.InvalidStream
+    assert rows.len() == 2 && rows.keys()[0] == "a" && wire.version() == 2
+}
+
+priv fn feed_members(key: str, label: str, _n: u64) -> Vec<pulse.Assign<str>> {
+    if key != "map" { return [] }
+    let report = scope_card("report", "Report")
+    let list = scope_card("observations", label)
+    if label == "Plain" { return [move report, move list] }
+    [move list, move report]
+}
+
+priv fn feed_wrappers(
+    _depth: u64, batch: pulse.Batch<str, u64>,
+) -> Vec<pulse.Replacement<u64>> from {} fails { Error, html.Error } {
+    let feed = tree_feed()?
+    let out = Vec.with_capacity<pulse.Replacement<u64>>(batch.len())
+    for i in 0..batch.len() {
+        let label = batch.assign(i)
+        let node = if batch.key(i) != "observations" || label == "Forecast" {
+            tree_item(label.to_owned(), 0)?
+        } else if label == "Plain" {
+            pulse.Component.render<u64>(0, { _ => feed.placeholder() })
+        } else {
+            pulse.Component.rendered<u64>(0, { _ => pulse.Rendered.split(feed.placeholder(), "", [0u64]) })
+        }
+        out.push(batch.replace(i, move node))
+    }
+    out
+}
+
+test "nested stream reordering distinguishes a new wrapper from identical tracked markup" {
+    let rows = tree_seed(tree_feed()?)?
+    for initial in ["Forecast", "Tracked"] {
+        let tree = pulse.ComponentTree.new<str, u64>(3)?
+        let plan = tree.plan([scope_card("map", initial)], feed_wrappers, feed_members)?
+        let page = pulse.Session.mount<pulse.ComponentTree<str, u64>>(move plan.next, draw_tree)?
+        let wire = TreeProjection.mount("weather", page)?
+        let edit = wire.clone()
+        let client = TestClient.new("weather")?
+        let _ = client.accept(channels.Join { accept: true, response: wire.join_payload(page)? })?
+        let id = client.id("observations") ?? fail Error.UnknownTarget
+        let completed = try {
+            let report = page.assign_node(0, scope_card("map", "Plain"), feed_wrappers, feed_members, { next, patch =>
+                let expected = try edit.reply_with_streams(next, patch, [rows.clone()])
+                if initial == "Tracked" { assert expected is .Err(.InvalidStream) && edit.version() == 0 }
+                let direct = wire.reply_stream_payload(next, patch, [rows.clone()])?
+                let .Ok(json) = expected else { fail Error.InvalidStream }
+                assert direct.json_body() == json.encode()
+                direct
+            })?
+            let _ = client.reply(report.output)?
+            true
+        } catch { Error.InvalidStream => false, _ => ? }
+        assert completed == (initial == "Forecast") && client.id("observations") == .Some(id)
+        if completed {
+            assert client.keys()[2] == "observations" && client.parent("observations") == .Some("map")
+            assert (client.stream("observations") ?? fail Error.InvalidStream).len() == 2
+        } else {
+            assert page.version() == 0 && wire.version() == 0 && client.keys()[1] == "observations"
+            assert client.stream("observations").is_none()
+        }
+    }
+}

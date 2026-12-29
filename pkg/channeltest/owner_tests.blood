@@ -1,0 +1,83 @@
+namespace channeltest
+
+priv fn finish_reading(_reader: channels.Recipient, event: channels.Message) -> channels.Outgoing {
+    if event.event == "finish" { .Close } else { .Rejoin }
+}
+
+priv layer Reading: channels.SocketHandler {
+    fn connect(req: channels.Connect) -> Option<str> { .Some(req.target.clone()) }
+    fn join(_id: u64, who: str, request: channels.Message) -> channels.Join {
+        let policy = channels.Intercept { events: ["finish", "again"], handle: finish_reading }
+        let result = channels.Join { accept: true, intercept: .Some(move policy) }
+        if request.topic == "tracked" { result.presence = .Some(channels.Tracking { key: who.clone() }) }
+        move result
+    }
+    fn handle(_id: u64, _who: str, _request: channels.Message) -> channels.Action { channels.Action {} }
+    fn leave(_id: u64, _who: str, _topic: str) {}
+}
+
+test "an owner publication keeps a full feed intact and restarts only the selected channel" {
+    provide { Reading } {
+        for serializer in [channels.Serializer.V1, channels.Serializer.V2] {
+            let hub = channels.Hub.new(channels.Limits {})
+            assert hub.replicate(1, 11) && subscribe(mut hub, ["books"], 1) && hub.attach(2, 22)
+            let reader = Probe.connect(mut hub, channels.Connect { target: "sam", serializer })?
+            for topic in ["books", "side"] {
+                let _ = reader.join_as<Body, Map<str, str>>(mut hub, topic, Body { value: "join" })?
+            }
+            let _ = hub.broadcast_local("books", .Some(reader.id), channels.Push { event: "saved" })?
+            let restart = channels.Push { event: "again" }
+            assert (try hub.publish_from_feed("side", restart)).err() == .Some(.Metadata)
+            assert (try hub.publish_from_feed("books", channels.Push { event: "phx_close" })).err() == .Some(.Payload)
+            assert reader.empty(hub) && !hub.has_publications()
+            assert hub.publish_from_feed("books", restart)? == pubsub.Receipt { filtered: 1 }
+            reader.terminal(mut hub, "books", .Error)?
+            assert !hub.full(reader.id) && hub.joined(reader.id, "side") && reader.empty(hub)
+            assert next_broadcast(mut hub)?.publication.event == "saved" && !hub.has_broadcasts()
+            let exported = hub.publications() ?? []
+            assert exported.len() == 1 && exported[0].event == "again" && exported[0].topic == "books"
+            let _ = reader.join_as<Body, Map<str, str>>(mut hub, "books", Body { value: "fresh" })?
+            assert reader.close(mut hub)
+        }
+    }
+}
+
+test "a local owner publication skips the feed and the peer but exports the resulting Presence leave" {
+    provide { Reading } {
+        let hub = channels.Hub.new(channels.Limits {})
+        let remote = channels.Hub.new(channels.Limits {})
+        assert hub.replicate(1, 11) && subscribe(mut hub, ["tracked"]) && hub.attach(2, 22)
+        assert remote.replicate(2, 22) && subscribe(mut remote, ["tracked"]) && remote.attach(1, 11)
+        let reader = Probe.connect(mut hub, channels.Connect { target: "sam" })?
+        let _ = reader.join_as<Body, Map<str, str>>(mut hub, "tracked", Body { value: "join" })?
+        assert reader.presence_state<Readers>(mut hub, "tracked")?.contains("sam")
+        let joined = hub.publications() ?? []
+        assert joined.len() == 1 && remote.relay(1, 11, joined[0].clone())
+        assert remote.presence_state("tracked").contains("sam")
+        let sent = hub.publish_from_feed("tracked", channels.Push { event: "finish" }, .Local)?
+        assert sent == pubsub.Receipt { filtered: 1 }
+        reader.terminal(mut hub, "tracked", .Close)?
+        let left = hub.publications() ?? []
+        assert left.len() == 1 && left[0].event.is_empty() && remote.relay(1, 11, left[0].clone())
+        assert remote.presence_state("tracked").is_empty() && !hub.has_broadcasts() && !remote.has_broadcasts()
+        assert reader.empty(hub) && reader.close(mut hub)
+    }
+}
+
+test "an owner binary publication can recover a legacy channel while delivering to modern readers" {
+    provide { Reading } {
+        let hub = channels.Hub.new(channels.Limits { legacy_binary_broadcasts: .Rejoin })
+        assert subscribe(mut hub, ["books"])
+        let old = Probe.connect(mut hub, channels.Connect { target: "old", serializer: .V1 })?
+        let modern = Probe.connect(mut hub, channels.Connect { target: "modern" })?
+        let input = Body { value: "join" }
+        let _ = old.join_as<Body, Map<str, str>>(mut hub, "books", input)?
+        let _ = modern.join_as<Body, Map<str, str>>(mut hub, "books", input)?
+        let data = channels.Push { event: "photo", payload: channels.Payload.binary([255u8, 0u8]) }
+        assert hub.publish_from_feed("books", data)? == pubsub.Receipt { delivered: 1, refused: 1 }
+        old.terminal(mut hub, "books", .Error)?
+        assert modern.event_binary(mut hub, "books", "photo", .Broadcast)? == [255u8, 0u8]
+        assert !hub.has_broadcasts() && !hub.full(old.id) && old.empty(hub) && modern.empty(hub)
+        assert old.close(mut hub) && modern.close(mut hub)
+    }
+}

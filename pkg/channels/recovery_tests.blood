@@ -1,0 +1,205 @@
+namespace channels
+
+priv fn recovery_read(raw: [u8], binary: bool, budget: CodecBudget, mut frame: Incoming) -> Result<(), Invalid> {
+    if read_application(raw, binary, budget, mut frame) is .Err(reason) { return .Err(reason) }
+    if raw[0] == 'T' { frame.header.topic = "room:x" }
+    if raw[0] == 'K' { frame.header.topic = "other"; frame.header.join_ref = .Some("2") }
+    if raw[0] == 'R' { frame.header.join_ref = .Some("6") }
+    .Ok(())
+}
+
+priv fn recovery_write(kind: FrameKind, header: Header, body: Payload, limit: u64,
+    mut packet: Packet) -> Result<(), Invalid> {
+    if kind == .Broadcast && (header.event == "notice" || header.event == "changed") { return .Err(.Shape) }
+    write_application(kind, header, body, limit, mut packet)
+}
+
+priv fn fatal_write(kind: FrameKind, header: Header, body: Payload, limit: u64,
+    mut packet: Packet) -> Result<(), Invalid> {
+    if header.event == "phx_error" || header.event == "presence_diff" { return .Err(.Shape) }
+    recovery_write(kind, header, body, limit, mut packet)
+}
+
+priv fn recovering_codec() -> Codec {
+    Codec {
+        version: "example", decode: recovery_read, encode: recovery_write,
+        on_broadcast_failure: .Rejoin,
+    }
+}
+
+test "broadcast recovery honors interception, sender exclusion and private join references" {
+    provide { Subscribers, Guard.Allow } {
+        let h = Hub.new(Limits { codec: .Some(recovering_codec()) })
+        let common = application_peer(mut h)?
+        let plain = application_peer(mut h, "plain")?
+        let muted = application_peer(mut h, "muted")?
+        let personal = application_peer(mut h, "private")?
+        let excluded = application_peer(mut h)?
+        let regular = subscribe(mut h, "common")?
+        assert h.receive(common, "K{}", false) == .Accepted
+        assert next_text(mut h, common) == "ok 2 r other phx_reply {}"
+        let .Some(prior) = h.member_reference(common, "public") else { fail std.Malformed { at: 1 } }
+        let receipt = h.publish("public", .Some(excluded), Push { event: "notice" })?
+        assert receipt == pubsub.Receipt { delivered: 2, refused: 2, filtered: 1 }
+        for peer in [common, plain] {
+            assert !h.full(peer) && !h.joined(peer, "public")
+            assert next_text(mut h, peer) == r#"push 1 1 public phx_error {"reason":"channel_crash"}"#
+            assert h.pop(peer).is_none()
+        }
+        assert h.joined(muted, "public") && h.pop(muted).is_none()
+        assert h.joined(excluded, "public") && h.pop(excluded).is_none()
+        assert next_text(mut h, personal) == "push 1 - public private {}"
+        assert next_text(mut h, regular) == r#"[null,null,"public","notice",{}]"#
+        assert h.joined(common, "other") && h.departures() == 2
+        assert h.push(common, "other", Push { event: "ok" })?
+        assert next_text(mut h, common) == "push 2 - other ok {}"
+        assert h.receive(common, "R{}", false) == .Accepted
+        assert next_text(mut h, common) == "ok 6 r public phx_reply {}"
+        assert !h.current(common, prior)
+        assert h.complete(common, prior, Action { close: true }) == .Ignored
+        assert h.joined(common, "public") && h.joined(common, "other")
+    }
+}
+
+test "broadcast recovery removes every failed join before Presence delivery and preserves replica ordering" {
+    provide { Rooms } {
+        let h = Hub.new(Limits { codec: .Some(recovering_codec()) })
+        assert h.replicate(1, 11) && h.attach(2, 22)
+        let observer = h.connect(Connect { target: "seeing" })?
+        join_lifetime(mut h, observer, "1", "room:x")
+        let one = h.connect(Connect { target: "one", serializer: .Custom })?
+        let two = h.connect(Connect { target: "two", serializer: .Custom })?
+        for peer in [one, two] {
+            assert h.receive(peer, "T{}", false) == .Accepted
+            assert next_text(mut h, peer).contains("phx_reply")
+            assert next_text(mut h, peer).contains("presence_state")
+            assert next_text(mut h, observer).contains("presence_diff")
+        }
+        assert next_text(mut h, one).contains("presence_diff")
+        let _ = h.publications()
+        assert h.receive(observer, r#"["1","4","room:x","say",{}]"#, false) == .Accepted
+        assert next_text(mut h, observer).contains("phx_reply")
+        assert next_text(mut h, observer).contains("changed")
+        for peer in [one, two] {
+            assert next_text(mut h, peer).contains("phx_error")
+            assert h.pop(peer).is_none() && !h.full(peer)
+            assert next_text(mut h, observer).contains("leaves")
+        }
+        assert h.presence_state("room:x").len() == 1 && h.members("room:x").len() == 1
+        let out = h.publications() ?? []
+        assert out.len() == 3 && out[0].event == "changed" && out[1].event == "" && out[2].event == ""
+        assert h.receive(one, "T{}", false) == .Accepted
+        assert next_text(mut h, one).contains("phx_reply")
+        let fresh = next_text(mut h, one)
+        assert fresh.contains("seeing") && fresh.contains("one") && !fresh.contains("two")
+        let _ = h.publications()
+        assert h.publish("room:x", .None, Push { event: "notice" }, .Local)?.refused == 1
+        let local = h.publications() ?? []
+        assert local.len() == 1 && local[0].event == ""
+    }
+}
+
+priv fn recovery_ending(saved: std.sync.Mutex<Vec<Ending>>) {
+    provide { Endings(saved), Guard.Allow } {
+        let h = Hub.new(Limits { codec: .Some(recovering_codec()) })
+        let id = h.connect(Connect { target: "reader", serializer: .Custom }) ?? 0
+        assert h.receive(id, "J{}", false) == .Accepted
+        assert next_text(mut h, id).contains("phx_reply")
+        assert next_text(mut h, id).contains("presence_state")
+        let message = Message { generation: 1, revision: 1, topic: "public", event: "later",
+            join_ref: .Some("1"), reply_ref: .Some("4") }
+        let action = Action {
+            reply: .Ok(Payload.empty()), broadcasts: [Push { event: "notice" }], update_state: .Some(color("blue")),
+        }
+        assert h.complete(id, message, move action) == .Accepted
+        assert next_text(mut h, id) == "ok 1 4 public phx_reply {}"
+        assert next_text(mut h, id).contains("phx_error")
+        assert !h.full(id) && !h.current(id, message)
+        assert h.disconnect(id) && h.departures() == 1
+    }
+}
+
+test "broadcast recovery terminates once with the committed private state after a deferred reply" {
+    let saved = std.sync.Mutex.new<Vec<Ending>>([])
+    recovery_ending(saved)
+    let events = std.sync.Mutex.into_inner<Vec<Ending>>(move saved)
+    assert events.len() == 1 && events[0].reason == .Error && events[0].state.contains("blue")
+    assert events[0].revision == 2 && events[0].generation == 1 && events[0].reference == "1"
+}
+
+test "broadcast recovery does not reopen terminal queues or hide private and terminal encoder failures" {
+    provide { Subscribers } {
+        let modes: Vec<str> = [
+            "default", "pure", "local", "relay", "presence", "private", "terminal", "overflow", "overloaded",
+        ]
+        for mode in modes {
+            let codec = recovering_codec()
+            if mode == "default" { codec.on_broadcast_failure = .Disconnect }
+            if mode == "terminal" || mode == "presence" { codec.encode = fatal_write }
+            let h = Hub.new(Limits { codec: .Some(move codec), queue_packets: 1 })
+            if mode == "relay" { assert h.replicate(1, 11) && h.attach(2, 22) }
+            let id = application_peer(mut h)?
+            let notice = Push { event: "notice" }
+            if mode == "overflow" || mode == "overloaded" {
+                assert h.push(id, "public", Push { event: "prior" })?
+                if mode == "overloaded" { assert !h.push(id, "public", Push { event: "more" })? }
+            }
+            if mode == "pure" { assert h.broadcast("public", .None, notice)?.refused == 1 }
+            else if mode == "local" { assert h.broadcast_local("public", .None, notice)?.refused == 1 }
+            else if mode == "relay" {
+                let p = pubsub.Publication { topic: "public", event: "notice", body: std.bytes.of_str("{}") }
+                assert h.relay(2, 22, move p)
+            } else if mode == "presence" {
+                assert h.publish("public", .None, Push { event: "presence_diff" })?.refused == 1
+            } else if mode == "private" { assert !h.push(id, "public", Push { event: "bad" })? }
+            else { assert h.publish("public", .None, notice)?.refused == 1 }
+            if mode != "terminal" && mode != "overflow" { assert h.joined(id, "public") }
+            assert h.full(id) && h.receive(id, "R{}", false) == .Full
+        }
+    }
+}
+
+test "broadcast recovery allocates no failure list on a successful common delivery" {
+    provide { Subscribers } {
+        let h = Hub.new(Limits { codec: .Some(recovering_codec()) })
+        let peers: Vec<u64> = []
+        for _ in 0..32 { peers.push(application_peer(mut h)?) }
+        let event = Push { event: "ordinary" }
+        assert h.publish("public", .None, event)?.delivered == 32
+        for id in peers { assert h.pop(id).is_some() }
+        let baseline = std.perf.heap_bytes()
+        assert h.broadcast("public", .None, event)?.delivered == 32
+        let direct = std.perf.heap_bytes() - baseline
+        for id in peers { assert h.pop(id).is_some() }
+        let start = std.perf.heap_bytes()
+        assert h.publish("public", .None, event)?.delivered == 32
+        let managed = std.perf.heap_bytes() - start
+        if std.perf.steps() == 0 { assert managed == direct }
+        let usage = h.mailbox_usage()
+        assert usage.shared_packets == 1 && usage.packets == 32
+        assert usage.retained_bytes * 32 == usage.logical_bytes
+    }
+}
+
+test "broadcast recovery reports each malformed common packet on its original topic" {
+    provide { Subscribers } {
+        for event in ["empty", "unicode", "huge", "bad"] {
+            let h = Hub.new(Limits { codec: .Some(recovering_codec()), queue_bytes: 512 })
+            assert h.instrument()
+            let first = application_peer(mut h)?
+            let second = application_peer(mut h)?
+            let result = h.publish("public", .None, Push { event: event.clone() })?
+            assert result == pubsub.Receipt { refused: 2 }
+            assert h.members("public").is_empty()
+            for id in [first, second] {
+                assert !h.full(id) && h.connected(id)
+                assert next_text(mut h, id).contains("phx_error") && h.pop(id).is_none()
+            }
+            let batch = h.observations()
+            assert batch.counts.failures == 2 && batch.counts.leaves == 2 && batch.counts.overloads == 0
+            for note in batch.events {
+                if note.operation == .Failure || note.operation == .Leave { assert note.channel != 0 }
+            }
+        }
+    }
+}

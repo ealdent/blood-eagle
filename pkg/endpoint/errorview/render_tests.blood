@@ -1,0 +1,81 @@
+namespace errorview
+
+priv fn declarations() -> Vec<routes.Route> {
+    [
+        routes.Route { id: 1, method: .Get, pattern: "/books", handler: "index", middleware: ["audit"] },
+        routes.Route { id: 2, method: .Get, pattern: "/deny", handler: "private", middleware: ["auth", "audit"] },
+    ]
+}
+
+priv layer Demo: endpoint.Site {
+    fn enter(step: str, _req: http.Request, mut tx: endpoint.Exchange) -> bool {
+        if step != "auth" { return true }
+        tx.response = http.Response.empty(401).with_header("WWW-Authenticate", "Bearer")
+        false
+    }
+    fn handle(_route: routes.Route, req: http.Request, mut tx: endpoint.Exchange) {
+        tx.response = match req.header("X-Case") ?? "" {
+            "missing" => http.Response.empty(404),
+            "tagged" => http.Response.empty(503).with_header("ETag", "v3"),
+            "encoded" => http.Response.empty(404).with_header("Content-Encoding", "gzip"),
+            "conflict" => http.Response.json(409, "already borrowed"),
+            "absent" => http.Response.no_content(),
+            _ => http.Response.ok("The Wind in the Willows"),
+        }
+    }
+    fn leave(step: str, mut tx: endpoint.Exchange) {
+        tx.response = tx.response.with_added_header("X-Left", step).with_header("Vary", "Origin")
+    }
+    fn before_send(_req: http.Request, mut tx: endpoint.Exchange) {
+        let bytes = tx.response.body.len()
+        tx.response = tx.response.with_header("X-Bytes", "$bytes")
+    }
+}
+
+priv layer Custom: View {
+    fn body(problem: Problem) -> Option<str> {
+        if problem.format != .Text || problem.status != 404 { return .None }
+        .Some("No book. Request ${problem.request_id}.")
+    }
+}
+
+test "negotiate routing misses and retain the Allow header without exposing request data" {
+    provide { Demo, Standard, Render(.Html), endpoint.Silent, endpoint.Adapter(declarations()) } {
+        let missing = http.call(.Get, "/secret?reason=private")
+        assert missing.status == 404 && missing.content_type.starts_with("text/html")
+        assert missing.header("Cache-Control") == .Some("no-store")
+        let page = std.bytes.to_str(missing.body.as_bytes()) ?? ""
+        assert page.contains("404") && !page.contains("secret") && !page.contains("private")
+        let wrong = http.call(.Post, "/books", "Accept: application/json\r\n")
+        assert wrong.status == 405 && wrong.content_type.starts_with("application/json")
+        assert (wrong.header("Allow") ?? "").contains("GET")
+        assert wrong.header("Vary") == .Some("Accept")
+        let fallback = http.call(.Get, "/missing", "Accept: image/png\r\n")
+        assert fallback.status == 404 && fallback.content_type.starts_with("text/html")
+    }
+}
+
+test "application errors can opt in without replacing an existing body, representation or success" {
+    provide { Demo, Custom, Render(.Json), endpoint.Silent, endpoint.Adapter(declarations()) } {
+        let missing = http.call(.Get, "/books", "X-Case: missing\r\nAccept: text/plain\r\n")
+        assert missing.status == 404 && std.bytes.eq(missing.body.as_bytes(), "No book. Request 1.")
+        assert missing.content_type == "text/plain; charset=utf-8"
+        assert missing.header("X-Bytes") == .Some("${missing.body.len()}")
+        assert missing.headers.contains("Vary: Origin") && missing.headers.contains("Vary: Accept")
+        let denied = http.call(.Get, "/deny")
+        assert denied.status == 401 && denied.content_type.starts_with("application/json")
+        assert denied.header("WWW-Authenticate") == .Some("Bearer")
+        assert denied.header("X-Left") == .Some("auth") && !denied.headers.contains("audit")
+        let reply = http.call(.Get, "/books", "X-Case: conflict\r\n")
+        assert reply.status == 409 && std.bytes.eq(reply.body.as_bytes(), "\"already borrowed\"")
+        assert reply.header("Cache-Control").is_none()
+        let encoded = http.call(.Get, "/books", "X-Case: encoded\r\n")
+        assert encoded.status == 404 && encoded.body.is_empty() && encoded.header("Content-Encoding") == .Some("gzip")
+        let tagged = http.call(.Get, "/books", "X-Case: tagged\r\n")
+        assert tagged.status == 503 && tagged.body.is_empty() && tagged.header("ETag") == .Some("v3")
+        let none = http.call(.Get, "/books", "X-Case: absent\r\n")
+        assert none.status == 204 && none.body.is_empty()
+        let book = http.call(.Get, "/books")
+        assert book.status == 200 && std.bytes.eq(book.body.as_bytes(), "The Wind in the Willows")
+    }
+}

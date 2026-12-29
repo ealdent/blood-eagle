@@ -1,0 +1,69 @@
+namespace session_chat
+
+@derive(Copy, Eq)
+priv enum Check { Cookie, Header, Query, Poll, Invalid }
+
+priv fn browser_cost(mut b: std.perf.Bencher, test_case: Check) -> u64 needs { std.sys.Random } {
+    let origin = "https://app.example.test"
+    let config = session.Config { origin: .Some(origin.clone()) }
+    let keys = session.Keys.fresh() ?? return 0
+    defer keys.wipe()
+    let session_data = session.open(config, keys, "", 100) ?? return 0
+    let grant = std.text.repeat("a", 43)
+    session_data.put("account_token", grant.clone())
+    let proof = session_data.csrf()
+    let header = session_data.header(config, keys, 100) ?? return 0
+    let .Some(line) = header else { return 0 }
+    let end = line.find(";") ?? return 0
+    let cookie = line[0..end].clone()
+    let req = channels.Connect {
+        target: "/socket/websocket?vsn=2.0.0", origin, transport: .WebSocket,
+    }
+    if test_case == .Header || test_case == .Invalid { req.auth_token = .Some(proof.clone()) }
+    if test_case == .Query { req.target = "/socket/websocket?_csrf_token=$proof&vsn=2.0.0" }
+    if test_case == .Poll {
+        req.transport = .LongPoll
+        req.target = "/socket/longpoll?vsn=2.0.0&token=$grant"
+    }
+    req.headers.insert("host", "app.example.test")
+    if test_case == .Invalid { req.headers.insert("cookie", "${config.name}=invalid") }
+    else { req.headers.insert("cookie", cookie.clone()) }
+    let total = 0u64
+    while b.step() {
+        let restored = match test_case {
+            .Cookie => session.open(config, keys, cookie, 101) ?? return 0,
+            .Header => socket_session.open(req, config, keys, 101) ?? return 0,
+            .Query => socket_session.open(req, config, keys, 101, .Query) ?? return 0,
+            .Poll => socket_session.resume(req, proof, config, keys, 101) ?? return 0,
+            .Invalid => {
+                let result = try socket_session.open(req, config, keys, 101)
+                if result.err() != .Some(.Forbidden) { return 0 }
+                total = total.wrapping_add(1u64.black_box())
+                continue
+            },
+        }
+        let token = restored.get("account_token") ?? return 0
+        if token != grant { return 0 }
+        total = total.wrapping_add(token.len().black_box())
+    }
+    total
+}
+
+/// Run on opt-in from main so the fixture can use the same OS-backed
+/// randomness as real session cookies. No key or credential is printed.
+priv fn profile() -> u8 needs { std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    for mode in [Check.Cookie, Check.Header, Check.Query, Check.Poll, Check.Invalid] {
+        let name = match mode {
+            .Cookie => "session_cookie", .Header => "session_auth_token",
+            .Query => "session_query", .Poll => "session_resume", .Invalid => "session_invalid",
+        }
+        let b = std.perf.Bencher.new(name)
+        let checksum = browser_cost(mut b, mode)
+        if checksum == 0 { return 1 }
+        let report = b.finish()
+        report.checksum = checksum
+        let line = std.perf.BenchReport.to_json(report)
+        std.sys.Stdio.write_out("$line\n")?
+    }
+    0
+}

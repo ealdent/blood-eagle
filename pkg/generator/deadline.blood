@@ -1,0 +1,54 @@
+namespace generator
+
+/// Keep the untimed path intact for applications that do not opt in.
+/// These cases distinguish a command that cannot run from an outcome the
+/// caller can no longer observe after the worker has claimed a command.
+priv fn timed_submission(owner: str, wait: u64) -> str {
+    let original = "repo.call<Command, Result<Reply, Failure>>(sender, move cmd) ?? fail Failure.Unavailable"
+    let timed = r#"repo.call_for<Command, Result<Reply, Failure>>(sender, move cmd, @ns@) catch {
+        repo.WaitError.Busy | repo.WaitError.Closed | repo.WaitError.Expired => fail Failure.Withdrawn,
+        repo.WaitError.Unconfirmed => fail Failure.Unconfirmed,
+    }"#
+    owner.replace(original, timed.replace("@ns@", "${wait * 1000000}"))
+}
+
+priv fn reply_deadline(p: Project, move body: str, format: str) -> str {
+    if p.database_wait_ms.is_none() { return body }
+    let original = "@data@Failure.Unavailable => .Err(503),"
+    let cases = r#"@data@Failure.Withdrawn => .Ok(controller.problem(.@format@, 503).with_header("X-Command-Outcome", "not-started")),
+        @data@Failure.Unconfirmed => .Ok(controller.problem(.@format@, 504).with_header("X-Command-Outcome", "unconfirmed")),
+        @data@Failure.Unavailable => .Err(503),"#
+    body.replace(original, cases.replace("@format@", format))
+}
+
+priv fn deadline_guide(p: Project, move body: str) -> str {
+    let .Some(wait) = p.database_wait_ms else { return body }
+    let guide = r#"
+## Waiting for a database reply
+
+This project waits up to @wait@ ms per generated repository command.
+A `Failure.Withdrawn` means the command did not start. An
+`Unconfirmed` command was claimed by a worker and could still commit.
+Check current state before retrying a write. The wait limit does not
+cancel SQL, shorten statement timeouts or bound a whole multi-command
+operation. Use separate database and transport limits.
+"#
+    let page = move body
+    if p.linked_reads == .Some(true) {
+        page = page.replace("BookRepository(sender)", "BookRepository(sender, watch)")
+            .replace("    defer sender.release()", r#"    defer sender.release()
+    let watch: Option<std.tasks.CancelSource> = .None
+    defer { if move watch is .Some(stop) { stop.close() } }"#)
+            .replace("second argument to the repository", "third argument to the repository")
+        page.push(linked_guide(p))
+    }
+    page.push(guide.replace("@wait@", "$wait"))
+    if !library(p) {
+        page.push(r#"
+HTTP returns 503 with `X-Command-Outcome: not-started` for withdrawn
+commands and 504 with `X-Command-Outcome: unconfirmed` for claimed ones.
+A transport timeout can still prevent either reply from arriving.
+"#)
+    }
+    page
+}

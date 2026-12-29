@@ -1,0 +1,142 @@
+namespace controller
+
+/// A controller's own named actions. Entries and full template names
+/// are prepared at startup and borrowed throughout request dispatch.
+pub struct Rendering<V, L> {
+    priv actions: Map<str, ActionViews<V, L>>,
+}
+
+priv struct ActionViews<V, L> {
+    length: u64,
+    variants: Variants<V, L>,
+    names: Vec<str>,
+}
+
+/// Supply an application action and the source used to negotiate it.
+/// Only Named selects an exact registered template without negotiation.
+@derive(Copy)
+pub enum RenderTarget {
+    Action(view str),
+    Query(view str, view Params),
+    Merged(view str, view ActionParams),
+    Named(view str),
+}
+
+/// All views point into the registered table, never into request input.
+@derive(Copy)
+pub struct SelectedView<V, L> {
+    pub action: view str,
+    pub name: view str,
+    pub format: Format,
+    pub plan: view Template<V, L>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum RenderingError {
+    InvalidName, DuplicateAction, EmptyAction, UnknownAction, UnknownTemplate,
+    Request(Error),
+}
+
+/// Missing application declarations and invalid wiring are server errors.
+/// Client negotiation failures retain their original public status.
+pub fn RenderingError.status(cause: RenderingError) -> u16 {
+    if cause is .Request(err) { return err.status() }
+    500
+}
+
+pub fn Rendering.new<V, L>() -> Rendering<V, L> {
+    Rendering { actions: Map.new() }
+}
+
+// Dots separate namespaces in handler names such as Library.Books.show.
+// An exact template adds one final component, the offered format name.
+priv fn action_name(name: str) -> bool {
+    let start = true
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '.' {
+            if start { return false }
+            start = true
+            continue
+        }
+        if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9')
+            && c != '_' && c != '-' { return false }
+        start = false
+    }
+    !start
+}
+
+/// Register exactly the formats and layout choices made by this action.
+/// Invalid, duplicate or empty declarations leave the table untouched.
+pub fn Rendering.add<V, L>(mut pages: Rendering<V, L>, action: str, move variants: Variants<V, L>)
+    fails { RenderingError } {
+    if !action_name(action) { fail .InvalidName }
+    if variants.formats.is_empty() { fail .EmptyAction }
+    if pages.actions.get_view_str(action).is_some() { fail .DuplicateAction }
+    let names: Vec<str> = Vec.with_capacity(variants.formats.len())
+    for format in variants.formats { names.push("$action.${format.name()}") }
+    pages.actions.insert(action.clone(), ActionViews<V, L> { length: action.len(), variants, names })
+}
+
+priv fn selected_view<V, L>(row: ActionViews<V, L>, i: u64) -> SelectedView<V, L> from { row } {
+    SelectedView {
+        action: row.names[i][0..row.length], name: row.names[i],
+        format: row.variants.formats[i], plan: row.variants.templates[i],
+    }
+}
+
+/// For code that already has a checked format, including startup checks.
+@budget(max_heap_allocs: 0)
+pub fn Rendering.lookup<V, L>(pages: Rendering<V, L>, action: str, format: Format)
+    -> Option<SelectedView<V, L>> from { pages } {
+    let row = pages.actions.get_view_str(action) ?? return .None
+    let i = position(row.variants.formats, format) ?? return .None
+    .Some(selected_view<V, L>(row, i))
+}
+
+/// Explicit names include the extension and match exactly. No fallback
+/// to a different action, format, filename or external template engine.
+@budget(max_heap_allocs: 0)
+pub fn Rendering.named<V, L>(pages: Rendering<V, L>, name: str) -> Option<SelectedView<V, L>> from { pages } {
+    let dot = name.rfind(".") ?? return .None
+    let row = pages.actions.get_view_str(name[0..dot]) ?? return .None
+    for i in 0..row.names.len() {
+        if row.names[i] == name { return .Some(selected_view<V, L>(row, i)) }
+    }
+    .None
+}
+
+priv fn for_action<V, L>(
+    pages: Rendering<V, L>, action: str, choose: ([Format], AcceptPolicy) -> Result<Format, Error>,
+) -> SelectedView<V, L> from { pages } fails { RenderingError } {
+    let row = pages.actions.get_view_str(action) ?? fail RenderingError.UnknownAction
+    let format = match choose(row.variants.formats(), row.variants.policy) {
+        .Ok(found) => found,
+        .Err(err) => fail RenderingError.Request(err),
+    }
+    let i = position(row.variants.formats, format) ?? fail RenderingError.UnknownTemplate
+    selected_view<V, L>(row, i)
+}
+
+/// Use a trusted target chosen by the application. A client _format value
+/// may select only a format offered by the already selected action.
+pub fn Rendering.resolve<V, L>(pages: Rendering<V, L>, req: http.Request, target: RenderTarget)
+    -> SelectedView<V, L> from { pages } fails { RenderingError } {
+    match target {
+        .Action(name) => for_action<V, L>(pages, name, { formats, policy => try policy.accepts(req, formats) })?,
+        .Query(name, params) => for_action<V, L>(pages, name, { formats, policy => try policy.accepts_query(req, formats, params) })?,
+        .Merged(name, inputs) => for_action<V, L>(pages, name, { formats, policy => try policy.accepts_params(req, formats, inputs) })?,
+        .Named(name) => pages.named(name) ?? fail RenderingError.UnknownTemplate,
+    }
+}
+
+/// Render only the selected view. Keep application status, content type,
+/// body and headers. Negotiated responses also vary on Accept.
+pub fn Rendering.respond<V, L>(pages: Rendering<V, L>, req: http.Request, target: RenderTarget,
+    render_view: (SelectedView<V, L>) -> http.Response) -> http.Response {
+    let reply = try { render_view(pages.resolve(req, target)?) } catch {
+        err => problem(.Text, err.status()),
+    }
+    if target is .Named(_) { return move reply }
+    vary_accept(move reply)
+}

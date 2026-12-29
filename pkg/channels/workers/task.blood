@@ -1,0 +1,107 @@
+namespace channelwork
+
+/// One cancellation waiter per running callback. A completed handler wakes
+/// the sleeper via structured cancellation. A revoked membership interrupts
+/// cooperative work without acquiring the owner's registry during sleep.
+priv fn cancellation(ctx: Context) -> Outcome needs { std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        let now = std.sys.Clock.now() / 1_000_000
+        if now >= ctx.deadline_ms { return .Timeout }
+        if ctx.cancelled() { return .Cancelled }
+        let remaining = std.num.min(20u64, ctx.deadline_ms - now)
+        std.tasks.sleep(std.time.millis(remaining.to_i64())) ?? return .Cancelled
+    }
+}
+
+priv fn invoke(ctx: Context, job: Job, config: Config) -> Outcome needs { Handler } {
+    if job.input.json is .Some(text) {
+        let restored = job.message.clone()
+        restored.payload = std.json.decode<std.json.Value>(text) ?? {
+            if job.join_key != 0 { return .Joined(denied("invalid payload")) }
+            return .Ready(refused("invalid payload"))
+        }
+        return invoke_channel(ctx, job, restored, config)
+    }
+    invoke_channel(ctx, job, job.message, config)
+}
+
+priv fn invoke_channel(ctx: Context, job: Job, message: channels.Message, config: Config)
+    -> Outcome needs { Handler } {
+    if job.join_key != 0 {
+        let plan = Handler.join(ctx, job.identity, message)
+        if !plan.fits(config.result_bytes) { return .TooLarge }
+        return .Joined(move plan)
+    }
+    if job.input.call != 0 {
+        let result = Handler.call(ctx, job.identity, message)
+        let .Some(answer) = move result else { return .Answered(.None) }
+        if !answer.fits(config.result_bytes, config.result_events) { return .TooLarge }
+        // Keep the common completion slot the size of a client action.
+        return .Answered(.Some(std.Box.new(move answer)))
+    }
+    let action = if job.input.inbox is .Some(kind) { Handler.inbox(ctx, job.identity, message, kind) }
+        else { Handler.perform(ctx, job.identity, message) }
+    if !action.fits(config.result_bytes, config.result_events) { return .TooLarge }
+    .Ready(move action)
+}
+
+priv fn invoke_work(ctx: Context, work: Work, config: Config) -> Outcome needs { Handler } {
+    match work {
+        .Channel(job) => invoke(ctx, job, config),
+        .Connect(job) => {
+            let decision = Handler.connect(ctx, job.request)
+            if !decision.fits(config.result_bytes) { return .TooLarge }
+            .Connected(move decision)
+        },
+    }
+}
+
+priv fn execute(pool: Pool, work: Work, peer: u64, generation: u64, deadline_ms: u64) -> Outcome
+    needs { Handler, std.sys.Clock, std.tasks.Tasks } {
+    let now = std.sys.Clock.now() / 1_000_000
+    if now >= deadline_ms { return .Timeout }
+    let ctx = Context { peer, deadline_ms, generation, state: pool.state.share() }
+    defer { release_registry(move ctx.state) }
+    if ctx.cancelled() { return .Cancelled }
+    pool.state.with_mutex { mut state => state.stats.active += 1 }
+    defer { pool.state.with_mutex { mut state => state.stats.active -= 1 } }
+    let result = race { invoke_work(ctx, work, pool.config), cancellation(ctx) }
+    if std.sys.Clock.now() / 1_000_000 >= ctx.deadline_ms { return .Timeout }
+    move result
+}
+
+priv fn worker(pool: Pool) needs { Handler, std.sys.Clock, std.tasks.Tasks } {
+    while !std.tasks.scope_cancelled() {
+        let work = pool.ready.recv() ?? break
+        let (peer, generation, deadline) = match work {
+            .Channel(job) => (job.peer, job_key(job), job.deadline_ms),
+            .Connect(job) => (0u64, job.ticket, job.deadline_ms),
+        }
+        let result = execute(pool, work, peer, generation, deadline)
+        let item = Finished { generation, connecting: peer == 0, result }
+        // At most one completion can occupy each reservation. Only shutdown
+        // can close the output queue before that reservation is released.
+        if pool.done.try_send(move item).is_err() { break }
+        signal(pool)
+    }
+}
+
+priv fn run(pool: Pool) needs { Handler, std.sys.Clock, std.tasks.Tasks } {
+    // Pick the handler once. The ordinary path performs no additional
+    // clock reads, locking or per-job bookkeeping.
+    if pool.config.timings {
+        provide { Timed(pool.config.timeout_ms) } { run_workers(pool) }
+    } else { run_workers(pool) }
+}
+
+priv fn run_workers(pool: Pool) needs { Handler, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        workers.reserve(pool.config.workers)
+        for _ in 0..pool.config.workers {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { worker(pool) }
+            workers.push_linear(move task)
+        }
+        for task in move workers { std.tasks.Task.join_ok<()>(move task) }
+    }
+}

@@ -1,0 +1,108 @@
+namespace durable
+
+priv fn retry(mut job: Job, now: u64) {
+    job.at = now
+    if job.request.deadline > 0 && now >= job.request.deadline {
+        job.state = .Expired
+        return
+    }
+    if job.attempts >= job.request.max_attempts {
+        job.state = .Exhausted
+        return
+    }
+    let delay = job.request.retry_ms
+    let remaining = job.attempts - 1
+    while remaining > 0 && delay > 0 && delay < job.request.max_retry_ms {
+        delay = std.num.min(delay * 2, job.request.max_retry_ms)
+        remaining -= 1
+    }
+    let when = now.saturating_add(delay)
+    if job.request.deadline != 0 && when >= job.request.deadline {
+        job.state = .Expired
+    } else if when == std.u64.MAX {
+        job.state = .Exhausted
+    } else {
+        job.state = .Pending
+        job.at = when
+    }
+}
+
+@derive(Eq)
+pub enum Poll { Idle, Continue, Ready(Delivery) }
+
+priv fn end_at(now: u64, duration_ms: u64, deadline: u64) -> u64 {
+    let end = now.saturating_add(duration_ms)
+    if deadline == 0 { end } else { std.num.min(end, deadline) }
+}
+
+priv fn tag(job: Job) -> Lease {
+    Lease { id: job.id, attempt: job.attempts, until: job.at }
+}
+
+/// Validate before recording a request or accepting a row from storage.
+pub fn Request.is_valid(r: Request) -> bool { valid(r) }
+pub fn Job.is_valid(job: Job) -> bool { valid_job(job) }
+
+/// Apply one due transition to an exclusively owned record. A storage
+/// adapter must persist the changed row before exposing a delivery. Idle
+/// leaves it unchanged. Continue persists recovery and requests another poll.
+pub fn Job.poll(mut job: Job, now: u64, duration_ms: u64) -> Poll fails { Error } {
+    if duration_ms == 0 || duration_ms > MAX_INTERVAL || now == std.u64.MAX { fail .Invalid }
+    if !valid_job(job) { fail .Storage }
+    if !active(job.state) || job.at > now { return .Idle }
+    // A receiver may already have acted. Neither a deadline nor the final
+    // attempt authorizes retry or discarding evidence of this handoff.
+    if job.state == .Delivering {
+        job.state = .Review
+        return .Continue
+    }
+    let deadline = job.request.deadline
+    if deadline != 0 && now >= deadline {
+        job.at = now
+        job.state = .Expired
+        return .Continue
+    }
+    if job.state == .Running {
+        let expired = job.at
+        retry(mut job, expired)
+        return .Continue
+    }
+    job.state = .Running
+    job.attempts += 1
+    job.started = now
+    job.at = end_at(now, duration_ms, deadline)
+    .Ready(Delivery { lease: tag(job), key: job.request.key.clone(), payload: job.request.payload.clone() })
+}
+
+priv fn owns(job: Job, lease: Lease, now: u64) fails { Error } {
+    if !valid_job(job) { fail .Storage }
+    if (job.state != .Running && job.state != .Delivering) || tag(job) != lease || now < job.started || now >= lease.until { fail .Stale }
+}
+
+pub fn Job.extend(mut job: Job, lease: Lease, now: u64, duration_ms: u64) -> Lease fails { Error } {
+    owns(job, lease, now)?
+    if duration_ms == 0 || duration_ms > MAX_INTERVAL { fail .Invalid }
+    let end = end_at(now, duration_ms, job.request.deadline)
+    if end <= job.at { fail .Invalid }
+    job.at = end
+    tag(job)
+}
+
+pub fn Job.finish(mut job: Job, lease: Lease, outcome: Outcome, now: u64) -> State fails { Error } {
+    owns(job, lease, now)?
+    job.at = now
+    match outcome {
+        .Complete => job.state = .Completed,
+        .Discard => job.state = .Exhausted,
+        .Unconfirmed => job.state = .Review,
+        .Retry => retry(mut job, now),
+    }
+    job.state
+}
+
+pub fn Job.cancel(mut job: Job, now: u64) -> bool {
+    if job.state != .Running && job.state != .Pending { return false }
+    job.state = .Cancelled
+    job.at = now
+    true
+}

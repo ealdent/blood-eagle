@@ -1,0 +1,161 @@
+namespace pulse
+
+test "async assign moves a typed worker result into a connected owner and rejects stale actions" {
+    let jobs = Jobs.new<str, Result<Vec<str>, str>>(1, 20)?
+    defer jobs.release()
+    let state = AsyncResult.deferred<Vec<str>, str>()
+    assert jobs.len() == 0 && state.loading().is_some()
+    let old = jobs.assign_async(mut state, "earlier", 1)?
+    let other = AsyncResult.new<Vec<str>, AsyncLoad, str>()
+    assert (try jobs.assign_async(mut other, "blocked", 1)) is .Err(.Full)
+    assert other.loading().is_none() && jobs.len() == 1
+    let fresh = jobs.assign_async(mut state, "latest", 2)?
+    assert jobs.consume_async(mut state, old, 3) is .Stale
+    assert !jobs.cancel_async(mut state, old, "ignored")
+    assert jobs.consume_async(mut state, fresh, 3) is .Pending
+    assert jobs.step({ _, input => .Ok([input.clone()]) })
+    assert jobs.consume_async(mut state, fresh, 4) is .Ready(_)
+    assert state.value() is .Some(items) && items.len() == 1 && items[0] == "latest"
+    let refresh = jobs.assign_async(mut state, "retry", 5)?
+    assert jobs.step({ _, _ => .Err("unavailable") })
+    assert jobs.consume_async(mut state, refresh, 6) is .Ready(_)
+    assert state.failure() is .Some(issue) && issue == "unavailable"
+    assert state.value() is .Some(kept) && kept.len() == 1 && kept[0] == "latest"
+    let reset = jobs.assign_async(mut state, "new source", 7, .Clear)?
+    assert state.value().is_none() && state.failure().is_none()
+    assert jobs.cancel_async(mut state, reset, "cancelled")
+    assert state.failure() is .Some(reason) && reason == "cancelled"
+    assert jobs.len() == 0 && state.ticket().is_none()
+}
+
+test "async assign defers work until connected and replaces only its active attempt at capacity" {
+    let jobs = Jobs.new<str, str>(1, 20)?
+    defer jobs.release()
+    let page = AsyncResult.deferred<str, str>()
+    assert page.loading().is_some() && page.ticket().is_none() && jobs.len() == 0
+    let initial = jobs.assign_async_with(page, "first", 1, |move draft| { move draft })
+    let .Ok(first) = initial else { fail Error.InvalidPatch }
+    let old = first.ticket() ?? fail Error.MissingKey
+    let called = false
+    let full = jobs.assign_async_with(page, "other owner", 2, |move draft| {
+        called = true
+        move draft
+    })
+    assert full is .Err(.Full) && !called
+    let replaced = jobs.assign_async_with(first, "second", 3, |move draft| {
+        assert jobs.state(old) == .Queued
+        move draft
+    })
+    let .Ok(second) = replaced else { fail Error.InvalidPatch }
+    let now = second.ticket() ?? fail Error.MissingKey
+    assert jobs.len() == 1 && now != old && jobs.state(old) == .Gone
+    let late = jobs.consume_async_with(second, old, 4, { output =>
+        called = true
+        .Ok(output.clone())
+    }, |move draft| { move draft })
+    assert late is .Stale && !called
+    let cancelled = jobs.cancel_async_with(second, old, "ignored", |move draft| {
+        called = true
+        move draft
+    })
+    assert cancelled.is_none() && !called
+    let waiting = jobs.consume_async_with(second, now, 4, { output => .Ok(output.clone()) }, |move draft| { move draft })
+    assert waiting is .Pending
+    assert jobs.step({ ticket, input =>
+        assert ticket == now && input == "second"
+        input.clone()
+    })
+    assert !jobs.step({ _, _ => "unexpected" })
+    let ready = jobs.consume_async_with(second, now, 5, { output => .Ok(output.clone()) }, |move draft| { move draft })
+    let .Ready(done) = ready else { fail Error.InvalidPatch }
+    assert done.value() is .Some(value) && value == "second"
+    assert done.loading().is_none() && done.failure().is_none() && jobs.len() == 0
+    assert jobs.consume_async_with(done, now, 6, { output => .Ok(output.clone()) }, |move draft| { move draft }) is .Stale
+}
+
+test "async assign retains the latest edits on failure and clears the old success on a requested reset" {
+    let jobs = Jobs.new<u64, u64>(1, 20)?
+    defer jobs.release()
+    let state = AsyncResult.success<str, AsyncLoad, str>("original")
+    let start = jobs.assign_async_with(state, 1, 1, |move draft| { move draft })
+    let .Ok(pending) = start else { fail Error.InvalidPatch }
+    let ticket = pending.ticket() ?? fail Error.MissingKey
+    assert pending.update({ value => "$value edited" })
+    assert jobs.step({ _, n => n })
+    let answer = jobs.consume_async_with(pending, ticket, 2, { _ => .Err("busy") }, |move draft| { move draft })
+    let .Ready(failed) = answer else { fail Error.InvalidPatch }
+    assert failed.value() is .Some(retained) && retained == "original edited"
+    assert failed.failure() is .Some(issue) && issue == "busy"
+    let reset = jobs.assign_async_with(failed, 2, 3, |move draft| { move draft }, .Clear)
+    let .Ok(blank) = reset else { fail Error.InvalidPatch }
+    let fresh = blank.ticket() ?? fail Error.MissingKey
+    assert blank.value().is_none() && blank.failure().is_none()
+    let stop = jobs.cancel_async_with(blank, fresh, "cancelled", |move draft| { move draft }) ?? fail Error.MissingKey
+    assert stop.loading().is_none() && stop.value().is_none()
+    assert stop.failure() is .Some(reason) && reason == "cancelled"
+    assert jobs.len() == 0 && jobs.state(fresh) == .Gone
+}
+
+test "async assign leaves a ready result retriable through failed starts, decoding, rendering and cancellation" {
+    let jobs = Jobs.new<u64, u64>(1, 10)?
+    defer jobs.release()
+    let idle = AsyncResult.new<str, AsyncLoad, str>()
+    let .Ok(state) = jobs.assign_async_with(idle, 7, 1, |move draft| { move draft }) else { fail Error.InvalidPatch }
+    let ticket = state.ticket() ?? fail Error.MissingKey
+    assert jobs.step({ _, n => n })
+    let replacement = try jobs.assign_async_with(state, 8, 2, |move draft| {
+        assert draft.ticket() != .Some(ticket)
+        fail Error.InvalidPatch
+    })
+    assert replacement is .Err(.InvalidPatch) && jobs.state(ticket) == .Ready
+    let cancel = try jobs.cancel_async_with(state, ticket, "cancel", |move draft| {
+        assert draft.failure().is_some() && draft.ticket().is_none()
+        fail Error.InvalidPatch
+    })
+    assert cancel is .Err(.InvalidPatch) && jobs.state(ticket) == .Ready
+    let decoding = try jobs.consume_async_with(state, ticket, 3, { _ => fail Error.InvalidPatch }, |move draft| { move draft })
+    assert decoding is .Err(.InvalidPatch) && jobs.state(ticket) == .Ready
+    let encoding = try jobs.consume_async_with(state, ticket, 4, { n => .Ok("value $n") }, |move draft| {
+        assert draft.value().is_some() && jobs.state(ticket) == .Delivering
+        fail Error.InvalidPatch
+    })
+    assert encoding is .Err(.InvalidPatch) && jobs.state(ticket) == .Ready
+    let retry = jobs.consume_async_with(state, ticket, 5, { n => .Ok("value $n") }, |move draft| { move draft })
+    let .Ready(complete) = retry else { fail Error.InvalidPatch }
+    assert complete.value() is .Some(saved) && saved == "value 7"
+    assert jobs.len() == 0
+}
+
+test "async assign teardown suppresses a running or delivering worker and expiry never publishes a draft" {
+    let jobs = Jobs.new<u64, u64>(1, 10)?
+    defer jobs.release()
+    let control = jobs.control()
+    defer control.release()
+    let idle = AsyncResult.success<str, AsyncLoad, str>("earlier")
+    let .Ok(one) = jobs.assign_async_with(idle, 1, 0, |move draft| { move draft }) else { fail Error.InvalidPatch }
+    assert jobs.step({ ticket, n =>
+        assert control.state(ticket) == .Running && control.retire_async(mut one)
+        n
+    })
+    assert one.loading().is_none() && one.value().is_some() && jobs.len() == 0
+    assert !jobs.retire_async(mut one)
+    let .Ok(two) = jobs.assign_async_with(one, 2, 1, |move draft| { move draft }) else { fail Error.InvalidPatch }
+    let second = two.ticket() ?? fail Error.MissingKey
+    assert jobs.step({ _, n => n })
+    let preview = two.clone()
+    let lost = jobs.consume_async_with(preview, second, 2, { n => .Ok("$n") }, |move draft| {
+        assert jobs.retire_async(mut two)
+        move draft
+    })
+    assert lost is .Gone && two.ticket().is_none() && two.failure().is_none()
+    let .Ok(three) = jobs.assign_async_with(two, 3, 3, |move draft| { move draft }) else { fail Error.InvalidPatch }
+    let third = three.ticket() ?? fail Error.MissingKey
+    assert jobs.step({ _, n => n })
+    let expired = jobs.consume_async_with(three, third, 13, { n => .Ok("$n") }, |move draft| { move draft })
+    assert expired is .Gone && jobs.len() == 0
+    let failed = three.rejected("expired")
+    assert failed.value() is .Some(saved) && saved == "earlier"
+    assert failed.loading().is_none() && failed.failure().is_some()
+    let cleared = failed.rejected("invalidated", .Clear)
+    assert cleared.value().is_none()
+}

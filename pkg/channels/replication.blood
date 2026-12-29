@@ -1,0 +1,183 @@
+namespace channels
+
+pub struct Replication {
+    pub nodes: u64 = 16
+    pub queue: pubsub.BufferLimits = pubsub.BufferLimits {}
+    pub per_node: presence.ReplicaLimits = presence.ReplicaLimits {}
+    pub max_publication_bytes: u64 = 262_144
+    pub allow_disconnect: bool = false
+}
+
+priv struct Owner {
+    incarnation: u64
+    replica: presence.Replica
+}
+
+priv struct Bridge {
+    node: u64 = 0
+    incarnation: u64 = 0
+    config: Replication = Replication {}
+    owners: Map<u64, Owner> = Map.new()
+    outbox: pubsub.Outbox = pubsub.Outbox.new(pubsub.BufferLimits {})
+    controlled: bool = false
+    directed: bool = false
+    routes: pubsub.PeerRoutes = pubsub.PeerRoutes.unrestricted()
+    groups: Set<str> = Set.new()
+    control_bytes: u64 = 0
+}
+
+/// Opt in before accepting the first local connection. The sole hub owner
+/// transfers publications and remote changes in the same order as callbacks.
+pub fn Hub.replicate(mut h: Hub, node: u64, incarnation: u64, config: Replication = Replication {}) -> bool {
+    if h.serial != 0 || h.bridge.node != 0 || !h.presence.set_origin(node, incarnation) { return false }
+    h.bridge = Bridge { node, incarnation, config: config.clone(), outbox: pubsub.Outbox.new(config.queue) }
+    true
+}
+
+pub fn Hub.attach(mut h: Hub, node: u64, incarnation: u64) -> bool {
+    if h.bridge.node == 0 || node == 0 || node == h.bridge.node || incarnation == 0 ||
+        !h.bridge.routes.includes(node) ||
+        h.bridge.owners.contains(node) || h.bridge.owners.len() >= h.bridge.config.nodes {
+        return false
+    }
+    let replica = presence.Replica.new(node, incarnation, h.bridge.config.per_node)
+    h.bridge.owners.insert(node, Owner { incarnation, replica })
+    true
+}
+
+pub fn Hub.remote_count(h: Hub) -> u64 { h.bridge.owners.len() }
+
+pub fn Hub.presence_state(h: Hub, topic: str) -> Map<str, presence.Group> {
+    let state = h.presence.list(topic)
+    for owner in h.bridge.owners.values_view() { owner.replica.append(topic, mut state) }
+    state
+}
+
+/// Do not let an oversized local-only topic cause a reset on unrelated links.
+priv fn exported(bridge: Bridge, topic: str, control: bool) -> bool {
+    if bridge.owners.is_empty() { return false }
+    if !bridge.routes.restricted() { return true }
+    for node in bridge.owners.keys_view() {
+        if bridge.routes.allows(node, topic, control) { return true }
+    }
+    false
+}
+
+priv fn record(mut bridge: Bridge, topic: str, event: str, payload: Payload) {
+    if !exported(bridge, topic, event.is_empty() && payload.bytes.is_some()) { return }
+    record_exported(mut bridge, topic, event, payload)
+}
+
+priv fn record_exported(mut bridge: Bridge, topic: str, event: str, payload: Payload) {
+    let bytes = topic.len().saturating_add(event.len()).saturating_add(payload_bytes(payload))
+    if bytes > bridge.config.max_publication_bytes {
+        bridge.outbox.invalidate()
+        return
+    }
+    let binary = payload.bytes.is_some()
+    let body = if payload.bytes is .Some(data) { data.clone() } else { std.bytes.of_str(payload.text) }
+    let _ = bridge.outbox.offer(pubsub.Publication { topic: topic.clone(), event: event.clone(), binary, body })
+}
+
+pub fn Hub.has_publications(h: Hub) -> bool { h.bridge.outbox.pending() }
+
+/// None marks a gap. Drop peer connections and send fresh snapshots.
+pub fn Hub.publications(mut h: Hub) -> Option<Vec<pubsub.Publication>> { h.bridge.outbox.drain() }
+
+/// Only this process's own devices belong in the snapshot. Other owners
+/// publish their own state. A local-only join has no presence record.
+pub fn Hub.local_snapshot(h: Hub, budget: Option<pubsub.BufferLimits> = .None) -> Option<Vec<pubsub.Publication>> {
+    h.local_snapshot_for(0, budget)
+}
+
+/// Select the destination before encoding device metadata or charging the
+/// reconnect budget. Restricted backends require a named remote node.
+pub fn Hub.local_snapshot_for(h: Hub, node: u64, budget: Option<pubsub.BufferLimits> = .None)
+    -> Option<Vec<pubsub.Publication>> {
+    if !h.bridge.routes.includes(node) { return .None }
+    let batch = pubsub.Outbox.new(budget ?? h.bridge.config.queue)
+    let limit = h.bridge.config.max_publication_bytes
+    for topic in h.presence.topics() {
+        if !h.bridge.routes.allows(node, topic) { continue }
+        if topic.len() >= limit { return .None }
+        let complete = h.presence.snapshot<pubsub.Outbox>(topic, limit - topic.len(), mut batch,
+            { mut out, body => out.offer(pubsub.Publication {
+                topic: topic.clone(), event: "", body: std.bytes.of_str(body),
+            }) })
+        if !complete { return .None }
+    }
+    batch.drain()
+}
+
+/// Validate peer JSON without materializing an object graph. A matching
+/// local interceptor can still request a decoded message during delivery.
+priv fn object_body(body: [u8]) -> bool {
+    let cursor = std.json.Cursor.new(body)
+    let kind = cursor.kind() ?? return false
+    if kind != .Object { return false }
+    cursor.skip_value() ?? return false
+    cursor.at_end()
+}
+
+/// Apply a message from one ordered link without recording it for forwarding.
+/// Empty names carry public presence diffs or an authenticated binary control.
+pub fn Hub.relay(mut h: Hub, node: u64, incarnation: u64, move p: pubsub.Publication) -> bool {
+    let pending = ChannelEndings {}
+    relay_packet(mut h, node, incarnation, move p, mut pending)
+}
+
+priv fn relay_packet(mut h: Hub, node: u64, incarnation: u64, move p: pubsub.Publication,
+    mut pending: ChannelEndings) -> bool {
+    if !valid_name(p.topic) || p.topic.len() > h.limits.membership.topic_bytes ||
+        p.size() > h.bridge.config.max_publication_bytes { return false }
+    let .Some(index) = h.bridge.owners.index_of_opt(node) else { return false }
+    let owners = h.bridge.owners.values_view_mut()
+    if owners[index].incarnation != incarnation { return false }
+    if !h.bridge.routes.permits(node, p) { return true }
+    if p.event.is_empty() && p.binary { return queue_disconnect(mut h.bridge, p.topic, p.body) }
+    let subscribed = !h.bus.members(p.topic).is_empty() ||
+        (!p.event.is_empty() && !h.sources.destinations.is_empty() && !h.sources.routes.members(p.topic).is_empty())
+    if !p.event.is_empty() && !valid_name(p.event) { return false }
+    let message = if p.event.is_empty() {
+        let text = std.bytes.Bytes.from_vec(move p.body).into_str() ?? return false
+        let diff = std.json.decode<presence.Diff>(text) ?? return false
+        if !subscribed && !h.metadata.rooms.contains(p.topic) {
+            return (try owners[index].replica.apply_owned(p.topic, move diff)).is_ok()
+        }
+        if (try owners[index].replica.apply(p.topic, diff)).is_err() { return false }
+        return presence_change(mut h, p.topic, .None, move diff, false)
+    } else if p.binary {
+        if !subscribed && !h.feed.watches(p.topic) { return true }
+        Push { event: p.event, payload: Payload.binary(move p.body) }
+    } else {
+        if !object_body(p.body) { return false }
+        if !subscribed && !h.feed.watches(p.topic) { return true }
+        let text = std.bytes.Bytes.from_vec(move p.body).into_str() ?? return false
+        if !text.starts_with("{") { text = text.trim() }
+        Push { event: p.event, payload: Payload { text: move text } }
+    }
+    if !deliver_peer(mut h, p.topic, message, mut pending) { return false }
+    capture(mut h.feed, p.topic, message, .Some(pubsub.Origin { node, incarnation }))
+    true
+}
+
+/// A close from a superseded incarnation is harmless. Notify local observers
+/// of each affected topic while preserving every other owner's records.
+pub fn Hub.detach(mut h: Hub, node: u64, incarnation: u64) -> bool {
+    let .Some(current) = h.bridge.owners.get_view(node) else { return false }
+    if current.incarnation != incarnation { return false }
+    let .Some(old) = h.bridge.owners.remove(node) else { return false }
+    for topic in old.replica.topics() {
+        if !h.metadata.rooms.is_empty() { watch_departure(mut h.metadata, topic, old.replica) }
+        if h.bus.members(topic).is_empty() { continue }
+        let .Some(text) = old.replica.departure_json(topic, h.limits.queue_bytes, h.limits.fetch) else {
+            // Every subscriber needs this complete change, and no queue
+            // can fit even the unframed payload. Avoid a giant allocation.
+            for id in h.bus.members(topic) { refuse_mailbox(mut h.mail, id) }
+            continue
+        }
+        let event = Push { event: "presence_diff", payload: Payload { text: move text } }
+        if (try deliver(mut h, topic, .None, event)).is_err() { return false }
+    }
+    true
+}

@@ -1,0 +1,124 @@
+/// The group and this notification are server-only. Peer input cannot
+/// select the group or its recipients. Each reader obtains the latest
+/// bounded public record from the application, not from a client message.
+namespace phxboard
+
+priv const CENSUS_GROUP: str = "survey:swifts"
+
+priv fn wake_census(bus: publisher.Publisher) -> bool {
+    bus.notify(CENSUS_GROUP, channels.Push { event: "swifts-published" }) is .Queued(_)
+}
+
+priv fn census_request(message: channels.Message) -> bool {
+    if message.event != "event" { return false }
+    let name = message.payload.get_view("event") ?? return false
+    census_events().handles(name.as_str_view() ?? return false)
+}
+
+priv fn census_apply(
+    mut station: Station, census: Census, bus: publisher.Publisher,
+    form: controller.Params, event: CensusEvent,
+) -> (channels.Payload, u16) fails { pulse.Error } {
+    let state = station.session.state()
+    if !equal_token(state.csrf, form.require("_csrf_token") ?? "") { fail .InvalidToken }
+    let .Some(current) = state.team else { fail .MissingKey }
+    if station.session.version() != station.projection.version() { fail .InvalidPatch }
+    let (next, notify) = census_edit(census, current, form, event)?
+    if notify && state.observer && !wake_census(bus) {
+        next.draft.stage = .Delayed
+    }
+    let status = match next.draft.stage {
+        .Invalid => 422u16, .Conflict(_) => 409u16, _ => 303u16,
+    }
+    let editor_only = next.published.revision == current.published.revision && next.draft.base == current.draft.base
+    let response = census_reply(mut station.session, mut station.projection, next, editor_only)?
+    (move response, status)
+}
+
+priv fn census_reply(
+    mut session: pulse.Session<Weather>, mut wire: phxview.Projection, next: CensusView, editor_only: bool,
+) -> channels.Payload fails { pulse.Error } {
+    let version = session.version()
+    if editor_only {
+        return session.dispatch_region_with(version, "tally-draft", { old =>
+            let proposed = old.clone()
+            proposed.team = .Some(next.clone())
+            pulse.Component.render<Weather>(move proposed, { data => census_form(data)? })?
+        }, { candidate, patch => wire.reply_payload(candidate, patch)? }) ?? fail pulse.Error.InvalidPatch
+    }
+    session.dispatch_with(version, { old, _ =>
+        let proposed = old.clone()
+        proposed.team = .Some(next.clone())
+        pulse.Transition.render<Weather>(move proposed, { data => weather_frame(data)? })?
+    }, { candidate, patch => wire.reply_payload(candidate, patch)? }) ?? fail pulse.Error.InvalidPatch
+}
+
+priv fn census_submit(
+    mut board: Board, id: u64, parent: str, message: channels.Message,
+    census: Census, bus: publisher.Publisher,
+) -> channels.Action fails { pulse.Error } {
+    if board.summary.is_some() { fail .InvalidToken }
+    let station = board.station.take() ?? fail .MissingKey
+    defer restore(mut board, move station)
+    let request = station.gate.read(id, parent, message, station.projection) ?? fail .InvalidToken
+    let .Event(event) = request else { fail .InvalidPatch }
+    let post = census_events().read(event) ?? fail .InvalidPatch
+    let form = controller.parse(post.body, text_limits()) ?? fail .InvalidPatch
+    let intent = match post.phase {
+        .Change => CensusEvent.Change, .Recover => CensusEvent.Recover, .Submit => CensusEvent.Submit,
+    }
+    let (reply, _) = census_apply(mut station, census, bus, form, intent)?
+    channels.Action { reply: .Ok(move reply) }
+}
+
+priv fn census_native(
+    mut board: Board, census: Census, bus: publisher.Publisher, form: controller.Params, mode: Mode,
+) -> http.Response {
+    let station = board.station.take() ?? return http.Response.empty(404)
+    let result = try census_apply(mut station, census, bus, form, .Submit)
+    restore(mut board, move station)
+    let status = match result {
+        .Ok((_, code)) => code,
+        .Err(reason) => return observer_error(reason),
+    }
+    if status == 303 {
+        let model = board.log.state().model
+        return http.Response.empty(303).with_header("Location", path(model.root, model.stars))
+    }
+    http.Response.html(status, page(board, mode) ?? return unavailable())
+}
+
+/// Replace only the published region, even if a focused draft has not
+/// reached the server yet. Duplicate and reordered hints collapse here.
+priv fn census_refresh(mut station: Station, census: Census) -> Option<channels.Push> fails { pulse.Error } {
+    let .Some(held) = station.session.state().team else { return .None }
+    let .Some(newest) = newer_count(census, held.published.revision) else { return .None }
+    let cid = station.projection.id("census") ?? fail pulse.Error.MissingKey
+    let update = station.projection.send_update(mut station.session, cid, { key, old =>
+        if key != "census" { fail pulse.Error.InvalidPatch }
+        let proposed = old.clone()
+        let team = proposed.team.take() ?? fail pulse.Error.MissingKey
+        team.published = newest.clone()
+        proposed.team = .Some(move team)
+        pulse.Component.render<Weather>(move proposed, { data => census_card(data)? })?
+    }) ?? fail pulse.Error.InvalidPatch
+    .Some(move update)
+}
+
+priv fn census_changed(
+    mut board: Board, census: Census, id: u64, message: channels.Message,
+) -> channels.Action fails { pulse.Error } {
+    let station = board.station.take() ?? fail .MissingKey
+    defer restore(mut board, move station)
+    if !station.gate.bound(id) || message.topic != "lv:${station.projection.root()}" ||
+        message.event != "swifts-published" || message.binary.is_some() ||
+        station.session.state().team.is_none() { fail .InvalidToken }
+    let .Some(update) = census_refresh(mut station, census)? else { return channels.Action {} }
+    channels.Action { pushes: [move update] }
+}
+
+priv fn census_reload(mut board: Board, census: Census) fails { pulse.Error } {
+    let station = board.station.take() ?? return
+    defer restore(mut board, move station)
+    let _ = census_refresh(mut station, census)?
+}

@@ -1,0 +1,187 @@
+namespace mailer
+
+priv struct Writer {
+    buffer: std.bytes.Bytes,
+    limit: u64,
+}
+
+priv fn Writer.add(mut w: Writer, value: str) fails { Error } {
+    if value.len() > w.limit - w.buffer.len() { fail .Limit }
+    w.buffer.push_str(value)
+}
+
+priv fn Writer.bytes(mut w: Writer, value: [u8]) fails { Error } {
+    if value.len > w.limit - w.buffer.len() { fail .Limit }
+    w.buffer.push_bytes(value)
+}
+
+// RFC 2047 limits encoded words to 75 characters. With the UTF-8 and
+// Base64 delimiters, a chunk of 45 input bytes uses 72. Use at most 39
+// for the first word so even "Reply-To: " fits the 76-byte line limit.
+// Fold only between words, without splitting a UTF-8 scalar.
+priv fn Writer.words(mut w: Writer, value: str) fails { Error } {
+    let at = 0u64
+    let word: [u8; 60] = [0; 60]
+    while at < value.len() {
+        if at > 0 { w.add("\r\n ")? }
+        let count = if at == 0 { 39u64 } else { 45u64 }
+        let stop = std.num.min(at + count, value.len())
+        while !value.is_char_boundary(stop) { stop -= 1 }
+        let used = std.enc.base64_encode_into(value[at..stop], .Standard, mut word)
+        w.add("=?UTF-8?B?")?
+        w.bytes(word[0..used])?
+        w.add("?=")?
+        at = stop
+    }
+}
+
+priv fn Writer.address(mut w: Writer, name: str, address: str) fails { Error } {
+    if !name.is_empty() {
+        w.words(name)?
+        w.add("\r\n ")?
+    }
+    w.add("<")?
+    w.add(address)?
+    w.add(">")?
+}
+
+priv fn Writer.group(
+    mut w: Writer, field: str, group: [Mailbox], canonical: [str], start: u64,
+) fails { Error } {
+    if group.is_empty() { return () }
+    w.add("$field: ")?
+    for i in 0..group.len() {
+        if i > 0 { w.add(",\r\n ")? }
+        w.address(group[i].name, canonical[start + i])?
+    }
+    w.add("\r\n")?
+}
+
+// Convert a text entity to canonical CRLF before MIME encoding. No newline
+// is appended to the source content. Binary attachments bypass this step.
+priv fn canonical_text(text: str) -> str {
+    let result = ""
+    std.text.reserve(mut result, text.len())
+    let at = 0u64
+    let start = 0u64
+    while at < text.len() {
+        let b = text.byte(at)
+        if b != '\r' && b != '\n' { at += 1; continue }
+        result.push(text[start..at])
+        result.push("\r\n")
+        at += 1
+        if b == '\r' && at < text.len() && text.byte(at) == '\n' { at += 1 }
+        start = at
+    }
+    result.push(text[start..text.len()])
+    move result
+}
+
+priv fn Writer.encode(mut w: Writer, bytes: [u8]) fails { Error } {
+    w.add("Content-Transfer-Encoding: base64\r\n\r\n")?
+    if bytes.len == 0 { w.add("\r\n")?; return () }
+    let line: [u8; 76] = [0; 76]
+    let at = 0u64
+    while at < bytes.len {
+        // 57 bytes encode to one 76-character line.
+        let end = std.num.min(at + 57, bytes.len)
+        let used = std.enc.base64_encode_into(bytes[at..end], .Standard, mut line)
+        w.bytes(line[0..used])?
+        w.add("\r\n")?
+        at = end
+    }
+}
+
+priv fn Writer.entity(mut w: Writer, media: str, text: str) fails { Error } {
+    w.add("Content-Type: ")?
+    w.add(media)?
+    w.add("; charset=UTF-8\r\n")?
+    if !text.contains("\n") && !text.contains("\r") {
+        w.encode(text)?
+    } else {
+        w.encode(canonical_text(text))?
+    }
+}
+
+// Constant boundary tokens are disjoint from the Base64 alphabet. Every
+// content line is Base64, and each MIME nesting level uses a different token.
+priv fn Writer.body(mut w: Writer, body: Body) fails { Error } {
+    match body {
+        .Text(text) => w.entity("text/plain", text)?,
+        .Html(html) => w.entity("text/html", html)?,
+        .Both { text, html } => {
+            w.add("Content-Type: multipart/alternative; boundary=\"=_eagle_alt\"\r\n\r\n")?
+            w.add("--=_eagle_alt\r\n")?
+            w.entity("text/plain", text)?
+            w.add("--=_eagle_alt\r\n")?
+            w.entity("text/html", html)?
+            w.add("--=_eagle_alt--\r\n")?
+        },
+    }
+}
+
+priv fn Writer.content(mut w: Writer, message: Message) fails { Error } {
+    if message.attachments.is_empty() {
+        w.body(message.body)?
+        return ()
+    }
+    w.add("Content-Type: multipart/mixed; boundary=\"=_eagle_files\"\r\n\r\n")?
+    w.add("--=_eagle_files\r\n")?
+    w.body(message.body)?
+    for file in message.attachments {
+        let filename = ""
+        std.url.encode_component(mut filename, file.filename)
+        w.add("--=_eagle_files\r\nContent-Type: ")?
+        w.add(file.media_type)?
+        w.add("\r\nContent-Disposition: attachment;\r\n filename*=UTF-8''")?
+        w.add(filename)?
+        w.add("\r\n")?
+        w.encode(file.data.view_of())?
+    }
+    w.add("--=_eagle_files--\r\n")?
+}
+
+/// Assemble an RFC 5322 wire image and a separate SMTP envelope. The caller
+/// owns uniqueness of key within the sender's domain. Reuse both key and
+/// timestamp for retries of the same intended notification.
+pub fn Message.prepare(message: Message, key: str, instant: std.time.Timestamp, limits: Limits = Limits {})
+    -> Prepared fails { Error } {
+    check_key(key)?
+    let utc = std.time.utc(instant)
+    if utc.date.year < 1900 { fail .InvalidTime }
+    check_text(message.subject, 1024)?
+    if message.subject.trim().is_empty() { fail .InvalidHeader }
+    let size = payload(message, limits)?
+    let sender = message.sender.canonical()?
+    let at = sender.find("@") ?? fail .InvalidAddress
+    let domain = sender[at + 1..sender.len()].clone()
+    let id = "$key@$domain"
+    let destinations = recipients(message, limits.recipients)?
+    let reserve = std.num.min(limits.wire_bytes, size + size / 2 + 512)
+    let w = Writer { limit: limits.wire_bytes, buffer: std.bytes.Bytes.with_capacity(reserve) }
+    let date = std.time.format_civil(utc, "%a, %d %b %Y %T +0000")
+    w.add("Date: ")?
+    w.add(date)?
+    w.add("\r\nMessage-ID: <")?
+    w.add(id)?
+    w.add(">\r\nFrom: ")?
+    w.address(message.sender.name, sender)?
+    w.add("\r\n")?
+    if message.reply_to is .Some(reply) {
+        let address = reply.canonical()?
+        w.add("Reply-To: ")?
+        w.address(reply.name, address)?
+        w.add("\r\n")?
+    }
+    if message.to.is_empty() && message.cc.is_empty() {
+        w.add("To: undisclosed-recipients:;\r\n")?
+    }
+    w.group("To", message.to, destinations, 0)?
+    w.group("Cc", message.cc, destinations, message.to.len())?
+    w.add("Subject: ")?
+    w.words(message.subject)?
+    w.add("\r\nMIME-Version: 1.0\r\n")?
+    w.content(message)?
+    let image = w.buffer.into_str() ?? fail .InvalidHeader
+    Prepared { id, sender, recipients: destinations, image }
+}

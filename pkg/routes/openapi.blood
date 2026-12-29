@@ -1,0 +1,227 @@
+namespace routes
+
+priv fn string_value(value: str) -> std.json.Value {
+    .Str { value: value.clone() }
+}
+
+priv fn numeric_value(n: u64) -> std.json.Value {
+    .Number { value: std.json.Number { text: "$n" } }
+}
+
+/// Preserve unknown type names without inventing fields.
+priv fn schema(type_name: str) -> std.json.Value {
+    let raw = type_name.replace("std.", "")
+    let start: u64 = 0
+    let end = raw.len()
+    if raw.starts_with("Option<") && raw.ends_with(">") {
+        start = 7
+        end -= 1
+    }
+    let array = end >= start + 5 && raw[start..end].starts_with("Vec<") && raw.byte(end - 1) == '>'
+    if array {
+        start += 4
+        end -= 1
+    }
+    let atom: view str = raw[start..end]
+    let result = std.json.object()
+    if atom == "str" {
+        result.push("type", string_value("string"))
+    } else if atom == "Uuid" && type_name.contains("std.Uuid") {
+        result.push("type", string_value("string"))
+        result.push("format", string_value("uuid"))
+    } else if atom == "bool" {
+        result.push("type", string_value("boolean"))
+    } else if atom == "u8" || atom == "u16" || atom == "u32" || atom == "u64" {
+        result.push("type", string_value("integer"))
+        result.push("minimum", numeric_value(0))
+    } else if atom == "i8" || atom == "i16" || atom == "i32" || atom == "i64" {
+        result.push("type", string_value("integer"))
+    } else if atom == "f32" || atom == "f64" {
+        result.push("type", string_value("number"))
+    } else if !atom.is_empty() {
+        result.push("x-blood-type", string_value(atom.to_owned()))
+    }
+    if array {
+        let list = std.json.object()
+        list.push("type", string_value("array"))
+        list.push("items", result.finish())
+        return list.finish()
+    }
+    result.finish()
+}
+
+priv fn parameter(
+    name: str, location: str, required: bool, type_name: str, wildcard: bool,
+) -> std.json.Value {
+    let field = std.json.object()
+    field.push("name", string_value(name))
+    field.push("in", string_value(location))
+    field.push("required", .Bool { value: required })
+    field.push("schema", schema(type_name))
+    if wildcard { field.push("x-blood-catch-all", .Bool { value: true }) }
+    field.finish()
+}
+
+priv fn operation_parameters(mut out: std.json.ObjectBuilder, route: Route, t: Template, names: Set<str>) fails { DeclarationError } {
+    let parameters = std.buf.new<std.json.Value>()
+    for field in t.fields {
+        let ty = "str"
+        for p in route.operation.params {
+            if p.location == .Path && p.wire_name == field.name { ty = p.type_name.clone() }
+        }
+        parameters.push(parameter(field.name, "path", true, ty, field.wildcard))
+    }
+    let seen: Set<str> = Set.new()
+    let multipart = !route.operation.multipart.is_empty()
+    let media = ""
+    let body_type = ""
+    let required = false
+    for p in route.operation.params {
+        let location = match p.location {
+            .Query => "query",
+            .Header => "header",
+            .Cookie => "cookie",
+            .Path => {
+                let present: bool = for field in t.fields {
+                    if field.name == p.wire_name { break true }
+                } else { false }
+                if !present { fail invalid(route.pattern, "documented path field is missing from the pattern") }
+                "path"
+            },
+            .Body | .Form | .RawBody => {
+                if multipart && p.location == .Body {
+                    fail invalid(route.pattern, "cannot combine JSON body parameters with multipart fields")
+                }
+                if multipart && p.location == .RawBody {
+                    if media.is_empty() { required = required || p.required }
+                    continue
+                }
+                // A raw copy may accompany a parsed JSON body. Only the parsed
+                // form determines the accepted media type in that case.
+                if media.is_empty() || p.location != .RawBody {
+                    media = if p.location == .Body { "application/json" }
+                        else if p.location == .Form { "application/x-www-form-urlencoded" }
+                        else { "application/octet-stream" }
+                    body_type = p.type_name.clone()
+                    required = p.required
+                }
+                continue
+            },
+        }
+        let key = if location == "header" { std.text.lower(p.wire_name) } else { p.wire_name.clone() }
+        if key.is_empty() || !seen.insert("$location:$key") {
+            fail invalid(route.pattern, "empty or duplicate documented parameter")
+        }
+        if location != "path" {
+            parameters.push(parameter(p.wire_name, location, p.required, p.type_name, false))
+        }
+    }
+    if parameters.len() > 0 { out.push("parameters", .List { items: parameters }) }
+    if !media.is_empty() || multipart {
+        let content = std.json.object()
+        if !media.is_empty() {
+            let payload = std.json.object()
+            if media == "application/octet-stream" {
+                let binary = std.json.object()
+                binary.push("type", string_value("string"))
+                binary.push("format", string_value("binary"))
+                payload.push("schema", binary.finish())
+            } else if media == "application/json" && registered_schema(body_type, names) is .Some(value) {
+                payload.push("schema", value)
+            } else {
+                payload.push("schema", schema(body_type))
+            }
+            content.push(media, payload.finish())
+        }
+        if multipart {
+            let (form, needed) = multipart_document(route)?
+            content.push("multipart/form-data", form)
+            if media.is_empty() { required = required || needed }
+        }
+        let body = std.json.object()
+        body.push("required", .Bool { value: required })
+        body.push("content", content.finish())
+        out.push("requestBody", body.finish())
+    }
+}
+
+priv fn operation(route: Route, names: Set<str>, replies: [Reply], slots: Vec<u64>)
+    -> std.json.Value fails { DeclarationError } {
+    let out = std.json.object()
+    out.push("operationId", string_value("route_${route.id}"))
+    if !route.operation.summary.is_empty() { out.push("summary", string_value(route.operation.summary)) }
+    if route.max_body is .Some(limit) { out.push("x-max-body-bytes", numeric_value(limit)) }
+    if route.encoding == .Encoded { out.push("x-blood-encoded-params", .Bool { value: true }) }
+    operation_parameters(mut out, route, template(route), names)?
+    out.push("responses", responses(route, names, replies, slots)?)
+    out.finish()
+}
+
+/// Convert a wildcard to OpenAPI template syntax, also computing the unnamed
+/// path shape. OpenAPI cannot distinguish /{id} from /*rest at the same path.
+priv fn document_path(route: Route) -> (str, str) {
+    let t = template(route)
+    let template_path = ""
+    let shape = ""
+    let at: u64 = 0
+    for field in t.fields {
+        template_path.push(t.pattern[at..field.start])
+        template_path.push("{${field.name}}")
+        shape.push(t.pattern[at..field.start])
+        shape.push("{}")
+        at = field.end
+    }
+    template_path.push(t.pattern[at..])
+    shape.push(t.pattern[at..])
+    (template_path, shape)
+}
+
+/// Generate an OpenAPI 3.1 description for one host. Private source hints,
+/// handler names, pipeline names and service names stay in inventory only.
+pub fn openapi(table: [Route], title: str, version: str) -> str fails { http.RouteConflict, DeclarationError } {
+    openapi_with(table, title, version, [])?
+}
+
+/// Resolve explicitly registered JSON body and response types to OpenAPI
+/// components by exact name, including lists of registered objects. Additional
+/// status codes and response headers are indexed by route ID during export.
+pub fn openapi_with(table: [Route], title: str, version: str, schemas: [ObjectSchema], replies: [Reply] = [])
+    -> str fails { http.RouteConflict, DeclarationError } {
+    let _ = compile(table)?
+    let names = component_names(schemas)?
+    let index = reply_index(table, replies)?
+    let patterns: Map<str, str> = Map.new()
+    let groups: Map<str, Vec<u64>> = Map.new()
+    for i in 0..table.len() {
+        if invalid_literal(table[i].pattern) { fail invalid(table[i].pattern, "expected an encoded origin path") }
+        let (path, shape) = document_path(table[i])
+        if patterns.get_view(shape) is .Some(previous) {
+            if previous != table[i].pattern { fail invalid(table[i].pattern, "ambiguous OpenAPI path template") }
+        } else {
+            patterns.insert(move shape, table[i].pattern.clone())
+        }
+        let slot = groups.ensure(move path, [])
+        groups.push_at(slot, i)
+    }
+    let paths = std.json.object()
+    for i in 0..groups.len() {
+        let methods = std.json.object()
+        for slot in groups.values_view()[i] {
+            let route = table[slot]
+            let verb = std.text.lower(http.method_name(route.method))
+            let key = if route.method == .Connect || route.method == .Query { "x-blood-$verb" } else { verb.clone() }
+            let slots = index.get_view(route.id) ?? fail invalid(route.pattern, "missing response index")
+            methods.push(key, operation(route, names, replies, slots)?)
+        }
+        paths.push(groups.keys_view()[i], methods.finish())
+    }
+    let info = std.json.object()
+    info.push("title", string_value(title))
+    info.push("version", string_value(version))
+    let doc = std.json.object()
+    doc.push("openapi", string_value("3.1.0"))
+    doc.push("info", info.finish())
+    doc.push("paths", paths.finish())
+    if !schemas.is_empty() { doc.push("components", components(schemas, names)?) }
+    std.json.encode(doc.finish())
+}

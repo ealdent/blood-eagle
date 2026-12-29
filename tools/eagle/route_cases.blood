@@ -1,0 +1,139 @@
+namespace eagle
+
+/// One example owned by the application. Never send its path, host or
+/// captures to the compiled binary or include them in a failure message.
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RouteExample {
+    path: str,
+    method: str = "GET",
+    status: u16 = 200,
+    host: str = "",
+    sni: str = "",
+    handler: str = "",
+    id: Option<u32> = .None,
+    params: Option<Vec<str>> = .None,
+    allow: str = "",
+}
+
+priv struct RouteCase {
+    method: http.Method,
+    example: RouteExample,
+}
+
+@derive(Copy, std.Json)
+priv struct CaseTotals {
+    checked: u64,
+    verified: u64,
+}
+
+priv fn route_case(move item: RouteExample, position: u64) -> RouteCase fails { generator.Error } {
+    let verb = inventory_method(std.text.ascii_upper_str(item.method)) ?? fail error("case $position has an invalid HTTP method")
+    if item.path.len() > 8192 || !item.path.starts_with("/") || item.path.starts_with("//") {
+        fail error("case $position needs a local path of up to 8192 bytes")
+    }
+    let bytes: [u8] = item.path
+    for byte in bytes {
+        if byte <= 32 || byte == 127 { fail error("case $position needs a percent-encoded path") }
+    }
+    if !item.sni.is_empty() && item.host.is_empty() {
+        fail error("case $position needs a host for server-name selection")
+    }
+    let success = item.status == 200
+    let identifies = item.id.is_some() || !item.handler.trim().is_empty()
+    if success != identifies || (!success && item.params.is_some()) {
+        fail error("case $position needs an id or handler only for a 200 match")
+    }
+    if item.status != 405 && !item.allow.is_empty() { fail error("case $position can check allow only for status 405") }
+    if !success && item.status != 404 && item.status != 405 && (item.status != 421 || item.sni.is_empty()) {
+        fail error("case $position expects a route match, a miss, a method mismatch or a server-name mismatch")
+    }
+    item.path = route_path(item.path)?
+    RouteCase { method: verb, example: move item }
+}
+
+priv fn parse_cases(source: str) -> Vec<RouteCase> fails { generator.Error } {
+    let raw = std.json.decode<Vec<RouteExample>>(source) ?? fail error("expected a JSON array of route cases")
+    if raw.is_empty() || raw.len() > 4096 { fail error("provide 1 to 4096 route cases") }
+    let result: Vec<RouteCase> = []
+    for item in move raw {
+        let position = result.len() + 1
+        result.push(route_case(move item, position)?)
+    }
+    result
+}
+
+priv fn read_cases(file: str) -> Vec<RouteCase> needs { std.sys.Fs } fails { generator.Error, std.sys.IoError } {
+    if file.is_empty() { return [] }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(file, 1048576)?
+    let source = std.bytes.to_str(bytes.view_of()) ?? fail error("expected UTF-8 route cases")
+    parse_cases(source)?
+}
+
+priv fn mismatched_case(code: str, position: u64, id: Option<u32> = .None) -> RouteFinding {
+    RouteFinding { code: code.clone(), id, reason: "case $position" }
+}
+
+/// Use the already-validated host router. A name is required for any
+/// inventory with explicit hosts, even if the same path exists elsewhere.
+priv fn check_case(sites: routes.Hosts, named: bool, rows: [RouteRow], index: Map<u32, u64>,
+    input: RouteCase, position: u64) -> Option<RouteFinding> {
+    let want = input.example
+    if named && want.host.is_empty() { return .Some(mismatched_case("case_missing_host", position)) }
+    let authority = if want.host.is_empty() { "localhost" } else { want.host }
+    let resolution = if want.sni.is_empty() {
+        try sites.resolve(authority, input.method, want.path)
+    } else {
+        let name: [u8] = want.sni
+        try sites.resolve(authority, input.method, want.path, .Some(name))
+    }
+    let found: Option<u32> = .None
+    let status: u16 = match resolution {
+        .Err(err) => err.status,
+        .Ok(.Missing) => 404,
+        .Ok(.WrongMethod { allow }) => {
+            if !want.allow.is_empty() && want.allow != allow {
+                return .Some(mismatched_case("case_wrong_allow", position))
+            }
+            405
+        },
+        .Ok(.Matched { id, params }) => {
+            if want.id.is_some() && want.id != .Some(id) {
+                return .Some(mismatched_case("case_wrong_id", position, .Some(id)))
+            }
+            if !want.handler.is_empty() {
+                let .Some(slot) = index.lookup(id) else {
+                    return .Some(mismatched_case("case_unknown_id", position, .Some(id)))
+                }
+                if want.handler != rows[slot].handler {
+                    return .Some(mismatched_case("case_wrong_handler", position, .Some(id)))
+                }
+            }
+            if want.params is .Some(values) && params != values {
+                return .Some(mismatched_case("case_wrong_params", position, .Some(id)))
+            }
+            found = .Some(id)
+            200
+        },
+    }
+    if status == want.status { return .None }
+    .Some(RouteFinding {
+        code: "case_wrong_status", id: found, reason: "case $position expected ${want.status}, found $status",
+    })
+}
+
+priv fn check_cases(sites: routes.Hosts, rows: [RouteRow], examples: [RouteCase], mut report: RouteReport) {
+    let named = false
+    let lookup: Map<u32, u64> = Map.new()
+    for i in 0..rows.len {
+        if !rows[i].host_pattern.is_empty() { named = true }
+        if rows[i].id is .Some(id) { lookup.insert(id, i) }
+    }
+    let verified: u64 = 0
+    for i in 0..examples.len {
+        if check_case(sites, named, rows, lookup, examples[i], i + 1) is .Some(issue) {
+            report.errors.push(move issue)
+        } else { verified += 1 }
+    }
+    report.cases = .Some(CaseTotals { checked: examples.len, verified })
+}

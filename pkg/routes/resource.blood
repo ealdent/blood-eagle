@@ -1,0 +1,171 @@
+namespace routes
+
+@derive(Copy, Eq, Show)
+pub enum Action { Index, New, Create, Show, Edit, Update, Delete }
+
+/// A resource reserves eight consecutive IDs starting at first_id.
+/// Subsets and singletons leave holes so existing IDs never shift.
+pub struct Resource {
+    pub first_id: u32,
+    pub path: str,
+    pub controller: str,
+    pub param: str = "id",
+    pub singleton: bool = false,
+    pub only: Option<Vec<Action>> = .None,
+    pub except: Vec<Action> = [],
+    /// Defaults for the actions and nested member and collection scopes.
+    pub metadata: Metadata = Metadata {},
+    pub source: str = "",
+    pub sources: Vec<Source> = [],
+    pub focused_test: str = "",
+    pub inline_handler: bool = false,
+}
+
+priv fn check_actions(spec: Resource, actions: [Action]) fails { DeclarationError } {
+    for i in 0..actions.len() {
+        if actions[i] == .Index && spec.singleton {
+            fail invalid(spec.path, "a singleton has no index action")
+        }
+        for prior in 0..i {
+            if actions[i] == actions[prior] { fail invalid(spec.path, "repeated action in resource selection") }
+        }
+    }
+}
+
+priv fn check_resource_key(path: str, key: str) fails { DeclarationError } {
+    // A parameter denotes one capture. A nested template could otherwise
+    // change the path and arity of every descendant.
+    if key.is_empty() { fail invalid(path, "expected a single member parameter name") }
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if b <= 32 || b == 127 || b == '/' || b == '{' || b == '}' || b == '*' || b == '?' || b == '#' {
+            fail invalid(path, "expected a single member parameter name")
+        }
+    }
+}
+
+priv fn check_resource(spec: Resource) fails { DeclarationError } {
+    check_prefix(spec.path)?
+    if spec.path == "" || spec.controller == "" || (!spec.singleton && spec.param == "") {
+        fail invalid(spec.path, "expected resource path, controller and member parameter")
+    }
+    if !spec.singleton { check_resource_key(spec.path, spec.param)? }
+    if spec.first_id >= std.u32.MAX - 7 {
+        fail invalid(spec.path, "eight consecutive IDs must fit below u32.MAX")
+    }
+    if spec.only is .Some(only) {
+        if !spec.except.is_empty() {
+            fail invalid(spec.path, "choose one of only and except")
+        }
+        check_actions(spec, only)?
+    }
+    check_actions(spec, spec.except)?
+}
+
+priv fn member_path(spec: Resource) -> str {
+    if spec.singleton { return spec.path.clone() }
+    join_path(spec.path, "/{${spec.param}}")
+}
+
+/// The collection prefix excludes the member capture and carries the
+/// same public defaults. Declare additional collection routes under it.
+pub fn Scope.collection(scope: Scope, spec: Resource) -> Scope fails { DeclarationError } {
+    check_resource(spec)?
+    scope.nest(Scope { prefix: spec.path.clone(), metadata: spec.metadata.clone() })?
+}
+
+/// The same capture name must occupy the shared HTTP path prefix.
+/// Use Links.with_member_key to present a local name to the parent handler.
+pub fn Scope.member(scope: Scope, spec: Resource) -> Scope fails { DeclarationError } {
+    check_resource(spec)?
+    scope.nest(Scope { prefix: member_path(spec), metadata: spec.metadata.clone() })?
+}
+
+priv fn action_name(action: Action) -> str {
+    match action {
+        .Index => "index", .New => "new", .Create => "create", .Show => "show",
+        .Edit => "edit", .Update => "update", .Delete => "delete",
+    }
+}
+
+// This order defines the reserved IDs for both declaration and dispatch.
+priv const ACTIONS: [(Action, http.Method); 8] = [
+    (.Index, .Get), (.New, .Get), (.Create, .Post), (.Show, .Get),
+    (.Edit, .Get), (.Update, .Patch), (.Update, .Put), (.Delete, .Delete),
+]
+
+/// Resolve application actions and selected IDs without hard-coding offsets.
+/// Compute once using the same resource that supplies the route table.
+@derive(Copy)
+pub struct ResourceActions {
+    priv first: u32,
+    priv enabled: [bool; 8],
+    priv count: u64,
+}
+
+pub fn Resource.actions(spec: Resource) -> ResourceActions fails { DeclarationError } {
+    check_resource(spec)?
+    let slots = ResourceActions { first: spec.first_id, enabled: [false; 8], count: 0 }
+    for i in 0..ACTIONS.len() {
+        let (action, _) = ACTIONS[i]
+        if spec.singleton && action == .Index { continue }
+        if spec.except.contains(action) { continue }
+        if spec.only is .Some(only) {
+            if !only.contains(action) { continue }
+        }
+        slots.enabled[i] = true
+        slots.count += 1
+    }
+    slots
+}
+
+/// Number of declarations. Update has both PATCH and PUT slots.
+pub fn ResourceActions.len(slots: ResourceActions) -> u64 { slots.count }
+
+/// The default update ID selects PATCH. Pass .Some(.Put) for replacement.
+/// The method is the declaration's method, before implicit HEAD fallback.
+@budget(max_heap_allocs: 0)
+pub fn ResourceActions.id(
+    slots: ResourceActions, action: Action, method: Option<http.Method> = .None,
+) -> Option<u32> {
+    for i in 0..ACTIONS.len() {
+        if !slots.enabled[i] { continue }
+        let (name, verb) = ACTIONS[i]
+        if name == action && (method.is_none() || method == .Some(verb)) { return .Some(slots.first + i.to_u32()) }
+    }
+    .None
+}
+
+/// Match a selected ID from the same table. Absent actions leave holes.
+@budget(max_heap_allocs: 0)
+pub fn ResourceActions.lookup(slots: ResourceActions, id: u32) -> Option<(Action, http.Method)> {
+    if id < slots.first { return .None }
+    let offset = (id - slots.first).to_u64()
+    if offset >= ACTIONS.len() || !slots.enabled[offset] { return .None }
+    .Some(ACTIONS[offset])
+}
+
+/// Generate standard resource actions, including PATCH and PUT for update.
+pub fn Scope.resources(scope: Scope, spec: Resource) -> Vec<Route> fails { DeclarationError } {
+    let slots = spec.actions()?
+    let member = member_path(spec)
+    let result: Vec<Route> = Vec.with_capacity(slots.len())
+    for i in 0..ACTIONS.len() {
+        let id = spec.first_id + i.to_u32()
+        let (action, method) = slots.lookup(id) ?? continue
+        let pattern = match action {
+            .Index | .Create => spec.path.clone(),
+            .New => join_path(spec.path, "/new"),
+            .Edit => join_path(member, "/edit"),
+            .Show | .Update | .Delete => member.clone(),
+        }
+        result.push(scope.route(Route {
+            id, method, pattern,
+            handler: qualify(spec.controller, action_name(action)),
+            metadata: spec.metadata.clone(),
+            source: spec.source.clone(), sources: spec.sources.clone(),
+            focused_test: spec.focused_test.clone(), inline_handler: spec.inline_handler,
+        })?)
+    }
+    result
+}

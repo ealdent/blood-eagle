@@ -1,0 +1,82 @@
+namespace presence
+
+priv fn public_fields(topic: str, keys: [str], context: Map<str, std.json.Value>) -> Map<str, Profile> {
+    assert !keys.is_empty() && topic == "books"
+    if context.contains("expect-batch") { assert keys.len() == 3 }
+    let result: Map<str, Profile> = Map.new()
+    let display = context.get("display") ?? return result
+    for key in keys {
+        let info = Profile {}
+        match key {
+            "reader" => {
+                info.fields.insert("name", display.clone())
+                info.fields.insert("a\nb", .Bool { value: true })
+            },
+            "invalid" => { info.fields.insert("metas", .Null) },
+            "large" => { info.fields.insert("data", .Str { value: std.text.join(Vec.filled<str>(200, "α"), "") }) },
+            _ => continue,
+        }
+        result.insert(key.clone(), move info)
+    }
+    let other = Profile {}
+    other.fields.insert("hidden", .Bool { value: true })
+    result.insert("absent", move other)
+    result
+}
+
+priv fn directory() -> Fetch {
+    let config = Fetch { load: public_fields, profile_bytes: 64 }
+    config.context.insert("display", .Str { value: "García \"A\"" })
+    config
+}
+
+test "one batched lookup enriches a complete group without overriding metas or inventing keys" {
+    let t = Tracker.new(Limits {})
+    let config = directory()
+    config.context.insert("expect-batch", .Bool { value: true })
+    let _ = t.track("books", 1, "reader", Map.new())?
+    let _ = t.track("books", 2, "reader", Map.new())?
+    let _ = t.track("books", 3, "invalid", Map.new())?
+    let _ = t.track("books", 4, "large", Map.new())?
+    let expected = r#"{"reader":{"metas":[{"phx_ref":"1"},{"phx_ref":"2"}],"name":"García \"A\"","a\nb":true},"invalid":{"metas":[{"phx_ref":"3"}]},"large":{"metas":[{"phx_ref":"4"}]}}"#
+    let exact = StateWriter.new(expected.len())
+    assert t.write_state("books", mut exact)
+    assert exact.finish_with("books", config) == .Some(expected.clone())
+    let short = StateWriter.new(expected.len() - 1)
+    assert t.write_state("books", mut short) && short.finish_with("books", config).is_none()
+    assert StateWriter.new(2).finish_with("books", config) == .Some("{}")
+}
+
+test "a local profile is projected over changes and owner loss without entering replica metadata" {
+    let t = Tracker.new(Limits {})
+    assert t.set_origin(1, 2)
+    let replica = Replica.new(1, 2)
+    replica.apply("books", t.track("books", 1, "reader", Map.new())?)?
+    let change = t.update("books", 1, Map.new())?
+    replica.apply("books", change)?
+    let provider = directory()
+    let text = change.encode_with("books", provider, 512) ?? ""
+    assert text.contains("phx_ref_prev") && text.contains("García")
+    assert change.encode_with("books", provider, text.len()) == .Some(text.clone())
+    assert change.encode_with("books", provider, text.len() - 1).is_none()
+    let decoded = std.json.decode<Diff>(text)?
+    assert std.json.encode(decoded) == std.json.encode(change)
+    let departure = replica.departure_json("books", 512, .Some(provider.clone())) ?? ""
+    assert departure.contains("García") && departure.contains("1.2.2")
+    assert !std.json.encode(t.list("books")).contains("García")
+}
+
+test "profile lookup enforces limits independently for each stored public key" {
+    let provider = directory()
+    assert provider.profile("books", "reader").is_some()
+    assert provider.profile("books", "large").is_none()
+    assert provider.profile("books", "invalid").is_none()
+    assert provider.profile("books", "other").is_none()
+    provider.profile_bytes = 0
+    assert provider.profile("books", "reader").is_none()
+    let t = Tracker.new(Limits {})
+    let _ = t.track("books", 1, "reader", Map.new())?
+    let writer = StateWriter.new(512)
+    assert t.write_state("books", mut writer)
+    assert writer.finish_with("books", provider) == .Some(std.json.encode(t.list("books")))
+}

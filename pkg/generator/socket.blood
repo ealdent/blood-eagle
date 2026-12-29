@@ -1,0 +1,238 @@
+namespace generator
+
+priv fn add_presence(mut plan: Plan, p: Project, f: Feature) {
+    let source = r#"namespace @app@
+
+priv fn @key@_presence(identity: str) -> channels.Tracking {
+    let entry = channels.Tracking { key: identity.clone() }
+    entry.meta.insert("status", .Str { value: "online" })
+    entry
+}
+
+priv fn @key@_status(message: channels.Message) -> channels.Action {
+    let invalid = channels.Action { reply: .Error(channels.Payload.empty()) }
+    let field = message.payload.get("status") ?? return invalid
+    let .Some(value) = field.as_str() else { return invalid }
+    if value != "online" && value != "away" { return invalid }
+    let meta: Map<str, std.json.Value> = Map.new()
+    meta.insert("status", .Str { value: value.clone() })
+    channels.Action { reply: .Ok(channels.Payload.empty()), update_presence: .Some(move meta) }
+}
+"#
+    let tests = r##"namespace @app@
+
+test "@model@ presence advertises status on a joined topic" {
+    provide { SocketRegistry } {
+        let peer = channels.SocketHandler.join(1, "guest", channels.Message {
+            topic: "@key@:lobby", event: "phx_join",
+        })
+        assert peer.accept && peer.presence.is_some()
+        let payload = std.json.decode<std.json.Value>(r#"{"status":"away"}"#)?
+        let action = channels.SocketHandler.handle(1, "guest", channels.Message {
+            topic: "@key@:lobby", event: "status", payload,
+        })
+        assert action.update_presence.is_some()
+    }
+}
+"##
+    let key = snake(f.model)
+    plan.create(p.file("${key}_presence.blood"), template(source, p, f))
+    let checks = if scoped_socket(p) { scoped_channel_test(true) } else { tests }
+    plan.create(p.file("${key}_presence_tests.blood"), template(checks, p, f))
+}
+
+priv fn add_transport(mut plan: Plan, p: Project, f: Feature) {
+    if f.kind == "socket" { add_socket(mut plan, p, f) }
+    if f.kind == "channel" { add_channel(mut plan, p, f) }
+    if f.kind == "presence" { add_presence(mut plan, p, f) }
+}
+
+// Keep unused arguments explicit even for an empty socket or a socket
+// with only read-only update subscriptions.
+priv fn socket_parameters(peer: bool, subject: bool, packet: bool, guarded: bool) -> str {
+    let id = if peer { "id" } else { "_id" }
+    let user = if guarded { "token" } else if subject { "identity" } else { "_identity" }
+    let message = if packet { "message" } else { "_message" }
+    "$id: u64, $user: str, $message: channels.Message"
+}
+
+priv fn socket_registry(p: Project) -> str {
+    if !contains_kind(p, "socket") { return "" }
+    let scoped = scoped_socket(p)
+    let workers = channel_workers(p)
+    let limits = worker_limits(p)
+    let pool_info = if limits {
+        r#",
+            worker_events: policy.events.clone(), workers: policy.workers, max_in_flight: policy.max_in_flight,
+            per_channel: policy.per_channel, timeout_ms: policy.timeout_ms,
+            result_bytes: policy.result_bytes, result_events: policy.result_events"#
+    } else if workers { ", worker_events: socket_worker_config().events" } else { "" }
+    let inline = if limits { ", worker_events: [], workers: 0, max_in_flight: 0, per_channel: 0, timeout_ms: 0, result_bytes: 0, result_events: 0" }
+        else if workers { ", worker_events: []" } else { "" }
+    let metadata = if limits {
+        r#",
+    worker_events: Vec<str>, workers: u64, max_in_flight: u64, per_channel: u64,
+    timeout_ms: u64, result_bytes: u64, result_events: u64"#
+    } else if workers { ", worker_events: Vec<str>" } else { "" }
+    let socket_name = ""
+    let joins = ""
+    let events = ""
+    let topics = ""
+    for f in p.features {
+        let key = snake(f.model)
+        if f.kind == "socket" { socket_name = key.clone() }
+        if push_resource(f) {
+            joins.push(join_updates(p, f))
+            let source = p.file("${f.plural}_${ui_stem(p)}.blood")
+            topics.push("        SocketTopic { topic: \"pulse/$key\", presence: false, source: \"$source\"$inline },\n")
+        }
+        if f.kind != "channel" { continue }
+        let tracked = by_model(p, "presence", f.model).is_some()
+        let join = r#"        if @key@_matches(message.topic)@authorized@ {
+            let answer = @key@_join(id, identity, message)
+@track@            return answer
+        }
+"#
+        let receive = r#"        if @key@_matches(message.topic)@authorized@ {
+@status@            return @key@_event(id, identity, message)
+        }
+"#
+        let track = if tracked { "            if answer.accept { answer.presence = .Some(${key}_presence(identity)) }\n" } else { "" }
+        let status = if tracked { "            if message.event == \"status\" { return ${key}_status(message) }\n" } else { "" }
+        let check = if scoped { r#" && message.topic == "@key@:$identity""# } else { "" }
+        joins.push(join.replace("@authorized@", check).replace("@key@", key).replace("@track@", track))
+        events.push(receive.replace("@authorized@", check).replace("@key@", key).replace("@status@", status))
+        let file = p.file("${key}_channel.blood")
+        let suffix = if scoped { "{subject}" } else { "*" }
+        topics.push("        SocketTopic { topic: \"$key:$suffix\", presence: $tracked, source: \"$file\"$pool_info },\n")
+    }
+    let body = r#"@derive(std.Json)
+priv struct SocketTopic { topic: str, presence: bool, source: str@metadata@ }
+
+priv fn socket_topics() -> Vec<SocketTopic> {
+@policy@    [
+@topics@    ]
+}
+
+priv layer SocketRegistry@args@: channels.SocketHandler@needs@ {
+    fn connect(req: channels.Connect) -> Option<str> { @socket@_socket_connect(req@config@) }
+
+    fn join(@join_args@) -> channels.Join {
+@who_join@@joins@        channels.Join { accept: false }
+    }
+
+    fn handle(@event_args@) -> channels.Action {
+@who_handle@@handler@    }
+
+    fn leave(_id: u64, _identity: str, _topic: str) {}
+}
+
+"#
+    if !routed_socket(p) {
+        body.push(r#"priv layer SocketPages: socket.Requests needs { endpoint.Application } {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        endpoint.Application.routes(mut builder)?
+    }
+
+    fn reply(req: http.Request) -> http.Response {
+        endpoint.Application.reply(req)
+    }
+}
+
+"#)
+    }
+    let guarded = scoped && !topics.is_empty()
+    let handlers = !events.is_empty()
+    let identify = handlers || has_private_updates(p)
+    let join_args = socket_parameters(handlers, identify, !topics.is_empty(), guarded)
+    let event_args = socket_parameters(handlers, handlers, handlers, guarded)
+    let check = "        let _ = socket_subject(token) ?? return "
+    let lookup = "        let identity = socket_subject(token) ?? return "
+    let who_join = if identify { lookup.clone() } else { check.clone() }
+    let who_handle = if handlers { lookup.clone() } else { check.clone() }
+    let connected = phoenix_pages(p)
+    if connected { topics.push(phoenix_topics(p, limits)) }
+    if phoenix_uploads(p) {
+        let source = p.file("registry.blood")
+        topics.push("        SocketTopic { topic: \"lvu:*\", presence: false, source: \"$source\"$inline },\n")
+    }
+    let policy = if connected { "pulse_worker_config()" } else { "socket_worker_config()" }
+    let handler = if workers && handlers { "        socket_event(id, identity, message)\n" }
+        else { "$events        channels.Action { reply: .Error(channels.Payload.empty()) }\n" }
+    let out = body.replace("@socket@", socket_name).replace("@joins@", joins)
+        .replace("@metadata@", metadata)
+        .replace("@policy@", if limits && (handlers || connected) { "    let policy = $policy\n" } else { "" })
+        .replace("@handler@", handler).replace("@topics@", topics)
+        .replace("@args@", if scoped { "(config: session.Config, keys: session.Keys)" } else { "" })
+        .replace("@needs@", if scoped { " needs { SocketSessions, std.sys.Clock, std.sys.Random }" } else { "" })
+        .replace("@config@", if scoped { ", config, keys" } else { "" })
+        .replace("@join_args@", join_args).replace("@event_args@", event_args)
+        .replace("@who_join@", if guarded { "${who_join}channels.Join { accept: false }\n" } else { "" })
+        .replace("@who_handle@", if guarded { "${who_handle}channels.Action { close: true }\n" } else { "" })
+    if contains_kind(p, "logger") && !routed_socket(p) {
+        let timed = r#"    fn worker_reply(req: http.Request, received_ns: u64) -> Option<http.Response> {
+        endpoint.Application.worker_reply(req, received_ns)
+    }
+
+    fn reply(req: http.Request)"#
+        out = out.replace("    fn reply(req: http.Request)", timed)
+    }
+    if mounted_socket(p) { out.push(mount_diagnostics(p, socket_name)) }
+    if workers { out.push(worker_dispatch(events)) }
+    if phoenix_pages(p) { out.push(phoenix_socket(p)) }
+    if pushes_updates(p) { out.push(publish_changes(p)) }
+    out
+}
+
+priv fn socket_command(p: Project) -> str {
+    if !contains_kind(p, "socket") { return "" }
+    r#"    if mode == "channels" {
+        std.sys.Stdio.write_out("${std.json.encode(socket_topics())}\n") ?? return 1
+        return 0
+    }
+"#
+}
+
+priv fn socket_startup(p: Project) -> str {
+    let body = r#"    let workers = http.WorkerConfig {
+        workers: cfg.workers, offload: http.OffloadOptions { max_in_flight: cfg.max_in_flight },
+    }
+@pool@    provide { endpoint.SharedSite(move table), SocketPages@registry@ } {
+        try {
+            let listener = @listen@?
+            defer { std.sys.Net.close(move listener) ?? () }
+            @serve@(listener, signals, @options@, workers)?
+            0
+        } catch {
+            std.sys.IoError { kind, path } => startup_failed("$path ${kind.message()}"),
+            http.WorkerLimitExceeded { .. } => startup_failed("too many workers"),
+            _ => @transport_error@,
+        }
+    }
+"#
+    let guarded = scoped_socket(p)
+    let workers = channel_workers(p)
+    let required = if guarded { ", channels.SocketHandler, channels.Guard" } else { "" }
+    if guarded && workers && !socket_session_reads(p) { required.push(", auth.Accounts") }
+    if phoenix_pages(p) {
+        required.push(", PulsePages")
+    }
+    if guarded && (phoenix_pages(p) || (workers && socket_session_reads(p))) { required.push(", SocketSessions") }
+    let layers = if guarded { "" } else { ", SocketRegistry" }
+    if !guarded && (workers || routed_socket(p)) { layers.push(", channels.Guard.Allow") }
+    if workers { layers.push(", SocketWorker") }
+    let serve = if workers { "pool.serve_on" }
+        else if guarded { "socket.serve_bounded_guarded_on" } else { "socket.serve_bounded_on" }
+    let options = if mounted_socket(p) {
+        r#"mounted_options(cfg.response_ms ?? SOCKET_RESPONSE_MS) ?? return startup_failed("invalid socket mounts")"#
+    } else if p.runtime >= 1 { "socket.Options { response_ms: cfg.response_ms ?? SOCKET_RESPONSE_MS }" }
+        else { "socket.Options {}" }
+    if routed_socket(p) { return routed_socket_startup(p, options, layers, required) }
+    if mounted_socket(p) {
+        body = "    let options = $options\n$body"
+        options = "options"
+    }
+    let handler = body.replace("@registry@", layers).replace("@serve@", serve).replace("@options@", options)
+        .replace("@pool@", if workers { socket_pool_startup() } else { "" })
+    transport_entry(p, move handler, required)
+}

@@ -1,0 +1,172 @@
+/// Decode browser requests at the channel boundary. Authorizing the root,
+/// session, destination and individual action remains the application's job.
+namespace phxview
+
+pub struct JoinRequest {
+    pub root: str
+    pub token: str
+    pub path: str
+    pub params: std.json.Value
+    pub navigating: bool = false
+    pub flash: Option<str> = .None
+}
+
+/// LiveSocket keeps the redirect field when reconnecting a replacement
+/// view. Its mount count distinguishes a fresh navigation from a rejoin.
+/// Treat this as a presentation hint only, never authorization.
+pub fn JoinRequest.rejoining(request: JoinRequest) -> bool {
+    request.mount_count() > 0
+}
+
+pub struct Event {
+    pub kind: str
+    pub name: str
+    pub target: Option<str>
+    pub cid: Option<u64> = .None
+    pub value: std.json.Value
+    pub meta: std.json.Value
+    pub uploads: std.json.Value = .Null
+}
+
+pub enum Request {
+    Event(Event),
+    Patch(str),
+    Acknowledge(std.json.Value),
+}
+
+pub fn topic_root(topic: str) -> Option<str> {
+    if !topic.starts_with("lv:") { return .None }
+    let root = topic[3..topic.len()]
+    if !valid_root(root) { return .None }
+    .Some(root.clone())
+}
+
+priv fn field(obj: std.json.Value, name: str) -> str fails { Error } {
+    let item = obj.get_view(name) ?? fail .InvalidMessage
+    item.as_str() ?? fail .InvalidMessage
+}
+
+/// Accept an absolute LiveSocket URL only for an exact configured origin.
+/// Keep the query and fragment for the app to interpret or reject.
+priv fn destination(payload: std.json.Value, origin: str, key: str = "url") -> str fails { Error } {
+    let value = payload.get_view(key) ?? fail .InvalidMessage
+    let url = value.as_str_view() ?? fail .InvalidMessage
+    if origin.is_empty() || url.len() <= origin.len() || !url.starts_with(origin) ||
+        url.byte(origin.len()) != '/' { fail .InvalidRoute }
+    let local = html.Url.parse_local(url[origin.len()..url.len()].clone()) ?? fail .InvalidRoute
+    local.into_str()
+}
+
+/// Navigation joins reuse the current root ticket for a different path.
+/// Explicitly opt in only within an application-controlled live session.
+/// Always reauthorize the precise destination before mounting the next view.
+pub fn join_request(
+    message: channels.Message, origin: str, navigation: bool = false,
+) -> JoinRequest fails { Error } {
+    if message.event != "phx_join" || message.binary.is_some() { fail .InvalidMessage }
+    let root = topic_root(message.topic) ?? fail .InvalidRoot
+    let payload = message.payload
+    let navigating = payload.get_view("redirect").is_some()
+    if navigating {
+        if !navigation { fail .Unsupported }
+        if payload.get_view("url").is_some() { fail .InvalidMessage }
+    }
+    let params = payload.get_view("params") ?? fail .InvalidMessage
+    if !params.is_object() { fail .InvalidMessage }
+    let token = field(payload, "session")?
+    if token.is_empty() { fail .InvalidMessage }
+    let path = destination(payload, origin, if navigating { "redirect" } else { "url" })?
+    let flash: Option<str> = .None
+    if payload.get_view("flash") is .Some(value) {
+        if !value.is_null() {
+            if !navigating { fail .Unsupported }
+            let ticket = value.as_str() ?? fail .InvalidTicket
+            if !valid_flash(ticket) { fail .InvalidTicket }
+            flash = .Some(ticket)
+        }
+    }
+    JoinRequest { root, token, path, params: params.to_owned(), navigating, flash }
+}
+
+priv fn browser_event_kind(payload: std.json.Value, value: std.json.Value) -> str from {} fails { Error } {
+    let marker = payload.get_view("type") ?? fail .InvalidMessage
+    // execJS defaults to null for lifecycle bindings and direct calls.
+    // Keep that source distinct from an explicit LiveSocket.js().push.
+    if marker.is_null() {
+        if !value.is_object() { fail .InvalidMessage }
+        return "exec"
+    }
+    let kind = marker.as_str() ?? fail .InvalidMessage
+    match kind {
+        "form" => if !value.is_str() { fail .InvalidMessage },
+        // ViewHook.pushEvent and pushEventTo carry arbitrary JSON.
+        // Preserve the received value for application-level validation.
+        "hook" => (),
+        "click" | "keydown" | "keyup" | "focus" | "blur" | "js" | "remove" =>
+            if !value.is_object() { fail .InvalidMessage },
+        _ => fail .Unsupported,
+    }
+    kind
+}
+
+priv fn read_event(p: Projection, payload: std.json.Value, files: bool) -> Event fails { Error } {
+    let name = field(payload, "event")?
+    if name.is_empty() || name.len() > 128 { fail .InvalidMessage }
+    let value = payload.get_view("value") ?? fail .InvalidMessage
+    let kind = browser_event_kind(payload, value)?
+    let uploads = std.json.Value.Null
+    if payload.get_view("uploads") is .Some(data) {
+        if !data.is_object() { fail .InvalidMessage }
+        if data.len() > 0 {
+            if !files || kind != "form" { fail .Unsupported }
+            uploads = data.to_owned()
+        }
+    }
+    let target: Option<str> = .None
+    let component_id: Option<u64> = .None
+    if payload.get_view("cid") is .Some(cid) {
+        if !cid.is_null() {
+            let number = cid.as_u64() ?? fail .InvalidMessage
+            let key = p.key(number) ?? fail .UnknownTarget
+            target = .Some(key.to_owned())
+            component_id = .Some(number)
+        }
+    }
+    let meta = std.json.Value.Null
+    if payload.get_view("meta") is .Some(data) {
+        if !data.is_object() { fail .InvalidMessage }
+        meta = data.to_owned()
+    }
+    Event { kind, name, target, cid: component_id, value: value.to_owned(), meta, uploads }
+}
+
+/// A delayed browser acknowledgement must never retire an active component.
+priv fn retirement(p: Projection, payload: std.json.Value, destroyed: bool) -> std.json.Value fails { Error } {
+    let ids = payload.get_view("cids") ?? fail .InvalidMessage
+    if !ids.is_array() || ids.len() > 4096 { fail .InvalidMessage }
+    let removed = std.buf.new<std.json.Value>()
+    for i in 0..ids.len() {
+        let item = ids.at_view(i) ?? fail .InvalidMessage
+        let cid = item.as_u64() ?? fail .InvalidMessage
+        if destroyed && cid != 0 && cid < p.next && p.key(cid).is_none() {
+            removed.push(std.json.Value.from_u64(cid))
+        }
+    }
+    if destroyed { member("cids", .List { items: removed }) }
+    else { std.json.object().finish() }
+}
+
+/// Only call after verifying that this connection joined this exact root.
+/// Accept file metadata only for explicitly enabled form events.
+pub fn Projection.read(
+    p: Projection, message: channels.Message, origin: str, files: bool = false,
+) -> Request fails { Error } {
+    if message.topic != "lv:${p.root}" || message.binary.is_some() { fail .InvalidMessage }
+    match message.event {
+        "event" => .Event(read_event(p, message.payload, files)?),
+        "live_patch" => .Patch(destination(message.payload, origin)?),
+        "cids_will_destroy" => .Acknowledge(retirement(p, message.payload, false)?),
+        "cids_destroyed" => .Acknowledge(retirement(p, message.payload, true)?),
+        _ => fail .Unsupported,
+    }
+}

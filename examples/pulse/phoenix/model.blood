@@ -1,0 +1,327 @@
+/// A private log of sightings. Native submissions and LiveView events
+/// validate the same intents and ultimately dispatch the same transition.
+namespace phxboard
+
+priv struct Bird {
+    species: str
+    starred: bool = false
+}
+
+priv struct Log {
+    root: str
+    csrf: str
+    next: u64 = 4
+    stars: bool = false
+    draft: str = ""
+    issue: str = ""
+    notice: str = ""
+    automatic: bool = false
+    external: bool = false
+    photos: bool = false
+    track_fields: bool = true
+    weather: Option<html.Html> = .None
+    import_box: ImportBox = ImportBox {}
+}
+
+/// A full reload can arrive before its original peer has left. Only the
+/// corresponding fresh document mount should install the one-shot banner.
+priv struct DocumentNotice {
+    stars: bool
+    text: str
+}
+
+priv struct Board {
+    log: pulse.Session<pulse.StreamPage<Log, Bird>>
+    wire: phxview.Projection
+    items_version: u64 = 0
+    ticket: str
+    script: str = "/log.js"
+    tab: str = ""
+    main_target: Option<publisher.Target> = .None
+    document_notice: Option<DocumentNotice> = .None
+    summary: Option<SummaryView> = .None
+    outline: Option<OutlineView> = .None
+    flash: phxview.Flash<str> = phxview.Flash.new<str>()
+    transfer: phxview.FileSet
+    writer: ListWriter = ListWriter {}
+    station: Option<Station> = .None
+}
+
+priv fn mount(
+    root: str, csrf: str, ticket: str, automatic: bool = false, track_fields: bool = true, external: bool = false,
+    photos: bool = false,
+) -> Board fails { html.Error, pulse.Error, phxview.Error } {
+    let birds = pulse.Stream.new<Bird>(40)?
+    let _ = birds.put("bird-1", Bird { species: "Brown pelican" })?
+    let _ = birds.put("bird-2", Bird { species: "Black oystercatcher", starred: true })?
+    let _ = birds.put("bird-3", Bird { species: "Snowy egret" })?
+    let model = Log { root: root.clone(), csrf: csrf.clone(), automatic, track_fields, external, photos }
+    if photos {
+        if external { fail pulse.Error.InvalidLimits }
+        model.import_box = photo_box()
+    }
+    let state = pulse.StreamPage<Log, Bird> { model, items: move birds }
+    let log = pulse.Session.mount<pulse.StreamPage<Log, Bird>>(move state, { model => render(model)? })?
+    let wire = phxview.Projection.mount(root, log)?
+    let reference = log.state().model.import_box.state.reference.clone()
+    let limits = if photos { photo_limits() } else { import_limits(automatic, external) }
+    let transfer = phxview.FileSet.new(wire, reference, move limits, "upload") ?? fail pulse.Error.InvalidLimits
+    Board { log, wire, ticket: ticket.clone(), transfer }
+}
+
+priv fn path(root: str, stars: bool) -> str {
+    if stars { "/log/$root/starred" } else { "/log/$root" }
+}
+
+@derive(Copy)
+priv enum LogRoute { Listing(bool), Summary, Outline }
+
+/// HTTP routing already separates query parameters from the path. The
+/// stock client sends the full URL, including a browser-only fragment.
+/// This application uses only the exact pathname to select a view.
+priv fn route(root: str, location: phxview.Location) -> Option<LogRoute> {
+    if location.path == path(root, false) { return .Some(.Listing(false)) }
+    if location.path == path(root, true) { return .Some(.Listing(true)) }
+    if location.path == summary_path(root) { return .Some(.Summary) }
+    if location.path == outline_path(root) { return .Some(.Outline) }
+    .None
+}
+
+priv fn title(stars: bool) -> str {
+    if stars { "Starred sightings" } else { "All sightings" }
+}
+
+priv fn valid_species(value: str) -> bool {
+    if value.trim().is_empty() || value.len() > 240 { return false }
+    for i in 0..value.len() { if value.byte(i) < 32 || value.byte(i) == 127 { return false } }
+    true
+}
+
+priv enum Intent {
+    Filter(bool),
+    Notice { text: str, dismiss: bool },
+    Check(str),
+    Record(str),
+    Mark { key: str, starred: bool },
+    First(str),
+    Delete(str),
+    Selection(ImportBox),
+    Import(Vec<str>),
+    Station(html.Html),
+}
+
+priv fn validate(mut model: Log, size: u64, value: str) fails { pulse.Error } {
+    if value.len() > 512 { fail .InvalidPatch }
+    model.draft = value.clone()
+    model.issue = if !valid_species(value) { "Enter a species name of at most 240 bytes." }
+        else if size == 40 { "The log is full. Remove a sighting first." } else { "" }
+}
+
+priv fn change_panel(mut model: Log, intent: Intent) -> str fails { pulse.Error } {
+    match intent {
+        .Filter(stars) => {
+            model.stars = stars
+            model.notice = ""
+            if stars { "Showing starred sightings" } else { "Showing all sightings" }
+        },
+        .Station(slot) => {
+            model.weather = .Some(slot.clone())
+            ""
+        },
+        _ => fail .InvalidPatch,
+    }
+}
+
+priv fn change(mut next: pulse.StreamPage<Log, Bird>, intent: Intent) -> str fails { pulse.Error } {
+    match intent {
+        .Filter(_) | .Station(_) => change_panel(mut next.model, intent)?,
+        .Check(value) | .Record(value) => {
+            validate(mut next.model, next.items.len(), value)?
+            if intent is .Check(_) || !next.model.issue.is_empty() { return "" }
+            let name = value.trim().clone()
+            let _ = next.items.put("bird-${next.model.next}", Bird { species: name.clone() }, .Some(0))?
+            next.model.next += 1
+            next.model.stars = false
+            next.model.draft = ""
+            "Recorded $name"
+        },
+        .Notice { text, .. } => {
+            next.model.notice = text.clone()
+            ""
+        },
+        .Selection(box) => {
+            next.model.import_box = box.clone()
+            ""
+        },
+        .Import(names) => {
+            if names.is_empty() || names.len() > 40 - next.items.len() { fail .InvalidPatch }
+            for i in 0..names.len() {
+                let _ = next.items.put("bird-${next.model.next}", Bird { species: names[i].clone() }, .Some(i))?
+                next.model.next += 1
+            }
+            let note = if names.len() == 1 { "Imported 1 sighting" } else { "Imported ${names.len()} sightings" }
+            next.model.stars = false
+            next.model.import_box = ImportBox { notice: note.clone() }
+            note
+        },
+        .Mark { key, starred } => {
+            next.items.update(key, { bird => Bird { species: bird.species.clone(), starred } })?
+            mark_message(starred)
+        },
+        .First(key) => {
+            next.items.move_to(key, 0)?
+            "Moved sighting to the top"
+        },
+        .Delete(key) => {
+            let _ = next.items.remove(key) ?? fail .MissingKey
+            "Removed sighting"
+        },
+    }
+}
+
+priv fn target(log: pulse.StreamPage<Log, Bird>, key: str, action: str) -> Option<Intent> {
+    let bird = log.items.get(key)?
+    if log.model.stars && !bird.starred { return .None }
+    match action {
+        "star" => .Some(.Mark { key: key.clone(), starred: true }),
+        "unstar" => .Some(.Mark { key: key.clone(), starred: false }),
+        "first" => .Some(.First(key.clone())),
+        "delete" => .Some(.Delete(key.clone())),
+        _ => .None,
+    }
+}
+
+priv fn mark_message(starred: bool) -> str {
+    if starred { "Added to starred sightings" } else { "Removed from starred sightings" }
+}
+
+priv fn leaving_row(intent: Intent, filtered: bool) -> Option<view str> {
+    match intent {
+        .Delete(key) => .Some(key),
+        .Mark { key, starred } => if filtered && !starred { .Some(key) } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn with_log_commands<S>(
+    move tx: pulse.Transition<S>, previous: Log, intent: Intent, stars: bool, saved: bool,
+    message: str, history: Option<pulse.Navigation>,
+) -> pulse.Transition<S> fails { html.Error, pulse.Error } {
+    if leaving_row(intent, stars) is .Some(key) {
+        tx = tx.send(pulse.Command.event("field:removing", key, .Before))
+            .send(pulse.Command.event("field:removed", key))
+    }
+    if !message.is_empty() { tx = tx.send(pulse.Command.announce(message)) }
+    if stars != previous.stars {
+        tx = tx.send(pulse.Command.title(title(stars)))
+        if saved {
+            tx = tx.send(pulse.Command.navigate(path(previous.root, stars))?)
+        } else if history is .Some(how) {
+            tx = tx.send(pulse.Command.navigate(path(previous.root, stars), how)?)
+        }
+    }
+    if saved && intent is .Record(_) {
+        tx = tx.send(pulse.Command.event<u64>("recorded", previous.next))
+            .send(pulse.Command.focus("species")?)
+    }
+    move tx
+}
+
+/// Both the compact channel reply and an ordinary HTTP visit must
+/// advance the projection together with the session. Run the encoder as
+/// the last fallible step, with access to the exact proposed state.
+priv fn dispatch_log<R>(
+    mut log: pulse.Session<pulse.StreamPage<Log, Bird>>, mut wire: phxview.Projection, intent: Intent,
+    encode: (mut phxview.Projection, pulse.Session<pulse.StreamPage<Log, Bird>>, pulse.Patch) -> R from {} fails E,
+    rebuild: bool = false, history: Option<pulse.Navigation> = .None,
+) -> R fails { html.Error, pulse.Error, phxview.Error, E } {
+    let version = log.version()
+    if intent is .Notice { text, dismiss } {
+        if log.state().model.notice == text { return encode(mut wire, log, log.sync(version))? }
+        let commands: Vec<pulse.Command> = []
+        if dismiss { commands.push(pulse.Command.focus("summary-link")?) }
+        return log.dispatch_model_with(version, "navigation", { model, _ =>
+            let next = model.clone()
+            next.notice = text.clone()
+            pulse.Component.render<Log>(move next, { state => navigation(state)? })?
+        }, { candidate, patch => encode(mut wire, candidate, patch)? }, move commands)?
+    }
+    if !rebuild && intent is .Selection(box) {
+        return log.dispatch_model_with(version, "upload", { model, _ =>
+            let next = model.clone()
+            next.import_box = box.clone()
+            pulse.Component.rendered<Log>(move next, { state => import_form(state)? })?
+        }, { candidate, patch => encode(mut wire, candidate, patch)? })?
+    }
+    if !rebuild && intent is .Check(value) {
+        return log.dispatch_model_with(version, "entry", { model, items =>
+            let next = model.clone()
+            validate(mut next, items.len(), value)?
+            pulse.Component.rendered<Log>(move next, { state => entry(state)? })?
+        }, { candidate, patch => encode(mut wire, candidate, patch)? })?
+    }
+    if !rebuild && intent is .Mark { key, starred } {
+        // The complete list can update a star without changing visibility.
+        // In the filtered list an unstar can remove the row.
+        if !log.state().model.stars {
+            let commands: Vec<pulse.Command> = [pulse.Command.announce(mark_message(starred))]
+            return log.dispatch_item_with(version, key, { model, bird =>
+                let next = Bird { species: bird.species.clone(), starred }
+                pulse.Component.rendered<Bird>(move next, { value => row(model, key, value)? })?
+            }, { candidate, patch => encode(mut wire, candidate, patch)? }, move commands)?
+        }
+    }
+    if intent is .Filter(stars) {
+        if log.state().model.stars == stars {
+            return encode(mut wire, log, log.sync(version))?
+        }
+    }
+    if !rebuild && (intent is .Filter(_) || intent is .Station(_)) {
+        return log.dispatch_page_with(version, { previous, items, frame =>
+            let next = previous.clone()
+            let message = change_panel(mut next, intent)?
+            let stars = next.stars
+            let tx = pulse.Transition.render<Log>(move next, { model =>
+                render_update(LogView { model, items }, LogView { model: previous, items }, frame)?
+            })?
+            with_log_commands(move tx, previous, intent, stars, false, message, history)?
+        }, { candidate, patch => encode(mut wire, candidate, patch)? })?
+    }
+    log.dispatch_with(version, { previous, frame =>
+        let next = previous.clone()
+        let message = change(mut next, intent)?
+        let stars = next.model.stars
+        let saved = next.model.next != previous.model.next
+        let tx = pulse.Transition.render<pulse.StreamPage<Log, Bird>>(move next, { state =>
+            render_update(log_view(state), log_view(previous), frame)?
+        })?
+        with_log_commands(move tx, previous.model, intent, stars, saved, message, history)?
+    }, { candidate, patch => encode(mut wire, candidate, patch)? })?
+}
+
+/// A guide search reads every saved sighting in log order. Draft
+/// validation and the visible filter change no rows, so neither should
+/// invalidate a result that was computed while the user was typing.
+priv fn update_board<R>(
+    mut board: Board, intent: Intent,
+    encode: (mut phxview.Projection, pulse.Session<pulse.StreamPage<Log, Bird>>, pulse.Patch) -> R from {} fails E,
+    history: Option<pulse.Navigation> = .None,
+) -> R fails { html.Error, pulse.Error, phxview.Error, E } {
+    if board.wire.version() != board.log.version() { fail phxview.Error.OutOfSync }
+    let size = board.log.state().items.len()
+    let reply = dispatch_log(mut board.log, mut board.wire, intent, encode, false, history)?
+    if intent is .Mark { .. } || intent is .First(_) || board.log.state().items.len() != size {
+        board.items_version = board.log.version()
+    }
+    move reply
+}
+
+priv fn apply(mut board: Board, intent: Intent) -> std.json.Value fails { html.Error, pulse.Error, phxview.Error } {
+    update_board(mut board, intent, { mut wire, next, patch => wire.reply(next, patch)? })?
+}
+
+/// The HTTP and join paths return a complete page. A review also updates
+/// the underlying log while only the summary has a visible membership.
+priv fn apply_detached(mut board: Board, intent: Intent) fails { html.Error, pulse.Error, phxview.Error } {
+    update_board(mut board, intent, { mut wire, next, patch => wire.advance_detached(next, patch)? })?
+}

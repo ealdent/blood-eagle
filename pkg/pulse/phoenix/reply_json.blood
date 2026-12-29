@@ -1,0 +1,251 @@
+/// Reply directly from sealed bodies for changes to existing components.
+/// One body can also accompany a stream, such as a count and its new rows.
+namespace phxview
+
+@derive(Copy)
+priv enum BodyEdits {
+    One { id: u64, value: view DeltaBody },
+    Many(view DeltaMembers),
+}
+
+@derive(Copy)
+priv struct DeltaMembers {
+    frame: view pulse.Frame
+    ids: [u64]
+    positions: [u64]
+    selections: [Selection]
+    layouts: view Map<str, Layout>
+}
+
+/// Hook events are parsed and checked once, before either JSON pass.
+/// Ordinary focus and announce commands still need no JSON tree.
+@derive(Copy)
+priv struct BodyEffects {
+    commands: [pulse.Command]
+    events: view std.json.Value
+    callback: Option<view std.json.Value> = .None
+}
+
+priv fn component_events(commands: [pulse.Command]) -> std.json.Value fails { Error } {
+    for command in commands {
+        if command.kind != "focus" && command.kind != "announce" { return join_events(commands)? }
+    }
+    .Null
+}
+
+priv fn body_effects(
+    commands: [pulse.Command], events: std.json.Value, callback: Option<std.json.Value>,
+) -> BodyEffects {
+    let details = BodyEffects { commands, events }
+    if callback is .Some(value) { details.callback = .Some(value) }
+    details
+}
+
+@derive(Copy)
+priv struct BodyChange {
+    envelope: bool
+    edits: view BodyEdits
+    notices: view BodyEffects
+    streams: [StreamBatch]
+    stream_id: u64
+}
+
+priv struct DeltaBody {
+    body: view str
+    slots: Option<[pulse.Slot]>
+    groups: Option<[pulse.Repeated]> = .None
+    prior: Option<view Layout> = .None
+    selection: Selection
+}
+
+priv fn write_change(id: u64, value: DeltaBody, mut out: [u8], mut at: u64) {
+    std.json.put(mut out, mut at, "\"")
+    std.Json.to_json(id, mut out, mut at)
+    if value.slots is .Some(slots) {
+        std.json.put(mut out, mut at, r#"":{"2":"#)
+        write_fields(Fields { body: value.body, slots, groups: value.groups, prior: value.prior }, value.selection, mut out, mut at)
+    } else {
+        std.json.put(mut out, mut at, r#"":{"0":"#)
+        std.json.put_str(mut out, mut at, value.body)
+    }
+    std.json.put(mut out, mut at, "}")
+}
+
+impl std.Json for BodyChange {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        if x.envelope { std.json.put(mut out, mut at, r#"{"diff":"#) }
+        std.json.put(mut out, mut at, "{")
+        if !x.notices.events.is_null() {
+            std.json.put(mut out, mut at, r#""e":"#)
+            std.Json.to_json(x.notices.events, mut out, mut at)
+            std.json.put(mut out, mut at, ",")
+        } else if !x.notices.commands.is_empty() {
+            std.json.put(mut out, mut at, r#""e":["#)
+            for i in 0..x.notices.commands.len() {
+                if i > 0 { std.json.put(mut out, mut at, ",") }
+                if x.notices.commands[i].kind == "focus" {
+                    std.json.put(mut out, mut at, r#"["eagle:focus",{"value":"#)
+                } else {
+                    std.json.put(mut out, mut at, r#"["eagle:announce",{"value":"#)
+                }
+                std.json.put_str(mut out, mut at, x.notices.commands[i].value)
+                std.json.put(mut out, mut at, "}]")
+            }
+            std.json.put(mut out, mut at, "],")
+        }
+        if x.notices.callback is .Some(reply) {
+            std.json.put(mut out, mut at, r#""r":"#)
+            std.Json.to_json(reply, mut out, mut at)
+            std.json.put(mut out, mut at, ",")
+        }
+        std.json.put(mut out, mut at, r#""c":{"#)
+        match x.edits {
+            .One { id, value } => write_change(id, value, mut out, mut at),
+            .Many(entries) => {
+                let keys = entries.frame.keys()
+                let bodies = entries.frame.bodies()
+                for i in 0..entries.positions.len() {
+                    if i > 0 { std.json.put(mut out, mut at, ",") }
+                    let at_key = entries.positions[i]
+                    let body = bodies[at_key].as_str()
+                    let slots = entries.frame.slots(keys[at_key])
+                    let delta = DeltaBody {
+                        body, slots, selection: entries.selections[i], groups: entries.frame.repeats(keys[at_key]),
+                        prior: entries.layouts.get_view_str(keys[at_key]),
+                    }
+                    write_change(entries.ids[at_key], delta, mut out, mut at)
+                }
+            },
+        }
+        if !x.streams.is_empty() {
+            let batch = x.streams[0]
+            if !batch.edits.is_empty() || batch.clearing {
+                std.json.put(mut out, mut at, ",\"")
+                write_stream_component(x.stream_id, batch, mut out, mut at)
+            }
+        }
+        std.json.put(mut out, mut at, "}}")
+        if x.envelope { std.json.put(mut out, mut at, "}") }
+    }
+    fn from_json(_bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { fail outbound(at) }
+    fn from_json_at(_bytes: [u8], mut at: u64, _depth: u64) -> Self fails { std.json.Bad } { fail outbound(at) }
+    fn absent() -> Self fails { std.json.Bad } { fail outbound(0) }
+}
+
+/// Preserve patch order and select changed fields before sizing the
+/// JSON. The table scales with the write count, not the page length.
+priv fn several_changes<S, R>(
+    mut p: Projection, session: pulse.Session<S>, patch: pulse.Patch,
+    envelope: bool, notices: BodyEffects, encode: BodyChange -> R from {},
+) -> Option<R> fails { Error } {
+    let frame = session.frame()
+    let keys = frame.keys()
+    let bodies = frame.bodies()
+    let writes = patch.changes.write
+    if writes.len() > frame.len() { fail .OutOfSync }
+    let selected = Map.with_capacity<u64, Selection>(writes.len())
+    for write in writes {
+        let index = p.ids.index_of_str_opt(write.key) ?? fail Error.OutOfSync
+        if keys[index] != write.key || bodies[index].as_str() != write.markup || selected.contains(index) {
+            fail .OutOfSync
+        }
+        let slots = frame.slots(write.key)
+        let previous = p.layouts.get_view_str(write.key)
+        if slots.is_some() != previous.is_some() { return .None }
+        let choice = if slots is .Some(ranges) {
+            select_fields(Fields { body: bodies[index].as_str(), slots: ranges, groups: frame.repeats(write.key) }, previous)
+        } else { Selection {} }
+        selected.insert(index, choice)
+    }
+    let entries = DeltaMembers {
+        frame, ids: p.ids.values_view(), positions: selected.keys_view(), selections: selected.values_view(), layouts: p.layouts,
+    }
+    let edits = BodyEdits.Many(entries)
+    let delta = BodyChange { envelope, edits, notices, streams: [], stream_id: 0 }
+    let result = encode(delta)
+    if !p.layouts.is_empty() {
+        for write in writes { remember(mut p, frame, write.key) }
+    }
+    p.version = patch.version
+    .Some(move result)
+}
+
+priv fn direct_change<S, R>(
+    mut p: Projection, session: pulse.Session<S>, patch: pulse.Patch,
+    envelope: bool, encode: BodyChange -> R from {}, streams: [StreamBatch] = [],
+    hook_reply: Option<std.json.Value> = .None,
+) -> Option<R> fails { Error } {
+    let changes = patch.changes
+    if streams.len() > 1 || changes.write.is_empty() || !changes.remove.is_empty() || !changes.place.is_empty() ||
+        session.frame().len() != p.ids.len() { return .None }
+    for command in patch.commands {
+        let kind = command.kind
+        if kind != "focus" && kind != "announce" && kind != "event" && kind != "event-before" { return .None }
+    }
+    check_revision(p, session.version(), patch)?
+    let events = component_events(patch.commands.view_of())?
+    let notices = body_effects(patch.commands.view_of(), events, hook_reply)
+    if changes.write.len() > 1 {
+        if !streams.is_empty() { return .None }
+        return several_changes(mut p, session, patch, envelope, notices, encode)?
+    }
+    let write = changes.write[0]
+    let stream_id = if streams.is_empty() { 0u64 } else {
+        // A new or replaced placeholder needs a complete seed. Leave
+        // that structural operation to the general projection.
+        if write.key == streams[0].stream.region_key { return .None }
+        check_stream(p, session.frame(), streams[0], false)?
+    }
+    let id = p.id(write.key) ?? fail .OutOfSync
+    let body = session.frame().body(write.key) ?? fail .OutOfSync
+    if body.as_str() != write.markup { fail .OutOfSync }
+    let slots = session.frame().slots(write.key)
+    let previous = p.layouts.get_view_str(write.key)
+    if slots.is_some() != previous.is_some() { return .None }
+    let groups = session.frame().repeats(write.key)
+    let selection = if slots is .Some(ranges) {
+        select_fields(Fields { body: body.as_str(), slots: ranges, groups }, previous)
+    } else { Selection {} }
+    let value = DeltaBody { body: body.as_str(), slots, selection, groups, prior: previous }
+    let edits = BodyEdits.One { id, value }
+    let delta = BodyChange { envelope, edits, notices, streams, stream_id }
+    let result = encode(delta)
+    if slots.is_some() || !p.layouts.is_empty() { remember(mut p, session.frame(), write.key) }
+    p.version = patch.version
+    .Some(move result)
+}
+
+pub fn Projection.reply_payload<S>(
+    mut p: Projection, session: pulse.Session<S>, patch: pulse.Patch,
+    move hook_reply: Option<std.json.Value> = .None,
+) -> channels.Payload fails { Error } {
+    p.reply_stream_payload(session, patch, [], move hook_reply)?
+}
+
+/// Encode regular changes and stream edits in a single channel payload.
+pub fn Projection.reply_stream_payload<S>(
+    mut p: Projection, session: pulse.Session<S>, patch: pulse.Patch, streams: [StreamBatch],
+    move hook_reply: Option<std.json.Value> = .None,
+) -> channels.Payload fails { Error } {
+    let result = direct_change(mut p, session, patch, true, { delta => channels.Payload.json(delta) }, streams, hook_reply)?
+    match result { .Some(payload) => return move payload, .None => () }
+    let response = p.reply_with_streams(session, patch, streams, move hook_reply)?
+    channels.Payload.json(response)
+}
+
+pub fn Projection.encode_reply<S>(
+    mut p: Projection, session: pulse.Session<S>, patch: pulse.Patch,
+    move hook_reply: Option<std.json.Value> = .None,
+) -> str fails { Error } {
+    p.encode_stream_reply(session, patch, [], move hook_reply)?
+}
+
+pub fn Projection.encode_stream_reply<S>(
+    mut p: Projection, session: pulse.Session<S>, patch: pulse.Patch, streams: [StreamBatch],
+    move hook_reply: Option<std.json.Value> = .None,
+) -> str fails { Error } {
+    let result = direct_change(mut p, session, patch, true, { delta => std.json.encode(delta) }, streams, hook_reply)?
+    match result { .Some(text) => return move text, .None => () }
+    let response = p.reply_with_streams(session, patch, streams, move hook_reply)?
+    std.json.encode(response)
+}

@@ -1,0 +1,91 @@
+namespace routes
+
+priv fn link_table() -> Vec<Route> {
+    let table = fixtures()
+    table.push(Route { id: 3, method: .Get, pattern: "/assets/*file", handler: "asset" })
+    table.push(Route { id: 4, method: .Get, pattern: "/{lang}/v{edition}/book-{isbn}.pdf", handler: "pdf" })
+    table
+}
+
+test "checked links escape named values, repeat ordered query keys and select the original route" {
+    let urls = links(link_table())?
+    assert urls.path(7)? == "/books/featured"
+    assert urls.path(90, [("id", "a+b ♥?%")])? == "/books/a%2Bb%20%E2%99%A5%3F%25"
+    assert urls.path(5, [("y", "two"), ("x", "one")])? == "/a/one/two"
+    assert urls.path(4, [("edition", "8"), ("isbn", "978+1"), ("lang", "fr")])? == "/fr/v8/book-978%2B1.pdf"
+    assert urls.path(3, [("file", "2026/été & rain.jpg")])? == "/assets/2026/%C3%A9t%C3%A9%20%26%20rain.jpg"
+    assert urls.path(3, [("file", "")])? == "/assets/"
+    let origin = Origin.parse("https://books.example:8443/")?
+    let url = urls.url(origin, 90, [param<u64>("id", 42)], [
+        ("tag[]", "a/b"), ("tag[]", "c & d"), ("q", "ok#?"), ("empty", ""),
+    ], "café #1")?
+    assert url == "https://books.example:8443/books/42?tag%5B%5D=a%2Fb&tag%5B%5D=c%20%26%20d&q=ok%23%3F&empty=#caf%C3%A9%20%231"
+    assert urls.url(Origin.parse("http://[::1]:4000")?, 7)? == "http://[::1]:4000/books/featured"
+}
+
+test "checked paths reject collisions, mismatched fields and values outside route grammar" {
+    let urls = links(link_table())?
+    assert (try urls.path(90, [("id", "featured")])) == .Err(.Shadowed { id: 90, by: 7 })
+    assert (try urls.path(99)) == .Err(.UnknownRoute { id: 99 })
+    assert (try urls.path(90)) == .Err(.MissingParam { id: 90, name: "id" })
+    assert (try urls.path(90, [("id", "1"), ("id", "2")])) == .Err(.DuplicateParam { id: 90, name: "id" })
+    assert (try urls.path(7, [("x", "extra")])) == .Err(.ExtraParam { id: 7 })
+    for bad in ["/books/1?q=bad%", "/books/1?raw=has space", "/books/1?x=\n", "/books/1#fragment", "/books/{id}"] {
+        assert (try urls.verify(90, bad.clone())).is_err()
+    }
+    for bad in ["", ".", "..", "end.", "end ", "a/b", "a\\b", "a\nb"] {
+        assert (try urls.path(90, [("id", bad.clone())])).is_err()
+    }
+    for bad in ["/host", "//example.org/path", "a//b", "a/../b"] {
+        assert (try urls.path(3, [("file", bad.clone())])).is_err()
+    }
+    for bad in ["//host", "/a?x", "/a#b", "/a b", "/./b", "/%2e%2E/b", "/a%2fb", "/a\\b", "/%zz"] {
+        assert (try links([Route { id: 1, method: .Get, pattern: bad.clone(), handler: "no" }])).is_err()
+    }
+    for bad in ["", "/", "https://", "ftp://files.org", "//example.org", "http://example.org:0", "http://a:65536",
+        "http://example.org/path", "http://user@example.org", "https://a?x=1", "https://a#b", "http://a\rb"] {
+        assert (try Origin.parse(bad)).is_err()
+    }
+}
+
+@derive(http.Query, Eq, Show)
+priv struct Filters {
+    q: str,
+    limit: u64,
+    tag: Vec<str>,
+    cursor: Option<str> = .None,
+}
+
+test "typed queries round trip through the HTTP codecs" {
+    let urls = links(link_table())?
+    let filters = Filters { q: "book & map", limit: 25, tag: ["red+", "new"] }
+    let path = urls.path_with<Filters>(7, [], filters)?
+    let at = path.find("?")?
+    let raw: view str = path[at + 1..]
+    assert http.parse_query<Filters>(raw.to_owned())? == filters
+}
+
+priv layer NamedCapture(move urls: Links): http.App {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        register(mut builder, link_table())?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let id = urls.capture<u32>(req, "x") ?? return http.Response.status(400)
+        let title = urls.capture<str>(req, "y") ?? return http.Response.status(400)
+        http.Response.text(200, "$id $title")
+    }
+}
+
+test "typed named captures decode once and reject malformed or overflowing inputs" {
+    let urls = links(link_table())?
+    let path = urls.path(5, [param<u32>("x", 80), ("y", "a+b %20")])?
+    provide { NamedCapture(move urls) } {
+        let response = http.call(.Get, path)
+        assert response.status == 200
+        assert std.bytes.to_str(response.body.as_bytes())? == "80 a+b %20"
+        assert http.call(.Get, "/a/1/a+b").status == 200
+        assert http.call(.Get, "/a/4294967296/title").status == 400
+        assert http.call(.Get, "/a/1/%FF").status == 400
+        assert http.call(.Get, "/books/1").status == 400
+    }
+}

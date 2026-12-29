@@ -1,0 +1,348 @@
+/// HTML form controls with explicit names, nested field paths and validation messages.
+namespace views
+
+@derive(Copy, Eq, Show)
+pub enum Error { InvalidField, MissingToken, MultipartGet }
+
+@derive(Copy, Eq)
+pub enum Method { Get, Post, Patch, Put, Delete }
+
+@derive(Eq)
+pub struct Form {
+    pub action: str
+    pub method: Method
+    pub csrf: str = ""
+    pub id: str = ""
+    pub multipart: bool = false
+    pub rest: Globals = Globals {}
+}
+
+/// Restrict actions to a local absolute path. Never put a token on the query
+/// string. On writes, the endpoint must verify the token and honor overrides.
+pub fn form(config: Form, controls: html.Html) -> html.Html fails { Error, html.Error } {
+    form_markup(config.action, config.method, config.csrf, controls, config.id, config.multipart, config.rest)?
+}
+
+// Ordinary forms and method links share validation and encoding. Borrow
+// long action paths, CSRF tokens and owner IDs directly while rendering.
+priv fn form_markup(
+    target: str, method: Method, csrf: str, controls: html.Html, owner: str = "",
+    multipart: bool = false, globals: Globals = Globals {},
+) -> html.Html fails { Error, html.Error } {
+    let action = html.Url.parse_local(target)?
+    let reading = method == .Get
+    if reading && multipart { fail .MultipartGet }
+    if !reading && csrf.is_empty() { fail .MissingToken }
+    let wire_method = if reading { "get" } else { "post" }
+    let verb = match method {
+        .Get | .Post => "", .Patch => "patch", .Put => "put", .Delete => "delete",
+    }
+    let rest = if globals.is_empty() { html.Attrs.new() } else {
+        globals.attributes(AttributePolicy {
+            include: ["autocomplete"], flags: ["novalidate"], reserved: ["id"],
+        })?
+    }
+    let id = html.attr_if("id", owner, !owner.is_empty())
+    let encoding = html.attr_if("enctype", "multipart/form-data", multipart)
+    let token = if reading { html.Html.empty() } else {
+        html.strict"<input type=\"hidden\" name=\"_csrf_token\" value=\"$csrf\">"?
+    }
+    let override = if verb.is_empty() { html.Html.empty() } else {
+        html.strict"<input type=\"hidden\" name=\"_method\" value=\"$verb\">"?
+    }
+    html.strict"""
+        <form $id action="$action" method="$wire_method" $encoding $rest>$token$override$controls</form>
+        """?
+}
+
+/// A path owns its bracketed name and a stable DOM id. Components cannot
+/// contain the delimiters used by either encoding.
+@derive(Eq, Show)
+pub struct Path {
+    priv name: str
+    priv id: str
+    // Detached roots begin with the validated form ID. Remember the byte
+    // count instead of duplicating this string on every nested path.
+    priv owner_bytes: u64 = 0
+}
+
+priv fn validate(part: str, allow_dash: bool = false) fails { Error } {
+    if part.is_empty() { fail .InvalidField }
+    for i in 0..part.len() {
+        let c = part.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+                c >= '0' && c <= '9' || c == '_' || (allow_dash && c == '-')) {
+            fail .InvalidField
+        }
+    }
+}
+
+pub fn Path.root(name: str) -> Path fails { Error } {
+    validate(name)?
+    Path { name: name.clone(), id: "f-$name" }
+}
+
+/// Prefix only the DOM id. The last "--f-" separates the component's
+/// scope from the path. Path segments never contain a dash and the
+/// generated hint, error and radio suffixes never contain "--f-".
+pub fn Path.scoped(scope: str, name: str) -> Path fails { Error } {
+    validate(scope, true)?
+    validate(name)?
+    Path { name: name.clone(), id: "${scope}--f-$name" }
+}
+
+/// Derive a root for this form before handing paths to nested components.
+/// A form without an id uses the same ids as Path.root.
+pub fn Form.path(config: Form, name: str) -> Path fails { Error } {
+    if config.id.is_empty() { return Path.root(name)? }
+    Path.scoped(config.id, name)?
+}
+
+/// Link controls outside the form element to this form explicitly.
+/// Descendants use the same owner even when the row moves. Never accept
+/// a form ID from request data. The caller renders one matching form.
+pub fn Form.detached_path(config: Form, name: str) -> Path fails { Error } {
+    let root = Path.scoped(config.id, name)?
+    root.owner_bytes = config.id.len()
+    root
+}
+
+/// The optional form= attribute for a custom renderer. A path created
+/// with Form.path, Path.root or Path.scoped relies on its enclosing form.
+pub fn Path.form_id(path: Path) -> Option<str> {
+    if path.owner_bytes == 0 { return .None }
+    .Some(path.id[0..path.owner_bytes].clone())
+}
+
+pub fn Path.child(path: Path, name: str) -> Path fails { Error } {
+    validate(name)?
+    Path { name: "${path.name}[$name]", id: "${path.id}-$name", owner_bytes: path.owner_bytes }
+}
+
+pub fn Path.at(path: Path, index: u64) -> Path {
+    Path { name: "${path.name}[$index]", id: "${path.id}-$index", owner_bytes: path.owner_bytes }
+}
+
+pub fn Path.name(path: Path) -> view str { path.name }
+pub fn Path.id(path: Path) -> view str { path.id }
+
+pub fn Path.hidden(path: Path, value: str) -> html.Html fails { html.Error } {
+    if path.form_id() is .Some(owner) {
+        return html.strict"<input type=\"hidden\" form=\"$owner\" id=\"${path.id}\" name=\"${path.name}\" value=\"$value\">"?
+    }
+    html.strict"<input type=\"hidden\" id=\"${path.id}\" name=\"${path.name}\" value=\"$value\">"?
+}
+
+@derive(Eq)
+pub struct Field {
+    pub path: Path
+    pub label: str
+    pub value: str = ""
+    pub hint: str = ""
+    pub errors: Vec<str> = []
+    pub required: bool = false
+    pub rest: Globals = Globals {}
+    pub disabled: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Input {
+    Text, Email, Password, Number, Search, Tel, Url, Date, Time, DatetimeLocal,
+    Month, Week, Color, Range, File,
+}
+
+priv fn input_name(kind: Input) -> str {
+    match kind {
+        .Text => "text", .Email => "email", .Password => "password",
+        .Number => "number", .Search => "search", .Tel => "tel", .Url => "url",
+        .Date => "date", .Time => "time", .DatetimeLocal => "datetime-local",
+        .Month => "month", .Week => "week", .Color => "color", .Range => "range", .File => "file",
+    }
+}
+
+priv fn Field.validation(f: Field) -> html.Attrs {
+    let refs: Vec<str> = []
+    if !f.hint.is_empty() { refs.push("${f.path.id}--hint") }
+    if !f.errors.is_empty() { refs.push("${f.path.id}--errors") }
+    let attrs = html.Attrs.new().flag("required", f.required).flag("disabled", f.disabled)
+    if f.path.form_id() is .Some(owner) { attrs = attrs.set("form", owner) }
+    if !f.errors.is_empty() { attrs = attrs.aria("invalid", "true") }
+    if !refs.is_empty() { attrs = attrs.aria("describedby", std.text.join(refs, " ")) }
+    attrs
+}
+
+/// Applications can supply a custom control using attributes() and wrap().
+pub fn Field.attributes(f: Field, multiple: bool = false) -> html.Attrs {
+    let attrs = f.validation().set("id", f.path.id)
+    if multiple { attrs.set("name", "${f.path.name}[]").flag("multiple") }
+    else { attrs.set("name", f.path.name) }
+}
+
+priv fn Field.messages(f: Field) -> html.Html fails { html.Error } {
+    let hint = if f.hint.is_empty() { html.Html.empty() } else {
+        html.strict"<small id=\"${f.path.id}--hint\">${f.hint}</small>"?
+    }
+    if f.errors.is_empty() { return hint }
+    let errors = html.each<str>(f.errors, { message => html.strict"<li>$message</li>"? })?
+    html.strict"$hint<ul id=\"${f.path.id}--errors\" role=\"alert\">$errors</ul>"?
+}
+
+pub fn Field.wrap(f: Field, control: html.Html) -> html.Html fails { html.Error } {
+    let messages = f.messages()?
+    html.strict"""
+        <div class="field"><label for="${f.path.id}">${f.label}</label>$control$messages</div>
+        """?
+}
+
+@derive(Copy)
+priv enum ControlType { Text, Area, Select, Choice, Files }
+
+priv fn Field.extras(f: Field, kind: ControlType) -> html.Attrs fails { html.Error } {
+    if f.rest.is_empty() { return html.Attrs.new() }
+    let include: Vec<str> = match kind {
+        .Text => [
+            "accept", "autocomplete", "capture", "list", "max", "maxlength", "min", "minlength",
+            "pattern", "placeholder", "size", "step",
+        ],
+        .Area => ["autocomplete", "cols", "maxlength", "minlength", "placeholder", "wrap"],
+        .Select => ["autocomplete", "size"],
+        .Choice => ["autocomplete"],
+        .Files => ["accept", "capture"],
+    }
+    let flags: Vec<str> = match kind {
+        .Text | .Area => ["autofocus", "readonly"],
+        .Select | .Choice | .Files => ["autofocus"],
+    }
+    f.rest.attributes(AttributePolicy {
+        include, flags, reserved: ["id", "aria-invalid", "aria-describedby"],
+    })?
+}
+
+/// Passwords and files are never repopulated, including on validation errors.
+pub fn Field.input(f: Field, kind: Input) -> html.Html fails { html.Error } {
+    let attrs = f.attributes().merge(f.extras(.Text)?).set("type", input_name(kind))
+    if kind != .Password && kind != .File { attrs = attrs.set("value", f.value) }
+    f.wrap(html.strict"<input $attrs>"?)?
+}
+
+/// Choose several files from one native multipart control. Keep the same
+/// label, errors and form owner. Never repopulate the file name or data.
+pub fn Field.multiple_files(f: Field) -> html.Html fails { html.Error } {
+    let attrs = f.attributes(true).merge(f.extras(.Files)?).set("type", "file")
+    f.wrap(html.strict"<input $attrs>"?)?
+}
+
+/// HTML strips one leading newline inside a textarea. Supply one even when
+/// the submitted text starts with a newline.
+pub fn Field.textarea(f: Field, rows: u64 = 3) -> html.Html fails { html.Error } {
+    let attrs = f.attributes().merge(f.extras(.Area)?).set("rows", "${std.num.max(1u64, rows)}")
+    f.wrap(html.strict"<textarea $attrs>\n${f.value}</textarea>"?)?
+}
+
+/// By default an unchecked box submits no pair. With an explicit fallback,
+/// one hidden fallback precedes the on value. Verify the pair before
+/// treating the last value as authoritative. See Params.collapse_checkbox.
+pub fn Field.checkbox(
+    f: Field, on: str = "true", off: Option<str> = .None,
+) -> html.Html fails { html.Error } {
+    let attrs = f.attributes().merge(f.extras(.Choice)?).set("type", "checkbox").set("value", on).flag("checked", f.value == on)
+    let hidden = if off is .Some(v) && !f.disabled {
+        if f.path.form_id() is .Some(owner) {
+            html.strict"<input type=\"hidden\" form=\"$owner\" name=\"${f.path.name}\" value=\"$v\">"?
+        } else {
+            html.strict"<input type=\"hidden\" name=\"${f.path.name}\" value=\"$v\">"?
+        }
+    } else { html.Html.empty() }
+    f.wrap(html.strict"$hidden<input $attrs>"?)?
+}
+
+@derive(Eq)
+pub struct Choice {
+    pub value: str
+    pub label: str
+    pub disabled: bool = false
+}
+
+@derive(Eq)
+pub struct ChoiceGroup {
+    pub label: str
+    pub choices: Vec<Choice>
+    pub disabled: bool = false
+}
+
+priv fn option_attributes(mut tag: html.Tag, choice: Choice, picked: bool) {
+    tag.attr("value", choice.value)
+    tag.flag("selected", picked)
+    tag.flag("disabled", choice.disabled)
+}
+
+priv fn options(mut body: html.Buffer, choices: [Choice], selected: str -> bool) {
+    for choice in choices {
+        body.element_with("option", { tag =>
+            option_attributes(mut tag, choice, selected(choice.value))
+        }) { option => option.text(choice.label) }
+    }
+}
+
+// A select cannot accept unclassified HTML fragments. Construct the subtree
+// in a single builder so Blood can check the tag context through every option.
+priv fn select_box(
+    attrs: html.Attrs, choices: [Choice], groups: [ChoiceGroup], selected: str -> bool,
+) -> html.Html fails { html.Error } {
+    let out = html.Buffer.new()
+    out.element_with("select", { tag => tag.attrs(attrs) }) { body =>
+        options(mut body, choices, selected)
+        for group in groups {
+            body.element_with("optgroup", { tag =>
+                tag.attr("label", group.label)
+                tag.flag("disabled", group.disabled)
+            }) { section => options(mut section, group.choices, selected) }
+        }
+    }
+    out.finish_strict()?
+}
+
+priv fn select_attributes(f: Field, multiple: bool) -> html.Attrs fails { html.Error } {
+    f.attributes(multiple).merge(f.extras(.Select)?)
+}
+
+pub fn Field.select(
+    f: Field, choices: [Choice], groups: Vec<ChoiceGroup> = [],
+) -> html.Html fails { html.Error } {
+    let attrs = select_attributes(f, false)?
+    let control = select_box(attrs, choices, groups, { value => f.value == value })?
+    f.wrap(control)?
+}
+
+priv fn includes(values: [str], value: str) -> bool {
+    for item in values { if item == value { return true } }
+    false
+}
+
+pub fn Field.multiple_select(
+    f: Field, choices: [Choice], values: [str], groups: Vec<ChoiceGroup> = [],
+) -> html.Html fails { html.Error } {
+    let attrs = select_attributes(f, true)?
+    let control = select_box(attrs, choices, groups, { value => includes(values, value) })?
+    f.wrap(control)?
+}
+
+priv fn choice_group(
+    f: Field, choices: [Choice], kind: str, name: str, marker: html.Html, picked: str -> bool,
+) -> html.Html fails { html.Error } {
+    let extra = f.extras(.Choice)?
+    let items = html.each_indexed<Choice>(choices, { choice, index =>
+        let attrs = f.validation().merge(extra).set("type", kind).set("value", choice.value)
+            .set("name", name).set("id", "${f.path.id}--$index")
+            .flag("disabled", choice.disabled).flag("checked", picked(choice.value))
+        html.strict"<label><input $attrs>${choice.label}</label>"?
+    })?
+    let messages = f.messages()?
+    html.strict"""
+        <fieldset id="${f.path.id}"><legend>${f.label}</legend>$marker$items$messages</fieldset>
+        """?
+}
+
+pub fn Field.radios(f: Field, choices: [Choice]) -> html.Html fails { html.Error } {
+    choice_group(f, choices, "radio", f.path.name, html.Html.empty(), { value => f.value == value })?
+}

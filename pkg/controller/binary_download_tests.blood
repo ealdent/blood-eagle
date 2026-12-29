@@ -1,0 +1,159 @@
+namespace controller
+
+priv layer Export(file: BinaryDownload): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/report", 1)?
+        b.add(.Post, "/report", 2)?
+    }
+    fn handle(mut req: http.Request) -> http.Response { file.reply(req) }
+}
+
+priv fn digits_file() -> BinaryDownload fails { Error } {
+    BinaryDownload.new(b"0123456789".to_vec(), Download { filename: .Some("Tirage été.txt") })?
+}
+
+test "prepared binary downloads set the filename, media and validators before serving" {
+    let report = digits_file()?
+    assert report.len() == 10 && report.etag().starts_with("\"") && report.etag().ends_with("\"")
+    provide { Export(report) } {
+        let full = http.call(.Get, "/report?filename=other")
+        assert full.status == 200 && std.bytes.eq(full.body.as_bytes(), b"0123456789")
+        assert full.content_type.starts_with("text/plain") && full.header("Accept-Ranges") == .Some("bytes")
+        assert full.header("Cache-Control") == .Some("private, no-cache, no-transform")
+        assert full.header("Content-Disposition") == .Some(disposition("Tirage été.txt")?)
+        assert full.header("X-Content-Type-Options") == .Some("nosniff")
+        assert full.header("ETag") == .Some(report.etag().to_owned())
+        let head = http.call(.Head, "/report", "Range: bytes=3-5")
+        assert head.status == 200 && head.body.as_bytes().is_empty()
+        assert head.header("Content-Disposition") == full.header("Content-Disposition")
+        assert head.header("Content-Range").is_none()
+        let write = http.call(.Post, "/report")
+        assert write.status == 405 && write.header("Allow") == .Some("GET, HEAD")
+    }
+}
+
+test "prepared binary downloads reject impossible metadata and apply the configured byte limit at setup" {
+    assert (try BinaryDownload.new([], Download {})) is .Err(.InvalidFilename)
+    for name in ["../file.txt", "a/b", "a\r\nb", ""] {
+        assert (try BinaryDownload.new([], Download { filename: .Some(name.clone()) })) is .Err(.InvalidFilename)
+    }
+    let options = Download {
+        filename: .Some("record.unknown"), kind: .Inline, max_bytes: 4, media: .Some("text/csv; charset=utf-8"),
+    }
+    assert (try BinaryDownload.new([1, 2, 3, 4, 5], options)) is .Err(.TooLarge)
+    let limited = BinaryDownload.new([0, 1, 0, 255], options)?
+    provide { Export(limited) } {
+        let response = http.call(.Get, "/report")
+        assert response.content_type == "text/csv; charset=utf-8"
+        assert response.header("Content-Disposition") == .Some(disposition("record.unknown", .Inline)?)
+        assert std.bytes.eq(response.body.as_bytes(), b"\x00\x01\x00\xff")
+    }
+    options.media = .Some("text/html\r\nX-Other: on")
+    assert (try BinaryDownload.new([], options)) is .Err(.InvalidMedia)
+    options.media = .None
+    provide { Export(BinaryDownload.new([], options)?) } {
+        let response = http.call(.Get, "/report")
+        assert response.status == 200 && response.content_type == "application/octet-stream"
+        let empty = http.call(.Get, "/report", "Range: bytes=0-")
+        assert empty.status == 416 && empty.header("Content-Range") == .Some("bytes */0")
+    }
+}
+
+test "prepared binary downloads bind the strong tag to both bytes and client-visible metadata" {
+    let options = Download { filename: .Some("data.csv") }
+    let a = BinaryDownload.new([1], options)?
+    let b = BinaryDownload.new([1], options)?
+    let c = BinaryDownload.new([2], options)?
+    assert a.etag() == b.etag() && c.etag() != b.etag()
+    options.kind = .Inline
+    let inline = BinaryDownload.new([1], options)?
+    assert inline.etag() != a.etag()
+    options.kind = .Attachment
+    options.filename = .Some("other.csv")
+    let renamed = BinaryDownload.new([1], options)?
+    assert renamed.etag() != a.etag()
+    options.filename = .Some("data.csv")
+    options.media = .Some("application/octet-stream")
+    let binary = BinaryDownload.new([1], options)?
+    assert binary.etag() != a.etag()
+}
+
+test "prepared binary downloads honor a single byte interval and retain the original representation" {
+    let file = digits_file()?
+    provide { Export(file) } {
+        for (spec, expected, extent) in [
+            ("0-2", "012", "0-2"), ("7-", "789", "7-9"), ("-4", "6789", "6-9"),
+            ("8-500", "89", "8-9"), ("4-4", "4", "4-4"), ("-40", "0123456789", "0-9"),
+        ] {
+            let partial = http.call(.Get, "/report", "Range: bytes=$spec\r\n")
+            assert partial.status == 206 && partial.header("Content-Range") == .Some("bytes $extent/10")
+            assert std.bytes.to_str(partial.body.as_bytes())? == expected
+            assert partial.header("ETag") == .Some(file.etag().to_owned())
+            assert partial.header("Content-Disposition") == .Some(disposition("Tirage été.txt")?)
+        }
+        for spec in ["10-12", "-0", "18446744073709551616-"] {
+            let miss = http.call(.Get, "/report", "Range: bytes=$spec")
+            assert miss.status == 416 && miss.header("Content-Range") == .Some("bytes */10")
+            assert miss.header("Content-Disposition").is_none() && miss.body.as_bytes().is_empty()
+        }
+        for line in [
+            "Range: bytes=1-2,3-4", "Range: OTHER=0-1", "Range: bytes=2-1",
+            "Range: bytes=aaa", "Range: bytes=2-3\r\nRange: bytes=6-7", "",
+        ] {
+            let complete = http.call(.Get, "/report", line)
+            assert complete.status == 200 && std.bytes.eq(complete.body.as_bytes(), b"0123456789")
+            assert complete.header("Content-Range").is_none()
+        }
+    }
+}
+
+test "prepared binary downloads accept only the current strong If-Range tag" {
+    let file = digits_file()?
+    let tag = file.etag().to_owned()
+    provide { Export(file) } {
+        let range = "Range: bytes=5-\r\nIf-Range: "
+        let accepted = http.call(.Get, "/report", "$range  $tag   ")
+        assert accepted.status == 206 && std.bytes.eq(accepted.body.as_bytes(), b"56789")
+        for condition in [
+            "W/$tag", "\"different\"", "*", "", "Thu, 01 Jan 1970 00:00:00 GMT",
+            "$tag, $tag", "$tag\r\nIf-Range: $tag", "$tag-extra",
+        ] {
+            let fallback = http.call(.Get, "/report", "$range$condition")
+            assert fallback.status == 200 && fallback.header("Content-Range").is_none()
+            assert std.bytes.eq(fallback.body.as_bytes(), b"0123456789")
+        }
+        let stale = http.call(.Get, "/report", "Range: bytes=400-500\r\nIf-Range: \"v1\"")
+        assert stale.status == 200
+    }
+}
+
+test "prepared binary downloads run preconditions before checking any byte range" {
+    let file = digits_file()?
+    let tag = file.etag().to_owned()
+    provide { Export(file) } {
+        let cached = http.call(.Get, "/report", "Range: bytes=999-\r\nIf-None-Match: W/$tag")
+        assert cached.status == 304 && cached.body.as_bytes().is_empty()
+        assert cached.header("ETag") == .Some(tag.clone()) && cached.header("Cache-Control").is_some()
+        assert cached.header("Content-Range").is_none() && cached.header("Content-Disposition").is_none()
+        assert http.call(.Head, "/report", "If-None-Match: *").status == 304
+        let valid = http.call(.Get, "/report", "Range: bytes=1-2\r\nIf-Match: $tag")
+        assert valid.status == 206 && std.bytes.eq(valid.body.as_bytes(), b"12")
+        let failed = http.call(.Get, "/report", "Range: bytes=1-2\r\nIf-Match: W/$tag\r\nIf-None-Match: *")
+        assert failed.status == 412 && failed.body.as_bytes().is_empty()
+        let invalid = http.call(.Get, "/report", "Range: bytes=1-2\r\nIf-None-Match: bad")
+        assert invalid.status == 400 && invalid.header("Content-Disposition").is_none()
+    }
+}
+
+test "prepared binary downloads keep the identity bytes only when acceptable" {
+    provide { Export(digits_file()?) } {
+        let partial = http.call(.Get, "/report", "Accept-Encoding: gzip\r\nRange: bytes=0-2")
+        assert partial.status == 206 && partial.header("Content-Encoding").is_none()
+        assert partial.header("Vary") == .Some("Accept-Encoding")
+        let unavailable = http.call(.Get, "/report", "Accept-Encoding: gzip\r\nAccept-Encoding: identity;q=0\r\nIf-None-Match: *")
+        assert unavailable.status == 406 && unavailable.header("ETag").is_none()
+        assert unavailable.header("Vary") == .Some("Accept-Encoding")
+        let no_range = http.call(.Get, "/report", "Accept-Encoding: *;q=0\r\nRange: bytes=0-2")
+        assert no_range.status == 406 && no_range.header("Content-Range").is_none()
+    }
+}

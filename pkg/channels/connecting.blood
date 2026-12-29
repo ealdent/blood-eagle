@@ -1,0 +1,147 @@
+namespace channels
+
+/// A worker can reject or supply private values. Admission itself always
+/// runs through the application policy on the transport owner.
+@derive(Copy, Eq, Show)
+pub enum ConnectStart { Local, Deferred, Busy, Refuse(u16) }
+
+/// An application refusal selects an explicitly configured public response.
+/// Only the numeric selector crosses the transport boundary.
+@derive(Copy, Eq, Show)
+pub struct ConnectRefusal { pub code: u16 }
+
+@derive(Copy, Eq, Show)
+pub enum Connecting { Ready(u64), Pending(u64) }
+
+pub enum ConnectDecision {
+    Continue(Map<str, std.json.Value>),
+    Reject,
+    Refuse(u16),
+    Unavailable,
+}
+
+pub fn ConnectDecision.fits(decision: ConnectDecision, bytes: u64) -> bool {
+    match decision {
+        .Continue(values) => fits_state(values, bytes),
+        .Reject | .Refuse(_) | .Unavailable => true,
+    }
+}
+
+priv struct Opening {
+    request: Connect
+    decision: Option<ConnectDecision> = .None
+}
+
+priv struct PendingConnections {
+    requests: Map<u64, Opening> = Map.new()
+    ready: Set<u64> = Set.new()
+    aborted: u64 = 0
+}
+
+priv fn room_for_connect(h: Hub) -> bool {
+    h.mail.peers.len() + h.openings.requests.len() < h.limits.peers && h.serial != std.u64.MAX
+}
+
+pub fn Hub.pending_connects(h: Hub) -> u64 { h.openings.requests.len() }
+
+pub fn Hub.connecting(h: Hub, ticket: u64) -> bool { h.openings.requests.contains(ticket) }
+
+/// Executors can skip checking their pending tickets until this changes.
+pub fn Hub.connect_aborts(h: Hub) -> u64 { h.openings.aborted }
+
+/// Schedule these transports before acknowledge. The decisions themselves
+/// stay available until take_connect or abort_connect.
+pub fn Hub.completed_connections(h: Hub) -> [u64] from { h } { h.openings.ready.items_view() }
+
+/// A deferred request reserves a peer slot without issuing a peer ID,
+/// accepting any messages, or joining the connection inventory.
+pub fn Hub.begin_connect(mut h: Hub, move request: Connect) -> Connecting needs { SocketHandler } fails { Access } {
+    try { h.begin_handshake(move request)? } catch { ConnectRefusal { .. } => fail .Denied, _ => ? }
+}
+
+/// Retain an application error code for transports with opt-in public
+/// error responses. Other transports use begin_connect for a plain denial.
+pub fn Hub.begin_handshake(mut h: Hub, move request: Connect) -> Connecting
+    needs { SocketHandler } fails { Access, ConnectRefusal } {
+    if request.serializer == .Custom && !custom_allowed(h.limits, request.transport) {
+        h.refusal(request.transport, .Denied)
+        fail .Denied
+    }
+    if !room_for_connect(h) || h.generation == std.u64.MAX {
+        h.refusal(request.transport, .Capacity, 0, true)
+        fail .Capacity
+    }
+    let ticket = h.generation + 1
+    match SocketHandler.start_connect(request, ticket) {
+        .Local => .Ready(h.connect(request)?),
+        .Refuse(code) => {
+            h.refusal(request.transport, .Denied)
+            fail ConnectRefusal { code }
+        },
+        .Busy => {
+            h.refusal(request.transport, .Capacity, 0, true)
+            fail .Capacity
+        },
+        .Deferred => {
+            h.generation = ticket
+            h.openings.requests.insert(ticket, Opening { request: move request })
+            .Pending(ticket)
+        },
+    }
+}
+
+/// Only the first matching decision can wake a waiting transport. A reset
+/// may still revoke that ticket before the transport takes its result.
+pub fn Hub.complete_connect(mut h: Hub, ticket: u64, move decision: ConnectDecision) -> bool {
+    let .Some(index) = h.openings.requests.index_of_opt(ticket) else { return false }
+    let entries = h.openings.requests.values_view_mut()
+    if entries[index].decision.is_some() { return false }
+    if !decision.fits(h.limits.state_bytes) { decision = .Unavailable }
+    entries[index].decision = .Some(move decision)
+    let _ = h.openings.ready.insert(ticket)
+    true
+}
+
+/// This is intentionally free of application effects. Even an HTTP/2
+/// stream reset can discard a handshake immediately.
+pub fn Hub.abort_connect(mut h: Hub, ticket: u64) -> bool {
+    let .Some(entry) = h.openings.requests.remove(ticket) else { return false }
+    if entry.decision.is_none() { h.openings.aborted += 1 }
+    let _ = h.openings.ready.remove(ticket)
+    true
+}
+
+/// Only a live transport can finalize a prepared connection. A late
+/// decision, duplicate read or unknown ticket cannot create a peer.
+pub fn Hub.take_connect(mut h: Hub, ticket: u64) -> Option<u64> needs { SocketHandler } fails { Access } {
+    try { h.take_handshake(ticket)? } catch { ConnectRefusal { .. } => fail .Denied, _ => ? }
+}
+
+/// See begin_handshake. Completion consumes the one-shot ticket before
+/// surfacing any refusal code, including a code from a deferred lookup.
+pub fn Hub.take_handshake(mut h: Hub, ticket: u64) -> Option<u64>
+    needs { SocketHandler } fails { Access, ConnectRefusal } {
+    let .Some(entry) = h.openings.requests.get_view(ticket) else { fail .Denied }
+    if entry.decision.is_none() { return .None }
+    let .Some(opening) = h.openings.requests.remove(ticket) else { fail .Denied }
+    let _ = h.openings.ready.remove(ticket)
+    let .Some(decision) = opening.decision else { fail .Denied }
+    match decision {
+        .Continue(values) => {
+            opening.request.lookup = move values
+            .Some(h.connect(opening.request)?)
+        },
+        .Refuse(code) => {
+            h.refusal(opening.request.transport, .Denied)
+            fail ConnectRefusal { code }
+        },
+        .Reject => {
+            h.refusal(opening.request.transport, .Denied)
+            fail .Denied
+        },
+        .Unavailable => {
+            h.refusal(opening.request.transport, .Capacity, 0, true)
+            fail .Capacity
+        },
+    }
+}

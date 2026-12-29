@@ -1,0 +1,152 @@
+namespace phxboard
+
+test "a census writer compares the stored revision under the update lock" {
+    let census = new_census(true)
+    defer release_census(move census)
+    let first = latest_count(census)
+    let (saved, changed) = publish_count(census, first.revision, 18, "East bridge")?
+    let (conflict, later) = publish_count(census, first.revision, 24, "West road")?
+    assert changed && !later && conflict == saved
+    assert saved.count == 18 && saved.revision == 1 && saved.note == "East bridge"
+    assert (try publish_count(census, 1, 10000, "")) is .Err(.InvalidPatch)
+    assert (try publish_count(census, 1, 20, "one\ntwo")) is .Err(.InvalidPatch)
+    assert latest_count(census) == saved
+    let closed = new_census(false)
+    defer release_census(move closed)
+    assert (try publish_count(closed, 0, 1, "")) is .Err(.MissingKey)
+}
+
+test "census conflicts retain a draft and never publish against an unseen update" {
+    let census = new_census(true)
+    defer release_census(move census)
+    let initial = tally_view(latest_count(census))
+    let body = "tally_base=0&swifts=16&tally_note=South"
+    let post = controller.parse(body)?
+    let (draft, sent) = census_edit(census, initial, post, .Change)?
+    assert !sent && draft.draft.count == "16" && latest_count(census).revision == 0
+    let _ = publish_count(census, 0, 11, "North")?
+    let (compare, no_write) = census_edit(census, draft, post, .Submit)?
+    assert !no_write && compare.draft.stage == .Conflict(1)
+    assert compare.draft.note == "South" && compare.published.count == 11
+    let review = controller.parse("$body&tally_action=review&tally_seen=1")?
+    let _ = publish_count(census, 1, 12, "West")?
+    let (typed, edited) = census_edit(census, compare, post, .Change)?
+    assert !edited && typed.draft.stage == .Conflict(1) && typed.published.revision == 2
+    let (again, changed) = census_edit(census, typed, review, .Submit)?
+    assert !changed && again.draft.stage == .Conflict(2) && again.draft.base == 0
+    let fresh = controller.parse("$body&tally_action=review&tally_seen=2")?
+    let (confirmed, repeated) = census_edit(census, again, fresh, .Submit)?
+    assert !repeated && confirmed.draft.stage == .Rebased && confirmed.draft.base == 2
+    assert confirmed.draft.note == "South" && latest_count(census).count == 12
+    let save = controller.parse("tally_base=2&swifts=16&tally_note=South&tally_action=publish")?
+    let (committed, wrote) = census_edit(census, confirmed, save, .Submit)?
+    assert wrote && committed.draft.stage == .Published && latest_count(census).revision == 3
+    let (recovered, replayed) = census_edit(census, committed, save, .Recover)?
+    assert !replayed && recovered.draft.stage == .Published && recovered.draft.base == 3
+    let incoming = controller.parse("tally_base=2&swifts=25&tally_note=Unsent")?
+    let (restored, retried) = census_edit(census, recovered, incoming, .Recover)?
+    assert !retried && restored.draft.note == "Unsent" && restored.draft.stage == .Conflict(3)
+    assert latest_count(census) == committed.published
+}
+
+test "census invalid forms and duplicate revisions preserve the bounded record" {
+    let census = new_census(true)
+    defer release_census(move census)
+    let initial = tally_view(latest_count(census))
+    for value in ["", "3.2", "-1", " +4", "10000"] {
+        let invalid = controller.parse("tally_base=0&swifts=$value&tally_note=West")?
+        let (review, changed) = census_edit(census, initial, invalid, .Submit)?
+        assert !changed && review.draft.stage == .Invalid && review.draft.note == "West"
+    }
+    for key in ["tally_base=1", "swifts=24", "tally_note=X", "tally_action=other"] {
+        let duplicate = controller.parse("tally_base=0&swifts=16&tally_note=West&$key")?
+        assert (try census_edit(census, initial, duplicate, .Submit)) is .Err(.InvalidPatch)
+    }
+    let forged = controller.parse("tally_base=1&swifts=3&tally_note=X")?
+    assert (try census_edit(census, initial, forged, .Submit)) is .Err(.InvalidPatch)
+    assert latest_count(census).revision == 0
+}
+
+test "a census wakeup addresses one member and leaves its private draft untouched" {
+    let census = new_census(true)
+    defer release_census(move census)
+    let bus = publisher.Publisher.new()?
+    defer bus.release()
+    let board = mount("private", "csrf", "ticket")?
+    install_station(mut board, "weather-ticket", .Socket, .Nested, false, .Some(latest_count(census)))?
+    let before = board.log.snapshot()
+    let client = phxview.TestClient.new("weather-private")?
+    let visit = client.child_join("weather-ticket", std.json.Value.parse(r#"{"_csrf_token":"csrf"}"#)?)?
+    let join = bind_weather(mut board, 7, "private", visit)?
+    assert join.info_groups == [CENSUS_GROUP]
+    let _ = client.joined(join)?
+    let edit = client.bound_form(census_events(), .Change, [
+        ("_csrf_token", "csrf"), ("tally_base", "0"), ("swifts", "23"), ("tally_note", "Private & unsaved"),
+    ], "", "swifts")?
+    let _ = client.action(census_submit(mut board, 7, "private", edit, census, bus)?)?
+    let prior = client.markup("tally-draft") ?? fail pulse.Error.MissingKey
+    assert prior.contains("Private &amp; unsaved")
+    let draft = prior.to_owned()
+    let _ = publish_count(census, 0, 14, "North & <West>")?
+    let notification = channels.Message {
+        topic: "lv:weather-private", event: "swifts-published",
+        payload: std.json.Value.parse(r#"{"count":999}"#)?,
+    }
+    assert (try weather_event(mut board, 7, "private", notification)) is .Err(.InvalidToken)
+    assert (try census_changed(mut board, census, 8, notification)) is .Err(.InvalidToken)
+    let action = census_changed(mut board, census, 7, notification)?
+    assert action.pushes.len() == 1 && action.reply is .None
+    let _ = client.action(action)?
+    let markup = client.markup("census") ?? fail pulse.Error.MissingKey
+    assert markup.contains("14 swifts") && markup.contains("North &amp; &lt;West&gt;")
+    assert !markup.contains("Private") && client.markup("tally-draft") == .Some(draft)
+    assert census_changed(mut board, census, 7, notification)?.pushes.is_empty()
+    assert board.log.snapshot() == before
+    leave_weather(mut board, 7, notification.topic)
+    assert (try census_changed(mut board, census, 7, notification)) is .Err(.InvalidToken)
+}
+
+test "script-free census edits require a team survey and its own form token" {
+    let census = new_census(true)
+    defer release_census(move census)
+    let bus = publisher.Publisher.new()?
+    defer bus.release()
+    let board = mount("private", "csrf", "ticket")?
+    install_station(mut board, "weather-ticket", .Native)?
+    let request = "tally_base=0&swifts=11&tally_note=Lane"
+    let valid = controller.parse("$request&_csrf_token=csrf")?
+    assert census_native(mut board, census, bus, valid, .Native).status == 404
+    let team = mount("team", "token", "visit")?
+    install_station(mut team, "field", .Native, .Nested, false, .Some(latest_count(census)))?
+    assert census_native(mut team, census, bus, valid, .Native).status == 403
+    let form = controller.parse("$request&_csrf_token=token")?
+    assert census_native(mut team, census, bus, form, .Native).status == 303
+    assert census_native(mut team, census, bus, form, .Native).status == 409
+    assert latest_count(census).revision == 1 && latest_count(census).count == 11
+    let page = page(team, .Native)?
+    assert page.as_str().contains("Keep my draft") && !page.as_str().contains("<script")
+}
+
+test "a census write survives refused notification and an ordinary survey never joins the group" {
+    let census = new_census(true)
+    defer release_census(move census)
+    let bus = publisher.Publisher.new()?
+    defer bus.release()
+    bus.close()
+    let visitor = mount("private", "csrf", "ticket")?
+    install_station(mut visitor, "weather-ticket", .Socket)?
+    let observer = phxview.TestClient.new("weather-private")?
+    let join = observer.child_join("weather-ticket", std.json.Value.parse(r#"{"_csrf_token":"csrf"}"#)?)?
+    assert bind_weather(mut visitor, 3, "private", join)?.info_groups.is_empty()
+    let team = mount("private", "csrf", "ticket")?
+    install_station(mut team, "weather-ticket", .Socket, .Nested, false, .Some(latest_count(census)))?
+    let _ = observer.joined(bind_weather(mut team, 7, "private", join)?)?
+    let submit = observer.bound_form(census_events(), .Submit, [
+        ("_csrf_token", "csrf"), ("tally_base", "0"), ("swifts", "9"), ("tally_note", "Hill"),
+    ])?
+    let _ = observer.action(census_submit(mut team, 7, "private", submit, census, bus)?)?
+    let edited = observer.markup("tally-draft") ?? fail pulse.Error.MissingKey
+    assert edited.contains("Ask teammates to refresh") && latest_count(census).count == 9
+    let newer = newer_count(census, 0) ?? fail pulse.Error.InvalidPatch
+    assert newer.note == "Hill" && newer_count(census, newer.revision).is_none()
+}

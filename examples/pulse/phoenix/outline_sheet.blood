@@ -1,0 +1,94 @@
+/// A printable sheet follows the current group order. The print handler
+/// receives a group key, never a client-supplied list of sightings. It is
+/// read-only even if the LiveSocket channel has not finished leaving.
+namespace phxboard
+
+priv fn outline_events(root: str, key: str) -> phxview.FormEvents {
+    phxview.FormEvents { submit: "index-toggle", target_id: "$root-$key" }
+}
+
+priv fn sheet_action(members: [u64]) -> str {
+    if members.len() > 1 && members[0] > members[members.len() - 1] { "print-reversed" }
+    else { "print-group" }
+}
+
+priv fn sheet_request(form: controller.Params) -> bool {
+    let action = form.require("action") ?? return false
+    action == "print-group" || action == "print-reversed"
+}
+
+priv fn check_sheet(index: OutlineView, key: str, action: str) fails { pulse.Error } {
+    let tree = index.session.state()
+    let item = tree.get(key) ?? fail .MissingKey
+    let members = tree.children(key) ?? fail .MissingKey
+    if item.assign().kind != .Group || !item.state().to_owned() || members.len() < 2 ||
+        members.len() != item.assign().members.len() || action != sheet_action(item.assign().members) {
+        fail .InvalidPatch
+    }
+}
+
+priv fn sheet_reply(
+    board: Board, index: OutlineView, form: controller.Params, target: Option<str>,
+) -> channels.Payload fails { pulse.Error } {
+    if !outline_current(board) || target.is_none() { fail .NotJoined }
+    let (key, action) = outline_command(board, form, target)?
+    check_sheet(index, key, action)?
+    let group = index.session.state().get(key) ?? fail .MissingKey
+    let data = outline_source(board)
+    let events = outline_events(data.log.model.root, key)
+    let handoff = index.wire.trigger_action(index.session, key, events, { binding =>
+        let rendered = outline_markup(data, key, group.assign(), true, .Some(binding)) ?? fail pulse.Error.InvalidPatch
+        rendered.into_html()
+    }) ?? fail .InvalidPatch
+    channels.Payload.json(handoff)
+}
+
+priv fn sheet_document(
+    root: str, index: OutlineView, key: str, action: str,
+) -> html.Html fails { pulse.Error, html.Error } {
+    check_sheet(index, key, action)?
+    let tree = index.session.state()
+    let group = tree.get(key) ?? fail pulse.Error.MissingKey
+    let members = tree.children(key) ?? fail pulse.Error.MissingKey
+    let back = html.Url.parse_local(outline_path(root))?
+    let lines = html.Buffer.with_capacity(members.len() * 96)
+    for child in members {
+        let item = tree.get(child) ?? fail pulse.Error.MissingKey
+        let sighting = item.assign()
+        lines.html(html.strict"""
+            <li><span>${sighting.title}</span> <small>Log position ${sighting.number}</small></li>
+            """?)
+    }
+    let rows = lines.finish_strict()?
+    let head = html.strict"<link rel=\"stylesheet\" href=\"/log.css\">"?
+    let body = html.strict"""
+        <main id="print-log">
+          <h1>${group.assign().title}</h1>
+          <p>Sighting index · ${members.len()} sightings</p>
+          <ol id="printed-group">$rows</ol>
+          <a href="$back">Back to index</a>
+        </main>
+        """?
+    views.document(views.Page { title: "Print · Sighting index", head }, body)?
+}
+
+priv fn requested_sheet(board: Board, form: controller.Params) -> html.Html fails { pulse.Error, html.Error } {
+    let (key, action) = outline_command(board, form, .None)?
+    let root = board.log.state().model.root
+    if outline_current(board) && board.outline is .Some(index) {
+        return sheet_document(root, index, key, action)?
+    }
+    // A first script-free visit never retained a connected index.
+    sheet_document(root, outline_view(board)?, key, action)?
+}
+
+priv fn native_sheet(board: Board, form: controller.Params) -> http.Response fails { pulse.Error, html.Error } {
+    try {
+        let sheet = requested_sheet(board, form)?
+        http.Response.html(200, move sheet)
+    } catch {
+        pulse.Error.InvalidToken => http.Response.empty(403),
+        pulse.Error.InvalidPatch | pulse.Error.MissingKey => http.Response.text(409, "The group changed. Reload the index before printing."),
+        _ => ?,
+    }
+}

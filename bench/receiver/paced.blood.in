@@ -1,0 +1,162 @@
+// Run the receiver through successive flow control windows. Build and
+// fully verify a client/server conversation once, then replay exactly
+// the incoming bytes without timing the client or socket scheduler.
+namespace http2
+
+priv struct Traffic {
+    streams: u64 = 32
+    width: u64 = 1024
+    declared: bool = true
+    split: bool = false
+    final: bool = false
+}
+
+priv const ENTITY: u64 = 65_536
+
+priv layer CheckUpload(width: u64): endpoint.Application {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_with_plan(.Post, "/upload/{id}", 1, .Buffer { max_bytes: .Some(ENTITY) })?
+    }
+
+    fn reply(req: http.Request) -> http.Response {
+        let data = req.body_bytes()
+        if req.route_id != 1 || data.len() != ENTITY || req.head().content_length != ENTITY {
+            return http.Response.empty(400)
+        }
+        let path = req.path()
+        let expected = path[path.len() - 1]
+        for n in 0u64..(ENTITY / width) {
+            if data[n * width] != expected || data[n * width + width - 1] != (n % 251).to_u8() {
+                return http.Response.empty(422)
+            }
+        }
+        http.Response.empty(204)
+    }
+}
+
+priv fn upload_peer(options: Options) -> Peer {
+    let tx = std.bytes.Bytes.new()
+    let conn = http.H2Conn.open(.Server, config(options), mut tx)
+    Peer { token: 1, slot: 1, fd: -1, stage: .Open, selected: true, conn, tx, rx: std.bytes.Bytes.new(), idle: 1000 }
+}
+
+priv fn feed_upload(mut peer: Peer, bytes: std.bytes.Bytes, split: bool, router: http.Router, now: http.Now,
+    options: Options) -> bool needs {
+    endpoint.Application, http.Exchange, http.SseHub, http.WorkerLane, socket.Ingress,
+} {
+    let tickets = Tickets {}
+    let cut = if split && bytes.len() > 7 { bytes.len() - 7 } else { bytes.len() }
+    peer.rx.push_bytes(bytes.view_range(0, cut))
+    let turns = 0u64
+    loop {
+        decode_frames(mut peer, mut tickets, router, true, now, options, socket.Paths.empty())
+        turns += 1
+        if peer.dead || peer.closing || turns > 32 { return false }
+        if peer.again { continue }
+        if cut == bytes.len() { break }
+        peer.rx.push_bytes(bytes.view_range(cut, bytes.len()))
+        cut = bytes.len()
+    }
+    peer.rx.is_empty()
+}
+
+priv fn closed_upload(p: Peer) -> bool {
+    p.inputs.open.is_empty() && p.inputs.held == 0 && p.pending.is_empty() && p.conn.active() == 0
+}
+
+// The same receive windows and acknowledgements as a real connection.
+// All streams stay open for the entire batch. Each piece is sent once
+// before the next step. Only the last step can produce a response.
+priv fn uploads(t: Traffic, router: http.Router, now: http.Now, options: Options)
+    -> Vec<std.bytes.Bytes> needs {
+    endpoint.Application, http.Exchange, http.SseHub, http.WorkerLane, socket.Ingress,
+} fails { http.H2Error } {
+    let wire = std.bytes.Bytes.new()
+    let client = http.H2Conn.open(.Client, http.H2Config.streaming(), mut wire)
+    let peer = upload_peer(options)
+    let ids: Vec<u32> = []
+    for i in 0u64..t.streams {
+        let fields: Vec<http.H2Field> = [
+            http.H2Field.new(":method", "POST"),
+            http.H2Field.new(":scheme", "https"),
+            http.H2Field.new(":authority", "upload.local"),
+            http.H2Field.new(":path", "/upload/$i"),
+        ]
+        if t.declared { fields.push(http.H2Field.new("content-length", "65536")) }
+        ids.push(client.open_stream(move fields, false, mut wire)?)
+    }
+    let packets: Vec<std.bytes.Bytes> = []
+    let block = Vec.filled<u8>(t.width, 204u8)
+    let steps = ENTITY / t.width
+    let replies = 0u64
+    let count = steps + (if t.final { 1 } else { 2 })
+    for step in 0u64..count {
+        if step > 0 && step <= steps {
+            for i in 0u64..t.streams {
+                block[0] = (48 + i % 10).to_u8()
+                block[t.width - 1] = ((step - 1) % 251).to_u8()
+                client.send_data(ids[i], block.view_of(), t.final && step == steps, mut wire)?
+            }
+        } else if step > steps {
+            for id in ids { client.send_data(id, b"", true, mut wire)? }
+        }
+        if wire.len() == 0 || !feed_upload(mut peer, wire, t.split, router, now, options) {
+            return []
+        }
+        packets.push(move wire)
+        wire = std.bytes.Bytes.new()
+        let at = 0u64
+        while at < peer.tx.len() {
+            let before = at
+            let event = client.receive_stream(peer.tx.view_of(), mut at, mut wire)?
+            if at == before { return [] }
+            if event is .Some(value) {
+                let .Headers { headers, stream, end_stream } = value else { return [] }
+                if !end_stream || headers.is_empty() || !headers[0].named(":status") ||
+                   !std.bytes.eq(headers[0].value.view_of(), "204") ||
+                   replies >= ids.len() || stream != ids[replies] { return [] }
+                replies += 1
+            }
+        }
+        peer.tx.clear()
+    }
+    if !closed_upload(peer) || client.active() != 0 || replies != t.streams { return [] }
+    packets
+}
+
+pub fn bench_upload(mut b: std.perf.Bencher, kind: str) -> u64 {
+    let t = match kind {
+        "single" => Traffic { streams: 1 },
+        "eight" => Traffic { streams: 8 },
+        "many" => Traffic {},
+        "unknown" => Traffic { declared: false },
+        "split" => Traffic { split: true },
+        "final" => Traffic { final: true },
+        "fine" => Traffic { width: 256 },
+        "coarse" => Traffic { streams: 8, width: 4096 },
+        _ => return 0,
+    }
+    provide { CheckUpload(t.width), socket.Ingress.Buffered, http.WorkerLane.None, NoStreams, http.SseHub.None } {
+        let builder = http.RouterBuilder.new()
+        endpoint.Application.routes(mut builder) ?? return 0
+        let router = builder.compile() ?? return 0
+        let options = Options {}
+        let date = [0u8; 37]
+        let line = b"Date: Mon, 01 Jun 2026 12:34:56 GMT\r\n"
+        for i in 0..37 { date[i] = line[i] }
+        let now = http.Now { ms: 1, date }
+        let packets = uploads(t, router, now, options) ?? return 0
+        if packets.is_empty() { return 0 }
+        let result = 0u64
+        while b.step() {
+            let peer = upload_peer(options)
+            for packet in packets {
+                if !feed_upload(mut peer, packet, t.split, router, now, options) { return 0 }
+                result = result.wrapping_add(peer.tx.len().black_box())
+                peer.tx.clear()
+            }
+            if !closed_upload(peer) { return 0 }
+        }
+        result
+    }
+}

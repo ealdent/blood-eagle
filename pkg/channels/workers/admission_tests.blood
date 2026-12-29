@@ -1,0 +1,61 @@
+namespace channelwork
+
+priv fn usage(pool: Pool, peer: u64) -> u64 {
+    pool.state.with_mutex { state => state.reserved.peers.lookup(peer) ?? 0 }
+}
+
+test "optional peer limit counts channel heads, queued events and deferred joins on one session" {
+    assert (try Config.validate(Config { per_peer: 3, workers: 2, max_in_flight: 2, per_channel: 1 })).err() == .Some(.Capacity)
+    let pool = Pool.new(Config { workers: 2, per_peer: 2, per_channel: 2, max_in_flight: 4 })?
+    defer pool.release()
+    let hub = opened()?
+    assert offer(pool, 1, "reader", message(1, "first"), 1)
+    assert offer(pool, 1, "reader", message(1, "behind"), 2)
+    assert !offer(pool, 1, "reader", message(2, "new topic"), 3)
+    assert !offer(pool, 1, "reader", message(0, "join"), 3, 3)
+    assert offer(pool, 2, "reader", message(4, "other session"), 4)
+    assert pool.stats().peer_rejected == 2 && pool.stats().rejected == 2
+    assert usage(pool, 1) == 2 && usage(pool, 2) == 1
+    cancel_generation(pool, 1)
+    assert usage(pool, 1) == 1 && pool.stats().pending == 2
+    assert offer(pool, 1, "reader", message(0, "join"), 5, 5)
+    assert usage(pool, 1) == 2
+    pool.state.with_mutex { mut state =>
+        advance(mut state, pool.ready, 1, hub, false)
+        advance(mut state, pool.ready, 5, hub, true)
+    }
+    assert usage(pool, 1) == 0 && usage(pool, 2) == 1
+    assert pool.stats().pending == 1 && pool.stats().joining == 0
+    close(pool)
+    assert usage(pool, 2) == 0 && pool.stats().pending == 0
+}
+
+test "queued expiry releases only that event and a stale promotion returns all remaining credits" {
+    let pool = Pool.new(Config { workers: 1, per_peer: 3, per_channel: 3, max_in_flight: 3, timeout_ms: 10 })?
+    defer pool.release()
+    let hub = opened()?
+    assert offer(pool, 1, "reader", message(1, "head"), 1)
+    assert offer(pool, 1, "reader", message(1, "expired"), 2)
+    assert offer(pool, 1, "reader", message(1, "waiting"), 3)
+    pool.state.with_mutex { mut state => assert expire(mut state, 12).len() == 2 }
+    assert usage(pool, 1) == 2 && pool.stats().pending == 2
+    assert offer(pool, 1, "reader", message(1, "later"), 12)
+    pool.state.with_mutex { mut state => advance(mut state, pool.ready, 1, hub, false) }
+    assert usage(pool, 1) == 0 && pool.stats().pending == 0 && pool.stats().cancelled == 2
+    assert pool.state.with_mutex { state => state.reserved.peers.is_empty() }
+}
+
+test "ordinary completion promotes a queued event without charging it twice" {
+    let pool = Pool.new(Config { workers: 1, per_peer: 2, per_channel: 2, max_in_flight: 2 })?
+    defer pool.release()
+    let hub = opened()?
+    assert offer(pool, 1, "reader", message(1, "first"), 1)
+    assert offer(pool, 1, "reader", message(1, "second"), 2)
+    let _ = pool.ready.try_recv()
+    pool.state.with_mutex { mut state => advance(mut state, pool.ready, 1, hub, true) }
+    assert usage(pool, 1) == 1 && pool.stats().pending == 1
+    let _ = pool.ready.try_recv()
+    pool.state.with_mutex { mut state => advance(mut state, pool.ready, 1, hub, true) }
+    assert usage(pool, 1) == 0 && pool.stats().pending == 0
+    assert pool.state.with_mutex { state => state.reserved.peers.is_empty() }
+}

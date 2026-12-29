@@ -1,0 +1,69 @@
+namespace tracing
+
+/// Fresh starts a local trace. Continue trusts one valid W3C traceparent
+/// from an upstream service. Neither option forwards raw header text.
+@derive(Copy, Eq, Show)
+pub enum Parent { Fresh, Continue }
+
+/// Parse as Blood's HTTP listener does, including duplicate detection.
+/// A caller with RequestMeta can use its trace field directly.
+pub fn remote(req: http.Request) -> Option<std.log.SpanContext> {
+    http.RequestMeta.from_request(req, http.RequestMeta {}.conn_id, 0, 0, .Buffer {}).trace
+}
+
+/// Header value for a downstream call from an active dispatch. Applications
+/// decide which destinations are trusted to receive correlation identifiers.
+pub fn traceparent(tx: endpoint.Exchange) -> Option<str> {
+    if tx.trace is .Some(ctx) { return .Some(ctx.to_traceparent()) }
+    .None
+}
+
+priv const TARGET: str = "eagle.endpoint"
+
+priv fn start(req: http.Request, tx: endpoint.Exchange, pattern: str, source: Parent) -> std.log.Span needs { std.Log } {
+    let parent: Option<std.log.SpanContext> = if tx.trace.is_some() { tx.trace } else if source == .Continue && std.Log.enabled(.Info, TARGET) {
+        remote(req)
+    } else { .None }
+    std.Log.span_at(.Info, TARGET, parent, "endpoint.dispatch", [
+        .Uint("request_id", tx.request_id), .Str("method", http.method_name(req.method())),
+        .Str("route", pattern),
+    ])
+}
+
+priv fn finish(move span: std.log.Span, mut tx: endpoint.Exchange, prior: Option<std.log.SpanContext>) needs { std.Log } {
+    tx.trace = prior
+    let status = tx.response.status
+    let outcome: std.log.SpanStatus = if status >= 500 { .Error } else { .Unset }
+    let size = tx.response.body.len()
+    if tx.failure is .Some(cause) {
+        span.end_with(outcome, [
+            .Uint("status", status.to_u64()), .Uint("response_bytes", size),
+            .Str("failure_source", cause.source()), .Uint("failure_status", cause.status().to_u64()),
+        ])
+    } else {
+        span.end_with(outcome, [
+            .Uint("status", status.to_u64()), .Uint("response_bytes", size),
+        ])
+    }
+}
+
+/// Wrap a Site to time entry, action and unwind, or its routing error
+/// callback. Transport admission, before_send and delivery remain separate.
+pub layer Trace(source: Parent): endpoint.Site needs { endpoint.Site, std.Log } {
+    fn middleware() -> endpoint.Middleware { .Explicit }
+    fn handle(route: routes.Route, req: http.Request, mut tx: endpoint.Exchange) {
+        let prior = tx.trace
+        let span = start(req, tx, route.pattern, source)
+        tx.trace = span.context()
+        endpoint.dispatch(route, req, mut tx)
+        finish(move span, mut tx, prior)
+    }
+    fn unmatched(req: http.Request, mut tx: endpoint.Exchange) {
+        let prior = tx.trace
+        let span = start(req, tx, "unmatched", source)
+        tx.trace = span.context()
+        endpoint.Site.unmatched(req, mut tx)
+        finish(move span, mut tx, prior)
+    }
+    ..
+}

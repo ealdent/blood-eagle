@@ -1,0 +1,100 @@
+namespace keyed
+
+priv layer AtPromotion(time_ns: u64): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { time_ns }
+    ..
+}
+
+priv layer OnlyThisSlot(slot: u32): http.WorkerLane needs { http.WorkerLane } {
+    fn try_submit(_id: u64, conn: http.ConnId, _meta: http.RequestMeta, move _req: http.Request,
+        move _body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        assert conn.slot == slot
+        .Ok(())
+    }
+    ..
+}
+
+priv layer ExpiryCounter(count: std.sync.Shared<std.sync.Mutex<u64>>): endpoint.Observer {
+    fn now_ns() -> u64 { 0 }
+    fn finish(_event: endpoint.Event) { assert false }
+    fn expired(method: str, pattern: str, age: endpoint.Expiry) {
+        assert method == "GET" && pattern == "/books/{id}"
+        assert age.delay_ms == 5 && age.limit_ms == 5 && age.retry_after_secs == 3
+        count.with_mutex { mut n => n += 1 }
+    }
+}
+
+test "expire before promotion and send the next eligible request without queueing twice" {
+    let s = Schedule {}
+    let policy = Policy { max_in_flight: 5 }
+    let .Ok(.Some(first)) = put(mut s, .Some(0), make(1)?, policy, 5) else { assert false; return }
+    let .Ok(.Some(other)) = put(mut s, .Some(1), make(5)?, policy, 5) else { assert false; return }
+    let limits = endpoint.Limits { max_worker_delay_ms: 5, retry_after_secs: 3 }
+    let links = endpoint.Links.new()
+    defer links.release()
+    assert links.start(5)
+    let deadline = 20_000_000u64
+    let expired = make(2)?
+    expired.meta.start_ns = deadline
+    expired.req.pattern = "/books/{id}"
+    let client = endpoint.Client.from_http(expired.meta)
+    assert links.admit(client)
+    links.park(client)
+    assert put(mut s, .Some(0), move expired, policy, 5) is .Ok(.None)
+    let fresh = make(3)?
+    fresh.meta.start_ns = deadline + 1
+    let active = fresh.conn
+    assert put(mut s, .Some(0), move fresh, policy, 5) is .Ok(.None)
+    assert put(mut s, .Some(0), make(4)?, policy, 5) is .Ok(.None)
+    let out: Vec<http.OffloadResult<http.Outcome>> = []
+    let turn = Turn {}
+    let count = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move count)
+    provide { std.sys.Clock.Fixed, AtPromotion(25_000_000), ExpiryCounter(count), ByRoute,
+        Watching(links), CheckPromotion(limits), http.WorkerLane.None, OnlyThisSlot(3) } {
+        advance(mut s, 1, first.conn, mut out, mut turn)
+        assert used(s) == 3 && s.sent.len() == 2 && s.waiting.len() == 1
+        assert turn.skipped.len() == 1 && links.connected(client) && count.with_mutex { n => n } == 0
+        finish_expired(turn, mut out)
+        assert count.with_mutex { n => n } == 1 && !links.connected(client) && links.withdrawn().is_none()
+    }
+    assert out.len() == 1 && out[0].conn.slot == 2
+    let .Reply(response) = out[0].value else { assert false; return }
+    assert response.status == 503 && response.header("Retry-After") == .Some("3")
+    assert response.header("Cache-Control") == .Some("no-store")
+    assert collect(mut s, other.conn).is_none()
+    let .Some(next) = collect(mut s, active) else { assert false; return }
+    assert next.conn.slot == 4 && collect(mut s, next.conn).is_none()
+    assert used(s) == 0 && s.lines.is_empty()
+}
+
+priv fn limited(size: u64, remaining: u64, expected: u64)
+    needs { std.sys.Clock, endpoint.Observer, Partition, http.WorkerLane } fails { endpoint.InvalidLimits } {
+    let s = Schedule {}
+    let policy = Policy { max_in_flight: size + 1 }
+    let .Ok(.Some(first)) = put(mut s, .Some(0), make(1)?, policy, size + 1) else { assert false; return }
+    for i in 0..size {
+        assert put(mut s, .Some(0), make((i + 2).to_u32())?, policy, size + 1) is .Ok(.None)
+    }
+    let out: Vec<http.OffloadResult<http.Outcome>> = []
+    let turn = Turn { remaining }
+    let limits = endpoint.Limits { max_worker_delay_ms: 5 }
+    provide { CheckPromotion(limits), OnlyThisSlot((expected + 2).to_u32()) } {
+        advance(mut s, 1, first.conn, mut out, mut turn)
+        assert s.sent.len() == 1 && used(s) == size - expected
+        assert s.waiting.len() == size - expected - 1
+        assert turn.skipped.len() == expected
+        finish_expired(turn, mut out)
+        assert out.len() == expected
+    }
+    wipe(move s)
+}
+
+test "budget exhaustion delegates the next job to a worker without losing its successors" {
+    provide { std.sys.Clock.Fixed, AtPromotion(25_000_000), endpoint.Silent, ByRoute, http.WorkerLane.None } {
+        limited(MAX_SKIPPED + 4, MAX_SKIPPED_BYTES, MAX_SKIPPED)?
+        limited(7, 0, 0)?
+        let job = make(2)?
+        limited(7, job.req.rx.len(), 1)?
+    }
+}

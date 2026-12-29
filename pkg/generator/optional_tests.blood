@@ -1,0 +1,101 @@
+namespace generator
+
+test "nullable columns retain populated validation and separate omission from clearing" {
+    let base = Project { name: "catalog", format: 2, database: "postgres" }
+    let request = feature("resource", [
+        "Shelf", "Book", "books", "title", "edition:optional:integer:unique",
+        "published:optional:bool", "notes:optional", "details:optional:map", "tags:optional:array:str",
+        "credential:redact:optional",
+    ])?
+    let plan = extend(base, request)?
+    let app = saved(plan)?
+    let schema = find_text(plan, "book_schema.blood")?
+    assert schema.contains("edition: Option<i64>") && schema.contains("published: Option<bool>")
+    assert schema.contains("notes: Option<str>") && schema.contains("details: Option<std.json.Value>")
+    assert schema.contains("tags: Option<Vec<str>>") && schema.contains("tags: Option<str>")
+    assert schema.contains("c.require([\"title\"])")
+    assert schema.contains("c.integer(\"edition\"")
+    assert schema.contains("edition BIGINT,") && schema.contains("UNIQUE (edition)")
+    assert !schema.contains("edition BIGINT NOT NULL")
+    let json = find_text(plan, "books_json.blood")?
+    assert json.contains("edition: std.FieldPatch<i64>")
+    assert json.contains("row.edition is .Some(present)")
+    assert json.contains("nullable: true, required: false, name: \"edition\"")
+    assert json.contains("nullable: true, name: \"edition\"")
+    let html = find_text(plan, "books_pages.blood")?
+    assert html.contains("field_edition.required = false")
+    assert html.contains("field_credential.required = false")
+    assert !html.contains("field_credential.required = id.is_none()")
+    let context = find_text(plan, "shelf_books.blood")?
+    assert context.contains("if draft.edition.is_some()")
+    assert context.contains("let stored_tags: Option<str>")
+    assert context.contains("let stored_details: Option<str>")
+    assert app.features[0].fields[3].kind == "optional:str"
+    assert app.features[0].fields[6].kind == "redact:optional:str"
+}
+
+test "nullable references keep their foreign key type and external contract" {
+    let base = Project { name: "catalog", database: "postgres", id_type: "uuidv7" }
+    let author = saved(extend(base, feature("schema", ["Author", "authors", "name"])?)?)?
+    let request = feature("json", ["Shelf", "Book", "books", "author_id:optional:references:authors"])?
+    request.storage = .Some(Storage { external: true })
+    let plan = extend(author, request)?
+    let inventory = find_text(plan, "registry.blood")?
+    assert inventory.contains("nullable.contains(name)")
+    assert !inventory.contains("confmatchtype")
+    assert inventory.contains(r#"("author_id", "UUID")], ["author_id"]"#)
+    assert inventory.contains(r#"("author_id", "TEXT")], ["author_id"]"#)
+    assert inventory.contains(r#"("author_id", "authors", "id")"#)
+    assert find_text(plan, "book_schema_tests.blood")?.contains("validate_book([]).is_ok()")
+    assert find_text(plan, "book_schema.blood")?.contains("author_id: Option<str>")
+    assert (try feature("schema", ["Bad", "bad", "value:optional:optional:int"])).is_err()
+    assert (try feature("schema", ["Bad", "bad", "value:optional:map:unique"])).is_err()
+    assert (try feature("schema", ["Bad", "bad", "value:optional:enum:one:redact"])).is_err()
+    assert (try feature("schema", ["Bad", "bad", "value:optional:references:redact"])).is_err()
+    assert inventory.contains("indnullsnotdistinct")
+    assert inventory.contains("incompatible null uniqueness")
+    let nullable = feature("schema", ["Note", "notes", "content:optional"])?
+    let stored = saved(extend(Project { name: "sample" }, nullable)?)?
+    assert (try upgrade(stored, REVISION, LEGACY_TOOLCHAIN)).is_err()
+    assert (try upgrade(stored)).is_ok()
+    let old = feature("schema", ["State", "states", "kind:enum:required:optional"])?
+    assert !optional_field(old.fields[0]) && enum_choices(old.fields[0]) == ["required", "optional"]
+    let redacted_note = feature("embedded", ["Note", "content:redact:optional"])?
+    let masked = find_text(extend(base, redacted_note)?, "note_schema.blood")?
+    assert masked.contains("[REDACTED]") && !masked.contains("@std.Show(show:")
+}
+
+test "the PostgreSQL contract checks MATCH for optional composite foreign keys" {
+    let base = Project { name: "catalog", database: "postgres", layout: "library" }
+    let parent = feature("schema", ["Author", "authors", "name"])?
+    parent.options.push("scope")
+    let prior = saved(extend(base, parent)?)?
+    let request = feature("schema", ["Book", "books", "author_id:optional:references:authors"])?
+    request.storage = .Some(Storage { external: true })
+    request.options.push("scope")
+    let plan = extend(prior, request)?
+    let inventory = find_text(plan, "registry.blood")?
+    assert inventory.contains("c.confmatchtype = 'f' AND NOT a.attnotnull")
+    assert inventory.contains(r#"if require_simple && key.mode == "FULL""#)
+    let latest = saved(plan)?
+    assert (try upgrade_storage(latest)).is_err()
+    let before = latest.clone()
+    before.features[1].storage = .Some(Storage { external: true })
+    let legacy = read(metadata(before))?
+    assert legacy == before && !registry(legacy).contains("confmatchtype")
+    let child = feature("schema", ["Story", "stories", "author_id:optional:references:authors"])?
+    child.storage = .Some(Storage { external: true })
+    child.options.push("scope")
+    let combined = saved(extend(legacy, child)?)?
+    let mixed = registry(combined)
+    assert mixed.contains(r#"eagle_foreign_keys("books", true, [("author_id", "authors", "id")])"#)
+    assert mixed.contains(r#"eagle_foreign_keys("stories", true, [("author_id", "authors", "id")], true)"#)
+    let upgraded = registry(saved(upgrade_storage(combined)?)?)
+    assert upgraded.contains(r#"eagle_foreign_keys("books", true, [("author_id", "authors", "id")], true)"#)
+    let changes = upgrade_storage(legacy)?
+    assert changes.edits.len() == 2 && saved(changes)? == latest
+    assert find_text(changes, "registry.blood")? == inventory
+    before.features[1].storage = .Some(Storage { external: true, reference_match: "wrong" })
+    assert (try before.validate()).is_err()
+    assert (try upgrade_storage(Project { name: "catalog" })).is_err()
+}

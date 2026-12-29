@@ -1,0 +1,69 @@
+namespace pubsub
+
+/// Ready reports the retired inbox's counters. Busy preserves the entire
+/// subscription and backlog while a receive or read callback is in flight.
+@derive(Copy)
+pub enum Handoff { Ready(MailboxStats), Busy }
+
+/// Stop admission for one task and wake its blocked receiver. Earlier
+/// admissions, including any loss marker, can drain before Closed.
+/// Only a subsequent handoff can start a fresh lifetime on this slot.
+pub fn Broker.retire(b: Broker, id: u64) -> bool {
+    if id >= b.receivers.len_linear() { return false }
+    std.sync.Mutex.with<Routes, bool>(b.routes, { mut routes =>
+        if routes.closed || routes.stats[id].retired { return false }
+        let _ = routes.bus.disconnect(id)
+        routes.stats[id].retired = true
+        let state = routes.stats[id]
+        if state.reading && state.pending == 0 && state.gap == 0 {
+            // No producer can add to a retired inbox. Its reserved gap
+            // position is free. A concurrent timeout may win this race,
+            // leaving the signal for handoff to discard.
+            let _ = enqueue(b.receivers.view_linear()[id], .Direct(.Closed))
+        }
+        true
+    })
+}
+
+/// Give an idle inbox a fresh subscription set and an empty queue. The
+/// application must first stop its old task from issuing further reads.
+/// An empty selection reopens the inbox without subscribing a replacement.
+pub fn Broker.handoff(b: Broker, id: u64, topics: [str]) -> Handoff fails { InboxChange } {
+    check_selection(b, id, topics)?
+    let (outcome, discarded) = std.sync.Mutex.with<Routes, (Result<Handoff, InboxChange>, Vec<Stored>)>(
+        b.routes, { mut routes =>
+            let packets = Vec.new_linear<Stored>()
+            if routes.closed { return (.Err(.Closed), move packets) }
+            let previous = routes.stats[id]
+            if previous.reading { return (.Ok(.Busy), move packets) }
+            let change = try routes.bus.replace_topics(id, topics)
+            if change is .Err(reason) { return (.Err(.Rejected(reason)), move packets) }
+
+            // All writers acquire this mutex. The reader flag covers both
+            // a parked receive and a borrowed message outside the lock.
+            let markers = if previous.gap == 0 { 0u64 } else { 1u64 }
+            let count = previous.pending + markers
+            if count != 0 {
+                // A full inbox can have one additional loss marker. Avoid
+                // growing the scratch vector step by step under the lock.
+                packets.reserve(count)
+                let _ = b.receivers.view_linear()[id].drain(mut packets)
+            } else if previous.retired {
+                // A timed out reader or an empty delivery callback may
+                // have retired without consuming the terminal signal.
+                // This slot cannot contain a payload when count is zero.
+                match b.receivers.view_linear()[id].try_recv() {
+                    .Ok(signal) => discard(move signal),
+                    .Err(_) => (),
+                }
+            }
+            routes.stats[id] = MailboxStats {}
+            (.Ok(.Ready(previous)), move packets)
+        })
+    // Drop large bodies and shared handles outside the routing lock.
+    Vec.drain_with<Stored>(move discarded) { move packet => discard(move packet) }
+    match outcome {
+        .Ok(result) => result,
+        .Err(reason) => fail reason,
+    }
+}

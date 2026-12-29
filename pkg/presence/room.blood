@@ -1,0 +1,82 @@
+namespace presence
+
+// Keep small rooms allocation-free beyond the device map. A larger room
+// keeps one byte per device in the same dense order as Map.values_view().
+// The tag is only a filter. Every candidate must still match the full key.
+priv const TAG_THRESHOLD: u64 = 64
+
+priv struct Room<K> {
+    entries: Map<K, Entry>
+    tags: Vec<u8> = []
+}
+
+// Short subjects with the same prefix can share the low byte of
+// std.Hash even when their other bytes differ. Mix before narrowing.
+priv fn key_tag(key: str) -> u8 { (std.hash.mix64(std.Hash.hash(key)) & 255u64).to_u8() }
+
+// Reserve the filter only for a bulk import that reaches the threshold.
+// Before the first allocation, prior entries still need their tags.
+priv fn reserve_devices(mut room: Room<str>, count: u64) {
+    room.entries.reserve(count)
+    if !room.tags.is_empty() {
+        room.tags.reserve(count)
+    } else if room.entries.len() + count >= TAG_THRESHOLD {
+        room.tags.reserve(room.entries.len() + count)
+    }
+}
+
+// Both callers check uniqueness before reaching this append, including
+// updates which remove the original device first. Once allocated, reuse
+// the tags across small changes around the size threshold.
+priv fn add_device<K: std.Eq + std.Hash>(mut room: Room<K>, move id: K, move entry: Entry) {
+    if room.tags.is_empty() && room.entries.len() + 1 == TAG_THRESHOLD {
+        room.tags.reserve(TAG_THRESHOLD)
+        for device in room.entries.values_view() { room.tags.push(key_tag(device.key)) }
+    }
+    if !room.tags.is_empty() { room.tags.push(key_tag(entry.key)) }
+    room.entries.insert(move id, move entry)
+}
+
+priv fn remove_device<K: std.Eq + std.Hash>(mut room: Room<K>, id: K) -> Option<Entry> {
+    if !room.tags.is_empty() {
+        let i = room.entries.index_of_opt(id) ?? return .None
+        // std.Map.remove moves the last row into this slot.
+        if (try room.tags.swap_remove(i)).is_err() { room.tags.clear() }
+    }
+    room.entries.remove(id)
+}
+
+// A topic may remain live long after a large audience departs. Rebuild
+// only for substantial drops, moving at most 32 rows in their original
+// dense order. Full metadata maps move without cloning.
+priv fn compact_room<K: std.Eq + std.Hash + std.Storable>(mut room: Room<K>, next: u64) {
+    if next > 32 || room.entries.capacity() < 512 { return }
+    let previous = std.mem.replace<Map<K, Entry>>(mut room.entries, Map.with_capacity<K, Entry>(64))
+    room.tags = []
+    let pairs = previous.into_entries()
+    for (id, row) in move pairs { room.entries.insert(move id, move row) }
+}
+
+priv fn matching(devices: [Entry], tags: [u8], key: str, tag: u8, start: u64) -> u64 {
+    let i = start
+    while i < devices.len() {
+        if !tags.is_empty() && tags[i] != tag {
+            i = std.bytes.find_byte(tags, i + 1, tags.len(), tag)
+            if i == tags.len() { return i }
+        }
+        if devices[i].key == key { return i }
+        i += 1
+    }
+    i
+}
+
+priv fn append_matches(devices: [Entry], tags: [u8], key: str, mut group: Group) {
+    let tag = if tags.is_empty() { 0u8 } else { key_tag(key) }
+    let at = 0u64
+    loop {
+        let i = matching(devices, tags, key, tag, at)
+        if i == devices.len() { return }
+        group.metas.push(copy_device_fields(devices[i].meta))
+        at = i + 1
+    }
+}

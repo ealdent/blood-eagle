@@ -1,0 +1,184 @@
+/// Several distinct single-file controls in a single root form.
+/// A client chooses entry numbers, so bind each active upload topic
+/// to only one field on the connection. Bound their combined storage.
+namespace phxview
+
+pub struct FormFiles {
+    priv controls: Vec<FileInput>
+    priv budget: u64
+}
+
+pub fn FormFiles.new(root: str, references: [str], limits: pulse.UploadLimits)
+    -> FormFiles from {} fails { pulse.UploadError } {
+    if limits.storage != .Memory || references.is_empty() || references.len() > limits.files {
+        fail .InvalidLimits
+    }
+    let controls: Vec<FileInput> = []
+    let policy = limits.clone()
+    policy.files = 1
+    for reference in references {
+        for prior in controls { if prior.state.reference == reference { fail .InvalidKey } }
+        controls.push(FileInput.new(root, reference, policy.clone())?)
+    }
+    FormFiles { controls, budget: limits.total_bytes }
+}
+
+pub fn FormFiles.reserved(form: FormFiles) -> u64 {
+    let bytes = 0u64
+    for control in form.controls { bytes += control.reserved() }
+    bytes
+}
+
+pub fn FormFiles.len(form: FormFiles) -> u64 {
+    let count = 0u64
+    for control in form.controls { if control.peer.is_some() { count += 1 } }
+    count
+}
+
+priv fn field_slot(form: FormFiles, reference: str) -> u64 fails { Error } {
+    for i in 0..form.controls.len() {
+        if form.controls[i].state.reference == reference { return i }
+    }
+    fail .InvalidMessage
+}
+
+pub fn FormFiles.state(form: FormFiles, reference: str) -> view FileState fails { Error } {
+    let i = field_slot(form, reference)?
+    form.controls[i].state
+}
+
+priv fn require_peer(form: FormFiles, id: u64) fails { Error } {
+    for control in form.controls {
+        if control.peer is .Some(peer) && peer != id { fail .InvalidMessage }
+    }
+}
+
+pub fn FormFiles.cancel(mut form: FormFiles, id: u64, reference: str = "") -> bool {
+    let removed = false
+    for i in 0..form.controls.len() {
+        if reference.is_empty() || reference == form.controls[i].state.reference {
+            if form.controls[i].cancel(id) { removed = true }
+        }
+    }
+    removed
+}
+
+pub fn FormFiles.reset(mut form: FormFiles) -> bool {
+    let removed = false
+    for i in 0..form.controls.len() {
+        if form.controls[i].reset() { removed = true }
+    }
+    removed
+}
+
+/// When one part expires, invalidate the whole draft. Never silently
+/// save just the parts that happen to have arrived more recently.
+pub fn FormFiles.prune(mut form: FormFiles, now_ms: u64) -> bool {
+    for i in 0..form.controls.len() {
+        if form.controls[i].prune(now_ms) {
+            let _ = form.reset()
+            return true
+        }
+    }
+    false
+}
+
+priv fn ensure_form(mut form: FormFiles, id: u64, now_ms: u64) fails { Error, pulse.UploadError } {
+    require_peer(form, id)?
+    if form.prune(now_ms) { fail pulse.UploadError.Expired }
+}
+
+pub fn FormFiles.select(mut form: FormFiles, id: u64, reference: str, event: Event, now_ms: u64)
+    fails { Error, pulse.UploadError } {
+    form.select_with(id, reference, event, now_ms, { _ => () })?
+}
+
+pub fn FormFiles.select_with(
+    mut form: FormFiles, id: u64, reference: str, event: Event, now_ms: u64,
+    validate: UploadEntry -> () from {} fails E,
+) fails { Error, pulse.UploadError, E } {
+    let i = field_slot(form, reference)?
+    ensure_form(mut form, id, now_ms)?
+    let entries = event.uploads.get_view(reference) ?? fail Error.InvalidMessage
+    let first = entries.at_view(0) ?? fail Error.InvalidMessage
+    let entry = field(first, "ref")?
+    for n in 0..form.controls.len() {
+        if n != i && form.controls[n].peer.is_some() && form.controls[n].state.entry == entry {
+            fail Error.InvalidMessage
+        }
+    }
+    let available = form.budget - (form.reserved() - form.controls[i].reserved())
+    form.controls[i].select_with(id, event, now_ms, { offered =>
+        if offered.file.size > available { fail pulse.UploadError.TooLarge }
+        validate(offered)?
+    })?
+}
+
+pub fn FormFiles.allow(
+    mut form: FormFiles, id: u64, message: channels.Message, ticket: str, now_ms: u64,
+) -> UploadGrant fails { Error, pulse.UploadError } {
+    let i = field_slot(form, field(message.payload, "ref")?)?
+    ensure_form(mut form, id, now_ms)?
+    form.controls[i].allow(id, message, ticket, now_ms)?
+}
+
+priv fn transfer_slot(form: FormFiles, id: u64, message: channels.Message) -> u64 fails { Error } {
+    for i in 0..form.controls.len() {
+        if transfer_message(form.controls[i], id, message) { return i }
+    }
+    fail .InvalidMessage
+}
+
+pub fn FormFiles.join(mut form: FormFiles, id: u64, message: channels.Message, now_ms: u64)
+    fails { Error, pulse.UploadError } {
+    let i = transfer_slot(form, id, message)?
+    ensure_form(mut form, id, now_ms)?
+    form.controls[i].join(id, message, now_ms)?
+}
+
+pub fn FormFiles.chunk(mut form: FormFiles, id: u64, message: channels.Message, now_ms: u64)
+    -> pulse.Progress fails { Error, pulse.UploadError } {
+    let i = transfer_slot(form, id, message)?
+    ensure_form(mut form, id, now_ms)?
+    form.controls[i].chunk(id, message, now_ms)?
+}
+
+pub fn FormFiles.progress(mut form: FormFiles, id: u64, message: channels.Message, now_ms: u64)
+    fails { Error, pulse.UploadError } {
+    let i = field_slot(form, field(message.payload, "ref")?)?
+    ensure_form(mut form, id, now_ms)?
+    form.controls[i].progress(id, message, now_ms)?
+}
+
+@derive(Copy)
+pub struct CompletedFields {
+    priv controls: [FileInput]
+    priv now: u64
+}
+
+/// Only selected controls participate. Yield the application's field
+/// reference, the client metadata and the corresponding checked bytes.
+pub fn CompletedFields.for_each(
+    fields: CompletedFields, read: (str, pulse.File, [u8]) -> () from {} fails E,
+) fails { pulse.UploadError, E } {
+    for control in fields.controls {
+        if control.peer.is_none() { continue }
+        let reference = control.state.reference
+        control.data.read_complete(reference, fields.now, { file, bytes => read(reference, file, bytes)? })?
+    }
+}
+
+/// Run one application save only when all selected slots are done.
+/// Keep every slot on callback failure so the application can retry.
+pub fn FormFiles.consume<R>(
+    mut form: FormFiles, id: u64, now_ms: u64, save: CompletedFields -> R from {} fails E,
+) -> R fails { Error, pulse.UploadError, E } {
+    ensure_form(mut form, id, now_ms)?
+    for control in form.controls {
+        if control.peer.is_some() && !control.state.done { fail pulse.UploadError.Incomplete }
+    }
+    if form.len() == 0 { fail pulse.UploadError.Missing }
+    let result = save(CompletedFields { controls: form.controls.view_of(), now: now_ms })?
+    let _ = form.reset()
+    result
+}

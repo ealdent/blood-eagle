@@ -1,0 +1,184 @@
+namespace socket
+
+priv fn waiting_for(server: Server, id: u64) -> Option<u64> {
+    let slot = server.poll_slots.lookup(id) ?? return .None
+    server.sessions.values_view()[slot].waiting
+}
+
+test "canceling a multiplexed wait releases only the poll and late authorization is checked" {
+    provide { Accepted, Access(true), std.sys.Random.Fixed } {
+        let server = start(Options { poll_ms: 50 })
+        server.guarded = true
+        let id = server.hub.connect(channels.Connect { target: "/", transport: .LongPoll })?
+        add_session(mut server, "t", Session { peer: id, audience: "localhost", until_ms: 100 })
+        let req = poll_request("GET", "session=reader", "")?
+        let .Waiting(first) = server.begin_poll(5, req, tick(10)) else { fail std.Malformed { at: 1 } }
+        assert first.deadline() == 60 && server.destinations.is_empty()
+        assert server.take_poll(mut first, tick(11)).is_none()
+        server.cancel_poll(move first)
+        assert waiting_for(server, id).is_none() && server.hub.connected(id)
+        let .Waiting(next) = server.begin_poll(6, req, tick(12)) else { fail std.Malformed { at: 2 } }
+        assert waiting_for(server, id) == .Some(6)
+        provide { Access(false) } {
+            let .Some(denied) = server.take_poll(mut next, tick(13)) else { fail std.Malformed { at: 3 } }
+            assert std.bytes.to_str(denied.body.as_bytes())?.contains("403")
+        }
+        assert waiting_for(server, id).is_none()
+        assert server.take_poll(mut next, tick(14)).is_none()
+    }
+}
+
+test "multiplexed readers share one wake and cancel independently" {
+    provide { Accepted, Access(true), std.sys.Random.Fixed } {
+        let server = start(Options { poll_ms: 50 })
+        let a = server.hub.connect(channels.Connect { target: "/", transport: .LongPoll })?
+        let b = server.hub.connect(channels.Connect { target: "/", transport: .LongPoll })?
+        add_session(mut server, "t", Session { peer: a, audience: "localhost", until_ms: 100 })
+        add_session(mut server, "u", Session { peer: b, audience: "localhost", until_ms: 100 })
+        let first = poll_request("GET", "session=reader", "")?
+        let second = poll_request("GET", "session=reader", "", "u")?
+        let .Waiting(one) = server.begin_poll(7, first, tick(1)) else { fail std.Malformed { at: 1 } }
+        let .Waiting(two) = server.begin_poll(7, second, tick(1)) else { fail std.Malformed { at: 2 } }
+        for id in [a, b] {
+            assert server.hub.receive(id, r#"[null,"1","phoenix","heartbeat",{}]"#, false) == .Accepted
+        }
+        let awake: Set<u64> = Set.new()
+        schedule_changes(mut server, mut awake)
+        assert awake.len() == 1 && awake.contains(7) && server.destinations.is_empty()
+        server.cancel_poll(move one)
+        assert waiting_for(server, a).is_none() && waiting_for(server, b) == .Some(7)
+        let .Some(reply) = server.take_poll(mut two, tick(2)) else { fail std.Malformed { at: 3 } }
+        let result = std.json.decode<PollBody>(std.bytes.to_str(reply.body.as_bytes())?)?
+        assert result.token == "u" && result.messages.len() == 1
+        assert server.hub.queued_bytes(a) > 0 && server.hub.queued_bytes(b) == 0
+    }
+}
+
+test "a subsequent poll POST wakes one waiting stream on the same connection" {
+    provide { Accepted, Access(true), std.sys.Random.Fixed } {
+        let server = start(Options { poll_ms: 50 })
+        server.guarded = true
+        let id = server.hub.connect(channels.Connect { target: "/", transport: .LongPoll })?
+        add_session(mut server, "t", Session { peer: id, audience: "localhost", until_ms: 100 })
+        let req = poll_request("GET", "session=reader", "")?
+        let .Waiting(waiting) = server.begin_poll(7, req, tick(1)) else { fail std.Malformed { at: 1 } }
+        let beat = poll_request("POST", "session=reader", r#"[null,"1","phoenix","heartbeat",{}]"#)?
+        let .Reply(posted) = server.begin_poll(7, beat, tick(2)) else { fail std.Malformed { at: 2 } }
+        assert posted.status == 200
+        let awake: Set<u64> = Set.new()
+        schedule_changes(mut server, mut awake)
+        assert awake.len() == 1 && awake.contains(7)
+        let .Some(result) = server.take_poll(mut waiting, tick(3)) else { fail std.Malformed { at: 3 } }
+        assert result.status == 200 && std.bytes.to_str(result.body.as_bytes())?.contains("phx_reply")
+        assert waiting_for(server, id).is_none()
+        let .Waiting(idle) = server.begin_poll(7, req, tick(4)) else { fail std.Malformed { at: 4 } }
+        assert server.take_poll(mut idle, tick(53)).is_none()
+        assert server.take_poll(mut idle, tick(54)).is_some()
+
+        // Cancel the current GET after a reply queues but before the
+        // owner checks readiness. The next GET must still see the reply.
+        awake.clear()
+        let .Waiting(cancelled) = server.begin_poll(8, req, tick(55)) else { fail std.Malformed { at: 5 } }
+        let .Reply(repeated) = server.begin_poll(9, beat, tick(56)) else { fail std.Malformed { at: 6 } }
+        assert repeated.status == 200
+        server.cancel_poll(move cancelled)
+        schedule_changes(mut server, mut awake)
+        assert awake.is_empty() && server.hub.changed().is_empty() && server.hub.queued_bytes(id) > 0
+        let .Waiting(later) = server.begin_poll(10, req, tick(57)) else { fail std.Malformed { at: 7 } }
+        let .Some(reply) = server.take_poll(mut later, tick(58)) else { fail std.Malformed { at: 8 } }
+        assert std.bytes.to_str(reply.body.as_bytes())?.contains("phx_reply") && server.hub.queued_bytes(id) == 0
+    }
+}
+
+test "stream poll pages reserve serialized header bytes through every content length transition" {
+    let date = b"Date: Tue, 15 Nov 1994 08:12:31 GMT\r\n"
+    let cache = PollHeadSizes {}
+    for origin in ["", "https://example.invalid", "https://reader.another.invalid", ""] {
+        assert stream_poll_budget(mut cache, origin, date, 2) == 0
+        for n in [0u64, 1, 9, 10, 11, 99, 100, 101, 999, 1000, 8192] {
+            let response = poll_headers(origin, http.Response.status(200).with_content_type("application/json"))
+            response.body = .SizedEmpty(n)
+            let bytes = std.bytes.Bytes.new()
+            http.write_response(mut bytes, move response, date, false, .HeadOnly)
+            let exact = bytes.len() + n
+            assert stream_poll_budget(mut cache, origin, date, exact) == n
+            if n > 0 { assert stream_poll_budget(mut cache, origin, date, exact - 1) < n }
+        }
+    }
+}
+
+test "stream polls combine response and listener budgets before consuming any replies" {
+    provide { Accepted, Access(true), std.sys.Random.Fixed } {
+        for limit in [PollOutput {}, PollOutput { packets: 1 }, PollOutput { bytes: 160 }] {
+            let server = start(Options { poll_output: limit })
+            let peer = server.hub.connect(channels.Connect { target: "/", transport: .LongPoll })?
+            add_session(mut server, "t", Session { peer, audience: "localhost", until_ms: 100 })
+            for _ in 0..12 {
+                assert server.hub.receive(peer, r#"[null,"r","phoenix","heartbeat",{}]"#, false) == .Accepted
+            }
+            let req = poll_request("GET", "session=reader", "")?
+            let count = 0u64
+            while count < 12 {
+                let .Waiting(wait) = server.begin_poll(7, req, tick(1), 512) else { fail std.Malformed { at: 1 } }
+                let .Some(reply) = server.take_poll(mut wait, tick(2)) else { fail std.Malformed { at: 2 } }
+                let result = std.json.decode<PollBody>(std.bytes.to_str(reply.body.as_bytes())?)?
+                assert result.status == 200 && result.token == "t"
+                assert result.messages.len() >= 1 && result.messages.len() < 12
+                if limit.packets == 1 || limit.bytes == 160 { assert result.messages.len() == 1 }
+                else if count == 0 { assert result.messages.len() > 1 }
+                count += result.messages.len()
+                assert server.hub.mailbox_usage().packets == 12 - count
+            }
+            assert server.sessions.len() == 1 && server.hub.queued_bytes(peer) == 0
+        }
+    }
+}
+
+test "an unrepresentable stream token takes no admission slot and a tighter cap cancels its ticket" {
+    provide { DeferredConnect, Access(true), std.sys.Random.Fixed } {
+        let server = start(Options { poll_sessions: 1 })
+        let req = handshake_request(false)?
+        let origin = req.header("origin") ?? ""
+        let now = tick(1)
+        // A fresh token has 32 unescaped characters and an empty
+        // 410 body needs exactly two content-length digits.
+        let exact = poll_head_size("x") + origin.len() + now.date.len() + 1 + 71
+        let .Reply(short) = server.begin_poll(5, req, now, exact - 1) else { fail std.Malformed { at: 1 } }
+        let failed = std.json.decode<PollBody>(std.bytes.to_str(short.body.as_bytes())?)?
+        assert failed.status == 500 && failed.token.is_empty() && short.status == 200
+        assert server.verifying_polls == 0 && server.sessions.is_empty() && server.hub.pending_connects() == 0
+
+        let .Waiting(wait) = server.begin_poll(5, req, now, exact) else { fail std.Malformed { at: 2 } }
+        assert server.verifying_polls == 1
+        assert server.hub.complete_connect(wait.client.ticket, .Continue(Map.new()))
+        let .Some(cancelled) = server.take_poll(mut wait, tick(2), exact - 1) else { fail std.Malformed { at: 3 } }
+        let refused = std.json.decode<PollBody>(std.bytes.to_str(cancelled.body.as_bytes())?)?
+        assert refused.status == 500 && refused.token.is_empty()
+        assert server.verifying_polls == 0 && server.sessions.is_empty() && server.hub.count() == 0
+        assert server.hub.pending_connects() == 0 && server.hub.completed_connections().is_empty()
+
+        let .Waiting(next) = server.begin_poll(5, req, now, exact) else { fail std.Malformed { at: 4 } }
+        assert server.hub.complete_connect(next.client.ticket, .Continue(Map.new()))
+        let .Some(reply) = server.take_poll(mut next, tick(2)) else { fail std.Malformed { at: 5 } }
+        let granted = std.json.decode<PollBody>(std.bytes.to_str(reply.body.as_bytes())?)?
+        assert granted.status == 410 && granted.token.len() == 32 && reply.body.len() == 71
+        assert server.sessions.len() == 1 && server.hub.count() == 1 && server.verifying_polls == 0
+    }
+}
+
+test "a stream POST reserves its acknowledgement before dispatching any packet" {
+    provide { Accepted, Access(true), std.sys.Random.Fixed } {
+        let server = start(Options {})
+        let peer = server.hub.connect(channels.Connect { target: "/", transport: .LongPoll })?
+        add_session(mut server, "t", Session { peer, audience: "localhost", until_ms: 100 })
+        let beat = poll_request("POST", "session=reader", r#"[null,"1","phoenix","heartbeat",{}]"#)?
+        let now = tick(1)
+        let exact = poll_head_size("") + now.date.len() + 1 + poll_envelope(0)
+        let .Reply(failed) = server.begin_poll(7, beat, now, exact - 1) else { fail std.Malformed { at: 1 } }
+        assert failed.status == 500 && server.hub.queued_bytes(peer) == 0
+        assert server.sessions.get("t")?.until_ms == 100
+        let .Reply(ok) = server.begin_poll(7, beat, now, exact) else { fail std.Malformed { at: 2 } }
+        assert ok.status == 200 && server.hub.queued_bytes(peer) != 0
+        assert server.sessions.get("t")?.until_ms > 100
+    }
+}

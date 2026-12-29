@@ -1,0 +1,128 @@
+/// A worker returns a keyed page. The owner chooses when to publish
+/// the prepared rows and loading state together with its rendered patch.
+namespace pulse
+
+@derive(Copy, Eq, Show)
+pub enum StreamMode { Append, At(u64), Reset }
+
+pub struct Rows<T> {
+    pub items: Vec<(str, T)>
+    pub mode: StreamMode = .Append
+}
+
+@derive(Copy, Eq, Show)
+pub struct StreamResult {
+    pub mode: StreamMode
+    pub received: u64
+    pub retained: u64
+    pub dropped: u64
+}
+
+/// Stage the final bounded window in one pass over the input and one
+/// over the rows that survive trimming. Replacements keep their previous
+/// positions. At inserts only new keys at the requested index, in order.
+pub fn Stream.merged<T: std.Clone + std.Storable>(
+    current: Stream<T>, page: Rows<T>,
+) -> (Stream<T>, StreamResult) fails { Error } {
+    let items = page.items.view_of()
+    let prior = if page.mode == .Reset { 0u64 } else { current.len() }
+    let at = if page.mode is .At(index) { std.num.min(index, prior) } else { prior }
+    let changed = Map.with_capacity<str, u64>(items.len())
+    let added: Vec<u64> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        let (key, _) = items[i]
+        if !valid_key(key) { fail .InvalidKey }
+        if changed.contains_str(key) { fail .DuplicateKey { key: key.clone() } }
+        changed.insert_str_view(key, i)
+        if prior == 0 || !current.values.contains_str(key) { added.push(i) }
+    }
+    let size = prior + added.len()
+    if size > current.capacity && current.window == .Reject { fail .Full }
+    let kept = std.num.min(size, current.capacity)
+    let first = if current.window == .KeepLast { size - kept } else { 0u64 }
+    let values = Map.with_capacity<str, T>(kept)
+    let order = Vec.with_capacity<str>(kept)
+    for i in first..first + kept {
+        if i >= at && i - at < added.len() {
+            let (key, value) = items[added[i - at]]
+            order.push(key.clone())
+            values.insert_str_view(key, value.clone())
+        } else {
+            let old = if i < at { i } else { i - added.len() }
+            let key = current.order[old]
+            let value = if changed.get_view_str(key) is .Some(index) {
+                let (_, item) = items[index]
+                item.clone()
+            } else {
+                current.values.get_cloned_str(key) ?? fail Error.MissingKey
+            }
+            order.push(key.clone())
+            values.insert_str_view(key, move value)
+        }
+    }
+    let stream = Stream<T> { capacity: current.capacity, window: current.window, order, values }
+    let result = StreamResult { mode: page.mode, received: items.len(), retained: kept, dropped: size - kept }
+    (move stream, result)
+}
+
+pub struct AsyncStream<T, K, F> {
+    priv rows: Stream<T>
+    priv status: AsyncResult<StreamResult, K, F>
+}
+
+pub fn AsyncStream.new<T, K, F>(
+    capacity: u64, window: Window = .Reject,
+) -> AsyncStream<T, K, F> fails { Error } {
+    AsyncStream<T, K, F> { rows: Stream.new<T>(capacity, window)?, status: AsyncResult.new<StreamResult, K, F>() }
+}
+
+pub fn AsyncStream.stream<T, K, F>(state: AsyncStream<T, K, F>) -> view Stream<T> { state.rows }
+
+pub fn AsyncStream.status<T, K, F>(
+    state: AsyncStream<T, K, F>,
+) -> view AsyncResult<StreamResult, K, F> { state.status }
+
+/// Refresh.Clear clears the previous success status, leaving the rows
+/// visible until a successful replacement page arrives.
+pub fn AsyncStream.start<T, K: std.Eq + std.Storable, F>(
+    mut state: AsyncStream<T, K, F>, move key: K, refresh: Refresh = .Keep,
+) -> Option<K> {
+    state.status.start(move key, refresh)
+}
+
+pub fn AsyncStream.cancel<T, K: std.Eq, F>(mut state: AsyncStream<T, K, F>, key: K) -> bool {
+    state.status.cancel(key)
+}
+
+/// Ignore stale work before reading the page. Return a candidate for
+/// Jobs.consume so rendering, cancellation and expiry can still abort it.
+pub fn AsyncStream.stage<T: std.Clone + std.Storable, K: std.Eq, F: std.Clone + std.Storable>(
+    state: AsyncStream<T, K, F>, key: K, answer: Result<Rows<T>, F>,
+) -> Option<AsyncStream<T, K, F>> fails { Error } {
+    let .Some(active) = state.status.loading() else { return .None }
+    if active != key { return .None }
+    match answer {
+        .Ok(page) => {
+            let (rows, report) = state.rows.merged(page)?
+            let status = AsyncResult.success<StreamResult, K, F>(report)
+            .Some(AsyncStream<T, K, F> { rows, status })
+        },
+        .Err(reason) => {
+            let status = AsyncResult<StreamResult, K, F> {
+                current: state.status.current, issue: .Some(reason.clone()),
+            }
+            .Some(AsyncStream<T, K, F> { rows: state.rows.clone(), status })
+        },
+    }
+}
+
+/// Publish immediately when no fallible rendering step remains.
+pub fn AsyncStream.resolve<T: std.Clone + std.Storable, K: std.Eq, F: std.Clone + std.Storable>(
+    mut state: AsyncStream<T, K, F>, key: K, answer: Result<Rows<T>, F>,
+) -> bool fails { Error } {
+    if answer is .Err(reason) { return state.status.resolve(key, .Err(reason.clone())) }
+    let staged = state.stage(key, answer)?
+    let next = move staged ?? return false
+    state = move next
+    true
+}

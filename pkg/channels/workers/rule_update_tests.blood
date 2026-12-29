@@ -1,0 +1,58 @@
+namespace channelwork
+
+priv fn first_notice(reader: channels.Recipient, _event: channels.Message) -> channels.Outgoing {
+    if reader.assigns.contains("sent") { return .Suppress }
+    let changed: Map<str, std.json.Value> = Map.new()
+    changed.insert("sent", .Bool { value: true })
+    .Update { assigns: move changed, delivery: .Forward }
+}
+
+priv layer SingleNotice: channels.SocketHandler {
+    fn connect(req: channels.Connect) -> Option<str> { .Some(req.target.clone()) }
+    fn join(_id: u64, _name: str, _m: channels.Message) -> channels.Join {
+        let direct = channels.Intercept { events: ["notice"], handle: first_notice }
+        let linked = channels.Subscriptions { topics: ["news"], handle: first_notice }
+        channels.Join { accept: true, intercept: .Some(move direct), subscriptions: .Some(move linked) }
+    }
+    fn handle(_id: u64, _name: str, _m: channels.Message) -> channels.Action { channels.Action {} }
+    fn leave(_id: u64, _name: str, _topic: str) {}
+}
+
+test "outgoing updates prevent a late worker from restoring the rule and refresh queued work" {
+    provide { SingleNotice, channels.Guard.Allow } {
+        for source in [false, true] {
+            let pool = Pool.new(Config { workers: 1, max_in_flight: 2, per_channel: 2 })?
+            defer pool.release()
+            let h = channels.Hub.new(channels.Limits {})
+            let id = h.connect(channels.Connect { target: "reader" })?
+            assert h.receive(id, r#"["1","1","room:local","phx_join",{}]"#, false) == .Accepted
+            let _ = h.pop(id)
+            assert offer(pool, id, "reader", message(1, "running"), 1)
+            assert offer(pool, id, "reader", message(1, "queued"), 2)
+            let .Ok(.Channel(old)) = pool.ready.try_recv() else { assert false; return }
+            assert old.message.revision == 0
+            let topic = if source { "news" } else { "room:local" }
+            let notice = channels.Push { event: "notice" }
+            assert h.broadcast(topic, .None, notice)?.delivered == 1 && h.pop(id).is_some()
+            let stale = channels.Action {
+                assign_to: if source { .Subscriptions } else { .Intercept },
+                update_assigns: .Some(Map.new()), pushes: [channels.Push { event: "late" }],
+            }
+            assert pool.done.try_send(Finished { generation: 1, result: .Ready(move stale) }).is_ok()
+            let _ = harvest(pool, mut h, 3)
+            let .Some(rejection) = h.pop(id) else { assert false; return }
+            let text = std.bytes.to_str(rejection.bytes)?
+            assert text.contains("running") && text.contains("error") && h.pop(id).is_none()
+            assert h.broadcast(topic, .None, notice)?.filtered == 1 && h.pop(id).is_none()
+            let .Ok(.Channel(next)) = pool.ready.try_recv() else { assert false; return }
+            assert next.message.revision == 1 && next.message.reply_ref == .Some("queued")
+            let fresh = channels.Action {
+                assign_to: if source { .Subscriptions } else { .Intercept }, update_assigns: .Some(Map.new()),
+            }
+            assert pool.done.try_send(Finished { generation: 1, result: .Ready(move fresh) }).is_ok()
+            let _ = harvest(pool, mut h, 4)
+            assert h.broadcast(topic, .None, notice)?.delivered == 1
+            assert pool.stats().pending == 0 && pool.stats().input_bytes == 0
+        }
+    }
+}

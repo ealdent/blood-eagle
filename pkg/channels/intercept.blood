@@ -1,0 +1,276 @@
+namespace channels
+
+/// A pure callback sees a decoded broadcast and only the values explicitly
+/// assigned to this membership. Connection headers and credentials stay out.
+pub struct Recipient {
+    pub peer: u64
+    pub assigns: Map<str, std.json.Value>
+}
+
+/// Close sends phx_close to this membership. Rejoin sends phx_error
+/// so a stock client can retry. Both suppress the original delivery.
+/// Use a handler-aware publication path to run the termination hooks.
+pub enum Outgoing {
+    Forward, Suppress, Replace(Push), Close, Rejoin,
+    /// Replace this rule's private map after a deliberate suppression
+    /// or after successfully queuing the chosen packet.
+    Update { assigns: Map<str, std.json.Value>, delivery: Delivery },
+}
+
+/// Updating a rule cannot also end its membership.
+pub enum Delivery { Forward, Suppress, Replace(Push) }
+
+pub struct Intercept {
+    pub events: Vec<str>
+    pub handle: fn(Recipient, Message) -> Outgoing
+    pub assigns: Map<str, std.json.Value> = Map.new()
+}
+
+priv struct Hook {
+    recipient: Recipient
+    reference: Option<str>
+    events: Vec<str>
+    handle: fn(Recipient, Message) -> Outgoing
+}
+
+/// Only topics that requested interception have an entry. An ordinary
+/// event still takes the common encoded-packet path on a filtered topic.
+priv struct Hooks {
+    members: Map<u64, Hook> = Map.new()
+    counts: Map<str, u64> = Map.new()
+}
+
+priv fn application_event(name: str) -> bool {
+    valid_name(name) && !name.starts_with("phx_") && name != "presence_diff" && name != "presence_state"
+}
+
+priv fn valid_hook(rule: Intercept, limits: Limits) -> bool {
+    if rule.events.is_empty() || rule.events.len() > limits.intercept_events { return false }
+    let seen: Set<str> = Set.new()
+    for name in rule.events {
+        if !application_event(name) || !seen.insert(name.clone()) { return false }
+    }
+    wire_size(rule.assigns) <= limits.assign_bytes
+}
+
+priv fn register_hook(mut registry: Map<str, Hooks>, m: Message, id: u64, rule: Intercept) {
+    let i = registry.ensure_str(m.topic, Hooks {})
+    let groups = registry.values_view_mut()
+    for event in rule.events {
+        let k = groups[i].counts.ensure_str(event, 0)
+        let counts = groups[i].counts.values_view_mut()
+        counts[k] += 1
+    }
+    registry.with_value_mut(i, { mut group =>
+        let recipient = Recipient { peer: id, assigns: rule.assigns.clone() }
+        group.members.insert(id, Hook {
+            recipient, reference: m.join_ref.clone(), events: rule.events.clone(), handle: rule.handle,
+        })
+    })
+}
+
+priv fn remove_hook(mut registry: Map<str, Hooks>, topic: str, id: u64) {
+    let .Some(i) = registry.index_of_opt(topic) else { return }
+    let groups = registry.values_view_mut()
+    let .Some(hook) = groups[i].members.remove(id) else { return }
+    if groups[i].members.is_empty() {
+        let _ = registry.remove(topic)
+        return
+    }
+    for event in hook.events {
+        let .Some(k) = groups[i].counts.index_of_opt(event) else { continue }
+        if groups[i].counts.values_view()[k] == 1 { let _ = groups[i].counts.remove(event) }
+        else {
+            let counts = groups[i].counts.values_view_mut()
+            counts[k] -= 1
+        }
+    }
+}
+
+priv fn can_assign(h: Hub, message: Message, id: u64, target: AssignTo, assigns: Map<str, std.json.Value>) -> bool {
+    if target == .Subscriptions {
+        return h.sources.destinations.contains(message.generation) && wire_size(assigns) <= h.limits.assign_bytes
+    }
+    let .Some(group) = h.hooks.get_view(message.topic) else { return false }
+    group.members.contains(id) && wire_size(assigns) <= h.limits.assign_bytes
+}
+
+// Policy validation and installation share an owner turn. Each map
+// transfers once, even if the action also changes its subscribed topics.
+priv fn assign(mut h: Hub, message: Message, id: u64, target: AssignTo, move assigns: Map<str, std.json.Value>) {
+    if target == .Subscriptions {
+        let .Some(i) = h.sources.destinations.index_of_opt(message.generation) else { return }
+        let destinations = h.sources.destinations.values_view_mut()
+        destinations[i].recipient.assigns = move assigns
+        return
+    }
+    let .Some(i) = h.hooks.index_of_opt(message.topic) else { return }
+    let groups = h.hooks.values_view_mut()
+    let .Some(k) = groups[i].members.index_of_opt(id) else { return }
+    let members = groups[i].members.values_view_mut()
+    members[k].recipient.assigns = move assigns
+}
+
+priv fn unpack(topic: str, event: Push) -> Message fails { Invalid } {
+    if event.payload.bytes is .Some(bytes) {
+        return Message { topic: topic.clone(), event: event.event.clone(), binary: .Some(bytes.clone()) }
+    }
+    let value = std.json.decode<std.json.Value>(event.payload.text) ?? fail .Payload
+    if !value.is_object() { fail .Payload }
+    Message { topic: topic.clone(), event: event.event.clone(), payload: move value }
+}
+
+priv fn replacement(topic: str, hook: Hook, event: Push, serializer: Serializer, limits: Limits) -> Packet fails { Invalid } {
+    if !application_event(event.event) { fail .Metadata }
+    wire_push(topic, hook.reference, event, serializer, limits)?
+}
+
+/// A mixed audience can include only one wire version for this topic.
+/// Wait for a real reader before encoding each version. Replacements
+/// belong only to their selected peer and never enter this group.
+priv struct WireGroup {
+    failed: bool = false
+    packet: Option<Packet> = .None
+    key: u64 = 0
+    readers: u64 = 0
+}
+
+priv fn forward(mut group: WireGroup, mut mail: Mailboxes, id: u64, wire: Serializer,
+    topic: str, event: Push, count: u64, limits: Limits) -> bool {
+    if group.packet.is_none() {
+        let packet = if wire == .Custom {
+            if group.failed { return false }
+            custom_packet(limits, .Broadcast, topic, event.event, .None, .None, event.payload) ?? {
+                group.failed = true
+                return false
+            }
+        } else { encode_broadcast(topic, event, wire) ?? return false }
+        if count == 1 { return enqueue(mut mail, id, move packet, limits) }
+        group.key = buffer_key(mut mail, count, packet.bytes.len())
+        group.packet = .Some(move packet)
+    }
+    enqueue_group(mut group, mut mail, id, limits)
+}
+
+priv fn enqueue_group(mut group: WireGroup, mut mail: Mailboxes, id: u64, limits: Limits) -> bool {
+    let .Some(packet) = group.packet else { return false }
+    if group.key == 0 { return enqueue(mut mail, id, packet.clone(), limits) }
+    let shared = Queued.Shared { key: group.key, bytes: packet.bytes.len() }
+    if !queue_entry(mut mail, id, move shared, limits) { return false }
+    group.readers += 1
+    true
+}
+
+priv fn finish_group(move group: WireGroup, mut mail: Mailboxes) {
+    if group.key == 0 { return }
+    let .Some(packet) = move group.packet else { return }
+    retain(mut mail, group.key, move packet, group.readers)
+}
+
+priv struct Wires {
+    modern: WireGroup = WireGroup {}
+    legacy: WireGroup = WireGroup {}
+    custom: WireGroup = WireGroup {}
+}
+
+priv fn send_original(mut wires: Wires, mut mail: Mailboxes, id: u64, wire: Serializer,
+    topic: str, event: Push, count: u64, limits: Limits,
+    mut effects: BroadcastEffects, mut receipt: pubsub.Receipt) -> bool {
+    let sent = if wire == .V1 {
+        if event.payload.bytes.is_some() {
+            if effects.legacy {
+                effects.peers.push(ChannelEnd { peer: id })
+                receipt.refused += 1
+            } else { receipt.filtered += 1 }
+            return false
+        }
+        forward(mut wires.legacy, mut mail, id, wire, topic, event, count, limits)
+    } else if wire == .Custom {
+        forward(mut wires.custom, mut mail, id, wire, topic, event, count, limits)
+    } else {
+        forward(mut wires.modern, mut mail, id, wire, topic, event, count, limits)
+    }
+    if sent { receipt.delivered += 1 }
+    else {
+        // A normal queue refusal remains terminal. Only failures
+        // of the shared encoding are candidates for a rejoin.
+        if wire == .Custom && wires.custom.failed {
+            if effects.custom { effects.peers.push(ChannelEnd { peer: id }) }
+            else { encoder_failed(mut mail, id, topic) }
+        }
+        receipt.refused += 1
+    }
+    sent
+}
+
+priv fn send_replacement(mut mail: Mailboxes, hook: Hook, wire: Serializer, topic: str,
+    change: Push, limits: Limits, mut receipt: pubsub.Receipt) -> bool {
+    let id = hook.recipient.peer
+    let packet = replacement(topic, hook, change, wire, limits) ?? {
+        if wire == .Custom { refuse_mailbox(mut mail, id) }
+        observe(mut mail, .Failure, id, topic, .Application)
+        receipt.refused += 1
+        return false
+    }
+    if enqueue(mut mail, id, move packet, limits) { receipt.delivered += 1; return true }
+    receipt.refused += 1
+    false
+}
+
+/// Preserve the original broadcast for peers without a matching hook and
+/// for replication. One recipient's malformed replacement fails closed.
+priv fn varied(mut mail: Mailboxes, mut hooks: Hooks, mut states: Map<u64, MemberState>,
+    recipients: [u64], limits: Limits, except: Option<u64>, topic: str, event: Push,
+    mut effects: BroadcastEffects, mut decoded: Option<Message>) -> pubsub.Receipt fails { Invalid } {
+    // Even a filtered broadcast can reach the public feed or a peer.
+    check_broadcast(topic, event)?
+    if !hooks.members.is_empty() { decoded = .Some(unpack(topic, event)?) }
+    let wires = Wires {}
+    let receipt = pubsub.Receipt {}
+    for id in recipients {
+        if except == .Some(id) { continue }
+        let wire = selected(mail, id)
+        if decoded is .Some(message) && hooks.members.index_of_opt(id) is .Some(slot)
+            && hooks.members.values_view()[slot].events.contains(message.event) {
+            let entries = hooks.members.values_view_mut()
+            let handle_out = entries[slot].handle
+            let decision = handle_out(entries[slot].recipient, message)
+            let close = decision is .Close
+            match move decision {
+                .Close | .Rejoin => {
+                    stop_reader(mut mail, id, topic, .None, close, mut effects, mut receipt)
+                    continue
+                },
+                .Forward => (),
+                .Suppress => { receipt.filtered += 1; continue },
+                .Replace(change) => {
+                    let _ = send_replacement(mut mail, entries[slot], wire, topic, change, limits, mut receipt)
+                    continue
+                },
+                .Update { assigns, delivery } => {
+                    let .Some(key) = editable_rule(mail, states, id, topic, .None, assigns, limits) else {
+                        reject_edit(mut mail, id, topic, mut receipt)
+                        continue
+                    }
+                    let applied = match delivery {
+                        .Forward => send_original(mut wires, mut mail, id, wire, topic, event, recipients.len(),
+                            limits, mut effects, mut receipt),
+                        .Suppress => { receipt.filtered += 1; true },
+                        .Replace(change) => send_replacement(mut mail, entries[slot], wire, topic, change, limits, mut receipt),
+                    }
+                    if applied {
+                        advance_revision(mut states, key)
+                        entries[slot].recipient.assigns = move assigns
+                    }
+                    continue
+                },
+            }
+        }
+        let _ = send_original(mut wires, mut mail, id, wire, topic, event, recipients.len(),
+            limits, mut effects, mut receipt)
+    }
+    finish_group(move wires.modern, mut mail)
+    finish_group(move wires.legacy, mut mail)
+    finish_group(move wires.custom, mut mail)
+    receipt
+}

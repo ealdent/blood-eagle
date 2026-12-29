@@ -1,0 +1,121 @@
+/// Model a LiveView stream as browser-owned rows. Keep only the key and
+/// text from each inserted body, never a server-side StreamBatch.
+namespace phxview
+
+priv struct TestRows {
+    id: str
+    kind: StreamKind
+    rows: pulse.Stream<str>
+}
+
+/// Inspect a current row using the ID a button or hook would send.
+/// Missing regions, stale IDs and other stream prefixes give None.
+pub fn TestClient.row_by_dom_id(client: TestClient, key: str, id: str) -> Option<view str> from { client } {
+    let part = client.parts.get_view_str(key)?
+    let .Some(list) = part.rows else { return .None }
+    let row = dom_row_key(list.id, id) ?? return .None
+    list.rows.get(row)
+}
+
+// Keep the stream kind for snapshots without retaining another HTML
+// string for every ordinary list. Viewport bindings have their own tag.
+priv fn test_stream_kind(body: std.json.Value) -> StreamKind fails { Error } {
+    let statics = body.get_view("s") ?? fail .InvalidStream
+    let end = statics.at_view(1) ?? fail .InvalidStream
+    let tag = end.as_str_view() ?? fail .InvalidStream
+    match tag {
+        "</ul>" => .List,
+        "</ol>" => .Ordered,
+        "</div>" => .Group,
+        _ => fail .InvalidStream,
+    }
+}
+
+priv fn test_prune(mut rows: pulse.Stream<str>, keep: std.json.Value) fails { Error } {
+    if keep.is_null() { return }
+    let limit = keep.as_i64() ?? fail .InvalidStream
+    if limit < -9007199254740991 || limit == 0 || limit > 9007199254740991 { fail .InvalidStream }
+    let size = if limit < 0 { (-limit).to_u64() } else { limit.to_u64() }
+    while rows.len() > size {
+        let at = if limit < 0 { 0u64 } else { rows.len() - 1 }
+        let key = rows.keys()[at].clone()
+        let _ = rows.remove(key) ?? fail .InvalidStream
+    }
+}
+
+priv fn test_row_body(row: std.json.Value, list: std.json.Value) -> str fails { Error } {
+    let body = row.get_view("1") ?? fail .InvalidStream
+    if body.as_str() is .Some(text) { return text.clone() }
+    let reference = body.get_view("s") ?? fail .InvalidStream
+    let id = reference.as_u64() ?? fail .InvalidStream
+    let templates = list.get_view("p") ?? fail .InvalidStream
+    let pieces = templates.get_view("$id") ?? fail .InvalidStream
+    if !pieces.is_array() || pieces.len() == 0 || pieces.len() > pulse.MAX_SLOTS + 1 ||
+        pieces.len() != body.len() { fail .InvalidStream }
+    let markup = ""
+    for i in 0..pieces.len() {
+        if i > 0 { markup.push(field(body, "${i - 1}")?) }
+        let literal = pieces.at_view(i) ?? fail Error.InvalidStream
+        markup.push(literal.as_str() ?? fail Error.InvalidStream)
+    }
+    markup
+}
+
+priv fn test_insert(
+    mut rows: pulse.Stream<str>, container: str, spec: std.json.Value, row: std.json.Value, list: std.json.Value,
+) fails { Error } {
+    if !spec.is_array() || spec.len() != 4 { fail .InvalidStream }
+    let name = spec.at_view(0) ?? fail .InvalidStream
+    let id = name.as_str_view() ?? fail .InvalidStream
+    let key = dom_row_key(container, id)?
+    let rendered = row.get_view("0") ?? fail .InvalidMessage
+    let row_id = rendered.as_str_view() ?? fail .InvalidMessage
+    if row_id != id { fail .InvalidStream }
+    let position = spec.at_view(1) ?? fail .InvalidStream
+    let at = position.as_i64() ?? fail .InvalidStream
+    if at < -1 || at > 9007199254740991 { fail .InvalidStream }
+    let keep = spec.at_view(2) ?? fail .InvalidStream
+    let flag = spec.at_view(3) ?? fail .InvalidStream
+    let update_only = flag.as_bool() ?? fail .InvalidStream
+    let exists = rows.get(key).is_some()
+    if !exists && update_only { return }
+    // Ordinary replacement preserves position. A move includes a delete
+    // for the same key, so it arrives here as a fresh insertion.
+    let index: Option<u64> = if at < 0 || exists { .None } else { .Some(at.to_u64()) }
+    let _ = rows.put(key.to_owned(), test_row_body(row, list)?, index) ?? fail .InvalidStream
+    if !exists { test_prune(mut rows, keep)? }
+}
+
+priv fn test_rows(
+    body: std.json.Value, move previous: Option<TestRows>,
+) -> TestRows fails { Error } {
+    let list = body.get_view("0") ?? fail .InvalidStream
+    let edits = list.get_view("stream") ?? fail .InvalidStream
+    let entries = list.get_view("k") ?? fail .InvalidStream
+    if !edits.is_array() || (edits.len() != 3 && edits.len() != 4) { fail .InvalidStream }
+    let name = edits.at_view(0) ?? fail .InvalidStream
+    let id = name.as_str() ?? fail .InvalidStream
+    if !valid_root(id) { fail .InvalidStream }
+    let inserts = edits.at_view(1) ?? fail .InvalidStream
+    let deletes = edits.at_view(2) ?? fail .InvalidStream
+    let count = entries.get_view("kc") ?? fail .InvalidStream
+    if !inserts.is_array() || !deletes.is_array() || count.as_u64() != .Some(inserts.len()) { fail .InvalidStream }
+    let rows = pulse.Stream.new<str>(std.u64.MAX) ?? fail .InvalidStream
+    if edits.len() == 3 {
+        // The enclosing patch has already staged an independent part.
+        // Reuse its rows. A later invalid edit only drops this candidate.
+        if move previous is .Some(old) { if old.id == id { rows = move old.rows } }
+    }
+    for i in 0..deletes.len() {
+        let item = deletes.at_view(i) ?? fail .InvalidStream
+        let row = item.as_str_view() ?? fail .InvalidStream
+        let key = dom_row_key(id, row)?
+        let _ = rows.remove(key)
+    }
+    for i in 0..inserts.len() {
+        let spec = inserts.at_view(i) ?? fail .InvalidStream
+        let row = entries.get_view("$i") ?? fail .InvalidStream
+        test_insert(mut rows, id, spec, row, list)?
+    }
+    TestRows { id, kind: test_stream_kind(body)?, rows }
+}

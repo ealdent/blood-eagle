@@ -1,0 +1,79 @@
+diff --git a/pkg/endpoint/dispatch/lane.blood b/pkg/endpoint/dispatch/lane.blood
+index 42365ad..20a5b74 100644
+--- a/pkg/endpoint/dispatch/lane.blood
++++ b/pkg/endpoint/dispatch/lane.blood
+@@ -9,7 +9,7 @@ priv fn reject(pool: Pool, move req: http.Request) -> Result<(), (http.Overloade
+ }
+
+ priv fn owner(pool: Pool, id: u64) -> bool {
+-    pool.claimed.load(.Acquire) && pool.owner.load(.Relaxed) == id
++    pool.claimed.load(.Acquire) && pool.owner.load(.Acquire) == id
+ }
+
+ priv layer Lane(pool: Pool): http.WorkerLane {
+@@ -24,6 +24,7 @@ priv layer Lane(pool: Pool): http.WorkerLane {
+             wake.release()
+             return false
+         }
++        pool.drains_uring.store(wake is .Uring { .. }, .Relaxed)
+         let previous = std.sync.Mutex.with<http.OffloadWake, http.OffloadWake>(pool.wake, { mut slot =>
+             std.mem.replace<http.OffloadWake>(mut slot, move wake)
+         })
+@@ -49,9 +50,11 @@ priv layer Lane(pool: Pool): http.WorkerLane {
+     }
+     fn drain_into(id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+         if !owner(pool, id) { return 0 }
+-        // A worker can signal after its result was already collected. Clear
+-        // the kernel wake even if this turn has no outstanding results.
+-        std.sync.Mutex.with<http.OffloadWake, ()>(pool.wake, { wake => wake.drain() })
++        // Poll drains its own wake. io_uring requires an explicit drain even
++        // when a late signal arrives after its result was already collected.
++        if pool.drains_uring.load(.Relaxed) {
++            std.sync.Mutex.with<http.OffloadWake, ()>(pool.wake, { wake => wake.drain() })
++        }
+         // Re-arm before collecting so a concurrent send is either visible
+         // to this pass or leaves a signal for the next one.
+         if !pool.signalled.swap(false, .AcqRel) { return 0 }
+diff --git a/pkg/endpoint/dispatch/pool.blood b/pkg/endpoint/dispatch/pool.blood
+index 42a2c03..9256049 100644
+--- a/pkg/endpoint/dispatch/pool.blood
++++ b/pkg/endpoint/dispatch/pool.blood
+@@ -9,6 +9,7 @@ priv struct Pool {
+     jobs: std.sync.Channel<Job>
+     completed: std.sync.Channel<http.OffloadResult<http.Outcome>>
+     wake: std.sync.Mutex<http.OffloadWake>
++    drains_uring: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+     claimed: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+     owner: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+     stopping: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+@@ -57,6 +58,9 @@ priv fn release(move pool: Pool) {
+ }
+
+ priv fn worker(pool: Pool) needs { endpoint.Application, std.sys.Clock } {
++    // The worker starts before the lane is claimed. Acquire the handle
++    // lazily, once a completion needs to wake this pool's only reactor.
++    let wake = http.OffloadWake.none()
+     while !std.tasks.scope_cancelled() {
+         let job = pool.jobs.recv() ?? break
+         if pool.stopping.load(.Acquire) { job.req.rx.zeroize(); break }
+@@ -67,15 +71,18 @@ priv fn worker(pool: Pool) needs { endpoint.Application, std.sys.Clock } {
+             .Ok(_) => {
+                 // Only the first completion since a harvest must signal.
+                 if !pool.signalled.swap(true, .AcqRel) {
+-                    let wake = std.sync.Mutex.with<http.OffloadWake, http.OffloadWake>(pool.wake, { handle => handle.share() })
++                    if wake is .None {
++                        wake.release()
++                        wake = std.sync.Mutex.with<http.OffloadWake, http.OffloadWake>(pool.wake, { handle => handle.share() })
++                    }
+                     wake.signal()
+-                    wake.release()
+                 }
+             },
+             .Err(.Closed(late)) => { discard(move late); break },
+             .Err(.Full(late)) => { discard(move late); break },
+         }
+     }
++    wake.release()
+ }
+
+ priv fn run(pool: Pool) needs { endpoint.Application, std.tasks.Tasks, std.sys.Clock } {

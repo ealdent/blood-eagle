@@ -1,0 +1,82 @@
+namespace phxview
+
+priv fn issue_view(root: str, editor: bool = true) -> Projection fails { pulse.Error, Error, html.Error } {
+    let page = pulse.Session.mount<u64>(0, { _ =>
+        let frame = pulse.Frame.new()
+        if editor { frame.add("editor", html.strict"<p>Files</p>"?)? }
+        frame.add("status", html.strict"<p>Waiting</p>"?)?
+        frame
+    })?
+    Projection.mount(root, page)?
+}
+
+priv fn issue_control(view: Projection) -> FileSet fails { Error, pulse.UploadError } {
+    FileSet.new(view, "images", pulse.UploadLimits {
+        files: 3, file_bytes: 6, total_bytes: 8, chunk_bytes: 3, idle_ms: 20,
+        file_types: [pulse.UploadType { media: "image/png", extensions: [".png"] }],
+    }, "editor")?
+}
+
+priv fn issue_event(entries: str) -> Event fails { std.json.Bad } {
+    Event {
+        kind: "form", name: "pick", target: .Some("editor"), value: .Str { value: "" }, meta: .Null,
+        uploads: std.json.Value.parse("{\"images\":$entries}")?,
+    }
+}
+
+priv fn issue_first() -> Event fails { std.json.Bad } {
+    issue_event(r#"[{"ref":"1","name":"one.png","type":"image/png","size":4}]"#)?
+}
+
+test "selection problems omit repeated active entries and never prune or reserve" {
+    let wire = issue_view("disk")?
+    let files = issue_control(wire)?
+    let first = issue_first()?
+    assert files.upload_errors(wire, 7, first)?.is_empty() && files.len() == 0
+    files.select(wire, 7, first, 10)?
+    let active = files.state()
+    assert files.upload_errors(wire, 7, first)?.is_empty()
+    let offered = issue_event(r#"[
+        {"ref":"9","name":"bad&type.txt","type":"text/plain","size":1},
+        {"ref":"1","name":"one.png","type":"image/png","size":4},
+        {"ref":"4","name":"large.png","type":"image/png","size":10}
+    ]"#)?
+    let refused = try { files.select(wire, 7, offered, 11)?; false }
+        catch { pulse.UploadError.InvalidType => true, _ => ? }
+    assert refused
+    let errors = files.upload_errors(wire, 7, offered)?
+    assert errors.len() == 2
+    assert errors[0] == pulse.UploadIssue.Entry { index: 0, key: "9", name: "bad&type.txt", reason: .InvalidType }
+    assert errors[1] == pulse.UploadIssue.Entry { index: 1, key: "4", name: "large.png", reason: .TooLarge }
+    let excess = issue_event(r#"[{"ref":"2","name":"two.png","type":"image/png","size":5}]"#)?
+    let group = files.upload_errors(wire, 7, excess)?
+    assert group.len() == 1 && group[0] == pulse.UploadIssue.TooManyBytes
+    assert active == files.state() && files.reserved() == 4
+    assert !files.prune(29) && files.prune(30)
+    assert files.upload_errors(wire, 7, excess)?.is_empty()
+}
+
+test "selection diagnostics enforce the current owner and component before disclosing quotas" {
+    let wire = issue_view("disk")?
+    let files = issue_control(wire)?
+    let first = issue_first()?
+    files.select(wire, 7, first, 0)?
+    let group = issue_event("[null,null,null,null]")?
+    assert files.upload_errors(wire, 7, group)?[0] == pulse.UploadIssue.TooManyFiles
+    assert (try files.upload_errors(wire, 8, group)) is .Err(.InvalidMessage)
+    let changed = issue_view("disk", false)?
+    assert (try files.upload_errors(changed, 7, group)) is .Err(.UnknownTarget)
+    let other = issue_view("other")?
+    assert (try files.upload_errors(other, 7, group)) is .Err(.InvalidRoot)
+    let wrong = first.clone()
+    wrong.target = .None
+    assert (try files.upload_errors(wire, 7, wrong)) is .Err(.InvalidMessage)
+    for invalid in [
+        "[]", "[null]", r#"[{"ref":"1","name":"two.png","type":"image/png","size":1}]"#,
+        r#"[{"ref":"3","name":"a.png","type":"image/png","size":1},{"ref":"3","name":"b.png","type":"image/png","size":1}]"#,
+    ] {
+        let malformed = issue_event(invalid)?
+        assert (try files.upload_errors(wire, 7, malformed)) is .Err(.InvalidMessage)
+    }
+    assert files.len() == 1 && files.reserved() == 4
+}

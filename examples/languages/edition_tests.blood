@@ -1,0 +1,106 @@
+namespace languages
+
+test "a custom template shares page data while keeping three wire representations distinct" {
+    provide { Editions(preview_catalogs()?, edition_views()?), endpoint.Silent, endpoint.Adapter(editions()) } {
+        let path = "/fr/shelf?name=A%26B&count=2"
+        let html = http.call(.Get, path)
+        assert html.status == 200 && html.content_type.starts_with("text/html")
+        let body = std.bytes.to_str(html.body.as_bytes())?
+        assert body.contains("<title>Bienvenue, A&amp;B</title>") && body.contains("<article lang=\"fr\">")
+        let legacy = http.call(.Get, path, "Accept: application/json")
+        assert legacy.content_type == "application/json"
+        let page = std.json.decode<Page>(std.bytes.to_str(legacy.body.as_bytes())?)?
+        let published = http.call(.Get, path, "Accept: application/json;q=0.4\r\nAccept: $SHELF_MEDIA")
+        assert published.content_type == SHELF_MEDIA && published.header("Vary") == .Some("Accept")
+        assert published.header("Content-Disposition").is_none()
+        let record = std.json.decode<Edition>(std.bytes.to_str(published.body.as_bytes())?)?
+        assert record.language == "fr" && record.version == 1 && record.message.heading == "Bienvenue, A&B"
+        assert page.heading == record.message.heading && page.detail == record.message.detail
+        let override = http.call(.Get, "$path&_format=shelf-json", "Accept: text/html")
+        assert override.status == 200 && override.content_type == SHELF_MEDIA
+        let bad = http.call(.Get, "$path&_format=unknown")
+        assert bad.status == 406 && bad.header("Vary") == .Some("Accept")
+        assert http.call(.Get, "$path&_format=json&_format=shelf-json").status == 400
+        assert http.call(.Get, "/no/shelf?_format=shelf-json").status == 404
+    }
+}
+
+test "the fixed download ignores the requested preference but never attaches invalid editions" {
+    provide { Editions(preview_catalogs()?, edition_views()?), endpoint.Silent, endpoint.Adapter(editions()) } {
+        let path = "/fr/shelf/download?_format=html"
+        let ok = http.call(.Get, "$path&count=2", "Accept: application/json")
+        assert ok.status == 200 && ok.content_type == SHELF_MEDIA && ok.header("Vary").is_none()
+        assert ok.header("Content-Disposition") == .Some(controller.disposition("shelf-fr.json")?)
+        let invalid = http.call(.Get, "$path&count=oops", "Accept: image/png")
+        assert invalid.status == 422 && invalid.content_type == SHELF_MEDIA
+        assert invalid.header("Content-Disposition").is_none() && invalid.header("Vary").is_none()
+        let failure = std.json.decode<Edition>(std.bytes.to_str(invalid.body.as_bytes())?)?
+        assert failure.message.detail == "Nombre invalide"
+        assert http.call(.Get, "$path&name=one&name=two").status == 400
+    }
+}
+
+// Inspect the controller's handoff using a test-only endpoint layer.
+priv layer Decision: endpoint.Site needs { endpoint.Site } {
+    fn before_send(req: http.Request, mut tx: endpoint.Exchange) {
+        endpoint.Site.before_send(req, mut tx)
+        let result = match tx.failure {
+            .None => "rendered",
+            .Some(.Fallback(code)) => "fallback-$code",
+            .Some(.Rejected(code)) => "rejected-$code",
+            .Some(.Routing(code)) => "routing-$code",
+        }
+        tx.response = tx.response.with_header("X-Decision", result)
+    }
+    ..
+}
+
+test "the selected format handles domain failures while the final hook sees the correct origin" {
+    provide { Editions(preview_catalogs()?, edition_views()?), Decision, endpoint.Silent, endpoint.Adapter(editions()) } {
+        let ok = http.call(.Get, "/fr/shelf?count=22")
+        assert ok.status == 200 && ok.header("X-Decision") == .Some("rendered")
+        let path = "/fr/shelf?name=A%26B&count=invalid"
+        let reply = http.call(.Get, path, "Accept: text/html")
+        assert reply.status == 422 && reply.header("X-Decision") == .Some("fallback-422")
+        let html = std.bytes.to_str(reply.body.as_bytes())?
+        assert html.contains("<article lang=\"fr\">") && html.contains("Bienvenue, A&amp;B")
+        assert html.contains("<p>Nombre invalide</p>") && !html.contains("count=invalid")
+        let vendor = http.call(.Get, "$path&_format=shelf-json", "Accept: text/html")
+        assert vendor.content_type == SHELF_MEDIA && vendor.header("X-Decision") == .Some("fallback-422")
+        assert vendor.header("Vary") == .Some("Accept") && vendor.header("Content-Disposition").is_none()
+        let fallback = http.call(.Get, "/fr/shelf?count=1&count=2")
+        assert fallback.status == 400 && fallback.header("X-Decision") == .Some("fallback-400")
+        let rejected = http.call(.Get, "/fr/shelf?count=1&count=2", "Accept: image/jpeg")
+        assert rejected.status == 406 && rejected.header("X-Decision") == .Some("rejected-406")
+        let fixed = http.call(.Get, "/fr/shelf/download?count=oops")
+        assert fixed.status == 422 && fixed.header("X-Decision") == .Some("fallback-422")
+        assert fixed.header("Vary").is_none() && fixed.header("Content-Disposition").is_none()
+    }
+}
+
+test "the same shelf representations serve client-order ties and browser wildcards on separate routes" {
+    provide { Editions(preview_catalogs()?, edition_views()?), Decision, endpoint.Silent, endpoint.Adapter(editions()) } {
+        let tie = "Accept: application/json, text/html"
+        let mixed = "Accept: application/json\r\nAccept: */*;q=0.1"
+        let ordinary = http.call(.Get, "/fr/shelf", tie)
+        assert ordinary.content_type.starts_with("text/html")
+        let reader = http.call(.Get, "/fr/shelf/reader", tie)
+        assert reader.content_type == "application/json"
+        assert http.call(.Get, "/fr/shelf/reader", mixed).content_type == "application/json"
+        assert http.call(.Get, "/fr/shelf", mixed).content_type == "application/json"
+        let browser = http.call(.Get, "/fr/shelf/browser", mixed)
+        assert browser.status == 200 && browser.content_type.starts_with("text/html")
+        assert browser.header("Vary") == .Some("Accept") && browser.header("Content-Language") == .Some("fr")
+        let error = http.call(.Get, "/fr/shelf/browser?count=oops", mixed)
+        assert error.status == 422 && error.header("X-Decision") == .Some("fallback-422")
+        assert std.bytes.to_str(error.body.as_bytes())?.contains("<p>Nombre invalide</p>")
+        let explicit = http.call(.Get, "/fr/shelf/browser?_format=shelf-json", mixed)
+        assert explicit.content_type == SHELF_MEDIA
+        let no_page = http.call(.Get, "/fr/shelf/browser", "Accept: application/json, text/html;q=0, */*")
+        assert no_page.content_type == "application/json"
+        let wildcard = http.call(.Get, "/fr/shelf/browser", "Accept: text/*;q=0,*/*,application/json")
+        assert wildcard.content_type == SHELF_MEDIA
+        let denied = http.call(.Get, "/fr/shelf/browser", "Accept: text/*;q=0,application/*;q=0,*/*")
+        assert denied.status == 406 && denied.header("Vary") == .Some("Accept")
+    }
+}

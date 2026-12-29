@@ -1,0 +1,148 @@
+namespace http2
+
+/// Stream 0 cannot carry an HTTP/2 request. An HTTP/1 client has one
+/// response on the wire at a time. Each exchange still gets a fresh ID.
+priv const CHUNKED: u32 = 0
+
+priv fn chunk_fields(mut tx: std.bytes.Bytes, start: u64, writer: http.ResponseWriter, head: http.ResponseHead,
+    limit: u64) -> bool {
+    for h in head.headers.entries() {
+        let name = std.text.ascii_lower_str(h.name)
+        if excluded(name) || name == "date" || name == "content-length" { continue }
+        if h.value.len() + name.len() + 4 > limit.saturating_sub(tx.len() - start) {
+            return false
+        }
+        let value = std.bytes.to_str(h.value.view_of()) ?? return false
+        if !writer.header(mut tx, name, value) { return false }
+    }
+    true
+}
+
+/// The transport owns framing. Rebuild a bounded head after on_send, just
+/// as for HTTP/2, including any repeated Set-Cookie fields.
+priv fn chunk_headers(mut tx: std.bytes.Bytes, head: http.ResponseHead, keep: bool, now: http.Now,
+    limit: u64, size: Option<u64>) -> bool {
+    if head.status < 200 || head.status > 599 { return false }
+    let start = tx.len()
+    let writer = http.begin_response(mut tx, head.status, now.date)
+    let valid = chunk_fields(mut tx, start, writer, head, limit)
+    if !keep && !writer.header(mut tx, "Connection", "close") { valid = false }
+    if head.status != 204 && head.status != 304 {
+        if size is .Some(n) {
+            if !writer.header(mut tx, "Content-Length", "$n") { valid = false }
+        } else if !writer.header(mut tx, "Transfer-Encoding", "chunked") { valid = false }
+    }
+    http.finish_headers(mut tx, move writer)
+    if valid && tx.len() - start <= limit { return true }
+    tx.truncate(start)
+    false
+}
+
+priv fn chunk_reply(mut tx: std.bytes.Bytes, meta: http.RequestMeta, move reply: http.Response, head_only: bool,
+    keep: bool, now: http.Now, options: Options) needs { http.Exchange, http.SseHub } {
+    defer closed(meta, .Closed)
+    let length = reply.body.len()
+    let message = encode(move reply, head_only, now.date, options.response_bytes)
+    let head = reply_head(message) ?? {
+        http.write_response(mut tx, http.Response.status(500), now.date, !keep, .Full)
+        return
+    }
+    http.Exchange.on_send(meta, mut head)
+    let no_body = head.status == 204 || head.status == 205 || head.status == 304
+    let n = if no_body { 0u64 } else if head_only { length } else { message.body.len() }
+    let budget = if head_only { options.response_bytes } else { options.response_bytes.saturating_sub(n) }
+    if !chunk_headers(mut tx, head, keep, now, budget, .Some(n)) {
+        http.write_response(mut tx, http.Response.status(500), now.date, !keep, .Full)
+        return
+    }
+    if !no_body && !head_only { tx.push_bytes(message.body) }
+}
+
+priv fn chunk_source(mut sources: Sources, mut tickets: Tickets, token: u64, mut tx: std.bytes.Bytes,
+    meta: http.RequestMeta, move head: http.ResponseHead, producer: Producer, head_only: bool, keep: bool,
+    now: http.Now, options: Options) needs { http.Exchange, http.SseHub } {
+    http.Exchange.on_send(meta, mut head)
+    if producer is .Events(_) { sse_headers(mut head) ?? { head.status = 0 } }
+    let end = head_only || head.status == 204 || head.status == 205 || head.status == 304
+    let size: Option<u64> = if end { .Some(0) } else { .None }
+    if !chunk_headers(mut tx, head, keep, now, options.response_bytes, size) {
+        closed(meta, .IoError)
+        http.write_response(mut tx, http.Response.status(500), now.date, !keep, .Full)
+        return
+    }
+    if end { closed(meta, .Closed); return }
+    register_source(mut sources, mut tickets, token, CHUNKED, meta, producer, now.ms, options)
+}
+
+priv fn begin_chunks(mut sources: Sources, mut tickets: Tickets, token: u64, mut tx: std.bytes.Bytes,
+    move req: http.Request, keep: bool, now: http.Now, options: Options) needs { http.Exchange, http.SseHub } {
+    let head_only = req.method() == .Head
+    if req.head.minor == 0 {
+        http.write_response(mut tx, http.Response.status(505), now.date, !keep, .Full)
+        return
+    }
+    let .Some((meta, result)) = open_exchange(mut tickets, move req, now) else {
+        http.write_response(mut tx, http.Response.status(503), now.date, !keep, .Full)
+        return
+    }
+    match move result {
+        .Pull { head, flight } => chunk_source(mut sources, mut tickets, token, mut tx, meta, move head,
+            .Pull(flight), head_only, keep, now, options),
+        .Sse { head, config, .. } => chunk_source(mut sources, mut tickets, token, mut tx, meta, move head,
+            .Events(config), head_only, keep, now, options),
+        .Reply(reply) => chunk_reply(mut tx, meta, move reply, head_only, keep, now, options),
+        _ => chunk_reply(mut tx, meta, http.Response.status(501), head_only, keep, now, options),
+    }
+}
+
+/// Bound each turn and stop pulling while the previous write is outstanding.
+/// A failed producer closes the connection without a terminal chunk.
+priv fn chunk_step(mut body: Source, mut held: u64, mut tx: std.bytes.Bytes, now: u64, options: Options,
+    stopping: bool, blocked: bool) -> Progress needs { http.Exchange } {
+    if now >= body.until { return .Abort(.WriteTimeout) }
+    if blocked || !tx.is_empty() { return .Ready }
+    if stopping && body.producer is .Events(_) {
+        http.encode_final_chunk(mut tx)
+        return .Finished(.Shutdown)
+    }
+    match fill(mut body, mut held, now, options) {
+        .Ready => (),
+        other => return move other,
+    }
+    let available = std.num.min(16384u64, options.buffered_bytes - 25)
+    let left = body.data.len() - body.offset
+    let n = std.num.min(available, left)
+    http.encode_chunk(mut tx, body.data.view_of()[body.offset..body.offset + n])
+    body.offset += n
+    if n != left { return .Ready }
+    if body.end {
+        http.encode_final_chunk(mut tx)
+        return .Finished(.Closed)
+    }
+    held -= body.data.len()
+    body.offset = 0
+    if body.producer is .Events(config) {
+        body.data = std.bytes.Bytes.new()
+        body.until = std.u64.MAX
+        body.next = heartbeat(now, config)
+        return .Waiting
+    }
+    body.data.clear()
+    .Ready
+}
+
+priv fn pull_chunks(mut sources: Sources, mut tickets: Tickets, mut tx: std.bytes.Bytes, now: u64,
+    options: Options, stopping: bool, blocked: bool) -> socket.ChunkProgress needs { http.Exchange, http.SseHub } {
+    let i = sources.open.index_of_opt(CHUNKED) ?? return .Abort
+    let bodies = sources.open.values_view_mut()
+    let step = chunk_step(mut bodies[i], mut sources.held, mut tx, now, options, stopping, blocked)
+    match step {
+        .Abort(reason) => { close_stream(mut sources, mut tickets, CHUNKED, reason); return .Abort },
+        .Finished(reason) => { close_stream(mut sources, mut tickets, CHUNKED, reason); return .End },
+        .Ready => sources.ready = true,
+        _ => sources.ready = false,
+    }
+    sources.due = bodies[i].until
+    if !sources.ready && bodies[i].next > now { sources.due = std.num.min(sources.due, bodies[i].next) }
+    .Pending { again: sources.ready, until_ms: sources.due }
+}

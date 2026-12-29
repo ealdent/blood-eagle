@@ -1,0 +1,100 @@
+/// Small summaries use the original accessible table. Larger snapshots
+/// have a conventional paged form and an optional scrolling stream.
+namespace phxboard
+
+priv const GROUP_SIZE: u64 = 6
+priv const GROUP_PAGES: u64 = 2
+
+priv fn group_stream(root: str) -> phxview.Stream fails { phxview.Error } {
+    phxview.Stream.new(root, "groups", "species-list", phxview.StreamOptions {
+        rows: GROUP_SIZE * GROUP_PAGES, bytes: 32768,
+    }, .Some(phxview.Viewport {
+        top: "earlier-species", bottom: "later-species", overrun_target: "summary",
+    }))?
+}
+
+priv fn group_key(tally: Tally, index: u64) -> str { "a${tally.attempt}-r$index" }
+
+priv fn group_row(tally: Tally, index: u64) -> phxview.WindowRow fails { html.Error } {
+    let group = tally.groups[index]
+    let label = if group.total == 1 { "sighting" } else { "sightings" }
+    let body = html.strict"""
+        <span>${group.name}</span><strong>${group.total} $label</strong>
+        """?
+    phxview.WindowRow { key: group_key(tally, index), body }
+}
+
+priv fn group_seed(data: Summary, reset: bool = false) -> phxview.StreamBatch fails { pulse.Error } {
+    let saved = data.tally.result.value() ?? fail .InvalidPatch
+    let window = saved.window ?? fail .InvalidPatch
+    let stream = group_stream(data.root) ?? fail .InvalidPatch
+    window.seed(stream, { i => group_row(saved, i)? }, reset) ?? fail .InvalidPatch
+}
+
+priv fn summary_seeds(board: Board, report: SummaryView) -> Vec<phxview.StreamBatch> fails { pulse.Error } {
+    let batches: Vec<phxview.StreamBatch> = [review_seed(board, report) ?? fail pulse.Error.InvalidPatch]
+    let data = report.session.state()
+    if counts_window(data.tally).is_some() { batches.push(group_seed(data)?) }
+    batches
+}
+
+priv fn group_navigation(data: Summary) -> html.Html fails { html.Error } {
+    let saved = data.tally.result.value() ?? return html.Html.empty()
+    let window = saved.window ?? return html.Html.empty()
+    let target = "#${data.root}-tally"
+    let action = html.Url.parse_local("${summary_path(data.root)}#species-counts")?
+    let earlier = html.Attrs.new().flag("disabled", !window.earlier())
+    let later = html.Attrs.new().flag("disabled", !window.later())
+    let before = window.page(.Earlier).start()
+    let after = window.page(.Later).start()
+    html.strict"""
+        <form id="species-pages" action="$action" method="post" phx-submit="count-species" phx-target="$target"
+              aria-label="Species pages">
+          <input type="hidden" name="_csrf_token" value="${data.csrf}">
+          <input type="hidden" name="attempt" value="${data.tally.attempt}">
+          <input type="hidden" name="tally" value="page">
+          <input type="hidden" name="source" value="${saved.source}">
+          <button id="earlier-counts" type="submit" name="offset" value="$before" aria-controls="species-list" $earlier>Previous species</button>
+          <button id="later-counts" type="submit" name="offset" value="$after" aria-controls="species-list" $later>Next species</button>
+        </form>
+        <p id="species-range" role="status" aria-atomic="true">Species ${window.start() + 1}–${window.end()} of ${window.total()}</p>
+        """?
+}
+
+priv fn group_page(mut tally: Tally, form: controller.Params, check_position: bool) fails { pulse.Error } {
+    let .Some(window) = tally.window else { fail .InvalidPatch }
+    let source = std.num.parse_u64(form.require("source") ?? "") ?? fail .InvalidPatch
+    let start = std.num.parse_u64(form.require("offset") ?? "") ?? fail .InvalidPatch
+    if tally.source != source || start >= window.total() { fail .InvalidPatch }
+    if check_position {
+        let before = window.earlier() && start == window.page(.Earlier).start()
+        let after = window.later() && start == window.page(.Later).start()
+        if !before && !after { fail .InvalidPatch }
+        tally.window = .Some(window.page(if before { .Earlier } else { .Later }))
+        return
+    }
+    tally.window = .Some(phxview.Window.new(tally.groups.len(), GROUP_SIZE, GROUP_PAGES, start) ?? fail pulse.Error.InvalidPatch)
+}
+
+priv fn group_scroll(mut board: Board, event: phxview.Event) -> channels.Payload fails { pulse.Error } {
+    let .Some(active) = board.summary else { fail .MissingKey }
+    let state = active.session.state()
+    let stream = group_stream(state.root) ?? fail .InvalidPatch
+    if state.tally.result.value() is .Some(saved) && saved.window is .Some(window) {
+        let request = window.request(stream, event, { i => group_key(saved, i) }) ?? fail pulse.Error.InvalidPatch
+        if request is .Some(scroll) {
+            let (next, batch) = window.slide(stream, scroll, { i => group_row(saved, i)? }) ?? fail pulse.Error.InvalidPatch
+            let tally = state.tally.clone()
+            let _ = tally.result.update({ prior =>
+                let changed = prior.clone()
+                changed.window = .Some(next)
+                changed
+            })
+            return count_response(mut board, tally, .Some(move batch))?
+        }
+    }
+    // The hook can have a delayed edge callback after a newer page or count.
+    let wire = active.wire.clone()
+    let unchanged = active.session.sync(active.session.version())
+    wire.reply_payload(active.session, unchanged) ?? fail .InvalidPatch
+}

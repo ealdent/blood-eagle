@@ -1,0 +1,88 @@
+namespace phxview
+
+priv fn counter_owner() -> LocalCounter fails { html.Error, pulse.Error, Error } {
+    let page = sample_session()?
+    let wire = Projection.mount("counter", page)?
+    LocalCounter { page, wire }
+}
+
+test "private actions finish a checked out edit before idle collection and reject later work after leave" {
+    let pool = pulse.Owners.new<LocalCounter>(2, 10, 1, .Collect)?
+    defer pool.release()
+    let control = pool.share()
+    defer control.release()
+    pool.open("active", 0, counter_owner()?)?
+    pool.open("idle", 0, counter_owner()?)?
+    pool.join("active", 7, 0, { _, _ => () })?
+    let packet = private_question("increment")
+    let answered = pool.handle("active", 7, 9, { mut state =>
+        state.wire.handle_call(mut state.page, packet, 64, { _, n, _ =>
+            let retired = control.collect_expired(10)
+            assert retired.len() == 1 && retired[0].peers.is_empty()
+            let busy = try control.retire("active", 10, { _, _ => () })
+            assert busy is .Err(.Busy)
+            assert control.leave("active", 7) == .Some(0)
+            Call<u64>.Update { value: std.json.Value.from_u64(n), change: sample_change(n + 1)? }
+        })?
+    })?
+    assert answered.value.as_u64() == .Some(1) && answered.action.pushes.len() == 1
+    let late = try pool.handle("active", 7, 11, { mut _state => fail pulse.Error.InvalidToken })
+    assert late is .Err(.NotJoined)
+    assert pool.collect_expired(18).is_empty()
+    let done = pool.collect_expired(19)
+    assert done.len() == 1 && done[0].peers.is_empty() && done[0].touched_ms == 9
+    assert done[0].session.page.state() == 2 && done[0].session.wire.version() == 1
+    assert pool.collect_expired(20).is_empty()
+}
+
+test "private actions rejected by the reply budget cannot extend the owner deadline" {
+    let pool = pulse.Owners.new<LocalCounter>(1, 10, 1, .Collect)?
+    defer pool.release()
+    pool.open("first", 0, counter_owner()?)?
+    pool.join("first", 8, 1, { _, _ => () })?
+    let packet = private_question("increment")
+    let large = try {
+        let _ = pool.handle("first", 8, 10, { mut owner =>
+            owner.wire.handle_call(mut owner.page, packet, 1, { _, n, _ =>
+                Call<u64>.Update { value: .Str { value: "lost" }, change: sample_change(n + 1)? }
+            })?
+        })?
+        false
+    } catch { channels.CallError.TooLarge => true, _ => ? }
+    assert large && pool.metrics().rejected == 1
+    let expired = try pool.handle("first", 8, 11, { mut _state => fail pulse.Error.InvalidToken })
+    assert expired is .Err(.Gone) && pool.pending_expired() == 1
+    let ready = pool.collect_expired(11)
+    assert ready.len() == 1 && ready[0].peers == [8u64] && ready[0].touched_ms == 1
+    assert ready[0].session.page.state() == 1 && ready[0].session.wire.version() == 0
+    assert pool.metrics().expired == 1 && pool.metrics().clients == 0
+}
+
+test "private actions cannot claim an owner being revoked or resume on its replacement" {
+    let pool = pulse.Owners.new<LocalCounter>(1, 10, 1, .Collect)?
+    defer pool.release()
+    let other = pool.share()
+    defer other.release()
+    pool.open("holder", 0, counter_owner()?)?
+    pool.join("holder", 10, 1, { _, _ => () })?
+    let packet = private_question("finish")
+    let revoked = pool.retire("holder", 4, { state, peers =>
+        assert state.page.state() == 1 && peers == 1
+        let busy = try other.handle("holder", 10, 4, { mut _view_state => fail pulse.Error.InvalidToken })
+        assert busy is .Err(.Busy)
+    })?
+    assert revoked.page.state() == 1 && pool.metrics().clients == 0
+    let gone = try pool.handle("holder", 10, 5, { mut _state => fail pulse.Error.InvalidToken })
+    assert gone is .Err(.Gone)
+    pool.open("holder", 5, counter_owner()?)?
+    pool.join("holder", 11, 6, { _, _ => () })?
+    let old = try pool.handle("holder", 10, 7, { mut _state => fail pulse.Error.InvalidToken })
+    assert old is .Err(.NotJoined)
+    let update = pool.handle("holder", 11, 8, { mut state =>
+        state.wire.notify(mut state.page, packet, { _, n, _ => .Some(sample_change(n + 1)?) })?
+    })?
+    assert update.is_some()
+    let current = pool.retire("holder", 9, { _, _ => () })?
+    assert current.page.state() == 2 && revoked.page.state() == 1
+    assert pool.collect_expired(100).is_empty() && pool.metrics().closed == 2
+}

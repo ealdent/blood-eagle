@@ -1,0 +1,85 @@
+namespace socket
+
+test "extract Phoenix subprotocol credentials without allowing multiple values" {
+    assert socket_token("phoenix")? is .None
+    assert socket_token("phoenix, base64url.bearer.phx.cmVhZGVy")? == .Some("reader")
+    assert socket_token("base64url.bearer.phx.YQ, phoenix")? == .Some("a")
+    assert (try socket_token("base64url.bearer.phx.YQ")).is_err()
+    assert (try socket_token("phoenix, base64url.bearer.phx.YQ, base64url.bearer.phx.Yg")).is_err()
+    assert (try socket_token("phoenix, base64url.bearer.phx.?")).is_err()
+    assert socket_token("phoenix, base64url.bearer.phx.cmVhZGVy", 6)? == .Some("reader")
+    assert (try socket_token("phoenix, base64url.bearer.phx.cmVhZGVy", 5)).is_err()
+    assert valid_token("example", 7)
+    assert !valid_token("example", 6)
+    assert !valid_token("a\nb", 7)
+}
+
+test "origin and credential headers have exactly one interpretation" {
+    let lines = std.bytes.Bytes.new()
+    lines.push_str("GET /socket HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\n")
+    lines.push_str("X-Phoenix-AuthToken: first\r\nX-Phoenix-AuthToken: second\r\noRiGiN: http://localhost\r\n\r\n")
+    let scan: u64 = 0
+    let .Whole { req } = http.next_request(lines.view_of(), mut scan, 1024) else { assert false; return }
+    let request = http.Request.from_wire(req, move lines)
+    assert !single_header(request, "origin")
+    assert !single_header(request, "x-phoenix-authtoken")
+    assert single_header(request, "host") && single_header(request, "authorization")
+    assert !socket_headers(request, true)
+    assert !socket_headers(request, false)
+    assert !unique_fields(http.Form.parse("token=one&token=two"))
+    assert unique_fields(http.Form.parse("name=a&token=first&vsn=2.0.0"))
+}
+
+test "control frames do not count as fragments or extend an assembly deadline" {
+    let c = Client { fd: 10, token: 5, timer: 0, until_ms: 100, mode: .WebSocket }
+    let server = start(Options { fragments: 2, fragment_ms: 20 })
+    provide { Accepted, channels.Guard.Allow } {
+        c.rx = fragment(false, 1, "[")
+        websocket_frames(mut server, mut c, tick(5))
+        assert deadline(c) == 25
+        c.rx = fragment(true, 9, "ping")
+        websocket_frames(mut server, mut c, tick(10))
+        assert deadline(c) == 25 && c.fragments.count == 1
+        c.write_until = 19
+        assert deadline(c) == 19
+        c.rx = fragment(false, 0, "")
+        websocket_frames(mut server, mut c, tick(15))
+        c.rx = fragment(true, 0, "]")
+        websocket_frames(mut server, mut c, tick(17))
+        assert c.mode == .Closing
+    }
+}
+
+test "header uniqueness checks borrowed bytes and refuses malformed text" {
+    let wire = std.bytes.Bytes.new()
+    wire.push_str("GET /socket/longpoll HTTP/1.1\r\nHost: localhost\r\nCookie: x=")
+    wire.push_bytes([255u8])
+    wire.push_str("\r\n\r\n")
+    let at = 0u64
+    let .Whole { req } = http.next_request(wire.view_of(), mut at, 1024) else { assert false; return }
+    let request = http.Request.from_wire(req, move wire)
+    assert !single_header(request, "cookie")
+    assert !socket_headers(request, true) && !socket_headers(request, false)
+}
+
+test "admission reuses one named match and distinguishes raw captures from the query on both transports" {
+    let paths = Paths.compile([Mount.at("reader", "/{org}/readers/{reader}")])?
+    for suffix in ["websocket", "longpoll"] {
+        let wire = std.bytes.Bytes.new()
+        let raw = "/library/readers/al%69ce/$suffix?reader=other"
+        wire.push_str("GET $raw HTTP/1.1\r\nHost: localhost\r\nCookie: session=reader\r\n")
+        wire.push_str("Origin: http://localhost\r\nX-Phoenix-AuthToken: poll\r\n")
+        wire.push_str("Sec-WebSocket-Protocol: phoenix, base64url.bearer.phx.d3M\r\n\r\n")
+        let at = 0u64
+        let .Whole { req } = http.next_request(wire.view_of(), mut at, 1024) else { assert false; return }
+        let request = http.Request.from_wire(req, move wire)
+        let .Some(route) = match_path(paths, request.path()) else { assert false; return }
+        assert route.count == 2
+        let .Some(info) = connect_info(request, route, Options {}, .V2, paths) else { assert false; return }
+        assert info.mount == "reader" && info.target == raw
+        assert info.origin == "http://localhost" && info.headers.get("cookie")? == "session=reader"
+        assert info.path_params.get("org")? == "library" && info.path_params.get("reader")? == "al%69ce"
+        if suffix == "websocket" { assert info.auth_token == .Some("ws") }
+        else { assert info.auth_token == .Some("poll") }
+    }
+}

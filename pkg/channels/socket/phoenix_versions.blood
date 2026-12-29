@@ -1,0 +1,126 @@
+namespace socket
+
+// Phoenix.Socket passes a requirement to Elixir Version.match? with
+// prereleases enabled. Its bare versions, conjunctions and ~> operator
+// have different semantics from Cargo's requirements.
+@derive(Copy)
+priv enum Comparison {
+    Same, Different, Above, AtLeast, Below, AtMost, SameMinor, SameMajor
+}
+
+priv struct VersionTest {
+    alternative: bool
+    comparison: Comparison
+    target: semver.Version
+}
+
+// Elixir v1.20.5 bounds numeric identifiers at 14 digits. Build metadata
+// never participates in comparisons and is not subject to this limit.
+priv fn phoenix_digits(version: semver.Version) -> bool {
+    let limit = 99_999_999_999_999u64
+    if version.major > limit || version.minor > limit || version.patch > limit { return false }
+    let pre = version.pre.as_str()
+    if pre.len() <= 14 { return true }
+    let start = 0u64
+    let numeric = true
+    for i in 0..pre.len() {
+        let ch = pre.byte(i)
+        if ch == '.' {
+            if numeric && i - start > 14 { return false }
+            start = i + 1
+            numeric = true
+        } else if !std.text.is_ascii_digit(ch) { numeric = false }
+    }
+    !numeric || pre.len() - start <= 14
+}
+
+priv fn version_operator(value: str) -> (Comparison, u64) {
+    if value.starts_with("~>") { return (.SameMinor, 2) }
+    if value.starts_with("==") { return (.Same, 2) }
+    if value.starts_with("!=") { return (.Different, 2) }
+    if value.starts_with("!") { return (.Different, 1) }
+    if value.starts_with(">=") { return (.AtLeast, 2) }
+    if value.starts_with("<=") { return (.AtMost, 2) }
+    if value.starts_with(">") { return (.Above, 1) }
+    if value.starts_with("<") { return (.Below, 1) }
+    (.Same, 0)
+}
+
+// Only ~> accepts a missing patch. Expand it before any prerelease or
+// build suffix, while retaining which upper boundary the author chose.
+priv fn version_test(term: str, alternative: bool) -> VersionTest fails { Configuration } {
+    let (comparison, offset) = version_operator(term)
+    let operand = term[offset..term.len()].trim()
+    if comparison is .SameMinor {
+        let end = 0u64
+        let dots = 0u64
+        while end < operand.len() {
+            let ch = operand.byte(end)
+            if ch == '-' || ch == '+' { break }
+            if ch == '.' { dots += 1 }
+            end += 1
+        }
+        if dots == 1 {
+            let full = "${operand[0..end]}.0${operand[end..operand.len()]}"
+            let target = semver.Version.parse(full) ?? fail .InvalidVersion
+            if !phoenix_digits(target) { fail .InvalidVersion }
+            return VersionTest { alternative, comparison: .SameMajor, target }
+        }
+    }
+    let target = semver.Version.parse(operand) ?? fail .InvalidVersion
+    if !phoenix_digits(target) { fail .InvalidVersion }
+    VersionTest { alternative, comparison, target }
+}
+
+priv fn phoenix_requirement(pattern: str) -> Vec<VersionTest> fails { Configuration } {
+    // Separate alternatives first, so "and" binds more tightly. The
+    // input byte limit bounds the complete list, even for many terms.
+    for i in 0..pattern.len() {
+        let ch = pattern.byte(i)
+        if ch < 32 || ch > 126 { fail .InvalidVersion }
+    }
+    let terms: Vec<VersionTest> = []
+    let first = true
+    let start = 0u64
+    let pos = 0u64
+    while pos < pattern.len() {
+        let rest = pattern[pos..pattern.len()]
+        let alternative = rest.starts_with(" or ")
+        if alternative || rest.starts_with(" and ") {
+            terms.push(version_test(pattern[start..pos].trim(), first)?)
+            first = alternative
+            pos += if alternative { 4 } else { 5 }
+            start = pos
+        } else { pos += 1 }
+    }
+    terms.push(version_test(pattern[start..pos].trim(), first)?)
+    terms
+}
+
+priv fn VersionTest.accepts(term: VersionTest, value: semver.Version) -> bool {
+    let order = value.cmp_precedence(term.target)
+    match term.comparison {
+        .Same => order == .Equal,
+        .Different => order != .Equal,
+        .Above => order == .Greater,
+        .AtLeast => order != .Less,
+        .Below => order == .Less,
+        .AtMost => order != .Greater,
+        // Require the same prefix to exclude even the first prerelease
+        // of the next series, without incrementing version components.
+        .SameMajor => order != .Less && value.major == term.target.major,
+        .SameMinor => order != .Less && value.major == term.target.major && value.minor == term.target.minor,
+    }
+}
+
+priv fn phoenix_matches(terms: Vec<VersionTest>, value: semver.Version) -> bool {
+    let accepted = false
+    for term in terms {
+        if term.alternative {
+            if accepted { return true }
+            accepted = true
+        }
+        if accepted { accepted = term.accepts(value) }
+    }
+    accepted
+}

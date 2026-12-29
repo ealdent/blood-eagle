@@ -1,0 +1,107 @@
+namespace assets
+
+priv fn resolved_name(dir: str, path: str, absolute: bool) -> str {
+    if absolute { return std.path.normalize_in(.Posix, path[1..].clone()) }
+    std.path.normalize_in(.Posix, "$dir/$path")
+}
+
+priv fn local_reference(mut build: Build, source: str, ref: str, with_version: bool)
+    -> Option<str> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if ref.len() > MAX_LOGICAL_BYTES || ref.starts_with("//") || ref.contains("\\") { return .None }
+    let end = suffix_at(ref)
+    if end == 0 { return .None }
+    let path: view str = ref[0..end]
+    if path.contains(":") { return .None }
+    let dir = std.path.parent_in(.Posix, source) ?? "."
+    if dir.is_empty() { dir = "." }
+    let absolute = path.starts_with("/")
+    let target = if path.contains("%") {
+        let decoded = decoded_reference(path) ?? return .None
+        resolved_name(dir, decoded, absolute)
+    } else {
+        resolved_name(dir, path, absolute)
+    }
+    if !logical(target) || !build.files.contains(target) { return .None }
+    let prepared = prepare(mut build, target)?
+    let resolved = if absolute { move prepared } else { std.path.relative_in(.Posix, dir, prepared) }
+    .Some(encoded_link(resolved, absolute, ref[end..], with_version && build.options.version))
+}
+
+priv fn spaces(bytes: [u8], index: u64) -> u64 {
+    let i = index
+    while i < bytes.len() && bytes[i] <= 32 { i += 1 }
+    i
+}
+
+priv fn skip_quote(bytes: [u8], at: u64) -> u64 {
+    let c = bytes[at]
+    let i = at + 1
+    while i < bytes.len() {
+        if bytes[i] == c { return i + 1 }
+        if bytes[i] == '\\' { i += 1 }
+        i += 1
+    }
+    bytes.len()
+}
+
+/// Recognize a local CSS url(), a quoted @import or a source map directive.
+/// Copy other bytes verbatim, including comments, quoted text and data URLs.
+priv fn rewrite(mut build: Build, source: str, text: str)
+    -> Option<str> needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let css = source.ends_with(".css")
+    let b: [u8] = text
+    let dest = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let version = true
+        if b[i] == '"' || b[i] == '\'' || (!css && b[i] == '\x60') {
+            i = skip_quote(b, i)
+            continue
+        }
+        if b[i] == '/' && i + 1 < b.len() && (b[i+1] == '*' || (!css && b[i+1] == '/')) {
+            let block = b[i+1] == '*'
+            let marker = i + 2
+            let at = if marker < b.len() && b[marker] == '#' { spaces(b, marker + 1) } else { marker }
+            if std.bytes.starts_with(b[at..b.len()], "sourceMappingURL=") {
+                i = spaces(b, at + 17)
+                version = false
+            } else {
+                let terminator = if block { "*/" } else { "\n" }
+                i = (text.find_from(terminator, marker) ?? b.len()) + terminator.len()
+                continue
+            }
+        } else if css && b[i] == 'u' && std.bytes.starts_with(b[i..b.len()], "url(") {
+            i = spaces(b, i + 4)
+        } else if css && b[i] == '@' && std.bytes.starts_with(b[i..b.len()], "@import") {
+            i = spaces(b, i + 7)
+            if i >= b.len() || (b[i] != '\'' && b[i] != '"') { continue }
+        } else {
+            i += 1
+            continue
+        }
+        if i >= b.len() { break }
+        let quoted = b[i] == '"' || b[i] == '\''
+        let from = if quoted { i + 1 } else { i }
+        let to = from
+        if quoted {
+            i = skip_quote(b, i)
+            if i == 0 || b[i-1] != b[from-1] { break }
+            to = i - 1
+        } else {
+            while i < b.len() && b[i] > 32 && b[i] != ')' && b[i] != '*' { i += 1 }
+            to = i
+        }
+        if from >= to || to - from > MAX_LOGICAL_BYTES { continue }
+        let ref = text[from..to].clone()
+        if local_reference(mut build, source, ref, version)? is .Some(replacement) {
+            dest.push(text[start..from])
+            dest.push(replacement)
+            if dest.len() > build.options.limits.max_file_bytes { fail .Limit }
+            start = to
+        }
+    }
+    if start == 0 { return .None }
+    dest.push(text[start..text.len()])
+    .Some(move dest)
+}

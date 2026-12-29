@@ -1,0 +1,115 @@
+/// HTTP and channel visits share these authorized screens. The editor keeps
+/// its own script-free page outside this set.
+namespace reading
+
+@derive(Copy, Eq)
+priv enum Screen { List(Filter), Progress }
+
+priv fn query_filter(query: str) -> Option<Filter> {
+    let fields = http.parse_query_pairs(query) ?? return .None
+    if fields.is_empty() { return .Some(.All) }
+    if fields.len() != 1 { return .None }
+    parse_filter(http.Form.get_cloned(fields, "show") ?? return .None)
+}
+
+priv fn screen_at(path: str) -> Option<Screen> {
+    if path == "/progress" { return .Some(.Progress) }
+    if path == "/" { return .Some(.List(.All)) }
+    if !path.starts_with("/?") { return .None }
+    let parts = path.split("?")
+    if parts.len() != 2 { return .None }
+    .Some(.List(query_filter(parts[1])?))
+}
+
+priv fn screen_path(screen: Screen) -> str {
+    match screen { .List(filter) => filter_path(filter), .Progress => "/progress" }
+}
+
+priv fn destination(screen: Screen) -> pulse.Destination fails { html.Error } {
+    let title = match screen {
+        .List(.All) => "Reading list",
+        .List(.Pending) => "Books to read",
+        .List(.Finished) => "Finished books",
+        .Progress => "Reading progress",
+    }
+    pulse.Destination.new(screen_path(screen), "$title · Folio")?
+}
+
+priv fn progress_screen(session: pulse.Session<Shelf>) -> html.Html fails { html.Error } {
+    let count = session.state().books.len()
+    let finished = 0u64
+    let next = ""
+    session.state().books.for_each { _, item =>
+        if item.finished { finished += 1 }
+        else if next.is_empty() { next = item.title.clone() }
+    }
+    let remaining = count - finished
+    let percent = if count == 0 { 0u64 } else { 100 * finished / count }
+    let all = destination(.List(.All))?.link("All books")?
+    let completed = destination(.List(.Finished))?.link("View finished books")?
+    let pending = destination(.List(.Pending))?.link("View books to read")?
+    let caption = if count == 0 { "Add a book to get started." }
+        else if remaining == 0 { "You’ve finished everything on your list." }
+        else { next }
+    html.strict"""
+        <div id="progress-screen" data-shelf-version="${session.version()}">
+          <div class="heading">
+            <h1 tabindex="-1">Reading progress</h1>
+            $all
+          </div>
+          <div class="overview">
+            <p><strong>$percent%</strong> complete</p>
+            <progress max="100" value="$percent" aria-label="Books finished"></progress>
+            <div class="totals">
+              <div><p>$finished finished</p>$completed</div>
+              <div><p>$remaining to read</p>$pending</div>
+            </div>
+          </div>
+          <div class="next-book">
+            <p>Next up</p>
+            <h2>$caption</h2>
+          </div>
+        </div>
+        """?
+}
+
+priv fn select_filter(mut session: pulse.Session<Shelf>, filter: Filter)
+    fails { Problem, pulse.Error, views.Error, html.Error }
+{
+    if session.state().filter != filter {
+        let event = Event { version: session.version(), name: "params", value: filter_name(filter) }
+        let _ = dispatch(mut session, event)?
+    }
+}
+
+priv fn visit_screen(
+    session: pulse.Session<Shelf>, progress: bool, how: pulse.History, saved: Option<pulse.SavedPage> = .None,
+) -> pulse.Visit fails { pulse.Error, views.Error, html.Error } {
+    let screen = if progress { Screen.Progress } else { Screen.List(session.state().filter) }
+    destination(screen)?.visit_if_changed("screen", how, session.version(), saved, { =>
+        if progress { progress_screen(session)? } else { list_screen(session, false)? }
+    })?
+}
+
+priv fn navigate(mut session: pulse.Session<Shelf>, payload: std.json.Value) -> channels.Action {
+    let path = payload.get_view("path") ?? return refused()
+    let screen = screen_at(path.as_str() ?? "") ?? return refused()
+    let history = payload.get_view("history") ?? return refused()
+    let how: pulse.History = match history.as_str() ?? "" {
+        "push" => .Push, "traverse" => .Traverse, _ => return refused(),
+    }
+    let saved: Option<pulse.SavedPage> = .None
+    if payload.get_view("saved") is .Some(key) {
+        let outlet = key.get_view("outlet") ?? return refused()
+        let cached_path = key.get_view("path") ?? return refused()
+        let version = key.get_view("version") ?? return refused()
+        saved = .Some(pulse.SavedPage {
+            outlet: outlet.as_str() ?? return refused(),
+            path: cached_path.as_str() ?? return refused(),
+            version: version.as_u64() ?? return refused(),
+        })
+    }
+    if screen is .List(filter) { select_filter(mut session, filter) ?? return refused() }
+    let visit = visit_screen(session, screen == .Progress, how, saved) ?? return refused()
+    channels.Action { reply: .Ok(channels.Payload.json(visit)) }
+}

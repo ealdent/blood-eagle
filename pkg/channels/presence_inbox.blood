@@ -1,0 +1,152 @@
+namespace channels
+
+/// One background reader gets public changes or a complete replacement for
+/// one topic. A missing replacement invalidates all prior data for that topic.
+pub enum PresenceDelivery {
+    Change(PresenceEvent),
+    Resync { topic: str, current: Option<Map<str, presence.Group>> },
+    Empty,
+    Busy,
+    Invalid,
+    Closed,
+}
+
+@derive(Copy, std.Json)
+pub struct PresenceInboxStats {
+    pub reading: bool = false
+    pub closed: bool = false
+    pub pending: u64 = 0
+    pub bytes: u64 = 0
+    pub resets: u64 = 0
+    pub reset_bytes: u64 = 0
+    pub accepted: u64 = 0
+    pub coalesced: u64 = 0
+    pub resyncs: u64 = 0
+}
+
+priv enum PresenceItem {
+    Change { event: PresenceEvent, bytes: u64 },
+    Reset(str),
+}
+
+priv struct PresenceQueue {
+    stats: PresenceInboxStats = PresenceInboxStats {}
+    snapshots: Map<str, TrackedRoom> = Map.new()
+    unavailable: Set<str> = Set.new()
+}
+
+/// A listener supplies EnqueuePresence as its PresenceHandler. Another task
+/// owns each delivery returned by receive, with no lock held during use.
+pub struct PresenceInbox {
+    priv config: PresenceWatch
+    priv queue: std.sync.Mutex<PresenceQueue>
+    priv order: std.sync.Channel<PresenceItem>
+}
+
+pub fn PresenceInbox.new(config: PresenceWatch) -> PresenceInbox fails { InvalidWatch } {
+    config.validate()?
+    PresenceInbox {
+        config: config.clone(),
+        queue: std.sync.Mutex.new<PresenceQueue>(PresenceQueue {}),
+        order: std.sync.Channel.new<PresenceItem>(config.messages + config.topics.len()),
+    }
+}
+
+pub fn PresenceInbox.stats(box: PresenceInbox) -> PresenceInboxStats {
+    std.sync.Mutex.with<PresenceQueue, PresenceInboxStats>(box.queue, { queue => queue.stats })
+}
+
+/// Reserve one reset marker per topic independently of normal admission.
+/// A violated accounting invariant closes the stream instead of silently
+/// dropping a change and leaving stale state in the reader.
+priv fn enter(box: PresenceInbox, mut queue: PresenceQueue, move item: PresenceItem) -> bool {
+    if box.order.try_send(move item).is_ok() { return true }
+    queue.stats.closed = true
+    box.order.close()
+    false
+}
+
+priv fn copy_room(current: Map<str, presence.Group>, limit: u64) -> TrackedRoom {
+    let used = wire_size(current)
+    if used > limit { return TrackedRoom { unavailable: true, used: 0 } }
+    TrackedRoom { used, groups: current.clone() }
+}
+
+priv fn schedule_reset(box: PresenceInbox, mut queue: PresenceQueue, topic: str, move room: TrackedRoom) {
+    if queue.snapshots.remove(topic) is .Some(previous) {
+        queue.stats.reset_bytes -= previous.used
+    } else {
+        if !enter(box, mut queue, .Reset(topic.clone())) { return }
+        queue.stats.resets += 1
+    }
+    queue.stats.reset_bytes += room.used
+    queue.snapshots.insert(topic.clone(), move room)
+}
+
+// After a gap, update one pending snapshot until its marker is consumed.
+// Retain earlier accepted deltas ahead of the marker and avoid copying the
+// entire map on every change while a reader is behind.
+priv fn coalesce(box: PresenceInbox, mut queue: PresenceQueue,
+    event: PresenceEvent, current: Map<str, presence.Group>) {
+    queue.stats.coalesced = queue.stats.coalesced.saturating_add(1)
+    let limit = box.config.state_bytes
+    if queue.snapshots.remove(event.topic) is .Some(room) {
+        queue.stats.reset_bytes -= room.used
+        if room.unavailable || !apply_event(mut room, event.diff, limit) {
+            room = copy_room(current, limit)
+        }
+        queue.stats.reset_bytes += room.used
+        queue.snapshots.insert(event.topic.clone(), move room)
+    } else {
+        schedule_reset(box, mut queue, event.topic, copy_room(current, limit))
+    }
+}
+
+priv fn send_change(box: PresenceInbox, mut queue: PresenceQueue,
+    event: PresenceEvent, current: Map<str, presence.Group>) {
+    if queue.stats.closed { return }
+    if queue.stats.pending < box.config.messages && !queue.snapshots.contains(event.topic) &&
+        !queue.unavailable.contains(event.topic) {
+        let bytes = event.topic.len().saturating_add(wire_size(event.diff))
+        if bytes <= box.config.bytes - queue.stats.bytes {
+            if enter(box, mut queue, .Change { event: event.clone(), bytes }) {
+                queue.stats.pending += 1
+                queue.stats.bytes += bytes
+                queue.stats.accepted = queue.stats.accepted.saturating_add(1)
+            }
+            return
+        }
+    }
+    coalesce(box, mut queue, event, current)
+}
+
+/// Forward an ordered, committed owner callback into this queue. Call
+/// resync after a gap. Use EnqueuePresence for a dedicated handler.
+pub fn PresenceInbox.handle_metas(box: PresenceInbox, event: PresenceEvent, current: Map<str, presence.Group>) {
+    if !box.config.topics.contains(event.topic) { return }
+    std.sync.Mutex.with<PresenceQueue, ()>(box.queue, { mut queue =>
+        send_change(box, mut queue, event, current)
+    })
+}
+
+pub fn PresenceInbox.resync(box: PresenceInbox, topic: str, current: Option<Map<str, presence.Group>>) {
+    if !box.config.topics.contains(topic) { return }
+    std.sync.Mutex.with<PresenceQueue, ()>(box.queue, { mut queue =>
+        if !queue.stats.closed {
+            let room = if current is .Some(groups) { copy_room(groups, box.config.state_bytes) }
+                else { TrackedRoom { unavailable: true, used: 0 } }
+            queue.stats.resyncs = queue.stats.resyncs.saturating_add(1)
+            schedule_reset(box, mut queue, topic, move room)
+        }
+    })
+}
+
+/// Never waits for an application reader. A narrower topic selection than
+/// the listener's is allowed. Other changes stay local.
+pub layer EnqueuePresence(box: PresenceInbox): PresenceHandler {
+    fn handle_metas(event: PresenceEvent, current: Map<str, presence.Group>) {
+        box.handle_metas(event, current)
+    }
+    fn resync(topic: str, current: Option<Map<str, presence.Group>>) { box.resync(topic, current) }
+    fn stop() { box.close() }
+}

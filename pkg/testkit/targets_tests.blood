@@ -1,0 +1,81 @@
+namespace testkit
+
+priv layer Moved: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/legacy", 1)?
+        b.add(.Post, "/orders/{id}", 2)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(reply) { return reply }
+        if req.route_id == 1 {
+            return http.Response.empty(307)
+                .with_header("Location", "https://SHOP.example.test:443/orders/a%2Bb?view=a%26b&view=#line")
+                .with_added_header("Set-Cookie", "flow=ok; Path=/orders; Secure")
+        }
+        if req.header("Cookie") != .Some("flow=ok") || req.header("Authorization") != .Some("Bearer demo") {
+            return http.Response.empty(403)
+        }
+        if req.param(0) != .Some("a%2Bb") || !std.bytes.eq(req.query(), "view=a%26b&view=") {
+            return http.Response.empty(422)
+        }
+        http.Response.text(200, std.bytes.to_str(req.body_bytes()) ?? "")
+    }
+}
+
+test "a method-preserving redirect leaves replay to the caller and keeps the request target intact" {
+    provide { Moved, http.Exchange.FromApp } {
+        let client = Client.new("shop.example.test")?
+        let first = http.TestReq.post("/legacy").bearer("demo").body_text("sku=40")
+        let redirect = client.send_and_recycle(move first)?
+        assert (try client.follow(redirect)) is .Err(.BadRedirect)
+        let next = client.redirect_target(redirect, 307)?
+        assert next == "/orders/a%2Bb?view=a%26b&view="
+        let router = http.RouterBuilder.new()
+        router.add(.Post, "/orders/{id}", 2)?
+        let parts = path_params(router.compile()?, .Post, next, 2)?
+        assert parts.get("id")? == "a%2Bb"
+        let reply = client.send(http.TestReq.post(next).body_text("sku=40"))?
+        assert text(reply, 200)? == "sku=40"
+    }
+}
+
+priv fn redirect_reply(to: str) -> http.TestRes {
+    http.TestRes { status: 302, headers: [("LOCATION", to.clone())],
+        body: [], closed: false, saw_continue: false }
+}
+
+test "authority comparisons use the client scheme and effective port and omit only the fragment" {
+    provide { Moved, http.Exchange.FromApp } {
+        let client = Client.new("shop.example.test:80", false)?
+        assert client.redirect_target(redirect_reply("/ordered?#item"))? == "/ordered?"
+        assert client.redirect_target(redirect_reply("http://SHOP.example.test#item"))? == "/"
+        assert client.redirect_target(redirect_reply("http://shop.example.test?"))? == "/?"
+        assert client.redirect_target(redirect_reply("http://shop.example.test:80/next?a=%23#list"))? == "/next?a=%23"
+        client.change_origin("[::1]:443", true)?
+        assert client.redirect_target(redirect_reply("https://[::1]/path?#item"))? == "/path?"
+        client.change_origin("localhost:4000", false)?
+        assert client.redirect_target(redirect_reply("http://localhost:4000/finish"))? == "/finish"
+        assert (try client.redirect_target(redirect_reply("http://localhost/finish"))) is .Err(.InvalidTarget)
+    }
+}
+
+test "redirect inspection rejects cross-origin and ambiguous locations without navigation" {
+    provide { Moved, http.Exchange.FromApp } {
+        let client = Client.new("shop.example.test")?
+        for to in ["https://other.example.test/pay", "https://shop.example.test:8443/pay",
+            "http://shop.example.test:443/pay", "https://user@shop.example.test/pay",
+            "https://@shop.example.test/pay", "https://shop.example.test//other",
+            "//other.example.test", "other", "?state=1", "/a b", "/a\\b", "/a\nb"] {
+            assert (try client.redirect_target(redirect_reply(to))) is .Err(.InvalidTarget)
+        }
+        let absolute = redirect_reply("https://shop.example.test/next")
+        assert (try client.follow(absolute)) is .Err(.InvalidTarget)
+        assert (try client.redirect_target(absolute, 303)) is .Err(.BadRedirect)
+        absolute.headers.push(("Location", "/next"))
+        assert (try client.redirect_target(absolute)) is .Err(.BadRedirect)
+        let missing = redirect_reply("")
+        missing.headers.clear()
+        assert (try client.redirect_target(missing)) is .Err(.BadRedirect)
+    }
+}

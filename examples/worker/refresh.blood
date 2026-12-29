@@ -1,0 +1,100 @@
+namespace worker
+
+/// An owned message. The first N transient failures are controllable so the
+/// experiment doesn't need to wait for a real catalog outage.
+@derive(Copy)
+pub struct Refresh {
+    pub id: u64
+    pub book: u64
+    pub failures: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct Update {
+    pub job: work.Job
+    pub featured: u64
+}
+
+priv struct Featured {
+    queue: work.Queue
+    current: u64
+    history: Vec<Update>
+}
+
+/// Only successful reads change the visible selection. The request ID is an
+/// idempotency key, independent of the book selected by a later refresh.
+priv fn Featured.apply(mut feature: Featured, request: Refresh, policy: work.Retry)
+    needs { std.tasks.Tasks } fails { std.tasks.Cancelled }
+{
+    if !feature.queue.enqueue(request.id) { return }
+    let result = feature.queue.run(request.id, policy, { job =>
+        job.attempts > request.failures && valid_book(request.book)
+    })?
+    if result is .Some(job) {
+        if job.state == .Completed { feature.current = request.book }
+        feature.history.push(Update { job, featured: feature.current })
+    }
+}
+
+pub struct Report {
+    pub updates: Vec<Update>
+    pub timed_out: bool
+    pub cancelled: bool
+    pub dropped: u64
+}
+
+/// Controlled runner for exercising the exact same operation one step at a time.
+pub fn controlled(initial: u64, requests: [Refresh], policy: work.Retry) -> Vec<Update>
+    needs { std.tasks.Tasks } fails { std.tasks.Cancelled }
+{
+    let feature = Featured { queue: work.Queue.new(), current: initial, history: [] }
+    for request in requests { feature.apply(request, policy)? }
+    feature.history
+}
+
+priv fn receive(
+    initial: u64, policy: work.Retry,
+    inbox: std.sync.Channel<Refresh>, finished: std.sync.Channel<bool>,
+) -> Report needs { std.tasks.Tasks } {
+    let feature = Featured { queue: work.Queue.new(), current: initial, history: [] }
+    defer { let _ = finished.try_send(true) }
+    let cancelled = false
+    loop {
+        let message = try inbox.recv()
+        let .Ok(request) = message else { break }
+        let result = try feature.apply(request, policy)
+        if result.is_err() {
+            cancelled = true
+            break
+        }
+    }
+    Report {
+        updates: feature.history, timed_out: false, cancelled,
+        dropped: inbox.len() + if cancelled { 1 } else { 0 },
+    }
+}
+
+/// Run the application callback with a bounded mailbox. Closing admission starts
+/// the drain clock. The owner joins before the mailbox and the worker state go away.
+@inline
+pub fn supervised(
+    initial: u64, policy: work.Retry, drain_ns: u64,
+    app: std.sync.Channel<Refresh> -> (),
+) -> Report needs { std.tasks.Tasks } {
+    let inbox = std.sync.Channel.new<Refresh>(16)
+    defer std.sync.Channel.release(move inbox)
+    let finished = std.sync.Channel.new<bool>(1)
+    defer std.sync.Channel.release(move finished)
+    scope {
+        let worker = fork { receive(initial, policy, inbox, finished) }
+        app(inbox)
+        inbox.close()
+        let timed_out = finished.recv_timeout(drain_ns).is_err()
+        if timed_out { std.tasks.scope_token().cancel() }
+        let report = worker.join_ok()
+        report.timed_out = timed_out
+        report
+    }
+}
+
+priv fn valid_book(id: u64) -> bool { id == 42 || id == 7 }

@@ -1,0 +1,114 @@
+namespace routes
+
+test "a configured endpoint can carry a query without inventing a root path" {
+    for raw in ["https://reader.example", "https://reader.example/"] {
+        let base = Base.parse(raw)?
+        assert base.origin() == "https://reader.example"
+        assert base.endpoint_url() == "https://reader.example"
+        assert base.endpoint_url([("a", "b")]) == "https://reader.example?a=b"
+        assert base.endpoint_url([], "view #1") == "https://reader.example#view%20%231"
+        assert base.url("/")? == "https://reader.example/"
+        assert base.url("/?a=b")? == "https://reader.example/?a=b"
+    }
+    let local = Base.parse("http://[::1]:4444/read/Outer%20Hall/")?
+    assert local.origin() == "http://[::1]:4444"
+    assert local.endpoint_url() == "http://[::1]:4444/read/Outer%20Hall"
+    let target = local.endpoint_url([("tag", "A+B"), ("tag", "C D"), ("empty", "")], "α#")
+    assert target == "http://[::1]:4444/read/Outer%20Hall?tag=A%2BB&tag=C%20D&empty=#%CE%B1%23"
+}
+
+test "endpoint query values cannot replace the configured authority or inject delimiters" {
+    let base = Base.parse("https://reader.example/app/")?
+    let text = base.endpoint_url([("?next", "//other.test/%2F?a=1&b=#")], "#unsafe")
+    assert text == "https://reader.example/app?%3Fnext=%2F%2Fother.test%2F%252F%3Fa%3D1%26b%3D%23#%23unsafe"
+    assert base.endpoint_url([("q", "a\r\nb")]) == "https://reader.example/app?q=a%0D%0Ab"
+    for target in ["", "?x=1", "#chapter", "//other.test", "@other.test/x", "/%09/other", "/x#one#two"] {
+        assert (try base.path(target)).is_err()
+        assert (try base.url(target)).is_err()
+    }
+    for raw in ["//other.test", "https://reader.example?x", "https://reader.example/app?x",
+        "https://reader.example/app#test", "https://user@reader.example/path"] {
+        assert (try Base.parse(raw)).is_err()
+    }
+}
+
+test "typed and form queries share endpoint publication and omit an empty query" {
+    let base = Base.parse("https://reader.example:8443/read")?
+    let filter = Filters { q: "a+b & c", tag: ["x", "y"], limit: 3 }
+    let typed = base.endpoint_url_with<Filters>(filter)
+    assert typed.starts_with("https://reader.example:8443/read?")
+    let at = typed.find("?")?
+    assert http.parse_query<Filters>(typed[at + 1..typed.len()].clone())? == filter
+    let sorted = form_query(r#"{"find":{"tags":["b","a"]}}"#)?
+    assert base.endpoint_url_query(sorted, "A+B") ==
+        "https://reader.example:8443/read?find[tags][]=a&find[tags][]=b#A%2BB"
+    assert base.endpoint_url_query(form_query("{}")?) == base.endpoint_url()
+}
+
+test "endpoint selection requires an allowlisted name even for a matching wildcard host" {
+    let sites = hosts([
+        Host { pattern: "*.books.test", table: fixtures() },
+        Host { pattern: "staff.books.test", table: child_table() },
+    ])?
+    let main = Base.parse("https://reader.books.test")?
+    let preview = Base.parse("https://reader.books.test/preview/")?
+    let urls = sites.links([main.site("books", "*.books.test"), preview.site("draft", "*.books.test")])?
+    assert urls.endpoint_url("books", [("page", "1")])? == "https://reader.books.test?page=1"
+    assert urls.endpoint_url("draft", [], "part 1")? == "https://reader.books.test/preview#part%201"
+    assert sites.select("private.books.test")? == 0
+    for unbound in ["private.books.test", "staff.books.test", "https://reader.books.test", ""] {
+        assert (try urls.endpoint_url(unbound)) == .Err(OriginError.UnknownName)
+    }
+    let staff = Base.parse("https://staff.books.test/preview")?
+    let invalid: Option<HostedLinks> = try sites.links([staff.site("books", "*.books.test")])
+    assert invalid.is_none()
+}
+
+test "directory publication retains verified captures, query spelling and repeated keys" {
+    let directory = Directory.parse("/reader/East%20Hall/")?
+    let urls = links([
+        Route { id: 1, method: .Get, pattern: "/titles/{code}", encoding: .Encoded, handler: "read" },
+        Route { id: 2, method: .Get, pattern: "/titles/help", handler: "help" },
+    ])?
+    let input = "/titles/a%2fb?tag=One+Two&tag=more%26less&"
+    let page = urls.from_target(1, input.clone())?
+    let href = page.path([("tag", "a/b")], "part #1", .Directory(directory))
+    assert href == "/reader/East%20Hall/titles/a%2fb?tag=One+Two&tag=more%26less&tag=a%2Fb#part%20%231"
+    assert (try directory.path(input)).is_err()
+    assert (try urls.from_target(1, "/titles/help")) is .Err(.Shadowed { id: 1, by: 2 })
+    assert (try urls.from_target(1, "/titles/../part")) is .Err(.Unroutable { id: 1 })
+    let filter = Filters { q: "x y", tag: ["north", "south"], limit: 10 }
+    let typed = urls.destination(1, [("code", "shelf/a")])?.path_with<Filters>(filter, "", .Directory(directory))
+    assert typed.starts_with("/reader/East%20Hall/titles/shelf%2Fa?")
+    let at = typed.find("?")?
+    assert http.parse_query<Filters>(typed[at + 1..typed.len()].clone())? == filter
+    let form = form_query(r#"{"search":{"title":"river book"}}"#)?
+    let find = urls.from_target(1, "/titles/x?")?.path_query(form, "", .Directory(directory))
+    assert find == "/reader/East%20Hall/titles/x?search[title]=river+book"
+}
+
+test "directory publication applies once outside all mounts without adding a host" {
+    let directory = Directory.parse("/edge/")?
+    let parent = links(Scope { prefix: "/team/{team}" }.forward(Forward {
+        first_id: 30, path: "/admin", handler: "reports", methods: [.Get, .Post],
+    })?)?
+    let child = links(child_table())?
+    let params: Vec<(str, str)> = [("team", "a+b")]
+    let home = parent.forward(30, params, child.from_target(44, "/?")?)?
+    assert home.path([], "", .Directory(directory)) == "/edge/team/a%2Bb/admin?"
+    let record = parent.forward(30, params, child.destination(45, [("code", "x?y")])?)?
+    assert record.path([], "", .Directory(directory)) == "/edge/team/a%2Bb/admin/logs/x%3Fy"
+    assert child.destination(44)?.path([], "", .Directory(directory)) == "/edge/"
+    for raw in ["", "/"] {
+        let root = Directory.parse(raw)?
+        assert child.destination(44)?.path([], "", .Directory(root)) == "/"
+        assert root.path("/file.js?vsn=d#part")? == "/file.js?vsn=d#part"
+    }
+    assert directory.path("/file.js?vsn=d#part")? == "/edge/file.js?vsn=d#part"
+    for bad in ["", "?a=b", "#part", "//host/x", "/a//b", "/%2e.", "/x%2fy", "/%5C", "/x?bad=%x"] {
+        assert (try directory.path(bad)).is_err()
+    }
+    for bad in ["edge", "//host", "/a//b", "/a/%2F", "/a/../b", "/edge?x", "/edge#top"] {
+        assert (try Directory.parse(bad)).is_err()
+    }
+}

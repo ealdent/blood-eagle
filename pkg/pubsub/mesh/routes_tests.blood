@@ -1,0 +1,80 @@
+namespace mesh
+
+priv fn scoped() -> Config fails { pubsub.RouteError } {
+    let routes = pubsub.PeerRoutes.only([
+        pubsub.PeerRoute { node: 1, topics: [.Exact("docs"), .Prefix("team:")] },
+        pubsub.PeerRoute { node: 3, disconnects: true },
+    ])?
+    Config {
+        node: 2, port: 4000, peers: [Peer { node: 1, port: 4001 }, Peer { node: 3, port: 4003 }],
+        security: .Authenticated, routes,
+        max_publication_bytes: 16, queue: pubsub.BufferLimits { messages: 1, bytes: 50 },
+        snapshot: pubsub.BufferLimits { messages: 1, bytes: 8 },
+    }
+}
+
+test "a restricted mesh authenticates and requires declarations for every configured peer" {
+    let config = scoped()?
+    config.validate()?
+    config.security = .TrustedLoopback
+    assert (try Config.validate(config)).err() == .Some(.Security)
+    config.security = .Authenticated
+    config.peers = [Peer { node: 1, port: 4001 }]
+    assert (try Config.validate(config)).err() == .Some(.Routing)
+    config.peers.push(Peer { node: 4, port: 4004 })
+    assert (try Config.validate(config)).err() == .Some(.Routing)
+}
+
+test "filtered snapshots, named binary data and controls never consume another route's live budget" {
+    let config = scoped()?
+    let source = Origin { node: 2, incarnation: 50 }
+    let link = fake_link(1)
+    let blocked = fake_link(3)
+    link.order = .Some(Order.new(Origin { node: 1, incarnation: 60 }))
+    blocked.order = .Some(Order.new(Origin { node: 3, incarnation: 71 }))
+    let stats = Stats {}
+    let state = pubsub.Publication { topic: "docs", event: "", body: [1u8] }
+    let binary = pubsub.Publication { topic: "docs", event: "file", body: [4u8], binary: true }
+    let control = pubsub.Publication { topic: "docs", event: "", body: [1u8], binary: true }
+    let hidden = pubsub.Publication { topic: "other", event: "label", body: Vec.filled<u8>(33, 8) }
+    let batch = [hidden.clone(), state, hidden.clone()]
+    assert prefix(mut link, source, config, batch, mut stats)
+    assert link.sent_sequence == 1 && stats.excluded_out == 2 && stats.queued == 1
+    assert prefix(mut blocked, source, config, batch, mut stats)
+    assert blocked.sent_sequence == 0 && blocked.tx.is_empty()
+    assert !enqueue(mut link, source, config, hidden, mut stats)
+    assert !enqueue(mut link, source, config, control, mut stats)
+    assert !enqueue(mut blocked, source, config, binary, mut stats)
+    assert enqueue(mut blocked, source, config, control, mut stats)
+    assert enqueue(mut link, source, config, binary, mut stats)
+    assert !enqueue(mut link, source, config, hidden, mut stats)
+    assert !link.failed && !blocked.failed && stats.overflow == 0
+    assert link.sent_sequence == 2 && blocked.sent_sequence == 1
+    assert stats.excluded_out == 9 && stats.queued == 3
+    let .Some(first) = decode(link.tx.view_of(), 16)? else { assert false; return }
+    let .Some(last) = decode(link.tx.view_range(first.length, link.tx.len()), 16)? else { assert false; return }
+    assert first.sequence == 1 && last.sequence == 2
+}
+
+test "a broader remote export list cannot inject an unlisted topic or desynchronize accepted frames" {
+    let config = scoped()?
+    let source = Origin { node: 1, incarnation: 30 }
+    let targets: Map<u64, Target> = Map.new()
+    targets.insert(1, Target {})
+    let link = fake_link(90)
+    link.order = .Some(Order.new(source))
+    let notices: Vec<Notice> = []
+    let stats = Stats {}
+    let hidden = pubsub.Publication { topic: "other", event: "secret", body: [1u8] }
+    let control = pubsub.Publication { topic: "docs", event: "", body: [1u8], binary: true }
+    let allowed = pubsub.Publication { topic: "team:1", event: "shared", body: [4u8] }
+    encode(mut link.rx, source, 1, hidden, 16)?
+    encode(mut link.rx, source, 1, hidden, 16)?
+    encode(mut link.rx, source, 2, control, 16)?
+    encode(mut link.rx, source, 3, allowed, 16)?
+    assert consume(mut link, config, 1, mut targets, mut stats, mut notices)
+    assert stats.excluded_in == 2 && stats.received == 1 && stats.duplicates == 1
+    assert stats.gaps == 0 && notices.len() == 1
+    let .Message { publication, .. } = notices[0] else { assert false; return }
+    assert publication.topic == "team:1" && publication.event == "shared"
+}

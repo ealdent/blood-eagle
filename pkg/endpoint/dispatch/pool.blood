@@ -1,0 +1,91 @@
+namespace dispatch
+
+/// Single-reactor experiment for completed, buffered replies. The reactor
+/// owns admission. Workers only read jobs and publish completions.
+priv struct Job { conn: http.ConnId, req: http.Request, received_ns: u64 = 0 }
+
+priv struct Pool {
+    limits: endpoint.Limits
+    jobs: std.sync.Channel<Job>
+    completed: std.sync.Channel<http.OffloadResult<http.Outcome>>
+    wake: std.sync.Mutex<http.OffloadWake>
+    claimed: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    owner: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    stopping: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    used: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    signalled: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+}
+
+priv fn create(limits: endpoint.Limits) -> Pool needs { std.tasks.Tasks }
+    fails { endpoint.InvalidLimits, http.WorkerLimitExceeded } {
+    if limits.workers == 0 || limits.max_in_flight < limits.workers || limits.max_in_flight > endpoint.MAX_IN_FLIGHT {
+        fail endpoint.InvalidLimits {}
+    }
+    let limit = http.WorkerPool.max_workers()
+    if limits.workers > limit { fail http.WorkerLimitExceeded { requested: limits.workers, limit } }
+    Pool {
+        limits,
+        jobs: std.sync.Channel.new<Job>(limits.max_in_flight),
+        completed: std.sync.Channel.new<http.OffloadResult<http.Outcome>>(limits.max_in_flight),
+        wake: std.sync.Mutex.new<http.OffloadWake>(http.OffloadWake.none()),
+    }
+}
+
+priv fn close(pool: Pool) {
+    if !pool.stopping.swap(true, .AcqRel) { pool.jobs.close() }
+}
+
+priv fn discard(move result: http.OffloadResult<http.Outcome>) {
+    let .Reply(res) = move result.value else { return }
+    std.text.zeroize(mut res.content_type)
+    std.text.zeroize(mut res.headers)
+    let body = std.mem.replace<http.Body>(mut res.body, .Empty)
+    match move body {
+        .Text(text) => std.text.zeroize(mut text),
+        .Bytes(bytes) => std.crypto.Wipe.wipe_in_place(mut bytes),
+        _ => (),
+    }
+}
+
+priv fn release(move pool: Pool) {
+    close(pool)
+    let Pool { jobs, completed, wake, .. } = move pool
+    jobs.close_drain(|move job: Job| { job.req.rx.zeroize() })
+    completed.close_drain(|move item: http.OffloadResult<http.Outcome>| { discard(move item) })
+    let handle = std.sync.Mutex.into_inner<http.OffloadWake>(move wake)
+    handle.release()
+}
+
+priv fn worker(pool: Pool) needs { endpoint.Application, std.sys.Clock } {
+    while !std.tasks.scope_cancelled() {
+        let job = pool.jobs.recv() ?? break
+        if pool.stopping.load(.Acquire) { job.req.rx.zeroize(); break }
+        let reply = endpoint.checked_dispatch(pool.limits, job.req, job.received_ns)
+        job.req.rx.zeroize()
+        let result = http.OffloadResult<http.Outcome> { conn: job.conn, value: .Reply(move reply) }
+        match pool.completed.try_send(move result) {
+            .Ok(_) => {
+                // Only the first completion since a harvest must signal.
+                if !pool.signalled.swap(true, .AcqRel) {
+                    let wake = std.sync.Mutex.with<http.OffloadWake, http.OffloadWake>(pool.wake, { handle => handle.share() })
+                    wake.signal()
+                    wake.release()
+                }
+            },
+            .Err(.Closed(late)) => { discard(move late); break },
+            .Err(.Full(late)) => { discard(move late); break },
+        }
+    }
+}
+
+priv fn run(pool: Pool) needs { endpoint.Application, std.tasks.Tasks, std.sys.Clock } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        tasks.reserve(pool.limits.workers)
+        for _ in 0..pool.limits.workers {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { worker(pool) }
+            tasks.push_linear(move task)
+        }
+        for task in move tasks { std.tasks.Task.join_ok<()>(move task) }
+    }
+}

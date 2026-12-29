@@ -1,0 +1,139 @@
+namespace publisher
+
+/// A cancellation capability scoped to one publisher. An old handle
+/// cannot cancel a newer timer that reuses the same heap slot.
+@derive(Copy, Eq)
+pub struct Timer {
+    priv owner: Owner
+    priv slot: u64
+    priv serial: u64
+}
+
+/// A local sequence number for correlating an application's requests.
+pub fn Timer.ticket(timer: Timer) -> u64 { timer.serial }
+
+@derive(Copy, Eq)
+pub enum Schedule { Armed(Timer), Closed, Disabled, Full, TooLarge, Invalid }
+
+@derive(std.Json)
+pub struct TimerStats {
+    pub pending: u64 = 0
+    pub bytes: u64 = 0
+    pub peak: u64 = 0
+    pub armed: u64 = 0
+    pub rejected: u64 = 0
+    pub cancelled: u64 = 0
+    pub replaced: u64 = 0
+    pub notified: u64 = 0
+    pub stale: u64 = 0
+    pub failed: u64 = 0
+    pub discarded: u64 = 0
+}
+
+priv struct Alarm {
+    serial: u64
+    bytes: u64
+    to: Target
+    event: channels.Push
+}
+
+priv struct Agenda {
+    timers: std.sys.TimerHeap = std.sys.TimerHeap.new()
+    entries: Map<u64, Alarm> = Map.new()
+    free: Vec<u64> = []
+    unverified: Set<u64> = Set.new()
+    departures: u64 = 0
+    stats: TimerStats = TimerStats {}
+}
+
+pub fn Publisher.timer_stats(p: Publisher) -> TimerStats {
+    std.sync.Mutex.with<Mailbox, TimerStats>(p.queue, { box => box.agenda.stats.clone() })
+}
+
+priv fn admit_timer(box: Mailbox, config: Config, to: Target, valid: bool, bytes: u64) -> Schedule {
+    if !box.active { return .Closed }
+    if config.timers == 0 { return .Disabled }
+    if !valid || to.owner != box.owner { return .Invalid }
+    if bytes > config.timer_bytes { return .TooLarge }
+    let agenda = box.agenda
+    if agenda.stats.armed == std.u64.MAX || agenda.stats.pending >= config.timers ||
+        bytes > config.timer_bytes - agenda.stats.bytes { return .Full }
+    let free = agenda.free.len()
+    let slot = if free == 0 { agenda.entries.len() } else { agenda.free[free - 1] }
+    .Armed(Timer { owner: box.owner, slot, serial: agenda.stats.armed + 1 })
+}
+
+priv fn arm(mut agenda: Agenda, timer: Timer, due: u64, move entry: Alarm) {
+    let _ = agenda.free.pop() ?? timer.slot
+    agenda.stats.armed = timer.serial
+    agenda.stats.pending += 1
+    agenda.stats.peak = std.num.max(agenda.stats.peak, agenda.stats.pending)
+    agenda.stats.bytes += entry.bytes
+    agenda.entries.insert(timer.slot, move entry)
+    agenda.timers.set(timer.slot, .Some(due))
+    let _ = agenda.unverified.insert(timer.slot)
+}
+
+priv fn valid_delay(event: channels.Push, delay_ms: u64, now_ns: u64) -> bool {
+    event.application() && delay_ms != 0 && delay_ms <= 86_400_000 &&
+        delay_ms.saturating_mul(1_000_000) <= std.u64.MAX - now_ns
+}
+
+priv fn schedule(p: Publisher, to: Target, move event: channels.Push, delay_ms: u64, now_ns: u64) -> Schedule {
+    let valid = valid_delay(event, delay_ms, now_ns)
+    let bytes = size(to).saturating_add(event.size())
+    let (scheduled, held) = std.sync.Mutex.with<Mailbox, (Schedule, Option<std.sys.Waker>)>(p.queue, { mut box =>
+        let status = admit_timer(box, p.config, to, valid, bytes)
+        let first = box.agenda.unverified.is_empty()
+        if status is .Armed(timer) {
+            let entry = Alarm { serial: timer.serial, bytes, to: to.clone(), event }
+            arm(mut box.agenda, timer, now_ns + delay_ms * 1_000_000, move entry)
+        } else {
+            box.agenda.stats.rejected = box.agenda.stats.rejected.saturating_add(1)
+        }
+        if first && status is .Armed(_) && box.wake is .Some(wake) {
+            (status, .Some(wake.share()))
+        } else { (status, .None) }
+    })
+    signal(move held)
+    scheduled
+}
+
+/// Schedule one local inbox notification, between 1 ms and 24 h from now.
+/// No task sleeps on behalf of this message. Enable a timer capacity when
+/// constructing the publisher. Immediate commands have their own budget.
+pub fn Publisher.info_after(p: Publisher, to: Target, move event: channels.Push, delay_ms: u64)
+    -> Schedule needs { std.sys.Clock } {
+    schedule(p, to, move event, delay_ms, std.sys.Clock.now())
+}
+
+priv fn remove_alarm(mut agenda: Agenda, slot: u64) -> Option<Alarm> {
+    let .Some(alarm) = agenda.entries.remove(slot) else { return .None }
+    agenda.timers.set(slot, .None)
+    let _ = agenda.unverified.remove(slot)
+    agenda.free.push(slot)
+    agenda.stats.pending -= 1
+    agenda.stats.bytes -= alarm.bytes
+    .Some(move alarm)
+}
+
+/// True means this timer was still pending and cannot be delivered.
+/// A callback already claimed by the owner cannot be cancelled here.
+pub fn Publisher.cancel_timer(p: Publisher, timer: Timer) -> bool {
+    std.sync.Mutex.with<Mailbox, bool>(p.queue, { mut box =>
+        if !box.active || timer.owner != box.owner { return false }
+        let .Some(current) = box.agenda.entries.get_view(timer.slot) else { return false }
+        if current.serial != timer.serial { return false }
+        let _ = remove_alarm(mut box.agenda, timer.slot)
+        box.agenda.stats.cancelled += 1
+        true
+    })
+}
+
+priv fn discard_timers(mut agenda: Agenda) {
+    let stats = std.mem.replace<TimerStats>(mut agenda.stats, TimerStats {})
+    stats.discarded += stats.pending
+    stats.pending = 0
+    stats.bytes = 0
+    agenda = Agenda { stats }
+}

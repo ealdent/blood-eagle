@@ -1,0 +1,110 @@
+/// When a view refreshes an asynchronous assign, it can replace its own
+/// queue entry with the latest input without claiming another worker slot.
+namespace pulse
+
+priv fn check_slot<I, O>(
+    mut d: Inbox<I, O>, previous: Option<Ticket>, now_ms: u64,
+) -> Option<u64> fails { TaskError } {
+    if d.closed { fail .Closed }
+    if previous is .Some(old) {
+        let at = d.tasks.index_of_opt(old.id) ?? fail .Gone
+        let prior = d.tasks.values_view()[at]
+        if expired(prior.started, now_ms, d.lifetime) {
+            let _ = discard_task(mut d, old.id)
+            fail .Gone
+        }
+        if prior.state == .Queued { return .Some(prior.slot) }
+    } else {
+        if d.tasks.len() >= d.capacity { let _ = expire_tasks(mut d, now_ms) }
+        if d.tasks.len() >= d.capacity { fail .Full }
+    }
+    .None
+}
+
+priv fn issue_ticket<I, O>(mut d: Inbox<I, O>) -> Ticket fails { TaskError } {
+    if d.next == std.u64.MAX { fail .Exhausted }
+    d.next += 1
+    Ticket { id: d.next }
+}
+
+priv fn prepare_ticket<I, O>(
+    mut d: Inbox<I, O>, previous: Option<Ticket>, now_ms: u64,
+) -> Ticket fails { TaskError } {
+    let _ = check_slot(mut d, previous, now_ms)?
+    issue_ticket(mut d)?
+}
+
+priv fn wake(
+    mut queue: Waiting, channel: std.sync.Channel<u64>, ticket: Ticket, capacity: u64,
+) -> u64 fails { TaskError } {
+    // Preserve arrival order while a fresh wake-up fits. At capacity
+    // reuse a cancelled slot. Even a worker that already received this
+    // slot must lock the inbox before claiming or retiring its wake-up.
+    if queue.signals >= capacity {
+        if queue.vacant.is_empty() { fail .Full }
+        let slot = queue.vacant.keys_view()[queue.vacant.len() - 1]
+        let _ = queue.vacant.remove(slot)
+        return slot
+    }
+    match channel.try_send(ticket.id) {
+        .Ok(_) => { queue.signals += 1; ticket.id },
+        .Err(.Full(_)) => fail .Full,
+        .Err(.Closed(_)) => fail .Closed,
+    }
+}
+
+priv fn admit<I, O>(
+    mut d: Inbox<I, O>, channel: std.sync.Channel<u64>, previous: Option<Ticket>,
+    reserved: Option<Ticket>, move input: I, now_ms: u64,
+) -> Ticket fails { TaskError } {
+    let queued = check_slot(mut d, previous, now_ms)?
+    let ticket = reserved ?? issue_ticket(mut d)?
+    let slot = queued ?? wake(mut d.queue, channel, ticket, d.capacity)?
+    if previous is .Some(old) { let _ = d.tasks.remove(old.id) }
+    if slot != ticket.id { d.queue.redirected.insert(slot, ticket.id) }
+    d.tasks.insert(ticket.id, Pending<I, O> { started: now_ms, slot, input: .Some(move input) })
+    expiry_note(mut d.expiry, now_ms)
+    ticket
+}
+
+priv fn submit<I: std.Portable + std.Storable, O: std.Portable + std.Storable>(
+    jobs: Jobs<I, O>, previous: Option<Ticket>, reserved: Option<Ticket>, move input: I, now_ms: u64,
+) -> Ticket fails { TaskError } {
+    let pending = Option.Some(move input)
+    let result: Result<Ticket, TaskError> = jobs.inbox.with_mutex { d =>
+        let next = pending.take() ?? return .Err(.Gone)
+        try admit(mut d, jobs.channel, previous, reserved, move next, now_ms)
+    }
+    match result { .Ok(ticket) => ticket, .Err(reason) => fail reason }
+}
+
+/// Keep the ticket in server state. Never accept ticket IDs from a client.
+pub fn Jobs.start<I: std.Portable + std.Storable, O: std.Portable + std.Storable>(
+    jobs: Jobs<I, O>, move input: I, now_ms: u64,
+) -> Ticket fails { TaskError } {
+    submit(jobs, .None, .None, move input, now_ms)?
+}
+
+/// Replace one active ticket. The old worker can finish but cannot
+/// publish a late result. A queued job keeps its existing queue position.
+pub fn Jobs.replace<I: std.Portable + std.Storable, O: std.Portable + std.Storable>(
+    jobs: Jobs<I, O>, previous: Ticket, move input: I, now_ms: u64,
+) -> Ticket fails { TaskError } {
+    submit(jobs, .Some(previous), .None, move input, now_ms)?
+}
+
+/// Prepare a loading state and its response outside the queue lock.
+/// Recheck capacity, shutdown and the previous ticket before publishing.
+/// A failed preparation leaves the previous ticket untouched. A failed
+/// admission discards the candidate and returns a queue error.
+pub fn Jobs.start_with<I: std.Portable + std.Storable, O: std.Portable + std.Storable, R>(
+    jobs: Jobs<I, O>, previous: Option<Ticket>, move input: I, now_ms: u64, prepare: Ticket -> R fails E,
+) -> Result<R, TaskError> fails E {
+    let pending = jobs.inbox.with_mutex { d => try prepare_ticket(mut d, previous, now_ms) }
+    let ticket = match pending { .Ok(key) => key, .Err(reason) => return .Err(reason) }
+    let response = prepare(ticket)?
+    match (try submit(jobs, previous, .Some(ticket), move input, now_ms)) {
+        .Ok(_) => .Ok(move response),
+        .Err(reason) => .Err(reason),
+    }
+}

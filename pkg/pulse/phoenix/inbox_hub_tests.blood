@@ -1,0 +1,108 @@
+/// Exercise the actual channels callbacks and their isolated reply paths.
+/// A single-counter fixture owns one authenticated membership at a time.
+namespace phxview
+
+priv struct LocalCounter {
+    page: pulse.Session<u64>
+    wire: Projection
+    active: Option<channels.Message> = .None
+}
+
+priv layer CounterRoom(data: pulse.Owners<LocalCounter>): channels.SocketHandler {
+    fn connect(request: channels.Connect) -> Option<str> { .Some(request.target.clone()) }
+    fn join(peer: u64, identity: str, message: channels.Message) -> channels.Join {
+        if message.topic != "lv:counter" { return channels.Join { accept: false } }
+        let response = data.join(identity, peer, 0, { state, _ =>
+            state.wire.join_payload(state.page)?
+        }) ?? return channels.Join { accept: false }
+        channels.Join { accept: true, response }
+    }
+    fn after_join(peer: u64, identity: str, message: channels.Message) {
+        data.handle(identity, peer, 0, { mut state => state.active = .Some(message.reference()) }) ?? ()
+    }
+    fn handle(_peer: u64, _identity: str, _message: channels.Message) -> channels.Action {
+        channels.Action { reply: .Error(channels.Payload.empty()) }
+    }
+    fn leave(peer: u64, identity: str, _topic: str) {
+        let _ = data.leave(identity, peer)
+    }
+}
+
+priv layer CounterQuestions(data: pulse.Owners<LocalCounter>): channels.Calls {
+    fn handle_call(peer: u64, identity: str, message: channels.Message) -> Option<channels.Answer> {
+        let answer = data.handle(identity, peer, 1, { mut state =>
+            state.wire.handle_call(mut state.page, message, 16, { input, n, _ =>
+                if input.event == "read" { return Call<u64>.Reply(std.json.Value.from_u64(n)) }
+                if input.event != "increment" { fail Error.InvalidMessage }
+                Call<u64>.Update { value: std.json.Value.from_u64(n), change: sample_change(n + 1)? }
+            })?
+        }) ?? return .None
+        .Some(move answer)
+    }
+}
+
+priv layer CounterInbox(data: pulse.Owners<LocalCounter>): channels.Inbox {
+    fn socket_id(_identity: str) -> Option<str> { .None }
+    fn handle_cast(peer: u64, identity: str, message: channels.Message) -> Option<channels.Action> {
+        data.handle(identity, peer, 2, { mut state =>
+            state.wire.notify(mut state.page, message, { input, _, _ =>
+                if input.event != "clear" { return .None }
+                .Some(sample_change(0)?)
+            })?
+        }) ?? .None
+    }
+    fn handle_info(_peer: u64, _identity: str, _message: channels.Message) -> Option<channels.Action> { .None }
+}
+
+priv fn counter_target(data: pulse.Owners<LocalCounter>, peer: u64) -> channels.Message fails { pulse.Error } {
+    data.handle("keeper", peer, 0, { mut state =>
+        state.active.clone() ?? fail pulse.Error.NotJoined
+    })?
+}
+
+test "private actions route a real hub call and cast and retire an old generation" {
+    let data = pulse.Owners.new<LocalCounter>(1, 10, 1, .Collect)?
+    defer data.release()
+    data.open("keeper", 0, counter_owner()?)?
+    private_peer(data)?
+}
+
+priv fn private_peer(data: pulse.Owners<LocalCounter>) fails { Error, pulse.Error, channels.Access, channels.CallError } {
+    provide { CounterRoom(data), CounterQuestions(data), CounterInbox(data), channels.Guard.Allow } {
+        let hub = channels.Hub.new(channels.Limits {})
+        let peer = hub.connect(channels.Connect { target: "keeper" })?
+        let client = TestClient.new("counter")?
+        let join = r#"["1","1","lv:counter","phx_join",{}]"#
+        assert hub.receive(peer, join, false) == .Accepted
+        let _ = client.channel_join(next_delivery(mut hub, peer)?, "1")?
+        let target = counter_target(data, peer)?
+        let read = channels.Push { event: "read" }
+        let value = hub.call(peer, target, read, 16)?
+        assert value.as_u64() == .Some(1) && hub.pop(peer).is_none()
+        let previous = hub.call(peer, target, channels.Push { event: "increment" }, 16)?
+        assert previous.as_u64() == .Some(1)
+        let _ = client.channel_push(next_delivery(mut hub, peer)?)?
+        assert client.markup("value") == .Some("<output>2</output>") && hub.pop(peer).is_none()
+        let clear = channels.Push { event: "clear" }
+        assert hub.info(peer, target, clear) == .Ignored && hub.pop(peer).is_none()
+        assert hub.cast(peer, target, clear) == .Accepted
+        let _ = client.channel_push(next_delivery(mut hub, peer)?)?
+        assert client.markup("value") == .Some("<output>0</output>") && hub.pop(peer).is_none()
+        assert hub.call(peer, target, read, 16)?.as_u64() == .Some(0)
+        assert hub.receive(peer, join, false) == .Accepted
+        let _ = client.channel_push(next_delivery(mut hub, peer)?)?
+        let _ = client.channel_join(next_delivery(mut hub, peer)?, "1")?
+        assert client.markup("value") == .Some("<output>0</output>")
+        assert (try hub.call(peer, target, read, 16)).err() == .Some(.Stale)
+        let fresh = counter_target(data, peer)?
+        assert fresh.generation != target.generation
+        let ended = data.retire("keeper", 4, { _, peers => assert peers == 1 })?
+        assert ended.page.state() == 0
+        // The channel is still attached. Revocation fences requests on
+        // that generation before either application callback runs.
+        assert (try hub.call(peer, fresh, read, 16)).err() == .Some(.Unhandled)
+        assert hub.cast(peer, fresh, clear) == .Ignored && hub.pop(peer).is_none()
+        assert hub.disconnect(peer)
+        assert data.collect_expired(100).is_empty()
+    }
+}

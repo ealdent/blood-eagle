@@ -1,0 +1,173 @@
+namespace channelwork
+
+/// Deadlines include queue time. An expired worker retains its reservation
+/// until it returns, even after the owner has delivered the timeout reply.
+priv fn expire(mut state: Registry, now_ms: u64) -> Vec<Target> {
+    let expired: Vec<Target> = []
+    if now_ms < state.due { return expired }
+    state.due = std.u64.MAX
+    let lanes = state.active.values_view_mut()
+    for lane in mut lanes {
+        if lane.cancelled { continue }
+        if !lane.expired {
+            if lane.head.deadline_ms > now_ms {
+                state.due = std.num.min(state.due, lane.head.deadline_ms)
+                continue
+            }
+            lane.expired = true
+            expired.push(lane.head.clone())
+        }
+        while lane.waiting.front() is .Some(next) {
+            if next.deadline_ms > now_ms {
+                state.due = std.num.min(state.due, next.deadline_ms)
+                break
+            }
+            let .Some(job) = lane.waiting.pop_front() else { break }
+            lane.waiting_bytes -= job.input.bytes
+            release_jobs(mut state.reserved, mut state.stats, lane.head, 1, job.input.bytes)
+            expired.push(target(job))
+        }
+    }
+    state.stats.timed_out = state.stats.timed_out.saturating_add(expired.len())
+    expired
+}
+
+priv fn begin(mut state: Registry, key: u64) -> Option<Target> {
+    let .Some(i) = state.active.index_of_opt(key) else { return .None }
+    let lanes = state.active.values_view_mut()
+    if lanes[i].cancelled || lanes[i].expired { return .None }
+    lanes[i].applying = true
+    .Some(lanes[i].head.clone())
+}
+
+priv fn completion(mut state: Registry, key: u64) -> (Option<Target>, Option<u64>) {
+    let current = begin(mut state, key)
+    let .Some(lane) = state.active.get_view(key) else { return (move current, .None) }
+    let waiting: Option<u64> = if lane.cancelled || lane.waiting.is_empty() { .None } else { .Some(lane.head.peer) }
+    (move current, waiting)
+}
+
+priv fn advance(mut state: Registry, ready: std.sync.Channel<Work>, key: u64, hub: channels.Hub,
+    authorized: bool) {
+    let .Some(lane) = state.active.remove(key) else { return }
+    release_jobs(mut state.reserved, mut state.stats, lane.head, 1, lane.head.bytes)
+    if state.active.is_empty() { state.due = std.u64.MAX }
+    if lane.head.joining {
+        state.stats.joining -= 1
+        return
+    }
+    if lane.cancelled { return }
+    // A queued notice belongs to the private selection at admission.
+    // Check the old revision before loading fresh state for the callback.
+    while lane.waiting.front() is .Some(next) {
+        let outdated = next.input.inbox == .Some(.Notify) && !hub.current_notification(next.peer, next.message)
+        if !outdated && (next.input.call == 0 || !abandoned(state.replies, next.input.call)) { break }
+        let .Some(stale) = lane.waiting.pop_front() else { break }
+        stale_call(mut state.replies, stale.input.call)
+        lane.waiting_bytes -= stale.input.bytes
+        release_jobs(mut state.reserved, mut state.stats, lane.head, 1, stale.input.bytes)
+        state.stats.cancelled = state.stats.cancelled.saturating_add(1)
+    }
+    let .Some(job) = lane.waiting.pop_front() else { return }
+    let current = authorized && hub.refresh_state(job.peer, mut job.message)
+    lane.head = target(job)
+    lane.expired = false
+    lane.applying = false
+    if !current || ready.try_send(.Channel(move job)).is_err() {
+        let lost = lane.waiting.len() + 1
+        release_jobs(mut state.reserved, mut state.stats, lane.head, lost, lane.waiting_bytes)
+        state.stats.cancelled = state.stats.cancelled.saturating_add(lost)
+        retire_calls(mut state.replies, mut lane)
+        return
+    }
+    lane.waiting_bytes -= lane.head.bytes
+    state.due = std.num.min(state.due, lane.head.deadline_ms)
+    state.active.insert(key, move lane)
+}
+
+priv fn denied(reason: str) -> channels.JoinDecision {
+    .Reject(channels.Payload.json(ErrorReply { reason: reason.clone() }))
+}
+
+priv fn apply_result(mut hub: channels.Hub, t: Target, move result: Outcome) -> channels.Received
+    needs { channels.SocketHandler, channels.Guard } {
+    if t.joining {
+        let plan = match move result {
+            .Joined(plan) => move plan,
+            .TooLarge => denied("result too large"),
+            .Timeout => denied("timeout"),
+            .Cancelled => denied("timeout"),
+            .Ready(_) | .Answered(_) | .Connected(_) => denied("invalid result"),
+        }
+        return hub.complete_join(t.peer, t.message, move plan)
+    }
+    if t.inbox is .Some(kind) {
+        // Count a timeout or oversized result without constructing a wire
+        // error. No client sent the original server request.
+        return match move result {
+            .Ready(action) => hub.complete_inbox(t.peer, t.message, kind, move action),
+            .Timeout | .TooLarge | .Cancelled => .Accepted,
+            .Joined(_) | .Answered(_) | .Connected(_) => .Malformed,
+        }
+    }
+    let action = match move result {
+        .Ready(action) => move action,
+        .Joined(_) | .Answered(_) | .Connected(_) => return .Malformed,
+        .TooLarge => refused("result too large"),
+        .Timeout => refused("timeout"),
+        .Cancelled => refused("timeout"),
+    }
+    hub.complete(t.peer, t.message, move action)
+}
+
+priv fn reply(pool: Pool, mut hub: channels.Hub, t: Target, move result: Outcome)
+    needs { channels.SocketHandler, channels.Guard } {
+    let late = result is .Timeout || result is .Cancelled
+    let large = result is .TooLarge
+    let delivered = if t.call != 0 { answer_call(pool, mut hub, t, move result) }
+        else { apply_result(mut hub, t, move result) }
+    // A superseded notice or an invalid inbox action does not retire its
+    // siblings. Advance checks authorization and generation before reuse.
+    let terminal = delivered == .Full || delivered == .Offline
+    if delivered != .Accepted && ((t.inbox.is_none() && t.call == 0) || terminal) {
+        cancel_generation(pool, t.message.generation)
+    }
+    pool.state.with_mutex { mut state =>
+        if t.call != 0 && delivered == .TooLarge { state.stats.too_large = state.stats.too_large.saturating_add(1) }
+        else if delivered != .Accepted { state.stats.cancelled = state.stats.cancelled.saturating_add(1) }
+        else if late { state.stats.timed_out = state.stats.timed_out.saturating_add(1) }
+        else if large { state.stats.too_large = state.stats.too_large.saturating_add(1) }
+        else { state.stats.completed = state.stats.completed.saturating_add(1) }
+    }
+}
+
+priv fn harvest(pool: Pool, mut hub: channels.Hub, now_ms: u64) -> u64
+    needs { channels.SocketHandler, channels.Guard } {
+    let (expired, openings) = pool.state.with_mutex { mut state =>
+        (expire(mut state, now_ms), expire_connects(mut state, hub, now_ms))
+    }
+    for ticket in openings { let _ = hub.complete_connect(ticket, .Unavailable) }
+    for t in expired {
+        if t.call != 0 { let _ = answer_call(pool, mut hub, t, .Timeout) }
+        else if apply_result(mut hub, t, .Timeout) != .Accepted {
+            cancel_generation(pool, t.message.generation)
+        }
+    }
+    for _ in 0..64 {
+        let .Ok(finished) = pool.done.try_recv() else { break }
+        let key = finished.generation
+        if finished.connecting {
+            finish_connect(pool, mut hub, key, move finished.result)
+            continue
+        }
+        let (current, waiting) = pool.state.with_mutex { mut state => completion(mut state, key) }
+        if current is .Some(t) { reply(pool, mut hub, t, move finished.result) }
+        // An expired head may return long after its timeout reply. Recheck
+        // before starting the next callback, outside the registry lock.
+        let authorized = if waiting is .Some(peer) { hub.active(peer) } else { true }
+        pool.state.with_mutex { mut state => advance(mut state, pool.ready, key, hub, authorized) }
+    }
+    let due = pool.state.with_mutex { state => std.num.min(state.due, state.open_due) }
+    if due == std.u64.MAX { return due }
+    due.saturating_sub(now_ms).saturating_mul(1_000_000)
+}

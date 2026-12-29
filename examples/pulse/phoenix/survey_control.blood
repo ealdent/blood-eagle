@@ -1,0 +1,142 @@
+/// The script-free observer can request a change on the active survey.
+/// A form names a fixed intent, a page revision and a connection epoch.
+/// The publisher supplies the actual address and checks its generation.
+namespace phxboard
+
+@derive(Copy)
+priv struct SurveyToolbar {
+    epoch: u64
+    revision: u64
+    stars: bool
+}
+
+@derive(std.Json)
+priv struct SurveyAction {
+    epoch: u64
+    revision: u64
+    show: str
+}
+
+priv fn assign_control(mut board: Board, move address: Option<publisher.Target>) {
+    board.main_target = move address
+    let station = board.station.take() ?? return
+    station.control_epoch = station.control_epoch.wrapping_add(1)
+    restore(mut board, move station)
+}
+
+priv fn survey_toolbar(board: Board) -> Option<SurveyToolbar> {
+    let .Some(station) = board.station else { return .None }
+    if board.summary.is_some() || station.target.is_none() || board.main_target.is_none() { return .None }
+    .Some(SurveyToolbar {
+        epoch: station.control_epoch, revision: board.log.version(), stars: board.log.state().model.stars,
+    })
+}
+
+priv fn observer_navigation(
+    state: Weather, bar: Option<SurveyToolbar>,
+) -> html.Html fails { html.Error } {
+    let menu = bar ?? return html.Html.empty()
+    let action = html.Url.parse_local("/log/${state.root}/observer")?
+    let change = if menu.stars {
+        html.strict"""
+            <button type="submit" name="show" value="all">Replace with all sightings</button>
+            """?
+    } else {
+        html.strict"""
+            <button type="submit" name="show" value="starred">Show starred sightings</button>
+            """?
+    }
+    html.strict"""
+        <form id="survey-navigation" action="$action" method="post">
+          <input type="hidden" name="_csrf_token" value="${state.csrf}">
+          <input type="hidden" name="revision" value="${menu.revision}">
+          <input type="hidden" name="epoch" value="${menu.epoch}">
+          <fieldset>
+            <legend>Change the page in your survey tab</legend>
+            <div>
+              $change
+              <button type="submit" name="show" value="summary">Open summary</button>
+              <button type="submit" name="show" value="print">Open print view</button>
+            </div>
+          </fieldset>
+        </form>
+        """?
+}
+
+priv fn matches_toolbar(bar: SurveyToolbar, action: SurveyAction) -> bool {
+    if bar.epoch != action.epoch || bar.revision != action.revision { return false }
+    match action.show {
+        "starred" => !bar.stars, "all" => bar.stars, "summary" | "print" => true, _ => false,
+    }
+}
+
+priv fn control_target(
+    board: Board, form: controller.Params, show: str,
+) -> (publisher.Target, SurveyAction, str) fails { pulse.Error } {
+    if board.station.is_none() { fail .MissingKey }
+    let model = board.log.state().model
+    if !equal_token(model.csrf, form.require("_csrf_token") ?? "") { fail .InvalidToken }
+    if !form.all("sky").is_empty() { fail .InvalidPatch }
+    let bar = survey_toolbar(board) ?? fail .NotJoined
+    let revision = std.num.parse_u64(form.require("revision") ?? "") ?? fail .InvalidPatch
+    let epoch = std.num.parse_u64(form.require("epoch") ?? "") ?? fail .InvalidPatch
+    let action = SurveyAction { epoch, revision, show: show.clone() }
+    if !matches_toolbar(bar, action) { fail .InvalidPatch }
+    let .Some(target) = board.main_target else { fail .NotJoined }
+    (target.clone(), move action, model.root.clone())
+}
+
+priv fn request_control(
+    store: view pulse.Owners<Board>, bus: publisher.Publisher, owner: str, now: u64,
+    form: controller.Params, show: str, template: views.Template,
+) -> http.Response {
+    let admission = try store.with(owner, now, { mut board => control_target(board, form, show)? })
+    let (address, action, root) = match admission {
+        .Ok(request) => move request,
+        .Err(reason) => return observer_error(reason),
+    }
+    let summary = observer_page(template, Weather { root, csrf: "" }, .Navigation) ?? return unavailable()
+    let incoming = channels.Push { event: "survey-navigation", payload: channels.Payload.json(action) }
+    match bus.info(address, move incoming) {
+        .Queued(_) => http.Response.html(202, move summary),
+        _ => unavailable(),
+    }
+}
+
+priv fn navigate_survey(
+    mut board: Board, peer: u64, message: channels.Message,
+) -> channels.Action fails { pulse.Error } {
+    let .Some(station) = board.station else { fail .MissingKey }
+    if message.topic != "lv:${board.wire.root()}" || message.event != "survey-navigation" ||
+        message.binary.is_some() || !station.gate.bound(peer) { fail .InvalidToken }
+    let bar = survey_toolbar(board) ?? fail .NotJoined
+    let revision = message.payload.get_view("revision") ?? fail .InvalidPatch
+    let epoch = message.payload.get_view("epoch") ?? fail .InvalidPatch
+    let show = message.payload.get_view("show") ?? fail .InvalidPatch
+    let action = SurveyAction {
+        revision: revision.as_u64() ?? fail .InvalidPatch, epoch: epoch.as_u64() ?? fail .InvalidPatch,
+        show: show.as_str() ?? fail .InvalidPatch,
+    }
+    if !matches_toolbar(bar, action) { fail .InvalidPatch }
+    let packets = survey_pushes(mut board, action.show)?
+    // Invalidate the submitted form even for navigation without a model change.
+    let current = board.station.take() ?? fail .MissingKey
+    current.control_epoch = current.control_epoch.wrapping_add(1)
+    restore(mut board, move current)
+    channels.Action { pushes: move packets }
+}
+
+priv fn survey_pushes(mut board: Board, show: str) -> Vec<channels.Push> fails { pulse.Error } {
+    let root = board.wire.root().to_owned()
+    if show == "summary" {
+        return [phxview.push_navigate(summary_path(root)) ?? fail .InvalidPatch]
+    }
+    if show == "print" { return [phxview.push_redirect(print_path(root)) ?? fail .InvalidPatch] }
+    if show != "starred" && show != "all" { fail .InvalidPatch }
+    let stars = show == "starred"
+    if board.log.state().model.stars == stars { fail .InvalidPatch }
+    let how = if stars { pulse.Navigation.Push } else { pulse.Navigation.Replace }
+    update_board(mut board, .Filter(stars), { mut wire, next, patch =>
+        wire.pushes(next, patch)?
+    }, .Some(how)) ?? fail .InvalidPatch
+}

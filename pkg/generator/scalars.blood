@@ -1,0 +1,163 @@
+namespace generator
+
+/// Extra field types all use validated strings at storage and presentation
+/// boundaries. In particular, a decimal never passes through a float.
+priv fn extended_scalar(kind: str) -> bool {
+    match kind {
+        "binary" | "decimal" | "time" | "time_usec" | "naive_datetime" |
+        "naive_datetime_usec" | "utc_datetime_usec" => true,
+        _ => false,
+    }
+}
+
+priv fn scalar_description(kind: str) -> str {
+    match kind {
+        "decimal" => "Decimal string with up to 38 digits, no exponent",
+        "binary" => "Standard padded Base64, up to 12288 decoded bytes",
+        "time" => "Time as HH:MM:SS",
+        "time_usec" => "Time as HH:MM:SS.ffffff",
+        "naive_datetime" => "Local date and time as YYYY-MM-DDTHH:MM:SS without offset",
+        "naive_datetime_usec" => "Local date and time as YYYY-MM-DDTHH:MM:SS.ffffff without offset",
+        "utc_datetime_usec" => "RFC 3339 with an offset and up to six fractional digits",
+        _ => "",
+    }
+}
+
+priv fn extended_check(kind: str) -> str {
+    let parser = match kind {
+        "decimal" => "eagle_decimal(raw_@field@)",
+        "binary" => "eagle_binary(raw_@field@)",
+        "utc_datetime_usec" => "eagle_instant(raw_@field@)",
+        _ => {
+            let dated = kind.starts_with("naive")
+            let micros = kind.ends_with("_usec")
+            "eagle_civil(raw_@field@, $dated, $micros)"
+        },
+    }
+    let code = r#"    let raw_@field@ = c.get("@field@") ?? ""
+    let v_@field@ = @draft@.@decode@ ?? {
+        if !raw_@field@.is_empty() { c.reject("@field@", "@kind@", "@description@.") }
+        ""
+    }
+"#
+    code.replace("@kind@", kind).replace("@decode@", parser).replace("@description@", scalar_description(kind))
+}
+
+priv fn decimal_helper() -> str {
+    r#"
+/// Exact decimal text has one representation for each value. Bound
+/// precision before trimming insignificant zeros and normalizing -0.
+priv fn @draft@.eagle_decimal(raw: str) -> Option<str> {
+    if raw.is_empty() || raw.len() > 40 { return .None }
+    let negative = raw.byte(0) == '-'
+    let start: u64 = if negative || raw.byte(0) == '+' { 1 } else { 0 }
+    let point = raw.len()
+    for i in start..raw.len() {
+        let b = raw.byte(i)
+        if b == '.' && point == raw.len() { point = i; continue }
+        if b < '0' || b > '9' { return .None }
+    }
+    if point == start || point + 1 == raw.len() { return .None }
+    let digits = raw.len() - start
+    if point < raw.len() { digits -= 1 }
+    if digits > 38 { return .None }
+    while start + 1 < point && raw.byte(start) == '0' { start += 1 }
+    let stop = raw.len()
+    if point < stop {
+        while stop > point + 1 && raw.byte(stop - 1) == '0' { stop -= 1 }
+        if stop == point + 1 { stop = point }
+    }
+    let magnitude = raw[start..stop].clone()
+    if negative && magnitude != "0" { .Some("-$magnitude") } else { .Some(move magnitude) }
+}
+"#
+}
+
+priv fn binary_helper() -> str {
+    r#"
+priv fn @draft@.eagle_binary(raw: str) -> Option<str> {
+    if raw.is_empty() || raw.len() > 16384 { return .None }
+    let _ = std.enc.base64_decode_vec(raw, .Standard) ?? return .None
+    .Some(raw.clone())
+}
+"#
+}
+
+priv fn civil_helper() -> str {
+    r#"
+/// Validate local wall time without assuming a time zone. Seconds
+/// default to zero for browser controls that submit HH:MM.
+priv fn @draft@.eagle_civil(raw: str, dated: bool, micros: bool) -> Option<str> {
+    let length = raw.len()
+    if length > 26 { return .None }
+    let start: u64 = 0
+    let out = ""
+    if dated {
+        if length < 16 || (raw.byte(10) != 'T' && raw.byte(10) != ' ') { return .None }
+        let day = raw[0..10].clone()
+        let _ = std.time.parse_date(day) ?? return .None
+        out.push(day)
+        out.push("T")
+        start = 11
+    }
+    let count = length - start
+    if count != 5 && count != 8 && !(micros && count >= 10 && count <= 15) { return .None }
+    for i in 0..count {
+        let b = raw.byte(start + i)
+        if i == 2 || i == 5 {
+            if b != ':' { return .None }
+        } else if i == 8 {
+            if b != '.' { return .None }
+        } else if b < '0' || b > '9' { return .None }
+    }
+    if raw.byte(start) > '2' || (raw.byte(start) == '2' && raw.byte(start + 1) > '3') ||
+        raw.byte(start + 3) > '5' || (count >= 8 && raw.byte(start + 6) > '5') { return .None }
+    out.push(raw[start..])
+    if count == 5 { out.push(":00") }
+    if micros {
+        if count <= 8 { out.push(".") }
+        while out.len() < start + 15 { out.push("0") }
+    }
+    .Some(move out)
+}
+"#
+}
+
+priv fn instant_helper() -> str {
+    r#"
+priv fn @draft@.eagle_instant(raw: str) -> Option<str> {
+    if raw.len() > 32 { return .None }
+    if raw.len() > 26 && raw.byte(19) == '.' && raw.byte(26) >= '0' && raw.byte(26) <= '9' {
+        return .None
+    }
+    let value = std.time.parse_rfc3339(raw) ?? return .None
+    let utc = std.time.format_rfc3339(value)
+    let text = utc[0..utc.len() - 1].clone()
+    if text.len() == 19 { text.push(".") }
+    while text.len() < 26 { text.push("0") }
+    text.push("Z")
+    .Some(move text)
+}
+"#
+}
+
+priv fn extended_helpers(f: Feature, draft: str) -> str {
+    let decimal = false
+    let binary = false
+    let civil = false
+    let instant = false
+    for field in f.fields {
+        let kind = field_type(field)
+        if !extended_scalar(kind) { continue }
+        if kind == "decimal" { decimal = true }
+        else if kind == "binary" { binary = true }
+        else if kind == "utc_datetime_usec" { instant = true }
+        else { civil = true }
+    }
+    let text = ""
+    if decimal { text.push(decimal_helper()) }
+    if binary { text.push(binary_helper()) }
+    if civil { text.push(civil_helper()) }
+    if instant { text.push(instant_helper()) }
+    text.replace("@draft@", draft)
+}

@@ -1,0 +1,76 @@
+namespace pubsub
+
+// Keep a single relationship inline. Promote on the second edge and
+// reuse the set until the final edge leaves, including a return to one.
+// Both forms expose an ordinary borrowed slice in the same dense order.
+priv struct Membership<T> {
+    first: [T; 1]
+    // Zero or one set. A vector keeps the borrowed items tied to this
+    // entry and avoids placing a full empty set in every singleton.
+    many: Vec<Set<T>>
+}
+
+priv fn one<T>(move item: T) -> Membership<T> {
+    Membership<T> { first: [move item], many: [] }
+}
+
+priv fn current<T>(bucket: Membership<T>) -> [T] from { bucket } {
+    if bucket.many.is_empty() { return bucket.first[0..1] }
+    bucket.many[0].items_view()
+}
+
+priv fn contains_id(bucket: Membership<u64>, id: u64) -> bool {
+    if bucket.many.is_empty() { return bucket.first[0] == id }
+    bucket.many[0].contains(id)
+}
+
+priv fn extend<T: std.Hash + std.Eq + std.Default + std.Storable>(mut bucket: Membership<T>, move item: T) {
+    if bucket.many.is_empty() {
+        let entries: Set<T> = Set.new()
+        let _ = entries.insert(std.mem.take(mut bucket.first[0]))
+        bucket.many.reserve(1)
+        bucket.many.push(move entries)
+    }
+    let _ = bucket.many[0].insert(move item)
+}
+
+// Keep normal two-reader churn on the existing set. A room that was
+// once large can stay alive with just a few members. Rebuild a small
+// table only after most leave, with a fixed bound on each removal.
+priv fn drop_subscriber(mut ids: Membership<u64>, id: u64) {
+    let _ = ids.many[0].remove(id)
+    if ids.many[0].len() != 32 || ids.many[0].capacity() < 512 { return }
+    let small = Set.with_capacity<u64>(64)
+    for member in ids.many[0].items_view() { let _ = small.insert(member) }
+    ids.many[0] = move small
+}
+
+@derive(Copy)
+priv struct Admission {
+    outcome: Subscribe
+    group: Option<u64> = .None
+    member: Option<u64> = .None
+}
+
+// A successful check carries both existing slots. Each index is independent
+// and the owner changes neither before consuming its corresponding slot.
+priv fn admission(bus: Bus, topic: str, id: u64) -> Admission {
+    if topic.is_empty() || topic.len() > bus.limits.topic_bytes { return Admission { outcome: .InvalidTopic } }
+    let group = bus.by_topic.index_of_opt(topic)
+    let subscribers = 0u64
+    if group is .Some(at) {
+        let bucket = bus.by_topic.values_view()[at]
+        if contains_id(bucket, id) { return Admission { outcome: .AlreadyJoined } }
+        subscribers = current(bucket).len()
+    }
+    if subscribers >= bus.limits.per_topic { return Admission { outcome: .PerTopic } }
+    let member = bus.by_id.index_of_opt(id)
+    let topics = 0u64
+    if member is .Some(at) { topics = current(bus.by_id.values_view()[at]).len() }
+    if topics >= bus.limits.per_subscriber { return Admission { outcome: .PerSubscriber } }
+    if group.is_none() && bus.by_topic.len() >= bus.limits.topics { return Admission { outcome: .TopicLimit } }
+    if member.is_none() && bus.by_id.len() >= bus.limits.subscribers {
+        return Admission { outcome: .SubscriberLimit }
+    }
+    Admission { outcome: .Added, group, member }
+}

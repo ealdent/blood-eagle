@@ -1,0 +1,125 @@
+namespace reloader
+
+/// An application-owned foreground process in the development session.
+/// Arguments go to the program directly. No shell parsing or expansion.
+pub struct Watcher {
+    pub program: str,
+    pub args: Vec<str> = [],
+    pub cwd: str = "",
+    pub restart_ms: u64 = 2000,
+    pub max_restarts: u64 = 3,
+}
+
+priv fn valid_command(program: str, cwd: str, args: [str]) -> bool {
+    if program.trim().is_empty() || program.len() > 4096 || cwd.len() > 4096 ||
+        program.contains("\0") || cwd.contains("\0") || args.len() > 128 { return false }
+    let remaining: u64 = 65536
+    for arg in args {
+        if arg.len() > remaining || arg.contains("\0") { return false }
+        remaining -= arg.len()
+    }
+    true
+}
+
+pub fn validate_watchers(commands: [Watcher]) fails { Error } {
+    if commands.len() > 16 { fail Error.Configuration }
+    for command in commands {
+        if !valid_command(command.program, command.cwd, command.args) ||
+            command.restart_ms < 20 || command.restart_ms > 60000 || command.max_restarts > 100 {
+            fail Error.Configuration
+        }
+    }
+}
+
+priv struct Running {
+    child: Option<std.sys.IoChild> = .None,
+    restart_at: u64 = 0,
+    restarts: u64 = 0,
+    retired: bool = false,
+}
+
+priv fn start_watcher(w: Watcher) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(w.program)
+    cmd.args = w.args.clone()
+    cmd.cwd = w.cwd.clone()
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true,
+    })?
+}
+
+priv fn store_child(mut slot: Running, move child: std.sys.IoChild) needs { std.sys.Process } {
+    let old = std.mem.replace<Option<std.sys.IoChild>>(mut slot.child, .Some(move child))
+    if move old is .Some(previous) { previous.abort() }
+}
+
+// A successful one-shot stays finished. The retry budget applies to each
+// command across the session, independent of application rebuilds.
+priv fn monitor(mut slot: Running, w: Watcher, number: u64, now: u64)
+    needs { std.sys.Process, std.sys.Stdio } {
+    if slot.retired || now < slot.restart_at { return }
+    let taken = std.mem.replace<Option<std.sys.IoChild>>(mut slot.child, .None)
+    if move taken is .Some(child) {
+        let status = child.try_wait() ?? {
+            child.abort()
+            slot.retired = true
+            std.sys.Stdio.eprintln("eagle: could not monitor watcher $number")
+            return
+        }
+        let .Some(exit) = status else {
+            store_child(mut slot, move child)
+            return
+        }
+        // try_wait reaped the leader. Close its handles and finish any
+        // descendants still in its process group before a retry.
+        child.abort()
+        if exit is .Code { code: 0 } {
+            slot.retired = true
+            std.sys.Stdio.eprintln("eagle: watcher $number finished")
+        } else if slot.restarts >= w.max_restarts {
+            slot.retired = true
+            std.sys.Stdio.eprintln("eagle: watcher $number failed, restart limit reached")
+        } else {
+            slot.restarts += 1
+            let delay = w.restart_ms
+            slot.restart_at = now + delay * 1000000
+            std.sys.Stdio.eprintln("eagle: watcher $number failed, retry in $delay ms")
+        }
+        return
+    }
+    let child = start_watcher(w) ?? {
+        slot.retired = true
+        std.sys.Stdio.eprintln("eagle: could not start watcher $number")
+        return
+    }
+    let pid = child.pid()
+    store_child(mut slot, move child)
+    std.sys.Stdio.eprintln("eagle: watcher $number running with process $pid")
+}
+
+priv fn tick(mut running: Vec<Running>, commands: [Watcher])
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    if commands.is_empty() { return }
+    let now = std.sys.Clock.now()
+    for i in 0..commands.len() { monitor(mut running[i], commands[i], i + 1, now) }
+}
+
+/// Signal watchers before asking the server to drain. A stuck watcher
+/// must not delay the server signal or get a second full grace period.
+priv fn finish_session(move server: Active, move running: Vec<Running>, grace_ms: u64)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let until = std.sys.Clock.now() + grace_ms * 1000000
+    for slot in running.view_linear() {
+        if slot.child is .Some(child) {
+            std.sys.Process.kill(child.pid().to_u64(), std.sys.Signal.number(.Term)) ?? ()
+        }
+    }
+    cleanup(move server, grace_ms)
+    for slot in move running {
+        let Running { child, .. } = move slot
+        if move child is .Some(active) {
+            let now = std.sys.Clock.now()
+            if now < until { let _ = active.wait_within(until - now) ?? .None }
+            active.abort()
+        }
+    }
+}

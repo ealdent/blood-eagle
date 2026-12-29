@@ -1,0 +1,155 @@
+namespace phxview
+
+priv fn meter_card(key: str, label: str, count: u64) -> pulse.Component<u64> from {} fails { html.Error } {
+    pulse.Component.rendered<u64>(count, { n =>
+        pulse.rendered"""
+            <button id="increment" phx-click="add" phx-target="#weather-$key">$label $n</button>
+            """?
+    })?
+}
+
+test "an isolated child receives a rendered click, answers and exposes the same ordinary HTML" {
+    let input = pulse.Assign<str> { key: "meter", value: "Bay & quay" }
+    let calls = 0u64
+    let unit = TestComponent.one<str, u64>("weather", input, { key, label =>
+        calls += 1
+        meter_card(key, label, 7)?
+    })?
+    let initial = unit.check()?
+    assert calls == 1 && initial.as_str().contains("Bay &amp; quay 7")
+    assert unit.client.id("meter") == unit.wire.id("meter")
+    let query = ElementQuery { tag: "button", attrs: [("id", "increment")] }
+    assert read_element_source(initial, query)? == unit.client.render_element(query)?
+    let click = unit.client.trigger("increment", .Click)?
+    let output = unit.wire.handle_leaf(mut unit.session, click, "", { message, label, old =>
+        assert message.target == "meter" && message.name == "add" && old == 7
+        let answer = member("reading", std.json.Value.from_u64(old + 1))
+        component_reply(meter_card(message.target, label, old + 1)?, .Some(move answer))
+    })?
+    // The owner has committed. A test that drops the actual diff must fail.
+    let out_of_sync = try { let _ = unit.check()?; false }
+        catch { Error.OutOfSync => true, _ => ? }
+    assert out_of_sync && unit.client.checked_render()? == initial.as_str()
+    let applied = unit.client.reply(output)?
+    assert applied.get("diff")?.get("r")?.get("reading")?.as_u64() == .Some(8)
+    let updated = unit.check()?
+    assert updated.as_str().contains("Bay &amp; quay 8") && unit.session.version() == 1
+    assert initial.as_str().contains("Bay &amp; quay 7") && calls == 1
+}
+
+test "an isolated recursive loader sees the same assignments and retired descendants as its parent" {
+    let root = pulse.Assign<str> { key: "stations", value: "Side" }
+    let levels: Vec<u64> = []
+    let unit = TestComponent.mount<str, u64>("weather", root, { depth, batch =>
+        levels.push(depth)
+        tree_items(depth, batch)?
+    }, tree_rows)?
+    assert levels == [1u64, 2u64] && unit.client.parent("north") == .Some("stations")
+    let first = unit.client.id("north") ?? fail Error.UnknownTarget
+    let request = unit.client.event("click", "fold", "stations")?
+    let result = unit.wire.handle_node(mut unit.session, request, "", { _, label, current =>
+        component_reply(tree_item(label, current + 1)?)
+    }, tree_items, tree_rows)?
+    assert result.lifecycle.removed == ["north"]
+    let _ = unit.client.reply(result.output)?
+    assert !unit.check()?.as_str().contains("North Side") && unit.client.id("north").is_none()
+    let owner = unit.client.id("stations") ?? fail Error.UnknownTarget
+    let next = pulse.Message<u64> { name: "open", stage: .Async, target: "stations", payload: 2 }
+    let changed = unit.wire.push_node(mut unit.session, owner, next, { message, label, _ =>
+        tree_item(label, message.payload)?.answer(())
+    }, tree_items, tree_rows)?
+    let _ = unit.client.push(changed.output)?
+    assert unit.check()?.as_str().contains("North Side 0")
+    let current = unit.client.id("north") ?? fail Error.UnknownTarget
+    assert first != current && changed.lifecycle.mounted == ["north"]
+}
+
+test "an isolated component respects the real loader and render limits" {
+    let root = pulse.Assign<str> { key: "stations", value: "Side" }
+    let full = try {
+        let _ = TestComponent.mount<str, u64>("weather", root, tree_items, tree_rows,
+            pulse.Limits { max_regions: 1 })?
+        false
+    } catch { pulse.Error.Full => true, _ => ? }
+    let too_large = try {
+        let _ = TestComponent.one<str, u64>("weather", root, { _, label => tree_item(label, 0)? },
+            pulse.Limits { max_bytes: 2 })?
+        false
+    } catch { pulse.Error.FrameTooLarge => true, _ => ? }
+    let denied = try {
+        let _ = TestComponent.one<str, u64>("weather", root, { _, _ => fail Error.Unsupported })?
+        false
+    } catch { Error.Unsupported => true, _ => ? }
+    assert full && too_large && denied
+}
+
+test "an isolated child cannot collide with generated wrappers at mount or after an edit" {
+    let input = pulse.Assign<str> { key: "meter", value: "Bay" }
+    let duplicate = try {
+        let _ = TestComponent.one<str, u64>("weather", input, { _, _ =>
+            pulse.Component.render<u64>(0, { _ => html.strict"<p id='weather'>duplicate</p>"? })?
+        })?
+        false
+    } catch { Error.DuplicateItem => true, _ => ? }
+    assert duplicate
+    let unit = TestComponent.one<str, u64>("weather", input, { key, label => meter_card(key, label, 0)? })?
+    let click = unit.client.trigger("increment", .Click)?
+    let output = unit.wire.handle_leaf(mut unit.session, click, "", { _, _, _ =>
+        let body = pulse.Component.render<u64>(1, { _ => html.strict"<p id='weather-meter'>again</p>"? })?
+        component_reply(move body)
+    })?
+    let _ = unit.client.reply(output)?
+    assert duplicate_id(unit.client.render()?)? == .Some("weather-meter")
+    assert (try unit.client.checked_render()) is .Err(.DuplicateItem)
+}
+
+test "ID validation checks decoded active elements across siblings and skips inert descendants" {
+    let page = controls_client(html.strict"""
+        <template><template><p id="notice"></p></template></template>
+        <textarea>&lt;p id="notice"&gt;</textarea>
+        """?)?
+    assert page.checked_render()? == page.render()?
+    assert duplicate_id(page.render()?)?.is_none()
+    let sibling = controls_client(html.strict"<label id='n&#111;tice'>Collision</label>"?)?
+    assert (try sibling.checked_render()) is .Err(.DuplicateItem)
+    assert duplicate_id(sibling.render()?)? == .Some("notice")
+    // A template's own ID is active. Its inert contents belong to a
+    // different document. Script text must not create extra elements.
+    assert duplicate_id(r#"<script>const row = '<p id="log">';</script><p id="log"></p>"#)?.is_none()
+    assert duplicate_id(r#"<div id=""></div><div id=""></div>"#)?.is_none()
+    assert duplicate_id(r#"<template id="kit"><p id="kit"></p></template><em ID="kit"></em>"#)? == .Some("kit")
+    assert (try duplicate_id("<template>")) is .Err(.InvalidMessage)
+    let empty = TestClient.new("empty")?
+    assert (try empty.checked_render()) is .Err(.NotJoined)
+}
+
+test "a component stream uses caller-owned seeds and detects collisions between body and wrapper IDs" {
+    let stream = Stream.new("weather", "observations", "records")?
+    let seed = stream.batch()
+    seed.insert("one", html.strict"<p>North</p>"?)?
+    let input = pulse.Assign<str> { key: "observations", value: "Stations" }
+    let unit = TestComponent.one<str, u64>("weather", input, { _, _ =>
+        pulse.Component.render<u64>(0, { _ => stream.placeholder() })
+    }, pulse.Limits {}, [seed.clone()])?
+    let original = unit.check([seed.clone()])?
+    assert original.as_str().contains("records-one")
+    let missing = try { let _ = unit.check()?; false }
+        catch { Error.OutOfSync => true, _ => ? }
+    assert missing
+
+    let change = stream.batch()
+    change.insert("two", html.strict"<p id='records-one'>Second</p>"?)?
+    let _ = unit.client.reply(unit.wire.stream_payload(unit.session, [change])?)?
+    assert duplicate_id(unit.client.render()?)? == .Some("records-one")
+    assert (try unit.client.checked_render()) is .Err(.DuplicateItem)
+    let repair = stream.batch()
+    repair.update("two", html.strict"<p>South</p>"?)?
+    let _ = unit.client.reply(unit.wire.stream_payload(unit.session, [repair])?)?
+    assert unit.client.checked_render()?.contains("South")
+    let stale = try { let _ = unit.check([seed.clone()])?; false }
+        catch { Error.OutOfSync => true, _ => ? }
+    assert stale
+    seed.insert("two", html.strict"<p>South</p>"?)?
+    let current = unit.check([seed])?
+    assert current.as_str().contains("records-two") && unit.session.version() == 0
+}

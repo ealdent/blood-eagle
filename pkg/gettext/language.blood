@@ -1,0 +1,178 @@
+namespace gettext
+
+/// Select an index in the original list. Keep locale state on the request,
+/// never on the thread running the handler.
+pub struct Languages {
+    priv names: Vec<str>,
+    priv tags: Vec<str>,
+}
+
+priv fn valid_language(tag: str) -> bool {
+    if tag.is_empty() || tag.len() > 63 { return false }
+    let primary = true
+    let length = 0u64
+    for i in 0..tag.len() {
+        let b = tag.byte(i)
+        if b == '-' {
+            if length == 0 { return false }
+            length = 0
+            primary = false
+        } else {
+            if !alpha(b) && (primary || !digit(b)) { return false }
+            length += 1
+            if length > 8 { return false }
+        }
+    }
+    length != 0
+}
+
+priv fn tag_for(language: str, line: u64) -> str fails { Error } {
+    if language.len() > 63 { fail .Invalid { line, reason: .Language } }
+    let tag = std.text.ascii_lower_str(language).replace("_", "-")
+    if !valid_language(tag) { fail .Invalid { line, reason: .Language } }
+    tag
+}
+
+pub fn Languages.new(offered: [str]) -> Languages fails { Error } {
+    if offered.is_empty() { fail .NoLanguage }
+    if offered.len() > 128 { fail .Limit }
+    let tags: Vec<str> = []
+    let names: Vec<str> = []
+    for name in offered {
+        let tag = tag_for(name, 0)?
+        for old in tags {
+            if tag == old { fail .Invalid { line: 0, reason: .Duplicate } }
+        }
+        tags.push(move tag)
+        names.push(name.replace("_", "-"))
+    }
+    Languages { tags, names }
+}
+
+pub fn Languages.names(languages: Languages) -> [str] { languages.names.view_of() }
+
+pub fn Languages.find(languages: Languages, name: str) -> Option<u64> {
+    let tag = tag_for(name, 0) ?? return .None
+    for i in 0..languages.tags.len() {
+        if tag == languages.tags[i] { return .Some(i) }
+    }
+    .None
+}
+
+// At most 8192 header bytes and weights in thousandths. User input never
+// controls the amount of scratch space on the request path.
+@derive(Copy)
+priv struct Range {
+    start: u16 = 0,
+    end: u16 = 0,
+    weight: u16 = 0,
+}
+
+priv fn quality(raw: str) -> Option<u64> {
+    if raw == "0" { return .Some(0) }
+    if raw == "1" { return .Some(1000) }
+    if raw.len() < 2 || raw.len() > 5 || raw.byte(1) != '.' { return .None }
+    let value: u64 = match raw.byte(0) { '0' => 0, '1' => 1000, _ => return .None }
+    let factor = 100u64
+    for i in 2..raw.len() {
+        let b = raw.byte(i)
+        if !digit(b) { return .None }
+        value += (b - '0').to_u64() * factor
+        factor /= 10
+    }
+    if value > 1000 { return .None }
+    .Some(value)
+}
+
+priv fn ows(b: u8) -> bool { b == ' ' || b == '\t' }
+
+priv fn preference(header: str, first: u64, last: u64) -> Option<Range> {
+    let separator = std.bytes.find_byte(header, first, last, ';')
+    let start = first
+    while start < separator && ows(header.byte(start)) { start += 1 }
+    let end = separator
+    while end > start && ows(header.byte(end - 1)) { end -= 1 }
+    let tag: view str = header[start..end]
+    if tag != "*" && !valid_language(tag) { return .None }
+    let weight = 1000u64
+    if separator < last {
+        let left = separator + 1
+        let right = last
+        while left < right && ows(header.byte(left)) { left += 1 }
+        while right > left && ows(header.byte(right - 1)) { right -= 1 }
+        let q: view str = header[left..right]
+        if !q.starts_with("q=") && !q.starts_with("Q=") { return .None }
+        weight = quality(q[2..q.len()]) ?? return .None
+    }
+    .Some(Range { start: start.to_u16(), end: end.to_u16(), weight: weight.to_u16() })
+}
+
+priv fn parent_of(parent: str, tag: str) -> bool {
+    tag.len() > parent.len() && tag.byte(parent.len()) == '-'
+        && std.bytes.eq_ignore_ascii_case(tag, 0, parent.len(), parent)
+}
+
+/// Longest explicit matching range wins for each offer, even at weight zero.
+/// A positive regional request can fall back to its parent language if
+/// nothing explicitly ranks that parent. A wildcard is least specific.
+priv fn score(tag: str, name: str, positive: bool) -> u64 {
+    if name == "*" { return 1 }
+    if std.text.eq_ignore_ascii_case(tag, name) || parent_of(name, tag) { return 3 + name.len() }
+    if positive && parent_of(tag, name) { return 2 }
+    0
+}
+
+/// Missing header selects the first offered language. A present header with
+/// no acceptable match returns NoLanguage. Applications own any fallback.
+pub fn Languages.negotiate(languages: Languages, header: str) -> u64 fails { Error } {
+    if header.len() > 8192 { fail .Limit }
+    let start = 0u64
+    while start < header.len() && ows(header.byte(start)) { start += 1 }
+    if start == header.len() { return 0 }
+    let choices: [Range; 64] = [Range {}; 64]
+    let count = 0u64
+    let total = 0u64
+    let at = start
+    while at <= header.len() {
+        total += 1
+        if total > 64 { fail .Limit }
+        let end = std.bytes.find_byte(header, at, header.len(), ',')
+        if preference(header, at, end) is .Some(value) {
+            choices[count] = value
+            count += 1
+        }
+        at = end + 1
+    }
+    let winner = 0u64
+    let best = 0u64
+    let first = std.u64.MAX
+    let exact = false
+    for i in 0..languages.tags.len() {
+        let tag: view str = languages.tags[i]
+        let rank = 0u64
+        let q = 0u64
+        let pos = std.u64.MAX
+        let same = false
+        for j in 0..count {
+            let entry = choices[j]
+            let name: view str = header[entry.start.to_u64()..entry.end.to_u64()]
+            let weight = entry.weight.to_u64()
+            let current = score(tag, name, weight != 0)
+            if current > rank || (current == 2 && rank == 2 && weight > q) {
+                rank = current
+                q = weight
+                pos = j
+                same = current > 2 && name.len() == tag.len()
+            }
+        }
+        if q == 0 { continue }
+        if q > best || (q == best && (pos < first || (pos == first && same && !exact))) {
+            winner = i
+            best = q
+            first = pos
+            exact = same
+        }
+    }
+    if best == 0 { fail .NoLanguage }
+    winner
+}

@@ -1,0 +1,128 @@
+namespace chat
+
+@derive(std.Json)
+priv struct Post { author: str, body: str }
+
+@derive(std.Json)
+priv struct Notice { author: str }
+
+@derive(std.Json)
+priv struct Problem { reason: str }
+
+priv fn valid_name(value: str) -> bool {
+    if value.is_empty() || value.len() > 32 { return false }
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9') || c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+/// Both mounts share the same application and topic space. A display
+/// name on the reader path must agree with any explicit query name.
+pub fn paths(reader_origin: Option<str> = .None) -> socket.Paths fails { socket.Configuration } {
+    let readers = socket.Mount.at("reader", "/readers/{reader}/socket")
+    readers.disable_deflate = true
+    readers.require_v2 = true
+    if reader_origin is .Some(value) {
+        readers.origins = .Some(socket.OriginRules { allowed_origins: [value.clone()] })
+    }
+    socket.Paths.compile([
+        socket.Mount.at("chat", "/socket"),
+        move readers,
+    ])?
+}
+
+pub fn reader(req: channels.Connect, fields: [(str, str)]) -> Option<str> {
+    let name = display_name(req, fields) ?? return .None
+    if req.headers.get_view("x-reader") is .Some(claim) {
+        if claim != name { return .None }
+    } else if req.subprotocol == .Some("books.v2") { return .None }
+    .Some(move name)
+}
+
+priv fn display_name(req: channels.Connect, fields: [(str, str)]) -> Option<str> {
+    if req.mount == "reader" {
+        let .Some(name) = req.path_params.get_view("reader") else { return .None }
+        if !valid_name(name) { return .None }
+        for (key, value) in fields {
+            if key == "name" && value != name { return .None }
+        }
+        return .Some(name.to_owned())
+    }
+    let .Some(name) = http.Form.get_cloned(fields, "name") else { return .None }
+    if valid_name(name) { .Some(move name) } else { .None }
+}
+
+priv fn reject(reason: str) -> channels.Action {
+    channels.Action { reply: .Error(channels.Payload.json(Problem { reason: reason.clone() })) }
+}
+
+/// Display names are self-selected in this loopback example. An application
+/// can check a session during connect and authorize each topic during join.
+pub layer Rooms(required: str): channels.SocketHandler {
+    fn connect(req: channels.Connect) -> Option<str> {
+        if !required.is_empty() {
+            let .Some(supplied) = req.auth_token else { return .None }
+            if !std.crypto.ct_eq(required, supplied) { return .None }
+        }
+        let start = req.target.find("?") ?? return reader(req, [])
+        let fields = http.Form.parse(req.target[start + 1..req.target.len()])
+        reader(req, fields)
+    }
+    fn assign_socket(req: channels.Connect, _identity: str, mut setup: channels.SocketSetup) {
+        if req.mount == "reader" { setup.limit_channels(2) }
+    }
+    // Opt-in example. A control frame affects only its own connection.
+    fn handle_control(_id: u64, event: channels.WebSocketControl, payload: [u8]) -> channels.ControlDecision {
+        if event != .ProbeReply && std.bytes.eq(payload, b"close") { .Close } else { .Keep }
+    }
+    fn join(_id: u64, identity: str, message: channels.Message) -> channels.Join {
+        if !message.topic.starts_with("room:") || !valid_name(message.topic[5..message.topic.len()]) {
+            return channels.Join { accept: false, response: channels.Payload.json(Problem { reason: "unknown room" }) }
+        }
+        presentation(identity, message)
+    }
+    fn handle(_id: u64, identity: str, message: channels.Message) -> channels.Action {
+        let ok = channels.Reply.Ok(channels.Payload.empty())
+        match message.event {
+            "message" => {
+                let field = message.payload.get("body") ?? return reject("missing body")
+                let .Some(body) = field.as_str() else { return reject("expected text") }
+                if body.trim().is_empty() || body.len() > 2048 { return reject("invalid length") }
+                let post = Post { author: identity.clone(), body: body.clone() }
+                channels.Action { reply: ok, broadcasts: [
+                    channels.Push { event: "message", payload: channels.Payload.json(post) },
+                ] }
+            },
+            "typing" => channels.Action { broadcast_from: [
+                channels.Push { event: "typing", payload: channels.Payload.json(Notice { author: identity.clone() }) },
+            ] },
+            "away" => {
+                let meta: Map<str, std.json.Value> = Map.new()
+                meta.insert("status", .Str { value: "away" })
+                channels.Action { reply: ok, tracking: .Patch(channels.PresencePatch { put: move meta }) }
+            },
+            "reading" => {
+                let fields = channels.PresencePatch {}
+                fields.put.insert("reading", .Bool { value: true })
+                channels.Action { reply: ok, tracking: .Patch(move fields) }
+            },
+            "attachment" => {
+                let .Some(bytes) = message.binary else { return reject("expected binary") }
+                if bytes.len() > 16384 { return reject("attachment too large") }
+                let attachment = channels.Push { event: "attachment", payload: channels.Payload.binary(bytes.clone()) }
+                channels.Action { reply: ok, broadcasts: [move attachment] }
+            },
+            "echo" => {
+                let .Some(bytes) = message.binary else { return reject("expected binary") }
+                channels.Action { reply: .Ok(channels.Payload.binary(bytes.clone())) }
+            },
+            "stop" => channels.Action { reply: ok, close: true },
+            "recover" => channels.Action { reply: ok, channel_error: true },
+            _ => reject("unknown event"),
+        }
+    }
+    fn leave(_id: u64, _identity: str, _topic: str) {}
+}

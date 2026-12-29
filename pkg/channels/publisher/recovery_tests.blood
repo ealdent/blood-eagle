@@ -1,0 +1,49 @@
+namespace publisher
+
+priv fn join_reader(_input: [u8], _binary: bool, _budget: channels.CodecBudget, mut frame: channels.Incoming)
+    -> Result<(), channels.Invalid> {
+    let header = channels.Header { topic: "room", event: "phx_join", join_ref: .Some("1"), reply_ref: .Some("1") }
+    frame = channels.Incoming {
+        header, payload: channels.Packet { binary: false, bytes: std.bytes.of_str("{}") },
+    }
+    .Ok(())
+}
+
+priv fn except_broadcast(kind: channels.FrameKind, header: channels.Header, _body: channels.Payload,
+    _limit: u64, mut packet: channels.Packet) -> Result<(), channels.Invalid> {
+    if kind == .Broadcast { return .Err(.TooLarge) }
+    packet = channels.Packet { binary: false, bytes: std.bytes.of_str(header.event) }
+    .Ok(())
+}
+
+test "publisher broadcast recovery retires targets before the next queued command" {
+    provide { Public, channels.Guard.Allow, channels.Inbox.Ignore, channels.Calls.Ignore } {
+        let codec = channels.Codec {
+            version: "small", decode: join_reader, encode: except_broadcast, on_broadcast_failure: .Rejoin,
+        }
+        let h = channels.Hub.new(channels.Limits { codec: .Some(move codec) })
+        assert h.replicate(1, 11) && h.attach(2, 22)
+        let p = Publisher.new()?
+        defer p.release()
+        assert start(p, Owner { first: 1 }, h.replicating(), .None)
+        let witness = room(mut h)
+        let peer = h.connect(channels.Connect { target: "reader", serializer: .Custom })?
+        for scope in [Scope.Local, Scope.Cluster] {
+            assert h.receive(peer, "join", false) == .Accepted
+            assert text(mut h, peer) == "phx_reply"
+            let .Some(reference) = h.member_reference(peer, "room") else { fail std.Malformed { at: 1 } }
+            let .Some(to) = p.target(peer, reference) else { fail std.Malformed { at: 2 } }
+            assert p.broadcast(scope, "room", event("news")) is .Queued(_)
+            assert p.push(to, event("private")) is .Queued(_)
+            drain(p, mut h)
+            assert !h.joined(peer, "room") && h.connected(peer) && !h.full(peer)
+            assert text(mut h, peer) == "phx_error" && h.pop(peer).is_none()
+            assert text(mut h, witness).contains("news")
+            assert h.has_publications() == (scope == .Cluster)
+        }
+        let batch = h.publications() ?? []
+        assert batch.len() == 1 && batch[0].event == "news"
+        let stats = p.stats()
+        assert stats.applied == 2 && stats.stale == 2 && stats.delivered == 2 && stats.refused == 2
+    }
+}

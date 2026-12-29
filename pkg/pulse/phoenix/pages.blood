@@ -1,0 +1,163 @@
+/// A bounded single-root page with the same state behind native forms
+/// and a LiveSocket connection. The application owns identity and policy.
+namespace phxview
+
+priv struct PageState<S> {
+    session: pulse.Session<S>
+    projection: Projection
+    stamp: u64 = 0
+    form: FormFiles = FormFiles { controls: [], budget: 0 }
+    ticket: str
+    title: str
+}
+
+pub linear struct Pages<S> {
+    priv owners: pulse.Owners<PageState<S>>
+    priv origin: str
+}
+
+/// Use a fixed application origin, including scheme and optional port.
+/// Each owner admits one active connection.
+pub fn Pages.new<S: std.Portable + std.Storable>(
+    origin: str, capacity: u64, idle_ms: u64,
+) -> Pages<S> fails { pulse.Error, Error } {
+    let url = std.url.parse(origin) ?? fail Error.InvalidRoute
+    if (url.scheme != "https" && url.scheme != "http") || url.origin() != origin ||
+        url.host.is_empty() || !url.userinfo.is_empty() {
+        fail Error.InvalidRoute
+    }
+    let owners = pulse.Owners.new<PageState<S>>(capacity, idle_ms, 1)?
+    Pages<S> { owners, origin: origin.clone() }
+}
+
+pub fn Pages.share<S: std.Portable + std.Storable>(pages: Pages<S>) -> Pages<S> {
+    Pages<S> { owners: pages.owners.share(), origin: pages.origin.clone() }
+}
+
+pub fn Pages.release<S: std.Portable + std.Storable>(move pages: Pages<S>) {
+    let Pages { owners, .. } = move pages
+    owners.release()
+}
+
+pub fn Pages.metrics<S: std.Portable + std.Storable>(pages: Pages<S>) -> pulse.Metrics {
+    pages.owners.metrics()
+}
+
+pub fn Pages.prune<S: std.Portable + std.Storable>(pages: Pages<S>, now_ms: u64) -> u64 {
+    pages.owners.prune(now_ms)
+}
+
+/// On GET render before admitting a new owner. Only the opaque ticket
+/// appears in the markup. Keep the authenticated owner key private.
+pub fn Pages.open<S: std.Portable + std.Storable>(
+    pages: Pages<S>, key: str, now_ms: u64, root: str, ticket: str,
+    move session: pulse.Session<S>, title: str = "",
+) -> html.Html fails { pulse.Error, Error, html.Error } {
+    if ticket.is_empty() { fail Error.InvalidTicket }
+    let projection = Projection.mount(root, session)?
+    let body = projection.document(session, ticket)?
+    pages.owners.open(key, now_ms, PageState<S> {
+        session, projection, ticket: ticket.clone(), title: title.clone(),
+    })?
+    move body
+}
+
+/// Render the current owner again after authenticating the HTTP request.
+pub fn Pages.document<S: std.Portable + std.Storable>(
+    pages: Pages<S>, key: str, now_ms: u64,
+) -> html.Html fails { pulse.Error, Error, html.Error } {
+    pages.owners.with(key, now_ms, { mut page => page.projection.document(page.session, page.ticket)? })?
+}
+
+/// Check the root and ticket before the application's mandatory destination
+/// and connection policy. Use Resume only with proof of the same browser.
+pub fn Pages.join<S: std.Portable + std.Storable>(
+    pages: Pages<S>, key: str, id: u64, now_ms: u64, packet: channels.Message,
+    authorize: (JoinRequest, pulse.Connection, pulse.Session<S>) -> bool from {} fails E,
+    overlap: pulse.Overlap = .Reject,
+) -> channels.Join fails { pulse.Error, Error, E } {
+    join_prepared(pages, key, id, now_ms, packet, authorize, overlap, { mut page =>
+        if !page.form.controls.is_empty() { fail Error.Unsupported }
+        page.projection.join_payload(page.session, page.title)?
+    })?
+}
+
+priv fn join_prepared<S: std.Portable + std.Storable>(
+    pages: Pages<S>, key: str, id: u64, now_ms: u64, packet: channels.Message,
+    authorize: (JoinRequest, pulse.Connection, pulse.Session<S>) -> bool from {} fails E,
+    overlap: pulse.Overlap, prepare: (mut PageState<S>) -> channels.Payload from {} fails E,
+) -> channels.Join fails { pulse.Error, Error, E } {
+    let request = join_request(packet, pages.origin)?
+    pages.owners.join_with(key, id, now_ms, { page, connection =>
+        if page.projection.root() != request.root || page.ticket.len() != request.token.len() ||
+            !std.crypto.ct_eq(page.ticket, request.token) || !authorize(request, connection, page.session)? {
+            fail Error.InvalidTicket
+        }
+    }, { mut page, _ =>
+        let response = prepare(mut page)?
+        page.stamp = 0
+        channels.Join { accept: true, response: move response }
+    }, overlap)?
+}
+
+/// Handle a browser event or local history change on its joined connection.
+pub fn Pages.handle<S: std.Portable + std.Storable>(
+    pages: Pages<S>, key: str, id: u64, now_ms: u64, packet: channels.Message,
+    handle: (pulse.Message<Interaction>, S, pulse.Frame) -> pulse.Transition<S> from {} fails E,
+) -> channels.Action fails { pulse.Error, Error, E } {
+    pages.owners.handle(key, id, now_ms, { mut page =>
+        let payload = page.projection.dispatch(mut page.session, packet, pages.origin, handle)?
+        channels.Action { reply: .Ok(move payload) }
+    })?
+}
+
+/// Deliver a server transition to one known connection and revision.
+pub fn Pages.push<S: std.Portable + std.Storable>(
+    pages: Pages<S>, key: str, id: u64, now_ms: u64, expected: u64,
+    update: (S, pulse.Frame) -> pulse.Transition<S> from {} fails E,
+) -> channels.Push fails { pulse.Error, Error, E } {
+    pages.owners.handle(key, id, now_ms, { mut page =>
+        push_current(mut page.projection, mut page.session, expected, update)?
+    })?
+}
+
+priv fn push_current<S: std.Storable>(
+    mut projection: Projection, mut session: pulse.Session<S>, expected: u64,
+    update: (S, pulse.Frame) -> pulse.Transition<S> from {} fails E,
+) -> channels.Push fails { pulse.Error, Error, E } {
+    session.dispatch_with(expected, update, { next, patch => projection.push(next, patch)? })?
+}
+
+priv fn post_current<S: std.Storable>(
+    mut projection: Projection, mut session: pulse.Session<S>, ticket: str, expected: u64,
+    update: (S, pulse.Frame) -> pulse.Transition<S> from {} fails E,
+) -> html.Html fails { pulse.Error, Error, html.Error, E } {
+    session.dispatch_with(expected, update, { next, patch =>
+        if !patch.commands.is_empty() { fail Error.InvalidCommand }
+        let fresh = Projection.mount(projection.root, next)?
+        let body = fresh.document(next, ticket)?
+        projection = move fresh
+        move body
+    })?
+}
+
+/// Native POST after application authentication and CSRF verification.
+/// Do not silently advance the revision of a connected browser. Prepare
+/// the replacement document before committing either side of the render.
+pub fn Pages.post<S: std.Portable + std.Storable>(
+    pages: Pages<S>, key: str, now_ms: u64, expected: u64,
+    update: (S, pulse.Frame) -> pulse.Transition<S> from {} fails E,
+) -> html.Html fails { pulse.Error, Error, html.Error, E } {
+    pages.owners.with_peers(key, now_ms, { mut page, peers =>
+        if peers != 0 { fail Error.Occupied }
+        post_current(mut page.projection, mut page.session, page.ticket, expected, update)?
+    })?
+}
+
+pub fn Pages.leave<S: std.Portable + std.Storable>(pages: Pages<S>, key: str, id: u64) -> Option<u64> {
+    pages.owners.leave(key, id)
+}
+
+pub fn Pages.close<S: std.Portable + std.Storable>(pages: Pages<S>, key: str) -> bool fails { pulse.Error } {
+    pages.owners.close(key)?
+}

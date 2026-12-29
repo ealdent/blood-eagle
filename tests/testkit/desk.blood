@@ -1,0 +1,83 @@
+/// The shared quote editor can submit through a regional desk. A desk's
+/// forward accepts only POST. The child alone chooses PATCH or DELETE.
+namespace postage
+
+priv const DESK_FIRST: u32 = 60
+// Scope.forward reserves two IDs per method, starting with GET then POST.
+priv const DESK_POST: u32 = DESK_FIRST + 3
+priv const DESK_EDITOR: u32 = 78
+priv const OFFICE: str = "North + West"
+
+priv struct Desk {
+    entry: routes.Route,
+    child: routes.Matcher,
+    forms: routes.FormMethods,
+}
+
+priv fn regional_routes() -> Vec<routes.Route> fails { routes.DeclarationError } {
+    let rows = routes.Scope {}.forward(routes.Forward {
+        first_id: DESK_FIRST, path: "/quote/desks/{office}", methods: [.Post],
+        handler: "desk", max_body: .Some(512),
+    })?
+    rows.push(routes.Route {
+        id: DESK_EDITOR, method: .Get, pattern: "/quote/desks/{office}/edit", handler: "quote.edit",
+    })
+    move rows
+}
+
+priv fn regional_desk(table: [routes.Route], posts: [routes.FormPost]) -> Desk
+    fails { routes.DeclarationError, http.RouteConflict, session.Error } {
+    let index = routes.index(table)
+    let slot = index.find(DESK_POST) ?? fail session.Error.Configuration
+    let child = routes.matcher(quote_routes()?)?
+    Desk {
+        entry: table[slot].clone(),
+        forms: routes.FormMethods.new(child.declarations(), posts)?,
+        child: move child,
+    }
+}
+
+priv struct FormLink { path: str, method: views.Method }
+
+// Choose the local entry, then check the actual POST through the parent.
+// The same app decides how to translate each supported verb to its renderer.
+priv fn edit_link(site: Catalog, id: u32, regional: bool) -> FormLink
+    fails { routes.LinkError, routes.FormError } {
+    let local = site.shops.destination(id)?
+    let policy: view routes.FormMethods = if regional { site.desk.forms } else { site.forms }
+    let submit = policy.submission(FORM_ENTRY, id, move local)?
+    let method: views.Method = match submit.selected.method {
+        .Patch => .Patch, .Delete => .Delete,
+        _ => fail routes.FormError.NotAllowed,
+    }
+    let wire = if regional {
+        site.shops.forward(DESK_FIRST, [("office", OFFICE)], move submit.transport)?
+    } else { move submit.transport }
+    FormLink { path: wire.path(), method }
+}
+
+// Only the allowlisted desk can dispatch. Both checks see the caller's
+// original POST, then the selected handler runs with its own ID and guard.
+priv layer Regional(site: Catalog, received_ns: u64): http.App
+    needs { std.sys.Clock, endpoint.Application } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        routes.register(mut b, site.desk.child.declarations())?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(reply) { return move reply }
+        if !site.desk.forms.applies(req) { return http.Response.empty(404) }
+        let response = dispatch_quote(site, site.desk.forms, mut req, received_ns, .FormsAndJson)
+        response.with_header("X-Received-Method", http.method_name(req.method()))
+    }
+}
+
+priv fn regional_write(site: Catalog, req: http.Request, received_ns: u64)
+    -> http.Response needs { std.sys.Clock, endpoint.Application } {
+    let office = site.shops.capture<str>(req, "office") ?? return http.Response.empty(400)
+    if office != OFFICE { return http.Response.empty(404) }
+    let response = provide { Regional(site, received_ns) } {
+        site.desk.entry.forward_to(req, site.desk.child.router())
+    }
+    response.with_header("X-Quote-Desk", OFFICE)
+}

@@ -1,0 +1,116 @@
+namespace library
+
+priv fn draft(title: str) -> Draft {
+    Draft { title: title.clone(), author: "Author", year: 2026 }
+}
+
+test "repository migrations and versioned writes are shared by both presentations" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        assert migrate()? == 3
+        assert migrate()? == 0
+        let queue = repo.Queue.new<Command, Result<Reply, Failure>>(8)?
+        defer queue.release()
+        let sender = queue.sender()
+        defer sender.release()
+        let source = book_source()?
+        scope {
+            let owner = fork { run(queue, source) }
+            defer { queue.close(); std.tasks.Task.join_ok<()>(move owner) }
+            let clients = endpoint.Links.new()
+            defer clients.release()
+            provide { Repository(sender, sender, clients, .None) } {
+                assert Books.list(Search {})?.entries.is_empty()
+                assert Books.authors(AuthorQuery {})?.summaries.is_empty()
+                let created = Books.create(draft("A book with ' quotes"))?
+                assert created.version == 1 && created.id > 0
+                assert Books.get(created.id)? == created
+                assert Books.authors(AuthorQuery {})?.summaries == [
+                    Author { author: "Author", books: 1, years: 1, earliest: 2026, latest: 2026 },
+                ]
+                assert Books.authors(AuthorQuery { search: Search { to_year: .Some(2025) } })?.summaries.is_empty()
+                assert Books.list(Search {})?.entries == [created.clone()]
+                assert Books.list(Search { anchor: created.id })?.entries.is_empty()
+                let updated = Books.update(created.id, 1, draft("Second"))?
+                assert updated.title == "Second" && updated.version == 2
+                assert (try Books.update(created.id, 1, draft("Conflict"))) == .Err(Failure.Stale)
+                assert (try Books.delete(created.id, 1)) == .Err(Failure.Stale)
+                assert Books.get(created.id)? == updated
+                Books.delete(created.id, 2)?
+                assert (try Books.get(created.id)) == .Err(Failure.Missing)
+                assert (try Books.delete(created.id, 2)) == .Err(Failure.Missing)
+                assert Books.create(draft("Next"))?.id > created.id
+            }
+        }
+    }
+}
+
+test "one draft parser permits only editable fields" {
+    let result = validate([("title", " River "), ("author", " Author "), ("year", "2026"), ("id", "1")])
+    assert result == .Ok(draft("River"))
+    let bad = validate([("title", "  "), ("year", "-5")])
+    assert bad.is_err()
+}
+
+test "edits share full validation and never allow overwriting protected fields" {
+    let book = Book { id: 5, title: "Original", author: "Author", year: 2026, version: 8 }
+    assert validate_edit(book, [("title", " New "), ("version", "42"), ("id", "2")]) == .Ok(draft("New"))
+    assert validate_edit(book, []) == .Ok(draft("Original"))
+    assert validate_edit(book, [("author", "  ")]).is_err()
+    assert validate_edit(book, [("year", "2026"), ("year", "2027")]).is_err()
+    assert validate([("title", "New")]).is_err()
+}
+
+test "a stale last row rolls back every earlier revision in the same write" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _ = migrate()?
+        let source = book_source()?
+        let .Record(a) = execute(.Create(draft("Rain")), source)? else { assert false; return }
+        let .Record(b) = execute(.Create(draft("Snow")), source)? else { assert false; return }
+        let first = Revision { id: a.id, expected: a.version, draft: draft("Cloud") }
+        let second = Revision { id: b.id, expected: b.version + 1, draft: draft("Sun") }
+        assert (try apply_revisions([first.clone(), first.clone()])) is .Err(.Unavailable)
+        assert (try apply_revisions([first.clone(), second.clone()])) is .Err(.Stale)
+        assert find_book(a.id)? == .Some(a.clone())
+        assert find_book(b.id)? == .Some(b.clone())
+        second.expected = b.version
+        assert apply_revisions([second, first])? == 2
+        let .Some(cloud) = find_book(a.id)? else { assert false; return }
+        assert cloud.title == "Cloud" && cloud.version == 2
+        let .Some(sun) = find_book(b.id)? else { assert false; return }
+        assert sun.title == "Sun" && sun.version == 2
+    }
+}
+
+test "one statement for author totals and at most one more for all matching highlights" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _ = migrate()?
+        let source = book_source()?
+        let query = AuthorQuery { recent: 2, search: Search { from_year: .Some(2000) } }
+        provide { sql.QueryBudget(1) } {
+            assert author_report(source, query)?.summaries.is_empty()
+            assert sql.QueryBudgetCtrl.used() == 1
+        }
+        for i in 0..50 {
+            let name = "Author $i"
+            for year in [1999i64, 2003i64, 2002i64, 2001i64] {
+                let _ = sql"INSERT INTO books(title, author, year) VALUES('sample', $name, $year)".exec()?
+            }
+        }
+        provide { sql.QueryBudget(1) } {
+            let totals = author_report(source, AuthorQuery {})?
+            assert totals.summaries.len() == 50 && totals.titles.is_none()
+            assert sql.QueryBudgetCtrl.used() == 1
+        }
+        provide { sql.QueryBudget(2) } {
+            let result = author_report(source, query)?
+            assert sql.QueryBudgetCtrl.used() == 2 && result.summaries.len() == 50
+            let .Some(groups) = result.titles else { fail Failure.Unavailable }
+            assert groups.len() == 100
+            for item in result.summaries {
+                assert item.books == 3 && item.earliest == 2001 && item.latest == 2003
+                let pair = groups.many(item.author) ?? fail Failure.Unavailable
+                assert pair.len() == 2 && pair[0].year == 2003 && pair[1].year == 2002
+            }
+        }
+    }
+}

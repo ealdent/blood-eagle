@@ -1,0 +1,130 @@
+namespace mesh
+
+@derive(Copy, Eq, Show)
+pub enum Security { TrustedLoopback, Authenticated }
+
+/// A successful step can consume handshake bytes, produce a peer identity
+/// or append one record of verified application bytes. The adapter owns
+/// the per-slot protection state. The mesh owns all descriptors and buffers.
+@derive(Copy)
+pub struct Input {
+    pub peer: u64 = 0
+    pub progressed: bool = false
+    pub failed: bool = false
+    pub closed: bool = false
+}
+
+/// Slots are private to one mesh and recycled after release. An authenticated
+/// adapter must verify the configured identity before returning a peer ID.
+/// A zero peer means the handshake is still pending. Seal at most one
+/// 16 KiB record per call. Never send plaintext when a protected link fails.
+pub service Protection default Protection.Plain {
+    fn accepts(config: Config) -> bool
+    fn begin(slot: u64, expected: u64) -> bool
+    fn ingest(slot: u64, mut incoming: std.bytes.Bytes, mut outgoing: std.bytes.Bytes,
+        mut plain: std.bytes.Bytes) -> Input
+    fn seal(slot: u64, data: [u8], mut outgoing: std.bytes.Bytes) -> bool
+    fn finish(slot: u64, mut outgoing: std.bytes.Bytes)
+    fn release(slot: u64)
+}
+
+pub layer mesh.Protection.Plain: Protection {
+    @inline fn accepts(config: Config) -> bool { config.security == .TrustedLoopback }
+    @inline fn begin(_slot: u64, _expected: u64) -> bool { false }
+    @inline fn ingest(_slot: u64, mut _incoming: std.bytes.Bytes, mut _outgoing: std.bytes.Bytes,
+        mut _plain: std.bytes.Bytes) -> Input { Input { failed: true } }
+    @inline fn seal(_slot: u64, _data: [u8], mut _outgoing: std.bytes.Bytes) -> bool { false }
+    @inline fn finish(_slot: u64, mut _outgoing: std.bytes.Bytes) {}
+    @inline fn release(_slot: u64) {}
+}
+
+priv struct Protected {
+    slot: u64 = 64
+    peer: u64 = 0
+    started: bool = false
+    buffered: bool = false
+    incoming: std.bytes.Bytes = std.bytes.Bytes.new()
+    outgoing: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// At most 32 configured peers and 32 incomplete handshakes share one
+/// owner. Poll tokens remain monotonic across slot reuse.
+priv fn allocate(links: Map<u64, Link>) -> Protected {
+    let taken: [bool; 64] = [false; 64]
+    for link in links.values_view() {
+        if link.protected.slot < 64 { taken[link.protected.slot] = true }
+    }
+    let slot = 0u64
+    while slot < 64 && taken[slot] { slot += 1 }
+    Protected { slot }
+}
+
+/// The protection adapter may queue protocol responses even if no local
+/// publication is pending. Its buffers have independent admission limits.
+priv fn protected_input(mut link: Link, mut stats: Stats) -> bool needs { std.sys.Net, Protection } {
+    let initial = !link.protected.started
+    let slot = link.protected.slot
+    if initial {
+        if slot >= 64 || !Protection.begin(slot, link.expected) {
+            stats.rejected += 1
+            return false
+        }
+        link.protected.started = true
+    }
+    // Drain complete messages and buffered records before looking for EOF.
+    // A single read may have supplied more than one turn's frame budget.
+    if link.rx_start != 0 { return true }
+    if !link.protected.buffered {
+        if link.reading && !receive(link.fd, mut link.protected.incoming, 65_536) { return false }
+        if !initial && !link.reading { return true }
+    }
+    let result = Protection.ingest(slot, mut link.protected.incoming, mut link.protected.outgoing, mut link.rx)
+    if result.failed || link.protected.outgoing.len() > 262_144 ||
+        (result.peer == 0 && !link.rx.is_empty()) ||
+        (link.protected.peer != 0 && link.protected.peer != result.peer) ||
+        (result.peer != 0 && link.expected != 0 && result.peer != link.expected) {
+        stats.rejected += 1
+        return false
+    }
+    if result.closed { finish_link(mut link); return false }
+    link.protected.peer = result.peer
+    link.protected.buffered = result.progressed && !link.protected.incoming.is_empty()
+    true
+}
+
+priv fn protected_output(mut link: Link, now: u64) -> bool needs { std.sys.Net, Protection } {
+    if link.protected.outgoing.is_empty() && link.protected.peer != 0 && !link.tx.is_empty() {
+        let count = std.num.min(16_384u64, link.tx.len() - link.sent)
+        let data = link.tx.view_range(link.sent, link.sent + count)
+        if !Protection.seal(link.protected.slot, data, mut link.protected.outgoing) ||
+            link.protected.outgoing.is_empty() || link.protected.outgoing.len() > 65_536 { return false }
+        sent(mut link, count)
+    }
+    if link.protected.outgoing.is_empty() { return true }
+    let .Some(written) = send(link.fd, link.protected.outgoing, 0) else { return false }
+    if written > 0 {
+        link.protected.outgoing.consume(written)
+        link.last_tx = now
+    }
+    true
+}
+
+/// A clean shutdown gets one nonblocking attempt to deliver a protection
+/// trailer. Never append to a partial record or imply a delivery receipt.
+priv fn finish_link(mut link: Link) needs { std.sys.Net, Protection } {
+    if !link.protected.started { return }
+    let slot = link.protected.slot
+    if !link.failed && link.protected.peer != 0 && link.tx.is_empty() && link.protected.outgoing.is_empty() {
+        Protection.finish(slot, mut link.protected.outgoing)
+        if !link.protected.outgoing.is_empty() { let _ = send(link.fd, link.protected.outgoing, 0) }
+    }
+    Protection.release(slot)
+    link.protected.started = false
+    link.failed = true
+}
+
+/// Call before deregister and close on an orderly protected listener stop.
+pub fn Mesh.finish_using(mut m: Mesh) needs { std.sys.Net, Protection } {
+    let links = m.links.values_view_mut()
+    for link in mut links { finish_link(mut link) }
+}

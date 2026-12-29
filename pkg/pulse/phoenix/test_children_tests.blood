@@ -1,0 +1,139 @@
+namespace phxview
+
+test "rendered child mounts supply independent nested and sticky joins in display order" {
+    let clock = Child.new("shelf", "clock", "tick & \"tock\"")?
+    let tasks = Child.new("shelf", "tasks", "keep", .Sticky)?
+    let nested = clock.placeholder(true)?
+    let sticky = tasks.placeholder(true)?
+    let plain = Child.new("shelf", "notes", "notes")?.placeholder(false)?
+    let parent = controls_client(html.strict"""
+        <template><div id="tasks" data-phx-sticky="true" data-phx-session="ignore"></div></template>
+        <div data-phx-parent-id="other" id="distant" data-phx-session="ignored"></div>
+        $sticky$plain$nested
+        """?)?
+    let mounts = parent.children()?
+    assert mounts.len() == 2 && mounts[0].id == "tasks" && mounts[0].mode == .Sticky
+    assert mounts[1].id == "clock" && mounts[1].mode == .Nested
+    for id in ["", "unknown", "notes", "distant", "shelf"] {
+        assert (try parent.open_child(id)) is .Err(.UnknownTarget)
+    }
+    let params = std.json.Value.parse(r#"{"_csrf_token":"token"}"#)?
+    let (child, join) = parent.open_child("clock", params)?
+    assert !child.connected() && join.topic == "lv:clock" && join.payload.get_view("url").is_none()
+    assert join.payload.get("sticky")?.as_bool() == .Some(false)
+    let page = mounted()?
+    let wire = Projection.mount("clock", page)?
+    assert (try clock.join(3, "wrong", join, wire, page, { _ => true })) is .Err(.InvalidRoot)
+    assert (try clock.join(3, "shelf", join, wire, page, { _ => false })) is .Err(.InvalidTicket)
+    let reply = clock.join_payload(3, "shelf", join, wire, page, { received => received == params })?
+    let _ = child.joined(channels.Join { accept: true, response: reply })?
+    assert child.connected() && child.markup("first") == .Some("<p>&lt;One&gt;</p>")
+    assert child.id("first") == parent.id("toolbar") && parent.id("first").is_none()
+    let edit = step_forward(mut page)?
+    let _ = child.reply(wire.reply_payload(page, edit)?)?
+    assert child.markup("first") == .Some("<p>Two</p>") && parent.children()? == mounts
+
+    let (panel, keep) = parent.open_child("tasks")?
+    assert keep.payload.get("sticky")?.as_bool() == .Some(true)
+    let other = Projection.mount("tasks", page)?
+    let accepted = tasks.join_payload(3, "shelf", keep, other, page, { _ => true })?
+    let _ = panel.joined(channels.Join { accept: true, response: accepted })?
+    assert clock.leave(3, "lv:shelf") && !tasks.leave(3, "lv:shelf")
+    child.disconnect()
+    parent.disconnect()
+    assert (try parent.children()) is .Err(.NotJoined)
+    assert (try parent.open_child("tasks")) is .Err(.NotJoined)
+    assert panel.connected() && tasks.bound(3)
+    assert tasks.leave(3, "lv:tasks")
+}
+
+test "rendered child controls and explicit targets cannot dispatch to the parent component" {
+    let gate = Child.new("shelf", "clock", "ticket")?
+    let page = pulse.Session.mount<u64>(0, { _ =>
+        let frame = pulse.Frame.new()
+        frame.add("active", html.strict"""
+            <div><button id="alarm" type="button" phx-click="snooze">Later</button></div>
+            <form id="set" action="/clock" method="post" phx-submit="save">
+              <input name="when" value="seven">
+            </form>
+            <div id="deeper" data-phx-parent-id="clock" data-phx-session="next"></div>
+            """?)?
+        frame
+    })?
+    let wire = Projection.mount("clock", page)?
+    let document = gate.document(wire, page, true)?
+    let body = html.strict"""
+        $document
+        <button id="outer" type="button" phx-click="change" phx-target="#clock">Change clock</button>
+        <button id="inner" type="button" phx-click="change" phx-target="#alarm">Change alarm</button>
+        <button id="menu" type="button" phx-click="menu">Menu</button>
+        """?
+    assert read_form(body, "set")?.encoded()? == "when=seven"
+    let parent = controls_client(body)?
+    assert parent.children()?.len() == 1
+    assert (try parent.open_child("deeper")) is .Err(.UnknownTarget)
+    for id in ["outer", "inner", "alarm"] {
+        assert (try parent.trigger(id)) is .Err(.UnknownTarget)
+    }
+    assert parent.trigger("menu")?.topic == "lv:shelf"
+    let missing = try {
+        let _ = parent.submit_form("set")?
+        false
+    } catch { TestFormError.MissingForm => true, _ => ? }
+    assert missing
+    let (child, join) = parent.open_child("clock")?
+    let payload = gate.join_payload(7, "shelf", join, wire, page, { _ => true })?
+    let _ = child.joined(channels.Join { accept: true, response: payload })?
+    let .Event(click) = gate.read(7, "shelf", child.trigger("alarm")?, wire)? else { fail Error.InvalidMessage }
+    assert click.name == "snooze" && child.submit_form("set")?.topic == "lv:clock"
+    let deeper = child.children()?
+    assert deeper.len() == 1 && deeper[0].id == "deeper"
+}
+
+test "rendered child discovery uses the current ticket and rejects removed or ambiguous roots" {
+    let first = Child.new("shelf", "clock", "old")?
+    let last = Child.new("shelf", "clock", "new")?
+    let parent = controls_client(first.placeholder(true)?)?
+    let (_, stale) = parent.open_child("clock")?
+    let updated = last.placeholder(true)?
+    parent.apply(member("c", member("1", member("0", string(updated.as_str().to_owned())))))?
+    let (_, fresh) = parent.open_child("clock")?
+    let page = mounted()?
+    let wire = Projection.mount("clock", page)?
+    assert (try last.join(7, "shelf", stale, wire, page, { _ => true })) is .Err(.InvalidTicket)
+    let _ = last.join(7, "shelf", fresh, wire, page, { _ => true })?
+    parent.apply(member("c", member("1", member("0", string("<p>Removed</p>")))))?
+    assert parent.children()?.is_empty() && (try parent.open_child("clock")) is .Err(.UnknownTarget)
+    let twice = controls_client(html.strict"$updated<span id=\"clock\"></span>"?)?
+    assert (try twice.open_child("clock")) is .Err(.UnknownTarget)
+    let invalid = controls_client(html.strict"""
+        <div id="invalid" data-phx-parent-id="shelf" data-phx-sticky="true" data-phx-session="x"></div>
+        """?)?
+    assert (try invalid.children()) is .Err(.InvalidRoot)
+    let missing = controls_client(html.strict"<div id=\"child\" data-phx-sticky=\"true\" data-phx-session=\"\"></div>"?)?
+    assert (try missing.children()) is .Err(.InvalidTicket)
+}
+
+test "rendered child mounts follow stream order and removal" {
+    let stream = Stream.new("weather", "observations", "records")?
+    let session = stream_fixture(stream)?
+    let wire = Projection.mount("weather", session)?
+    let parent = TestClient.new("weather")?
+    let first = Child.new("weather", "north", "one")?
+    let second = Child.new("weather", "south", "two")?
+    let initial = stream.batch()
+    initial.insert("a", first.placeholder(true)?)?
+    initial.insert("b", second.placeholder(true)?)?
+    let payload = wire.join_stream_payload(session, [initial])?
+    let _ = parent.joined(channels.Join { accept: true, response: payload })?
+    let mounted_children = parent.children()?
+    assert mounted_children.len() == 2 && mounted_children[0].id == "north"
+    let reorder = stream.batch()
+    reorder.move_to("b", second.placeholder(true)?, .Some(0))?
+    let _ = parent.reply(wire.stream_payload(session, [reorder])?)?
+    assert parent.children()?[0].id == "south"
+    let remove = stream.batch()
+    remove.delete("a")?
+    let _ = parent.reply(wire.stream_payload(session, [remove])?)?
+    assert parent.children()?.len() == 1 && (try parent.open_child("north")) is .Err(.UnknownTarget)
+}

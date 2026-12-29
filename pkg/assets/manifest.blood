@@ -1,0 +1,194 @@
+namespace assets
+
+pub const MANIFEST_NAME: str = "cache_manifest.json"
+pub const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024
+
+@derive(std.Json)
+pub struct Artifact {
+    pub logical_path: str
+    /// Gregorian seconds, matching the Phoenix cache manifest.
+    pub mtime: u64
+    pub size: u64
+    pub digest: str
+    pub sha512: str
+}
+
+/// Files available for a single negotiated HTTP representation.
+@derive(std.Json)
+pub struct Variant {
+    pub coding: str
+    pub files: Map<str, str> = Map.new()
+}
+
+@derive(std.Json)
+pub struct Manifest {
+    pub version: u64
+    pub latest: Map<str, str>
+    pub digests: Map<str, Artifact>
+    /// Ownership and content checks for precompressed files, keyed by the
+    /// uncompressed relative path. Older manifests can omit this extension.
+    pub gzip: Map<str, str> = Map.new()
+    /// Additional representations in server preference order.
+    pub variants: Vec<Variant> = []
+    /// Superseded sidecars are owned for cleanup, never for serving.
+    /// Unlike the active maps, the key includes the suffix.
+    pub retired: Map<str, str> = Map.new()
+    /// SHA-512 of logical files placed by a separate-output build.
+    /// Used to check replacements. Cleanup never deletes logical files.
+    pub copies: Map<str, str> = Map.new()
+}
+
+pub fn Manifest.empty() -> Manifest {
+    Manifest { version: 1, latest: Map.new(), digests: Map.new() }
+}
+
+priv fn timestamp() -> u64 needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns / 1_000_000_000i64
+    (62_167_219_200i64 + now).to_u64()
+}
+
+priv fn suffix_at(path: str) -> u64 {
+    let bytes: [u8] = path
+    std.bytes.find_byte2(bytes, 0, path.len(), '?', '#')
+}
+
+priv fn relative_name(path: str) -> str {
+    let start: u64 = if path.starts_with("/") { 1 } else { 0 }
+    path[start..suffix_at(path)]
+}
+
+priv fn suffix_size(suffix: str, version: bool) -> u64 {
+    suffix.len() + if version { 6u64 } else { 0u64 }
+}
+
+priv fn append_suffix(mut out: str, suffix: str, version: bool) {
+    if version {
+        out.push("?vsn=d")
+        if suffix.starts_with("?") {
+            out.push("&")
+            out.push(suffix[1..])
+            return
+        }
+    }
+    out.push(suffix)
+}
+
+/// Keep unknown paths and fragments intact. Relative inputs stay relative.
+pub fn Manifest.url(m: Manifest, path: str, version: bool = true) -> str {
+    let key = relative_name(path)
+    let .Some(found) = m.latest.get_view(key) else { return path.clone() }
+    let prefix = if path.starts_with("/") { "/" } else { "" }
+    let suffix: view str = path[suffix_at(path)..]
+    let out = std.text.with_capacity(prefix.len() + found.len() + suffix_size(suffix, version))
+    out.push(prefix)
+    out.push(found)
+    append_suffix(mut out, suffix, version)
+    out
+}
+
+pub fn Manifest.integrity(m: Manifest, path: str) -> Option<str> {
+    let key = relative_name(path)
+    let .Some(name) = m.latest.get_view(key) else { return .None }
+    let .Some(artifact) = m.digests.get_view(name) else { return .None }
+    .Some("sha512-${artifact.sha512}")
+}
+
+priv fn hash_format(value: str) -> bool {
+    if value.len() != 88 { return false }
+    let bytes: [u8; 64] = [0u8; 64]
+    let n = std.enc.base64_decode_into(value, .Standard, mut bytes) ?? return false
+    n == 64
+}
+
+// Compare the fingerprinted name without constructing it. Use byte
+// offsets since a malformed manifest can split a UTF-8 character here.
+@budget(max_heap_allocs: 0)
+priv fn valid_artifact(name: str, row: Artifact) -> bool {
+    let raw = row.logical_path
+    if !logical(raw) || excluded(raw) || !logical(name) || name.len() != raw.len() + 33 ||
+        row.digest.len() != 32 || !std.enc.is_lower_hex(row.digest) { return false }
+    let at = extension_at(raw)
+    let original: [u8] = raw
+    let file: [u8] = name
+    file[at] == '-' && std.bytes.eq(original[0..at], file[0..at]) &&
+        std.bytes.eq(row.digest, file[at+1..at+33]) && std.bytes.eq(original[at..], file[at+33..]) &&
+        hash_format(row.sha512)
+}
+
+priv fn known(path: str, sources: Set<str>, m: Manifest) -> bool {
+    logical(path) && (sources.contains(path) || m.digests.contains(path))
+}
+
+priv fn validate_files(
+    files: Map<str, str>, suffix: str, sources: Set<str>, m: Manifest,
+) fails { Error } {
+    for value in files.values_view() { if !hash_format(value) { fail .InvalidManifest } }
+    for path in files.keys_view() {
+        if !known(path, sources, m) || path.len() + suffix.len() > MAX_LOGICAL_BYTES ||
+            (!m.retired.is_empty() && m.retired.contains("$path$suffix")) { fail .InvalidManifest }
+    }
+}
+
+priv fn validate(m: Manifest) fails { Error } {
+    if m.version != 1 { fail .InvalidManifest }
+    let sources_with_history: Set<str> = Set.new()
+    let paths = m.digests.keys_view()
+    let artifacts = m.digests.values_view()
+    for i in 0..paths.len() {
+        let row = artifacts[i]
+        let _ = sources_with_history.insert(row.logical_path.clone())
+        if !valid_artifact(paths[i], row) { fail .InvalidManifest }
+    }
+    let sources = m.latest.keys_view()
+    let names = m.latest.values_view()
+    for i in 0..sources.len() {
+        let .Some(row) = m.digests.get_view(names[i]) else { fail .InvalidManifest }
+        if row.logical_path != sources[i] { fail .InvalidManifest }
+    }
+    for path in m.copies.keys_view() {
+        if !m.latest.contains(path) { fail .InvalidManifest }
+    }
+    for hash in m.copies.values_view() { if !hash_format(hash) { fail .InvalidManifest } }
+    validate_files(m.gzip, ".gz", sources_with_history, m)?
+    if m.variants.len() > MAX_VARIANTS { fail .InvalidManifest }
+    for i in 0..m.variants.len() {
+        let variant = m.variants[i]
+        if variant.coding == "gzip" { fail .InvalidManifest }
+        let suffix = sidecar_suffix(variant.coding) ?? fail .InvalidManifest
+        for j in 0..i {
+            if m.variants[j].coding == variant.coding { fail .InvalidManifest }
+        }
+        validate_files(variant.files, suffix, sources_with_history, m)?
+    }
+    for hash in m.retired.values_view() { if !hash_format(hash) { fail .InvalidManifest } }
+    for file in m.retired.keys_view() {
+        let at = file.rfind(".") ?? fail .InvalidManifest
+        if !logical(file) || !known(file[0..at], sources_with_history, m) { fail .InvalidManifest }
+        let ext: view str = file[at..]
+        if ext == ".gz" || ext == ".br" { continue }
+        if !ext.starts_with(".eagle-") { fail .InvalidManifest }
+        let coding: view str = ext[7..]
+        if !valid_coding(coding) || coding == "gzip" || coding == "br" { fail .InvalidManifest }
+    }
+}
+
+pub fn read(root: str) -> Manifest needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    check_root(root)?
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow("$root/$MANIFEST_NAME", MAX_MANIFEST_BYTES)?
+    let text = bytes.to_str() ?? fail .InvalidManifest
+    let manifest = std.json.decode<Manifest>(text) ?? fail .InvalidManifest
+    validate(manifest)?
+    manifest
+}
+
+priv fn load(root: str) -> Manifest needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    check_root(root)?
+    if !std.sys.Fs.exists("$root/$MANIFEST_NAME")? { return Manifest.empty() }
+    read(root)?
+}
+
+priv fn serialize(m: Manifest) -> str fails { Error } {
+    let text = std.json.encode(m)
+    if text.len() > MAX_MANIFEST_BYTES { fail .Limit }
+    text
+}

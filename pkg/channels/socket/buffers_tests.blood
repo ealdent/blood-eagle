@@ -1,0 +1,65 @@
+namespace socket
+
+test "an idle socket releases a large allocation with no lingering logical bytes" {
+    let spare = std.bytes.Bytes.new()
+    let small = std.bytes.Bytes.with_capacity(WRITE_BATCH_BYTES)
+    recover_buffer(mut small, mut spare)
+    assert small.cap() == WRITE_BATCH_BYTES && spare.cap() == 0
+    let large = std.bytes.Bytes.with_capacity(SPARE_LIMIT)
+    large.push_str("private")
+    large.clear()
+    recover_buffer(mut large, mut spare)
+    assert spare.cap() == SPARE_LIMIT && spare.is_empty()
+    assert large.cap() == 0 && large.is_empty()
+    small.push_str("next")
+    reuse_buffer(mut small, mut spare)
+    assert small.cap() == SPARE_LIMIT && std.bytes.to_str(small.view_of())? == "next"
+    assert spare.cap() == WRITE_BATCH_BYTES && spare.is_empty()
+    recover_buffer(mut small, mut spare)
+    assert small.cap() == WRITE_BATCH_BYTES && std.bytes.to_str(small.view_of())? == "next"
+    assert spare.cap() == SPARE_LIMIT && spare.is_empty()
+}
+
+test "overlapping buffers release independently and never pool arbitrarily large allocations" {
+    let spare = std.bytes.Bytes.with_capacity(WRITE_BATCH_BYTES + 1)
+    let a = std.bytes.Bytes.with_capacity(WRITE_BATCH_BYTES + 7)
+    let b = std.bytes.Bytes.with_capacity(SPARE_LIMIT)
+    let c = std.bytes.Bytes.with_capacity(SPARE_LIMIT + 1)
+    let bytes = Vec.filled<u8>(WRITE_BATCH_BYTES + 2, 9)
+    a.push_bytes(bytes)
+    c.push_str("unfinished")
+    recover_buffer(mut a, mut spare)
+    assert a.len() == bytes.len() && a.cap() == WRITE_BATCH_BYTES + 7
+    recover_buffer(mut b, mut spare)
+    assert b.cap() == 0 && spare.cap() == SPARE_LIMIT
+    a.consume(3)
+    recover_buffer(mut a, mut spare)
+    assert a.len() == bytes.len() - 3 && a.cap() <= WRITE_BATCH_BYTES && a.byte(0) == 9
+    recover_buffer(mut c, mut spare)
+    assert c.cap() <= WRITE_BATCH_BYTES && std.bytes.to_str(c.view_of())? == "unfinished"
+    assert spare.cap() == SPARE_LIMIT && spare.is_empty()
+    reuse_buffer(mut c, mut spare)
+    assert c.cap() == SPARE_LIMIT && std.bytes.to_str(c.view_of())? == "unfinished"
+    assert spare.is_empty()
+}
+
+test "recovery preserves a fragmented message, its deadline and the next partial header" {
+    let server = start(Options { fragment_ms: 200 })
+    let c = Client { fd: 10, token: 5, timer: 0, until_ms: 100, mode: .WebSocket }
+    provide { Accepted, channels.Guard.Allow } {
+        let body = Vec.filled<u8>(WRITE_BATCH_BYTES + 13, 12)
+        c.rx = fragment(false, 2, body)
+        let ping = fragment(true, 9, "ok")
+        c.rx.push_bytes(ping.view_range(0, 3))
+        let peak = c.rx.cap()
+        websocket_frames(mut server, mut c, tick(5))
+        assert peak > WRITE_BATCH_BYTES && server.spare_rx.cap() == peak && server.spare_rx.is_empty()
+        assert c.rx.cap() <= WRITE_BATCH_BYTES && c.rx.len() == 3
+        assert c.fragments.count == 1 && c.fragments.body == body && deadline(c) == 205
+        c.rx.push_bytes(ping.view_range(3, ping.len()))
+        websocket_frames(mut server, mut c, tick(10))
+        assert c.rx.is_empty() && c.fragments.count == 1 && deadline(c) == 205
+        let .Frame { frame, .. } = http.ws_decode_frame(c.tx, 125) else { assert false; return }
+        assert frame.opcode == http.WS_OPCODE_PONG && std.bytes.to_str(frame.payload)? == "ok"
+    }
+}

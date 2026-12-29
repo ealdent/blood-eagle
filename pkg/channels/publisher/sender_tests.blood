@@ -1,0 +1,108 @@
+namespace publisher
+
+test "broadcast origins fit an existing event slot and charge only retained strings" {
+    assert std.mem.size_of<Sender>() + std.mem.size_of<str>() + 8 <= std.mem.size_of<Target>()
+    let p = Publisher.new(Config { messages: 2, bytes: 12 })?
+    defer p.release()
+    let wrong = Publisher.new()?
+    defer wrong.release()
+    assert start(p, Owner { first: 1 }, false, .None)
+    assert start(wrong, Owner { first: 2 }, false, .None)
+    provide { Public, channels.Guard.Allow, channels.Inbox.Ignore, channels.Calls.Ignore } {
+        let h = channels.Hub.new(channels.Limits {})
+        let peer = room(mut h)
+        let other = room(mut h)
+        let .Some(m) = h.member_reference(peer, "room") else { assert false; return }
+        m.reply_ref = .Some("irrelevant-reply-reference")
+        m.event = "irrelevant-event"
+        let .Some(to) = p.target(peer, m) else { assert false; return }
+        assert wrong.broadcast_from(.Local, to, "room", event("x")) == .Invalid
+        assert p.broadcast_from(.Cluster, to, "room", event("x")) == .Unavailable
+        assert p.broadcast_from(.Local, to, "", event("x")) == .Invalid
+        assert p.broadcast_from(.Local, to, "room", event("phx_close")) == .Invalid
+        assert p.broadcast_from(.Local, to, "room", event("xx")) == .TooLarge
+        assert p.broadcast_from(.Local, to, "room", event("x")) == .Queued(1)
+        assert p.stats().bytes == 12 && p.pending() == 1
+        assert p.broadcast_from(.Local, to, "room", event("x")) == .Full
+        drain(p, mut h)
+        assert h.pop(peer).is_none() && text(mut h, other) == r#"[null,null,"room","x",{}]"#
+        assert p.stats().bytes == 0 && p.pending() == 0 && p.stats().delivered == 1
+        assert p.stats().rejected == 5 && wrong.stats().rejected == 1
+        p.close()
+        assert p.broadcast_from(.Local, to, "room", event("x")) == .Closed
+    }
+}
+
+test "publisher server origins preserve order, scope and same socket sibling delivery" {
+    let p = Publisher.new()?
+    defer p.release()
+    provide { Public, channels.Guard.Allow, channels.Inbox.Ignore, channels.Calls.Ignore } {
+        let h = channels.Hub.new(channels.Limits {})
+        assert h.replicate(1, 11) && h.attach(2, 22)
+        assert start(p, Owner { first: 1 }, true, .None)
+        let peer = room(mut h)
+        let other = room(mut h)
+        assert h.receive(peer, r#"["2","2","other","phx_join",{}]"#, false) == .Accepted
+        assert text(mut h, peer).contains("ok")
+        let .Some(m) = h.member_reference(peer, "other") else { assert false; return }
+        let .Some(sibling) = p.target(peer, m) else { assert false; return }
+        let .Some(direct_ref) = h.member_reference(peer, "room") else { assert false; return }
+        let .Some(direct) = p.target(peer, direct_ref) else { assert false; return }
+        assert p.broadcast_from(.Local, direct, "room", event("first")) == .Queued(1)
+        assert p.broadcast_from(.Cluster, sibling, "room", event("second")) == .Queued(2)
+        assert p.broadcast(.Local, "room", event("last"), .Some(peer)) == .Queued(3)
+        drain(p, mut h)
+        assert text(mut h, peer).contains("second") && h.pop(peer).is_none()
+        for name in ["first", "second", "last"] { assert text(mut h, other).contains(name) }
+        assert h.pop(other).is_none() && p.stats().applied == 3 && p.stats().delivered == 4
+        let items = h.publications() ?? []
+        assert items.len() == 1 && items[0].event == "second" && items[0].topic == "room"
+    }
+}
+
+test "sender authorization and replacement are checked after queue admission" {
+    let p = Publisher.new()?
+    defer p.release()
+    provide { Public, channels.Inbox.Ignore, channels.Calls.Ignore } {
+        let h = channels.Hub.new(channels.Limits {})
+        assert h.watch_broadcasts(pubsub.Selection { topics: ["room"] })
+        assert h.replicate(1, 11) && h.attach(2, 22)
+        assert start(p, Owner { first: 1 }, true, .None)
+        let peer = room(mut h)
+        let other = room(mut h)
+        let m = channels.Message { topic: "room", event: "phx_join", join_ref: .Some("1"), generation: 1 }
+        assert h.current(peer, m)
+        let .Some(to) = p.target(peer, m) else { assert false; return }
+        assert p.broadcast_from(.Cluster, to, "room", event("denied")) == .Queued(1)
+        provide { Revoked } { drain(p, mut h) }
+        assert p.broadcast_from(.Cluster, to, "room", event("replaced")) == .Queued(2)
+        assert h.receive(peer, r#"["1","1","room","phx_join",{}]"#, false) == .Accepted
+        assert text(mut h, peer).contains("phx_close") && text(mut h, peer).contains("ok")
+        provide { channels.Guard.Allow } { drain(p, mut h) }
+        assert p.stats().stale == 2 && p.stats().delivered == 0 && p.stats().applied == 0
+        assert p.pending() == 0 && p.stats().bytes == 0
+        assert h.pop(peer).is_none() && h.pop(other).is_none()
+        assert !h.has_broadcasts() && !h.has_publications()
+    }
+}
+
+test "the owner refuses a broadcast from a sender with a full mailbox before recording public traffic" {
+    let p = Publisher.new()?
+    defer p.release()
+    provide { Public, channels.Guard.Allow, channels.Inbox.Ignore, channels.Calls.Ignore } {
+        let h = channels.Hub.new(channels.Limits { queue_packets: 1 })
+        assert h.watch_broadcasts(pubsub.Selection { topics: ["room"] })
+        assert h.replicate(1, 11) && h.attach(2, 22)
+        assert start(p, Owner { first: 1 }, true, .None)
+        let peer = room(mut h)
+        let other = room(mut h)
+        let .Some(m) = h.member_reference(peer, "room") else { assert false; return }
+        let .Some(to) = p.target(peer, m) else { assert false; return }
+        for name in ["first", "second"] { assert p.push(to, event(name)) is .Queued(_) }
+        assert p.broadcast_from(.Cluster, to, "room", event("never")) == .Queued(3)
+        drain(p, mut h)
+        assert h.full(peer) && !h.full(other)
+        assert h.pop(other).is_none() && !h.has_broadcasts() && !h.has_publications()
+        assert p.pending() == 0 && p.stats().applied == 1 && p.stats().failed == 2
+    }
+}

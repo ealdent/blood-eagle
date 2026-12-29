@@ -1,0 +1,111 @@
+namespace eagle
+
+priv fn lock_path(project: generator.Project) -> str needs { std.sys.Fs } fails { generator.Error, std.sys.IoError } {
+    if project.layout != "member" { return "package.lock" }
+    let dir = std.sys.Fs.resolve(".")?
+    loop {
+        if std.sys.Fs.exists(std.path.join(dir, "workspace.blood"))? {
+            return std.path.join(dir, "package.lock")
+        }
+        let parent = std.path.parent(dir) ?? break
+        if parent == dir { break }
+        dir = parent.clone()
+    }
+    fail error("cannot find the enclosing Blood Eagle workspace")
+}
+
+priv fn release_options(args: Vec<str>) -> assets.Options fails { generator.Error } {
+    let options = assets.Options {}
+    for i in 1..args.len() {
+        if !compression_flag(mut options, args[i]) { fail error("unknown release option ${args[i]}") }
+    }
+    options
+}
+
+priv fn copy_public(root: str, destination: str, options: assets.Options = assets.Options {}) needs {
+    std.sys.Fs, std.sys.Clock
+} fails { assets.Error, std.sys.IoError } {
+    // Match the generated file server's maximum buffered response.
+    let settings = options
+    settings.limits.max_file_bytes = 16_777_216
+    let _ = assets.digest_to(root, destination, settings)?
+}
+
+priv fn existing_bundle(app: str) -> bool needs { std.sys.Fs } fails { generator.Error, std.sys.IoError } {
+    let root = "build/release"
+    if !std.sys.Fs.exists(root)? { return false }
+    if std.sys.Fs.stat(root)?.kind != .Dir { fail error("expected a directory at $root") }
+    if !std.sys.Fs.exists("$root/eagle.json")? || generator.read(read_file("$root/eagle.json")?)?.name != app {
+        fail error("build/release already exists and does not belong to $app")
+    }
+    true
+}
+
+priv fn publish_release(stage: str, backup: str, app: str) needs {
+    std.sys.Fs, std.sys.Stdio
+} fails { generator.Error, std.sys.IoError } {
+    let root = "build/release"
+    let prior = existing_bundle(app)?
+    if prior {
+        if std.sys.Fs.exists(backup)? { fail error("previous release path is occupied") }
+        std.sys.Fs.rename(root, backup)?
+    }
+    std.sys.Fs.rename(stage, root) catch {
+        err => {
+            if prior { std.sys.Fs.rename(backup, root) ?? fail error("publish failed, previous release preserved at $backup") }
+            fail err
+        },
+    }
+    if prior { std.sys.Stdio.write_out("Previous release preserved at $backup\n")? }
+}
+
+priv fn release(options: assets.Options) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random, std.sys.Clock
+} fails { generator.Error, std.sys.IoError } {
+    let manifest = read_file(generator.MANIFEST)?
+    let project = generator.read(manifest)?
+    if project.is_library() { fail error("package the application that uses this data library") }
+    let path = lock_path(project)?
+    if !std.sys.Fs.exists(path)? { fail error("run eagle deps before packaging a release") }
+    let lock = read_file(path)?
+    if std.sys.Fs.exists("build")? && std.sys.Fs.stat("build")?.kind != .Dir {
+        fail error("expected a directory at build")
+    }
+    std.sys.Fs.make_dir_all("build")?
+    let _ = existing_bundle(project.name)?
+    let nonce = std.enc.hex_str(std.sys.Random.bytes(12) ?? fail error("cannot create private staging directory"))
+    let stage = "build/release-$nonce.pending"
+    let backup = "build/release-$nonce.previous"
+    std.sys.Fs.create_dir_mode(stage, 448)?
+    let published = false
+    defer { if !published { std.sys.Fs.remove_tree(stage) ?? () } }
+    let output = "./$stage/${project.name}"
+    let status = child("blood", ["build", "${project.name}.main", "--release", "-o", output], false)?
+    if status != 0 { return status }
+    let container = false
+    for feature in project.features {
+        if feature.kind == "release" && feature.options == ["docker"] { container = true }
+        if feature.kind != "assets" { continue }
+        if std.sys.Fs.stat("priv")?.kind != .Dir { fail error("expected a directory at priv") }
+        copy_public("priv/static", "$stage/priv/static", options) catch {
+            std.sys.IoError { kind, path } => fail error("$path ${kind.message()}"),
+            err => fail error("cannot package public files: ${std.text.show(err)}"),
+        }
+    }
+    // Keep the Dockerfile allowlist identical whether or not static files
+    // were installed before generating the release.
+    if container { std.sys.Fs.make_dir_all("$stage/priv/static")? }
+    if read_file(path)? != lock || read_file(generator.MANIFEST)? != manifest {
+        fail error("project or lock changed during build, rerun eagle release")
+    }
+    std.sys.write_text("$stage/eagle.json", manifest)?
+    std.sys.write_text("$stage/package.lock", lock)?
+    if std.sys.Fs.exists("RELEASE.md")? {
+        let guide = read_file("RELEASE.md")?
+        std.sys.write_text("$stage/RELEASE.md", guide)?
+    }
+    publish_release(stage, backup, project.name)?
+    published = true
+    std.sys.Stdio.write_out("Release executable ./build/release/${project.name}\n")?
+    0
+}

@@ -1,0 +1,109 @@
+namespace routes
+
+priv fn explain_outer() -> Vec<Route> fails { DeclarationError } {
+    let scope = Scope { prefix: "/{tenant}", through: [Pipeline {
+        name: "docs", steps: ["stamp", "session"], services: ["Accounts"],
+        sources: [Source { stage: "session", file: "site/session.blood", symbol: "open" }],
+    }] }
+    scope.forward(Forward {
+        first_id: 10, path: "/library", handler: "portal", methods: [.Get],
+        source: "site.blood:5", focused_test: "navigation", max_body: .Some(4096),
+    })?
+}
+
+test "link explanations list every selected declaration in order and omit request data" {
+    let outer = matcher(explain_outer()?)?
+    let middle = matcher(Scope {}.forward(Forward {
+        first_id: 30, path: "/manual", handler: "manual", methods: [.Get],
+    })?)?
+    let inner = matcher(translations())?
+    let portal = CheckMount { first_id: 10, child: middle }
+    let manual = CheckMount { first_id: 30, child: inner }
+    let example = LinkExample {
+        target: "/tenant-secret/library/manual/fr/docs/private?key=secret#hidden",
+        method: .Head, expected: .Some(55), source: "nav.blood:2",
+    }
+    let plain = outer.explain_link(example, [portal, manual])
+    assert !plain.contains("secret") && !plain.contains("private") && !plain.contains("hidden")
+    let report = std.json.decode<LinkExplanation>(plain)?
+    assert report.ok && report.custom_rule == .NotRequested && report.issue.is_none()
+    assert report.method == "HEAD" && report.source == "nav.blood:2" && report.expected == .Some(55)
+    assert report.steps.len() == 3 && report.steps[0].method == "GET"
+    assert report.steps[0].id == .Some(11) && report.steps[0].handler == "portal"
+    assert report.steps[0].forward_prefix == "/{tenant}/library" && report.steps[0].max_body == .Some(4096)
+    assert report.steps[0].pipelines == ["docs"] && report.steps[0].middleware == ["stamp", "session"]
+    assert report.steps[0].services == ["Accounts"] && report.steps[0].sources[0].symbol == "open"
+    assert report.steps[1].id == .Some(31) && report.steps[1].handler == "manual"
+    assert report.steps[2].id == .Some(55) && report.steps[2].focused_test == "translated docs"
+    let calls = 0u64
+    let custom = outer.explain_link_where(example, { hit =>
+        calls += 1
+        available(hit, ["fr"])
+    }, [portal, manual])
+    assert calls == 1 && !custom.contains("secret") && !custom.contains("private") && !custom.contains("hidden")
+    let detail = std.json.decode<LinkExplanation>(custom)?
+    assert !detail.ok && detail.custom_rule == .Declined && detail.steps.len() == 3
+    assert std.json.decode<std.json.Value>(custom)?.get("custom_rule")? == string_value("Declined")
+    let issue = detail.issue ?? fail std.NotFound {}
+    assert issue.declined() && issue.depth == 2 && issue.actual == .Some(55)
+    assert outer.check_links_where([example.clone()], { hit => available(hit, ["fr"]) }, [portal, manual]) == [issue]
+}
+
+test "a failed declared check skips application code and a matching rule runs once" {
+    let outer = matcher(explain_outer()?)?
+    let inner = matcher(translations())?
+    let mount = CheckMount { first_id: 10, child: inner }
+    let calls = 0u64
+    for example in [
+        LinkExample { target: "/bad%xx" },
+        LinkExample { target: "/elsewhere" },
+        LinkExample { target: "/org/library/fr/docs/guide", method: .Post },
+        LinkExample { target: "/org/library/missing" },
+        LinkExample { target: "/org/library/old" },
+        LinkExample { target: "/org/library/en/docs/info", expected: .Some(55) },
+    ] {
+        let text = outer.explain_link_where(example, { _ => calls += 1; true }, [mount])
+        let trace = std.json.decode<LinkExplanation>(text)?
+        assert !trace.ok && trace.custom_rule == .Skipped && calls == 0
+        let first = trace.issue ?? fail std.NotFound {}
+        assert !first.declined() && first.index == 0
+        let count = if first.actual.is_some() { first.depth + 1 } else { first.depth }
+        assert trace.steps.len() == count
+    }
+    let example = LinkExample { target: "/org/library/fr/docs/guide" }
+    let report = outer.explain_link_where(example, { hit =>
+        calls += 1
+        available(hit, ["fr"])
+    }, [mount])
+    let yes = std.json.decode<LinkExplanation>(report)?
+    assert calls == 1 && yes.ok && yes.custom_rule == .Accepted && yes.issue.is_none()
+    let missing = std.json.decode<LinkExplanation>(outer.explain_link(example))?
+    assert !missing.ok && missing.custom_rule == .NotRequested && missing.steps.len() == 1
+    assert (missing.issue ?? fail std.NotFound {}).problem == .MissingChild
+    let wrong = CheckMount { first_id: 410, child: inner }
+    let mismatch = outer.explain_link_where(example, { _ => calls += 1; true }, [wrong])
+    let stopped = std.json.decode<LinkExplanation>(mismatch)?
+    assert !stopped.ok && stopped.custom_rule == .Skipped && calls == 1
+    assert stopped.steps.len() == 1 && (stopped.issue ?? fail std.NotFound {}).problem == .WrongMount
+}
+
+test "host selection precedes route explanations and only the configured host pattern is public" {
+    let sites = hosts([Host { pattern: "*.example.org", table: explain_outer()? }])?
+    let child = matcher(translations())?
+    let mount = CheckMount { first_id: 10, child }
+    let example = LinkExample { target: "/secret/library/en/docs/info?secret=private" }
+    let text = sites.explain_link("private.example.org", example, [mount])?
+    let trace = std.json.decode<LinkExplanation>(text)?
+    assert trace.ok && trace.steps[0].host_pattern == "*.example.org" && trace.steps[1].host_pattern == ""
+    assert !text.contains("private") && !text.contains("secret")
+    let calls = 0u64
+    let sni: [u8] = "other.example.org"
+    let bad = try sites.explain_link_where("private.example.org", example, { _ => calls += 1; true }, [mount], .Some(sni))
+    assert bad is .Err(HostError { status: 421 }) && calls == 0
+    assert (try sites.explain_link("unknown.test", example)) is .Err(HostError { status: 404 })
+    let accepted = sites.explain_link_where("private.example.org", example, { hit =>
+        calls += 1
+        hit.route.id == 56
+    }, [mount])?
+    assert calls == 1 && std.json.decode<LinkExplanation>(accepted)?.custom_rule == .Accepted
+}

@@ -1,0 +1,145 @@
+namespace routes
+
+priv fn inventory_portal() -> Vec<Route> fails { DeclarationError } {
+    let scope = Scope {
+        prefix: "/tenants/{tenant}", through: [Pipeline {
+            name: "reader", steps: ["account"], services: ["Access"],
+            sources: [Source { stage: "account", file: "access.blood", symbol: "check" }],
+        }],
+    }
+    scope.forward(Forward {
+        first_id: 20, path: "/admin", handler: "portal", methods: [.Get, .Post, .Head],
+        source: "site.blood:12", focused_test: "portal", max_body: .Some(128),
+    })?
+}
+
+test "mounted inventory follows nested root mounts and exposes missing methods at the correct depth" {
+    let outer = matcher(inventory_portal()?)?
+    let middle = matcher(Scope {}.forward(Forward {
+        first_id: 40, path: "/guide", handler: "guide", methods: [.Get],
+    })?)?
+    let inner = matcher(Scope {}.forward(Forward {
+        first_id: 60, path: "/", handler: "index", methods: [.Get],
+    })?)?
+    let leaf = matcher([
+        Route { id: 20, method: .Get, pattern: "/", handler: "home" },
+        Route { id: 21, method: .Get, pattern: "/entry/{id}", handler: "entry", source: "manual.blood:20" },
+        Route { id: 22, method: .Post, pattern: "/entry", handler: "create" },
+        Route { id: 23, method: .Delete, pattern: "/entry/{id}", handler: "delete" },
+        Route { id: 24, method: .Head, pattern: "/about", handler: "head" },
+        Route { id: 25, method: .Get, pattern: "/old", handler: "retired", warn_on_verify: true },
+    ])?
+    let chain: [CheckMount; 3] = [
+        CheckMount { first_id: 20, child: middle },
+        CheckMount { first_id: 40, child: inner },
+        CheckMount { first_id: 60, child: leaf },
+    ]
+    let catalog = std.json.decode<MountedInventory>(outer.inventory_through(chain)?)?
+    assert catalog.host_pattern.is_empty()
+    assert catalog.mounts.len() == 3 && catalog.routes.len() == 6
+    let top = catalog.mounts[0]
+    assert top.first_id == 20 && top.declarations.len() == 6
+    assert top.declarations[0].id == .Some(20) && top.declarations[5].id == .Some(33)
+    let front = top.declarations[1]
+    assert front.id == .Some(21) && front.forward_prefix == "/tenants/{tenant}/admin"
+    assert front.pipelines == ["reader"] && front.middleware == ["account"] && front.services == ["Access"]
+    assert front.source == "site.blood:12" && front.focused_test == "portal" && front.max_body == .Some(128)
+    assert front.sources[0].file == "access.blood" && front.sources[0].symbol == "check"
+    assert catalog.routes[0].pattern == .Some("/tenants/{tenant}/admin/guide")
+    assert catalog.routes[0].via == [21, 40, 60]
+    assert catalog.routes[1].pattern == .Some("/tenants/{tenant}/admin/guide/entry/{id}")
+    let entry = catalog.routes[1]
+    assert entry.declaration.pattern == "/entry/{id}" && entry.via == [21, 41, 61]
+    assert entry.declaration.id == .Some(21) && entry.declaration.source == "manual.blood:20"
+    assert catalog.routes[2].pattern.is_none() && catalog.routes[2].blocked_at == .Some(1)
+    assert catalog.routes[2].via.is_empty() && catalog.routes[3].blocked_at == .Some(0)
+    assert catalog.routes[3].via.is_empty()
+    assert catalog.routes[4].via == [33, 41, 61] && catalog.routes[4].blocked_at.is_none()
+    assert catalog.routes[4].declaration.method == "HEAD"
+    assert catalog.routes[5].declaration.warn_on_verify == .Some(true)
+    // An explicit HEAD route at the outer level and GET fallbacks in the
+    // children must select the same IDs in the catalog and the link check.
+    let link = LinkExample { method: .Head, target: "/tenants/one/admin/guide/about", expected: .Some(24) }
+    let check = std.json.decode<LinkExplanation>(outer.explain_link(link, chain))?
+    assert check.ok && check.steps.len() == 4
+    for i in 0..chain.len() { assert check.steps[i].id == .Some(catalog.routes[4].via[i]) }
+    let direct = std.json.decode<MountedInventory>(leaf.inventory_through([])?)?
+    assert direct.mounts.is_empty() && direct.routes[1].pattern == .Some("/entry/{id}")
+    assert direct.routes[1].via.is_empty() && direct.routes[2].blocked_at.is_none()
+}
+
+test "a forwarded declaration remains listed when a parent literal intercepts the path" {
+    let outer = inventory_portal()?
+    outer.push(Route {
+        id: 99, method: .Post, pattern: "/tenants/{tenant}/admin/logs/pinned", handler: "local", source: "site.blood:16",
+    })
+    let root = matcher(outer.clone())?
+    let child = matcher(child_table())?
+    let chain: [CheckMount; 1] = [CheckMount { first_id: 20, child }]
+    let catalog = std.json.decode<MountedInventory>(root.inventory_through(chain)?)?
+    assert catalog.routes[1].pattern == .Some("/tenants/{tenant}/admin/logs/{code}")
+    assert catalog.routes[1].declaration.id == .Some(45) && catalog.routes[1].via == [23]
+    let pinned = "/tenants/east/admin/logs/pinned"
+    let ordinary = "/tenants/east/admin/logs/7"
+    let picked = LinkExample { method: .Post, target: pinned.clone(), expected: .Some(45) }
+    let issues = root.check_links([
+        picked.clone(),
+        LinkExample { method: .Post, target: ordinary.clone(), expected: .Some(45) },
+    ], chain)
+    assert issues.len() == 1 && issues[0].problem == .WrongMount
+    let report = std.json.decode<LinkExplanation>(root.explain_link(picked, chain))?
+    assert !report.ok && report.steps[0].source == "site.blood:16"
+    assert (report.issue ?? fail std.NotFound {}) == issues[0]
+    provide { Parent(move outer, compile(child.declarations())?) } {
+        let selected = http.call(.Post, pinned)
+        assert std.bytes.to_str(selected.body.as_bytes())? == "parent"
+        let routed = http.call(.Post, ordinary)
+        assert std.bytes.to_str(routed.body.as_bytes())? == "45|/logs/7|||7|"
+    }
+}
+
+test "inventory declines unrelated IDs and mismatched forwarding pairs before displaying a chain" {
+    let table = inventory_portal()?
+    table[1].handler = "different"
+    let broken = matcher(move table)?
+    let root = matcher(inventory_portal()?)?
+    let child = matcher(child_table())?
+    let first = CheckMount { first_id: 20, child: broken }
+    let second = CheckMount { first_id: 20, child }
+    assert (try root.inventory_through([first, second])) is .Err(InvalidMount { depth: 1, first_id: 20 })
+    assert (try broken.inventory_through([second])) is .Err(InvalidMount { depth: 0, first_id: 20 })
+    let missing = CheckMount { first_id: 44, child }
+    assert (try root.inventory_through([second, missing])) is .Err(InvalidMount { depth: 1, first_id: 44 })
+    let absent = CheckMount { first_id: 200, child }
+    assert (try root.inventory_through([absent])) is .Err(InvalidMount { depth: 0, first_id: 200 })
+    let overflow = CheckMount { first_id: std.u32.MAX, child }
+    assert (try root.inventory_through([overflow])) is .Err(InvalidMount { depth: 0, first_id: std.u32.MAX })
+}
+
+test "hosted inventory selects the site first and includes only the configured alias" {
+    let child = matcher(child_table())?
+    let parent = hosts([
+        Host { pattern: "*.books.test", aliases: ["*.reader.test"], table: inventory_portal()? },
+        Host { pattern: "other.test", table: child_table() },
+    ])?
+    let chain: [CheckMount; 1] = [CheckMount { first_id: 20, child }]
+    let text = parent.inventory_through("private.reader.test:8443", chain)?
+    assert !text.contains("private") && !text.contains("8443")
+    let catalog = std.json.decode<MountedInventory>(text)?
+    assert catalog.host_pattern == "*.reader.test"
+    assert catalog.mounts[0].declarations[1].host_pattern == "*.reader.test"
+    assert catalog.routes[1].declaration.host_pattern.is_empty()
+    let bad = try {
+        let _ = parent.inventory_through("other.test", chain)?
+        false
+    } catch { InvalidMount { depth: 0, first_id: 20 } => true, err => fail err }
+    assert bad
+    let sni: [u8] = "other.test"
+    // An invalid mount must not mask a host rejection.
+    let missing = CheckMount { first_id: 999, child }
+    let rejected = try {
+        let _ = parent.inventory_through("east.reader.test", [missing], .Some(sni))?
+        false
+    } catch { HostError { status: 421 } => true, err => fail err }
+    assert rejected
+}

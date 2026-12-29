@@ -1,0 +1,191 @@
+namespace generator
+
+/// A prefix contributes only literal path segments to generated source.
+/// Keeping segments nonnumeric avoids shadowing generated integer IDs.
+priv fn check_prefix(path: str) fails { Error } {
+    if path == "/" { return }
+    if !path.starts_with("/") || path.ends_with("/") || path.contains("//") || path.len() > 256 {
+        fail reject("expected an absolute path such as /api/v2 without a trailing slash")
+    }
+    for segment in path[1..].clone().split("/") {
+        if segment.is_empty() || segment.len() > 64 || !lower(segment.byte(0)) {
+            fail reject("each path segment must start with a lowercase letter")
+        }
+        for i in 1..segment.len() {
+            let c = segment.byte(i)
+            if !lower(c) && !digit(c) && c != '-' && c != '_' {
+                fail reject("use lowercase letters, numbers, hyphens and underscores in paths")
+            }
+        }
+    }
+}
+
+/// Accept either the exact path or an UpperCamelCase web namespace.
+/// Persist the resolved path so changing a naming policy cannot move a URL.
+pub fn web_namespace(value: str) -> str fails { Error } {
+    if value.starts_with("/") {
+        check_prefix(value)?
+        return value.clone()
+    }
+    if value.is_empty() || value.len() > 256 || value.starts_with(".") || value.ends_with(".") || value.contains("..") { fail reject("expected a namespace or an absolute path") }
+    let path = ""
+    for segment in value.split(".") {
+        if !type_name(segment) { fail reject("expected a namespace such as Admin.Library or a path such as /staff") }
+        path.push("/")
+        path.push(snake(segment))
+    }
+    check_prefix(path)?
+    path
+}
+
+priv fn validate_mount(f: Feature) fails { Error } {
+    if !f.web_prefix.is_empty() {
+        if !web_feature(f.kind) && f.kind != "pulse" && f.kind != "resource" && f.kind != "auth" {
+            fail reject("a web namespace requires an auth, JSON, HTML, Pulse or resource generator")
+        }
+        check_prefix(f.web_prefix)?
+    }
+    if !f.api_prefix.is_empty() {
+        if f.kind != "json" && f.kind != "resource" { fail reject("an API prefix requires JSON routes") }
+        check_prefix(f.api_prefix)?
+    }
+}
+
+priv fn web_base(f: Feature) -> str {
+    if f.web_prefix == "/" { "" } else { f.web_prefix.clone() }
+}
+
+priv fn api_base(p: Project, f: Feature) -> str {
+    let prefix = if !f.api_prefix.is_empty() { f.api_prefix.clone() } else { p.api_prefix.clone() }
+    if prefix == "/" { return "" }
+    if prefix.is_empty() { "/api" } else { prefix }
+}
+
+priv fn route_prefix(p: Project, f: Feature) -> str {
+    if f.kind == "json" { "${api_base(p, f)}${web_base(f)}" } else { web_base(f) }
+}
+
+/// A Pulse page links back to its HTML presentation. Reuse that page's
+/// mount when adding Pulse behavior later, and never rewrite an installed
+/// declaration while completing a partial resource.
+priv fn mount_presentations(before: Project, mut next: Project, request: Feature) fails { Error } {
+    if !web_feature(request.kind) && request.kind != "pulse" && request.kind != "resource" { return }
+    let web = request.web_prefix.clone()
+    if request.kind == "pulse" || request.kind == "resource" {
+        if by_model(before, "html", request.model) is .Some(prior) {
+            if !web.is_empty() && web_base(request) != web_base(prior) {
+                fail reject("the HTML presentation already has a different web path")
+            }
+            web = prior.web_prefix.clone()
+        }
+    }
+    if request.kind == "resource" && by_model(before, "json", request.model) is .Some(prior) {
+        if !request.api_prefix.is_empty() && api_base(before, request) != api_base(before, prior) {
+            fail reject("the JSON presentation already has a different API prefix")
+        }
+        if !web.is_empty() && web_base(request) != web_base(prior) {
+            fail reject("the JSON presentation already has a different web path")
+        }
+        web = prior.web_prefix.clone()
+    }
+    for i in before.features.len()..next.features.len() {
+        let kind = next.features[i].kind
+        if kind == "json" { next.features[i].api_prefix = request.api_prefix.clone() }
+        if web_feature(kind) || kind == "pulse" { next.features[i].web_prefix = web.clone() }
+    }
+}
+
+/// Generated path segments cannot contain route placeholders. Store the
+/// methods for /items and /items/{id} at their shared literal prefix.
+/// Both updates own PATCH and PUT. HTML edit and override routes are
+/// paired with the corresponding writes.
+priv const COLLECTION_GET: u8 = 1
+priv const COLLECTION_POST: u8 = 2
+priv const MEMBER_GET: u8 = 4
+priv const MEMBER_UPDATE: u8 = 8
+priv const MEMBER_DELETE: u8 = 16
+priv const MEMBER_POST: u8 = 32
+
+priv fn claim_path(mut paths: Map<str, u8>, move target: str, methods: u8) fails { Error } {
+    let seen = paths.get_str(target) ?? 0
+    let overlap = seen & methods
+    if overlap != 0 {
+        if (overlap & (COLLECTION_GET | COLLECTION_POST)) == 0 {
+            fail reject("duplicate generated route at $target/{id}")
+        }
+        fail reject("duplicate generated route at $target")
+    }
+    paths.insert(move target, seen | methods)
+}
+
+priv fn resource_methods(f: Feature) -> u8 {
+    let methods: u8 = 0
+    if exposes(f, "index") { methods = methods | COLLECTION_GET }
+    if exposes(f, "create") { methods = methods | COLLECTION_POST }
+    if exposes(f, "show") { methods = methods | MEMBER_GET }
+    if exposes(f, "update") { methods = methods | MEMBER_UPDATE }
+    if exposes(f, "delete") { methods = methods | MEMBER_DELETE }
+    if override_enabled(f) { methods = methods | MEMBER_POST }
+    methods
+}
+
+priv fn verify_mounts(p: Project) fails { Error } {
+    let paths: Map<str, u8> = Map.new()
+    let pages: Map<str, str> = Map.new()
+    let files = contains_kind(p, "assets")
+    let reactive = contains_kind(p, "pulse")
+    claim_path(mut paths, "/health", COLLECTION_GET)?
+    if contains_kind(p, "socket_vitals") {
+        for (_, path, _) in socket_vitals_routes() { claim_path(mut paths, path.clone(), COLLECTION_GET)? }
+    }
+    if contains_kind(p, "vitals") {
+        for (_, path, _) in vitals_routes() { claim_path(mut paths, path.clone(), COLLECTION_GET)? }
+    }
+    if contains_kind(p, "socket") {
+        claim_path(mut paths, "/socket/websocket", COLLECTION_GET)?
+        claim_path(mut paths, "/socket/longpoll", COLLECTION_GET | COLLECTION_POST)?
+    }
+    for f in p.features {
+        if f.kind == "auth" {
+            let root = "${route_prefix(p, f)}/${f.plural}"
+            if files && (root == "/assets" || root.starts_with("/assets/")) {
+                fail reject("public files reserve /assets")
+            }
+            for (method, segment, _) in account_route_specs() {
+                let bit = match method {
+                    "Get" => COLLECTION_GET,
+                    "Post" => COLLECTION_POST,
+                    _ => fail reject("unexpected account route method"),
+                }
+                claim_path(mut paths, "$root/$segment", bit)?
+            }
+            if account_entry(p) { claim_path(mut paths, "$root/scope", COLLECTION_GET)? }
+            continue
+        }
+        if !web_feature(f.kind) && f.kind != "pulse" { continue }
+        let prefix = route_prefix(p, f)
+        let root = if f.kind == "pulse" { "$prefix/${ui_stem(p)}/${f.plural}" } else { "$prefix/${f.plural}" }
+        if files && (root == "/assets" || root.starts_with("/assets/")) {
+            fail reject("public files reserve /assets")
+        }
+        if f.kind == "pulse" {
+            let page = pages.get_str(f.model) ?? fail reject("missing HTML for Pulse resource")
+            if page != prefix { fail reject("Pulse and HTML web paths must match") }
+            if pulse_pages(f) {
+                claim_path(mut paths, "$root/new", COLLECTION_GET)?
+                claim_path(mut paths, root.clone(), MEMBER_GET)?
+                claim_path(mut paths, "$root/{id}/edit", COLLECTION_GET)?
+            }
+            claim_path(mut paths, "$root/events", COLLECTION_POST)?
+            if f.options.contains("javascript") { claim_path(mut paths, "$root/client.js", COLLECTION_GET)? }
+            claim_path(mut paths, move root, COLLECTION_GET)?
+        } else {
+            if f.kind == "html" {
+                if reactive { pages.insert(f.model.clone(), move prefix) }
+                if exposes(f, "create") { claim_path(mut paths, "$root/new", COLLECTION_GET)? }
+                if exposes(f, "update") { claim_path(mut paths, "$root/{id}/edit", COLLECTION_GET)? }
+            }
+            claim_path(mut paths, move root, resource_methods(f))?
+        }
+    }
+}

@@ -1,0 +1,170 @@
+namespace socket
+
+/// Returning Wait suspends reads for just this connection. The sink then
+/// signals the poller and identifies the connection in wake(). Returning
+/// Reply relinquishes ownership, including on early refusal.
+pub enum Receipt { Ready, Wait, Reply(http.Response) }
+
+/// Optional nonblocking consumer for HTTP/1 Pipe and Spool routes. All
+/// methods run on the listener. Only one of cancel or a terminal Reply
+/// ends each begin. Pass the connection's peer to wake. The request token
+/// identifies the body for all callbacks. HTTP/1 can reuse a token on its
+/// next request, while each HTTP/2 stream receives a distinct token.
+pub service Ingress {
+    fn enabled() -> bool { true }
+    fn attach(mut _poll: std.sys.Poller) fails { std.sys.IoError } {}
+    fn wake(mut _tokens: Set<u64>) {}
+    fn detach() {}
+    fn begin(token: u64, peer: u64, move head: http.Request, plan: http.BodyPlan, limit: u64) -> Receipt
+    fn push(token: u64, bytes: [u8], last: bool) -> Receipt
+    fn poll(token: u64) -> Receipt
+    fn cancel(token: u64)
+}
+
+pub layer socket.Ingress.Buffered: Ingress {
+    @inline fn enabled() -> bool { false }
+    fn begin(_token: u64, _peer: u64, move _head: http.Request, _plan: http.BodyPlan, _limit: u64) -> Receipt {
+        .Reply(http.Response.empty(501))
+    }
+    fn push(_token: u64, _bytes: [u8], _last: bool) -> Receipt { .Reply(http.Response.empty(501)) }
+    fn poll(_token: u64) -> Receipt { .Reply(http.Response.empty(501)) }
+    fn cancel(_token: u64) {}
+}
+
+@derive(Copy)
+priv struct Incoming {
+    limit: u64 = 0
+    seen: u64 = 0
+    active: bool = false
+    waiting: bool = false
+    accepted: bool = false
+    finished: bool = false
+}
+
+priv fn stop_input(mut c: Client, code: u16, now: http.Now) needs { Ingress } {
+    Ingress.cancel(c.token)
+    c.reader = Reader {}
+    reject(mut c, code, now)
+}
+
+priv fn receipt(mut c: Client, move result: Receipt, now: http.Now) needs { Ingress, http.WorkerLane } {
+    c.reader.input.waiting = false
+    match result {
+        .Wait => c.reader.input.waiting = true,
+        .Ready => {
+            if c.reader.input.finished { stop_input(mut c, 500, now); return }
+            if !c.reader.input.accepted {
+                c.reader.input.accepted = true
+                if c.reader.head is .Some(head) {
+                    if head.expect_continue && head.minor >= 1 && (head.chunked || head.content_length > 0) {
+                        c.tx.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+                    }
+                }
+            }
+        },
+        .Reply(response) => {
+            if !c.reader.input.finished { c.keep = false }
+            c.reader = Reader {}
+            bounded_reply(mut c, move response, now, http.WorkerLane.max_response_bytes())
+        },
+    }
+}
+
+/// Select opt-in routes from the same compiled table the application uses.
+/// Only these heads need a separate allocation. Body and pipeline bytes
+/// never appear in the request passed to the sink.
+priv fn start_input(mut c: Client, router: http.Router, options: Options, now: http.Now,
+    head: http.RequestHead, stopping: bool, paths: Paths = Paths.empty()) -> bool needs { Ingress, http.WorkerLane } {
+    if head.is_upgrade() || head.method == .Connect { return false }
+    let path = http.path_bytes(c.rx.view_of(), head)
+    if paths.transport(path).is_some() { return false }
+    let spans = [http.ParamSpan { off: 0, len: 0 }; 16]
+    let .Found { index, param_count, policy, .. } = router.match_target_bytes(head.method, path, mut spans)
+        else { return false }
+    let id = index.to_u32()
+    let limit = policy.effective_max_body() ?? options.http_body_bytes
+    if !Ingress.enabled() || (!(policy.body_plan is .Spool { .. }) && !(policy.body_plan is .Pipe)) {
+        // Keep the smaller route budget through partial chunk and trailer
+        // reads. The listener's own cap still applies to buffered bodies.
+        c.reader.ceiling = limit
+        return false
+    }
+    c.body_mode = if head.method == .Head { .HeadOnly } else { .Full }
+    if stopping { reject(mut c, 503, now); return true }
+    if head.content_length > limit { reject(mut c, 413, now); return true }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_bytes(c.rx.view_range(0, c.reader.end))
+    let req = http.Request.from_wire(http.WireRequest { head, body: span(c.reader.end, 0) }, move bytes)
+    req.route_id = id
+    req.match_status = 200
+    req.param_count = param_count
+    if router.route_pattern(id) is .Some(pattern) { req.pattern = pattern.to_owned() }
+    let offset = if head.authority.len == 0 { head.target.off } else { head.authority.off + head.authority.len }
+    for i in 0..param_count.to_u64() {
+        req.params[i] = std.bytes.Span { off: offset + spans[i].off, len: spans[i].len }
+    }
+    c.rx.consume(c.reader.end)
+    c.reader.input = Incoming { active: true, limit }
+    c.requests += 1
+    c.keep = head.keep_alive && c.requests < options.http_requests
+    c.until_ms = now.ms + options.http_body_ms
+    let result = Ingress.begin(c.token, c.token, move req, policy.body_plan, limit)
+    receipt(mut c, move result, now)
+    true
+}
+
+/// Consume at most a single block per turn. Blood's incremental chunked
+/// decoder validates extensions and trailers and stops at the next request.
+/// The sink sees only entity bytes. Charge framing against its own budget.
+priv fn receive_input(mut c: Client, options: Options, now: http.Now) needs { Ingress, http.WorkerLane } {
+    c.again = false
+    if c.until_ms <= now.ms {
+        stop_input(mut c, if c.reader.input.finished { 504 } else { 408 }, now)
+        return
+    }
+    if c.reader.input.waiting {
+        receipt(mut c, Ingress.poll(c.token), now)
+        if !c.reader.input.active || c.reader.input.waiting { return }
+    }
+    let .Some(head) = c.reader.head else { stop_input(mut c, 500, now); return }
+    let count = std.num.min(c.rx.len(), options.http_input_bytes)
+    let used: u64 = 0
+    let size: u64 = 0
+    let last = false
+    if head.chunked {
+        c.reader.body.clear()
+        let line: u64 = 0
+        let remaining = c.reader.input.limit - c.reader.input.seen
+        used = try {
+            c.reader.decoder.feed_bounded_line(c.rx.view_range(0, count), mut c.reader.body, remaining, mut line)?
+        } catch {
+            http.BadReply { .. } => { stop_input(mut c, 400, now); return },
+            http.BodyTooLarge { .. } => { stop_input(mut c, 413, now); return },
+        }
+        size = c.reader.body.len()
+        // Count only framing in this mode, avoiding len + overhead overflow.
+        if used - size > options.http_chunk_overhead - c.reader.wire {
+            stop_input(mut c, 413, now)
+            return
+        }
+        c.reader.wire += used - size
+        last = c.reader.decoder.is_done()
+    } else {
+        used = std.num.min(head.content_length - c.reader.input.seen, count)
+        size = used
+        last = c.reader.input.seen + size == head.content_length
+    }
+    c.reader.input.seen += size
+    if size == 0 && !last {
+        c.rx.consume(used)
+        if !c.rx.is_empty() && used != 0 { c.again = true }
+        return
+    }
+    c.reader.input.finished = last
+    if last { c.until_ms = now.ms + options.response_ms }
+    let response = if head.chunked { Ingress.push(c.token, c.reader.body.view_of(), last) }
+        else { Ingress.push(c.token, c.rx.view_range(0, size), last) }
+    c.rx.consume(used)
+    receipt(mut c, move response, now)
+    if c.reader.input.active && !c.reader.input.waiting && !c.rx.is_empty() { c.again = true }
+}

@@ -1,0 +1,144 @@
+namespace controller
+
+priv layer Clean: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/apply", 1)?
+        b.add(.Post, "/small", 2)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let limits = if req.route_id == 2 {
+            Limits { fields: 3, name_bytes: 16, bytes: 200, field_bytes: 8 }
+        } else { Limits {} }
+        match try scrub_params(req, "book", limits) {
+            .Ok(value) => http.Response.json(200, value),
+            .Err(err) => http.Response.status(err.status()),
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct Meta { note: Option<str> }
+
+@derive(std.Json)
+priv struct Input {
+    title: str, tags: Vec<Option<str>>, meta: Meta,
+}
+
+test "the same nested form and JSON values select one required body group" {
+    let form = "book[title]=+a+&book[tags][]=red&submit=x&book[meta][note]=++&book[tags][]=&book[tags][]=%09"
+    let json = r#"{"book":{"title":" a ","tags":["red","","\t"],"meta":{"note":"  "}},"submit":"x"}"#
+    provide { Clean } {
+        for (kind, data) in [("application/x-www-form-urlencoded; charset=utf-8", form), ("application/demo+json", json)] {
+            let reply = http.call(.Post, "/apply?book=query", "Content-Type: $kind\r\n", data)
+            assert reply.status == 200
+            let text = std.bytes.to_str(reply.body.as_bytes())?
+            assert text == r#"{"title":" a ","tags":["red",null,"\t"],"meta":{"note":null}}"#
+            let book = std.json.decode<Input>(text)?
+            assert book.title == " a " && book.meta.note == .None
+            assert book.tags.len() == 3 && book.tags[1] == .None && book.tags[2] == .Some("\t")
+        }
+    }
+}
+
+test "preserve nested false, empty containers, exact numbers, nulls and order" {
+    let raw = r#"{"id":1,"book":[{},false,[],1.20,10000000000000000001,null,"",{"nested":"  "}]}"#
+    let result = scrub_json(std.json.Value.parse(raw)?, "book", Limits {})?
+    assert result.encode() == r#"[{},false,[],1.20,10000000000000000001,null,null,{"nested":null}]"#
+    for item in ["{}", "[]", "0", "true"] {
+        let payload = "{\"book\":$item}"
+        assert scrub_json(std.json.Value.parse(payload)?, "book", Limits {})?.encode() == item
+    }
+}
+
+test "indexed objects can interleave across rows and lists preserve empty positions" {
+    let values = parse("book[8][name]=Rain&book[9][name]=&book[8][id]=8&book[9][id]=9&booklet[x]=a")?
+    assert values.scrub_group("book")?.encode() == r#"{"8":{"name":"Rain","id":"8"},"9":{"name":null,"id":"9"}}"#
+    assert parse("book[]=&book[]=a&book[]=+")?.scrub_group("book")?.encode() == r#"[null,"a",null]"#
+    assert parse("book=filled%5B%5D")?.scrub_group("book")?.as_str() == .Some("filled[]")
+    let spaces = parse("book=++")?
+    assert (try spaces.scrub_group("book")) == .Err(Error.Missing)
+    let duplicate = parse("book[a]=&book[a]=ok")?
+    assert (try duplicate.scrub_group("book")) == .Err(Error.Duplicate)
+    for raw in ["book[x]y=z", "book[x]=a&book[x][y]=b", "book[[x]]=a", "book[x=y",
+        "book[]=a&book[b]=c", "book[][id]=a", "book[a]=value&book[a][]=other"] {
+        let params = parse(raw)?
+        assert (try params.scrub_group("book")).is_err()
+    }
+}
+
+test "scoped missing and ambiguous fields fail with ordinary controller errors" {
+    for text in [r#"{"book":null}"#, r#"{"book":" "}"#, r#"{"book":false}"#, "{}"] {
+        let body = std.json.Value.parse(text)?
+        assert (try scrub_json(move body, "book", Limits {})) == .Err(Error.Missing)
+    }
+    for text in [r#"{"book":"","book":"x"}"#, r#"{"book":{"nested":[{"a":"","a":1}]}}"#] {
+        let body = std.json.Value.parse(text)?
+        assert (try scrub_json(move body, "book", Limits {})) == .Err(Error.Duplicate)
+    }
+    provide { Clean } {
+        let header = "Content-Type: application/json\r\n"
+        let form = "Content-Type: application/x-www-form-urlencoded\r\n"
+        assert http.call(.Post, "/apply", "", "").status == 415
+        assert http.call(.Post, "/apply?book=ok", form, "else=ok").status == 400
+        for bad in ["null", "{", "[]", "{}", r#"{"book":null}"#, r#"{"book":1,"book":2}"#] {
+            assert http.call(.Post, "/apply?book=ok", header, bad).status == 400
+        }
+        for pair in [(header.clone(), r#"{"book":[1,2,3,4]}"#), (form.clone(), "book[]=1&book[]=2&book[]=3&book[]=4"),
+            (header.clone(), r#"{"book":{"a":"123456789"}}"#), (form.clone(), "book[a]=123456789"),
+            (header.clone(), r#"{"book":{"12345678901234567":2}}"#), (form.clone(), "book[12345678901234567]=1")] {
+            assert http.call(.Post, "/small", pair.0, pair.1).status == 413
+        }
+    }
+}
+
+test "recursive input has a fixed maximum depth" {
+    let item = "1"
+    let key = "book"
+    for _ in 0..16 {
+        item = "[$item]"
+        key.push("[a]")
+    }
+    let allowed = std.json.Value.parse("{\"book\":$item}")?
+    assert scrub_json(move allowed, "book", Limits {})?.encode() == item
+    let deep = std.json.Value.parse("{\"book\":[$item]}")?
+    assert (try scrub_json(move deep, "book", Limits {})) == .Err(Error.TooLarge)
+    assert parse("$key=ok")?.scrub_group("book")?.is_object()
+    let nested = parse("$key[a]=ok")?
+    assert (try nested.scrub_group("book")) == .Err(Error.TooLarge)
+}
+
+test "small objects and wide objects keep the same order and reject duplicate scalars" {
+    for width in [1u64, 7, 8, 9, 16, 125] {
+        let params = Params {}
+        let expected = "{"
+        for i in 0..width {
+            let key = "edition_of_the_book_number_$i"
+            params.pairs.push(("shelf[$key][tags][]", ""))
+            if i != 0 { expected.push(",") }
+            expected.push("\"$key\":{\"tags\":[null,\"Tag $i\"]}")
+        }
+        for k in 0..width {
+            let i = width - 1 - k
+            params.pairs.push(("shelf[edition_of_the_book_number_$i][tags][]", "Tag $i"))
+        }
+        expected.push("}")
+        assert params.scrub_group("shelf")?.encode() == expected
+        params.pairs.push(("shelf[value]", "last"))
+        params.pairs.push(("shelf[value]", "again"))
+        assert (try params.scrub_group("shelf")) == .Err(Error.Duplicate)
+    }
+}
+
+test "long named branches and wide terminal lists preserve their original spelling and order" {
+    let group = "bøøk"
+    let params = Params {}
+    for i in 0..256 { params.pairs.push(("$group[langue][]", "$i")) }
+    let result = params.scrub_group(group)?
+    let .Some(list) = result.get_view("langue") else { assert false; return () }
+    assert list.len() == 256
+    assert list.encode().starts_with("[\"0\",\"1\",\"2\"")
+    assert list.encode().ends_with("\"253\",\"254\",\"255\"]")
+    params.pairs.push(("$group[langue][]", "overflow"))
+    assert (try params.scrub_group(group)) == .Err(Error.TooLarge)
+}

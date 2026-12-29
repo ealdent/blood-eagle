@@ -1,0 +1,132 @@
+namespace channels
+
+priv layer LimitedReaders: SocketHandler {
+    fn start_connect(req: Connect, _ticket: u64) -> ConnectStart {
+        if req.mount == "lookup" { .Deferred } else { .Local }
+    }
+    fn connect(req: Connect) -> Option<str> { .Some(req.target.clone()) }
+    fn assign_socket(req: Connect, _identity: str, mut setup: SocketSetup) {
+        if req.mount == "reader" {
+            setup.limit_channels(2)
+            setup.assign<str>("limited")
+            setup.limit_channels(4)
+        }
+        if req.mount == "lookup" {
+            let .Some(value) = req.lookup.get_view("approved") else { assert false; return }
+            assert value.as_bool() == .Some(true)
+            setup.limit_channels(1)
+        }
+        if req.mount == "closed" { setup.limit_channels(0) }
+        if req.mount == "hundred" { setup.limit_channels(100) }
+    }
+    fn start_join(_id: u64, _identity: str, m: Message, _ticket: u64) -> JoinStart {
+        // No over-limit request may start application work.
+        assert m.topic != "excess"
+        if m.topic == "pending" { .Deferred } else { .Local }
+    }
+    fn join(_id: u64, _identity: str, m: Message) -> Join {
+        assert m.topic != "excess"
+        if !m.socket_assigns.is_empty() { assert m.socket_assigns.read<str>() == .Some("limited") }
+        Join { accept: m.topic != "denied" }
+    }
+    fn handle(_id: u64, _identity: str, _m: Message) -> Action { Action { reply: .Ok(Payload.empty()) } }
+    fn leave(_id: u64, _identity: str, _topic: str) {}
+}
+
+priv fn reject_extra(mut h: Hub, id: u64, reason: str = "too many channels joined")
+    needs { SocketHandler } {
+    assert h.receive(id, r#"["3","4","excess","phx_join",{}]"#, false) == .Accepted
+    let packet = next_text(mut h, id)
+    assert packet == "[\"3\",\"4\",\"excess\",\"phx_reply\",{\"status\":\"error\",\"response\":{\"reason\":\"$reason\"}}]"
+    assert !h.joined(id, "excess") && !h.joining(id, "excess") && !h.full(id)
+}
+
+test "socket channel limit includes pending work and leaves the same identity on another socket independent" {
+    provide { LimitedReaders, Guard.Allow } {
+        let h = Hub.new(Limits {})
+        let id = h.connect(Connect { target: "reader", mount: "reader" })?
+        let other = h.connect(Connect { target: "reader" })?
+        assert h.receive(id, PREPARING, false) == .Accepted
+        assert h.receive(id, r#"["2","3","second","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("ok")
+        reject_extra(mut h, id)
+        assert h.pending_joins() == 1 && h.waiting_for_join(id, joining(1))
+        assert h.complete_join(id, joining(1), .Continue(Map.new())) == .Accepted
+        assert next_text(mut h, id).contains("ok") && h.joined(id, "pending")
+        reject_extra(mut h, id)
+        // A duplicate replaces the old join at capacity.
+        assert h.receive(id, r#"["5","6","second","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("phx_close")
+        assert next_text(mut h, id).contains("ok")
+        assert h.receive(id, r#"["2","7","second","phx_leave",{}]"#, false) == .Ignored
+        reject_extra(mut h, id)
+        assert h.receive(id, r#"["5","8","second","phx_leave",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("ok") && next_text(mut h, id).contains("phx_close")
+        assert h.receive(id, r#"["6","9","third","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("ok")
+        for topic in ["first", "second", "third"] {
+            let join = "[\"1\",\"1\",\"$topic\",\"phx_join\",{}]"
+            assert h.receive(other, join, false) == .Accepted
+            assert next_text(mut h, other).contains("ok") && h.joined(other, topic)
+        }
+        assert h.disconnect(id) && h.pending_joins() == 0 && h.members("third").len() == 1
+        assert h.disconnect(other) && h.members("third").is_empty()
+    }
+}
+
+test "socket channel limit from a deferred connection releases cancelled, rejected and replaced reservations" {
+    provide { LimitedReaders, Guard.Allow } {
+        let h = Hub.new(Limits { socket_assign_bytes: 0 })
+        let req = Connect { target: "reader", mount: "lookup", transport: .LongPoll }
+        let .Pending(ticket) = h.begin_connect(move req)? else { fail std.Malformed { at: 0 } }
+        let lookup: Map<str, std.json.Value> = Map.new()
+        lookup.insert("approved", .Bool { value: true })
+        assert h.complete_connect(ticket, .Continue(move lookup))
+        let .Some(id) = h.take_connect(ticket)? else { fail std.Malformed { at: 1 } }
+        assert h.receive(id, PREPARING, false) == .Accepted
+        reject_extra(mut h, id)
+        assert h.receive(id, PREPARING, false) == .Accepted
+        assert h.complete_join(id, joining(ticket + 1), .Continue(Map.new())) == .Ignored
+        reject_extra(mut h, id)
+        assert h.receive(id, r#"["1","5","pending","phx_leave",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("ok") && h.pending_joins() == 0
+        assert h.complete_join(id, joining(ticket + 2), .Continue(Map.new())) == .Ignored
+        assert h.receive(id, PREPARING, false) == .Accepted
+        assert h.complete_join(id, joining(ticket + 3), .Reject(Payload.empty())) == .Accepted
+        assert next_text(mut h, id).contains("error") && h.pending_joins() == 0
+        assert h.receive(id, r#"["6","6","denied","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("error")
+        assert h.receive(id, r#"["7","7","accepted","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("ok")
+        reject_extra(mut h, id)
+    }
+}
+
+test "socket channel limit cannot raise the owner ceiling and zero still permits heartbeat" {
+    provide { LimitedReaders } {
+        let h = Hub.new(Limits { membership: pubsub.Limits { per_subscriber: 1 } })
+        let id = h.connect(Connect { target: "reader", mount: "reader" })?
+        assert h.receive(id, r#"["1","1","first","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("ok")
+        reject_extra(mut h, id, "channel capacity reached")
+        let closed = h.connect(Connect { target: "reader", mount: "closed" })?
+        reject_extra(mut h, closed)
+        assert h.receive(closed, r#"[null,"8","phoenix","heartbeat",{}]"#, false) == .Accepted
+        assert next_text(mut h, closed).contains("ok") && h.connected(closed)
+    }
+}
+
+test "socket channel limit can reproduce the Phoenix 101st join refusal" {
+    provide { LimitedReaders } {
+        let h = Hub.new(Limits { membership: pubsub.Limits { per_subscriber: 128 } })
+        let id = h.connect(Connect { target: "reader", mount: "hundred" })?
+        for n in 1u64..101 {
+            let frame = "[\"$n\",\"$n\",\"room:$n\",\"phx_join\",{}]"
+            assert h.receive(id, frame, false) == .Accepted
+            assert next_text(mut h, id).contains("ok")
+        }
+        assert h.receive(id, r#"["101","101","excess","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut h, id) == r#"["101","101","excess","phx_reply",{"status":"error","response":{"reason":"too many channels joined"}}]"#
+        assert h.joined(id, "room:1") && h.joined(id, "room:100") && h.disconnect(id)
+    }
+}

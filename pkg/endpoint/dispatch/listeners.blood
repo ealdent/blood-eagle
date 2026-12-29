@@ -1,0 +1,116 @@
+namespace dispatch
+
+priv struct Servers {
+    waiting: std.sync.Channel<http.BoundServer>
+    handles: Vec<http.ServerHandle>
+}
+
+priv fn dispose(move servers: Servers) needs { std.sys.Net } {
+    let Servers { waiting, handles } = move servers
+    waiting.close_drain(|move server: http.BoundServer| { server.close() })
+    for handle in move handles { handle.release() }
+}
+
+/// Bind every descriptor before accepting any request. A partial bind
+/// failure closes the descriptors without starting any worker tasks.
+priv fn bind(port: u16, listeners: u64, drain_ms: u64) -> Servers needs { std.sys.Net } fails { std.sys.IoError } {
+    let set = Servers {
+        waiting: std.sync.Channel.new<http.BoundServer>(listeners),
+        handles: Vec.new_linear<http.ServerHandle>(),
+    }
+    errdefer dispose(move set)
+    let actual = port
+    for _ in 0..listeners {
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig {
+            port: actual, reuseport: listeners > 1, drain_ms,
+        })?
+        actual = handle.port()
+        set.handles.push_linear(move handle)
+        match set.waiting.try_send(move server) {
+            .Ok(_) => (),
+            .Err(.Full(s)) => { s.close(); fail std.sys.io(.Invalid, "full listener queue") },
+            .Err(.Closed(s)) => { s.close(); fail std.sys.io(.Invalid, "closed listener queue") },
+        }
+    }
+    set.waiting.close()
+    set
+}
+
+priv enum Exit { Ok, Io(std.sys.IoError), Conflict(http.RouteConflict) }
+
+priv fn listen(group: Group, port: std.sync.Shared<std.sync.Mutex<ReturnPath>>, move server: http.BoundServer)
+    -> Exit needs { endpoint.Application, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    provide { SharedLane(group, port), endpoint.Inline, http.Ticker.None, http.SseHub.None, http.PipeLane.None } {
+        try {
+            server.run()?
+            Exit.Ok
+        } catch {
+            std.sys.IoError { kind, path } => Exit.Io(std.sys.IoError { kind, path }),
+            err => Exit.Conflict(err),
+        }
+    }
+}
+
+priv fn reactor(group: Group, set: Servers) -> Exit
+    needs { endpoint.Application, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let server = set.waiting.recv() ?? return .Io(std.sys.io(.Invalid, "missing listener"))
+    let target = std.sync.Shared.new_mutex<ReturnPath>(ReturnPath {})
+    defer drop_target(move target)
+    listen(group, target, move server)
+}
+
+priv fn monitor(set: Servers, signals: std.sys.SignalWatcher) -> Exit needs { std.sys.Signals } {
+    loop {
+        for i in 0..set.handles.len_linear() {
+            if set.handles.view_linear()[i].is_done() { return .Ok }
+        }
+        let pending = match try std.sys.Signals.wait(signals, .Some(50_000_000)) {
+            .Ok(found) => found,
+            .Err(err) => return .Io(err),
+        }
+        if pending.is_some() { return .Ok }
+    }
+}
+
+priv fn start_group(group: Group, set: Servers, signals: std.sys.SignalWatcher) -> Exit needs {
+    endpoint.Application, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks
+} {
+    scope {
+        let workers = fork { run_workers(group) }
+        let servers = Vec.new_linear<std.tasks.Task<Exit, std.tasks.NoError>>()
+        for _ in 0..set.handles.len_linear() {
+            let task: std.tasks.Task<Exit, std.tasks.NoError> = fork { reactor(group, set) }
+            servers.push_linear(move task)
+        }
+        let result = monitor(set, signals)
+        for i in 0..set.handles.len_linear() { set.handles.view_linear()[i].shutdown() }
+        for task in move servers {
+            let status = std.tasks.Task.join_ok<Exit>(move task)
+            if result is .Ok { result = move status }
+        }
+        stop(group)
+        std.tasks.Task.join_ok<()>(move workers)
+        result
+    }
+}
+
+/// Start multiple loopback listeners with a shared application, admission
+/// budget and worker queue. Each connection stays on its accepting reactor.
+pub fn serve_many(port: u16, move records: Vec<routes.Route>, limits: endpoint.Limits, listeners: u64) needs {
+    endpoint.Site, endpoint.Observer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, endpoint.InvalidLimits } {
+    validate(limits, listeners)?
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let set = bind(port, listeners, limits.drain_ms)?
+    defer dispose(move set)
+    let group = new_group(limits)
+    defer release_group(move group)
+    provide { endpoint.SharedSite(move records) } {
+        match start_group(group, set, signals) {
+            .Ok => (),
+            .Io(err) => fail err,
+            .Conflict(err) => fail err,
+        }
+    }
+}

@@ -1,0 +1,122 @@
+namespace endpoint
+
+test "a disconnect wakes one worker and a late close cannot reach the next visit" {
+    let v = visits(2)
+    defer shutdown(move v)
+    assert register(mut v, 11, 1)
+    assert !register(mut v, 11, 2)
+    assert register(mut v, 22, 2)
+    assert !register(mut v, 33, 3)
+    let .Some(first) = borrow_stop(mut v, 11, 1) else { assert false; return }
+    defer first.close()
+    let .Some(second) = borrow_stop(mut v, 22, 2) else { assert false; return }
+    defer second.close()
+    assert !first.is_cancelled() && !second.is_cancelled()
+    let .Some(original) = detach(mut v, 11, 1) else { assert false; return }
+    original.cancel()
+    original.close()
+    assert first.is_cancelled() && !second.is_cancelled()
+    assert !watching(v, 11, 1) && watching(v, 22, 2)
+    assert register(mut v, 11, 3)
+    if move detach(mut v, 11, 1) is .Some(late) { late.close(); assert false }
+    assert !watching(v, 11, 1) && watching(v, 11, 3)
+    let .Some(done) = detach(mut v, 22, 2) else { assert false; return }
+    done.close()
+    assert !second.is_cancelled() && v.active.len_linear() == 0
+    assert v.position.len() == 1
+    assert watching(v, 11, 3)
+}
+
+test "queued work has no cancellation allocation and cannot arm a late watch" {
+    let v = visits(2)
+    defer shutdown(move v)
+    assert register(mut v, 1, 4) && v.active.len_linear() == 0
+    if move detach(mut v, 1, 4) is .Some(src) { src.close(); assert false }
+    if move borrow_stop(mut v, 1, 4) is .Some(late) { late.close(); assert false }
+    assert v.position.is_empty() && register(mut v, 1, 5)
+    assert !watching(v, 1, 4)
+    assert watching(v, 1, 5)
+}
+
+test "shutdown signals all watches and prevents a second listener taking the same registry" {
+    let links = Links.new()
+    defer links.release()
+    assert links.start(3) && !links.start(3)
+    let meta = http.RequestMeta { conn_id: http.ConnId { slot: 1, gen: 2 }, request_id: 5 }
+    let id = Client.from_http(meta)
+    assert links.admit(id) && links.connected(id)
+    let .Some(first) = links.watch(id) else { assert false; return }
+    defer first.close()
+    let .Some(other) = links.watch(id) else { assert false; return }
+    defer other.close()
+    assert !first.is_cancelled() && !other.is_cancelled()
+    links.stop()
+    assert first.is_cancelled() && other.is_cancelled()
+    links.stop()
+    assert !links.connected(id) && !links.admit(id) && !links.start(3)
+}
+
+test "an alternate listener can retire a client independently of other operations" {
+    let links = Links.new()
+    defer links.release()
+    assert !links.start(0) && !links.start(MAX_IN_FLIGHT + 1)
+    assert links.start(2)
+    let first = Client.new(42, 9)
+    let next = Client.new(42, 10)
+    assert links.admit(first) && !links.admit(next)
+    let .Some(s) = links.watch(first) else { assert false; return }
+    defer s.close()
+    links.retire(first)
+    assert s.is_cancelled() && !links.connected(first)
+    assert links.admit(next)
+    links.retire(first)
+    assert links.connected(next)
+    if move links.watch(first) is .Some(late) { late.close(); assert false }
+    links.retire(next)
+    links.stop()
+}
+
+priv layer LinkedWrapper(expect: Option<Client>): Site needs { Site } {
+    fn middleware() -> Middleware { .Explicit }
+    fn handle(route: routes.Route, req: http.Request, mut tx: Exchange) {
+        assert tx.client == expect
+        dispatch(route, req, mut tx)
+        assert tx.client == expect
+        tx.response = tx.response.with_added_header("X-Through", "wrapper")
+    }
+    ..
+}
+
+test "a linked worker executes the same explicit wrapper and regular steps" {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("GET /test/a HTTP/1.1\r\nHost: example.com\r\n\r\n")
+    let scan = 0u64
+    let .Whole { req } = http.next_request(rx.view_of(), mut scan, 512) else { assert false; return }
+    let request = http.Request.from_wire(req, move rx)
+    request.route_id = 30
+    request.match_status = 200
+    let declarations = table()
+    let slots = routes.index(declarations)
+    let clients: Vec<Option<Client>> = [.None, .Some(Client.from_http(http.RequestMeta { request_id: 1 }))]
+    for id in clients {
+        provide { Silent, Example, LinkedWrapper(id) } {
+            let response = respond(declarations, slots, 3, request, 0, id)
+            assert response.status == 200
+            assert response.header("X-Through") == .Some("wrapper")
+            assert response.header("X-Request-Id") == .Some("3")
+            assert response.headers.contains("X-Step: block\r\nX-Step: mark\r\n")
+        }
+    }
+}
+
+test "default tracking leaves mutations to the application even after a disconnect" {
+    let reads = Links.new()
+    defer reads.release()
+    let any = Links.new(.All)
+    defer any.release()
+    assert reads.tracks(.Get) && reads.tracks(.Head)
+    for method in [http.Method.Post, .Put, .Patch, .Delete, .Options, .Query] {
+        assert !reads.tracks(method)
+        assert any.tracks(method)
+    }
+}

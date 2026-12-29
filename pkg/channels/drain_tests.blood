@@ -1,0 +1,100 @@
+namespace channels
+
+priv fn copy_binary(mut dst: std.bytes.Bytes, packet: Packet) {
+    assert packet.binary
+    dst.push_bytes(packet.bytes)
+}
+
+priv fn large_push() -> Push {
+    Push { event: "notice", payload: Payload.binary(Vec.filled<u8>(2048, 42u8)) }
+}
+
+test "shared mail preserves ownership, packet boundaries, budgets and independent departure" {
+    provide { Subscribers } {
+        let h = Hub.new(Limits {})
+        let ids: Vec<u64> = []
+        for _ in 0..16 { ids.push(subscribe(mut h, "common")?) }
+        let event = large_push()
+        let expected = encode_broadcast("public", event)?
+        let limit = expected.bytes.len()
+        let report = h.broadcast("public", .Some(ids[2]), event)?
+        assert report.delivered == 15 && report.refused == 0
+        assert h.mail.buffers.len() == 1 && h.mail.buffers.values_view()[0].readers == 15
+        assert h.mailbox_usage() == MailboxUsage {
+            packets: 15, shared_packets: 1, logical_bytes: 15 * limit, retained_bytes: limit,
+        }
+        let dst = std.bytes.Bytes.new()
+        assert h.queued_bytes(ids[2]) == 0 && h.queued_bytes(ids[0]) == limit
+        assert !Hub.write_next<std.bytes.Bytes>(mut h, ids[0], mut dst, copy_binary, limit - 1)
+        assert dst.is_empty() && h.queued_bytes(ids[0]) == limit && h.pop(ids[0], limit - 1).is_none()
+        assert Hub.write_next<std.bytes.Bytes>(mut h, ids[0], mut dst, copy_binary, limit)
+        assert h.queued_bytes(ids[0]) == 0 && dst.into_vec() == expected.bytes
+        let .Some(owned) = h.pop(ids[1]) else { assert false; return }
+        assert owned.bytes == expected.bytes
+        owned.bytes.clear()
+        for i in 3..15 { assert h.disconnect(ids[i]) }
+        assert h.mail.buffers.values_view()[0].readers == 1
+        let .Some(last) = h.pop(ids[15]) else { assert false; return }
+        assert last.bytes == expected.bytes && h.mailbox_usage() == MailboxUsage {}
+    }
+}
+
+test "shared forward, private replacement and suppressed receivers have disjoint queues" {
+    provide { Subscribers } {
+        let h = Hub.new(Limits { queue_packets: 1 })
+        let plain = subscribe(mut h, "plain")?
+        let common = subscribe(mut h, "common")?
+        let private = subscribe(mut h, "private")?
+        let muted = subscribe(mut h, "muted")?
+        let event = large_push()
+        let receipt = h.broadcast("public", .None, event)?
+        assert receipt == pubsub.Receipt { delivered: 3, filtered: 1 }
+        assert h.mail.buffers.len() == 1 && h.mail.buffers.values_view()[0].readers == 2
+        let key = h.shared_packet_key(plain)
+        assert key.is_some() && h.shared_packet_key(common) == key
+        assert h.shared_packet_key(private).is_none() && h.shared_packet_key(muted).is_none()
+        assert h.queued_bytes(muted) == 0
+        let .Some(personal) = h.pop(private) else { assert false; return }
+        assert personal.binary && personal.bytes[0] == 0
+        assert h.shared_packet_key(private).is_none()
+        let again = h.broadcast("public", .None, event)?
+        assert again == pubsub.Receipt { delivered: 1, refused: 2, filtered: 1 }
+        assert h.full(plain) && h.full(common) && !h.full(private) && !h.full(muted)
+        assert h.mail.buffers.len() == 1
+        assert h.disconnect(plain)
+        assert h.shared_packet_key(plain).is_none() && h.shared_packet_key(common) == key
+        let dst = std.bytes.Bytes.new()
+        assert Hub.write_next<std.bytes.Bytes>(mut h, common, mut dst, copy_binary)
+        assert dst.into_vec() == encode_broadcast("public", event)?.bytes
+        assert h.mail.buffers.is_empty() && h.shared_packet_key(common).is_none()
+    }
+}
+
+test "mixed direct and shared queues release each reference on disconnect or delivery" {
+    provide { Subscribers } {
+        let h = Hub.new(Limits {})
+        let a = subscribe(mut h, "common")?
+        let b = subscribe(mut h, "common")?
+        let event = large_push()
+        for _ in 0..16 {
+            assert h.push(a, "public", Push { event: "before" })?
+            assert h.broadcast("public", .None, event)?.delivered == 2
+            assert h.push(b, "public", Push { event: "after" })?
+        }
+        assert h.mail.buffers.len() == 16 && h.disconnect(a)
+        let tx = std.bytes.Bytes.new()
+        let previous: Option<u64> = .None
+        for remaining in 0..16 {
+            let key = h.shared_packet_key(b)
+            assert key.is_some() && key != previous
+            previous = key
+            assert h.mail.buffers.len() == 16 - remaining
+            assert Hub.write_next<std.bytes.Bytes>(mut h, b, mut tx, copy_binary)
+            assert h.shared_packet_key(b).is_none()
+            assert next_text(mut h, b).contains("after")
+        }
+        assert h.mail.buffers.is_empty() && h.queued_bytes(b) == 0
+        assert !Hub.write_next<std.bytes.Bytes>(mut h, b, mut tx, copy_binary)
+        assert h.disconnect(b)
+    }
+}

@@ -1,0 +1,105 @@
+namespace channels
+
+priv layer Lookup: SocketHandler {
+    fn start_connect(request: Connect, ticket: u64) -> ConnectStart {
+        assert ticket != 0 && request.lookup.is_empty()
+        if request.target == "local" { return .Local }
+        if request.target == "busy" { return .Busy }
+        if request.target == "rate-limit" { return .Refuse(17) }
+        .Deferred
+    }
+    fn connect(request: Connect) -> Option<str> {
+        if request.target == "local" { return .Some("local") }
+        if request.target == "revoked" { return .None }
+        assert request.target == "allowed" && request.auth_token == .Some("private")
+        let .Some(entry) = request.lookup.get_view("subject") else { return .None }
+        if entry.as_str() == .Some("reader") { return .Some("reader") }
+        .None
+    }
+    fn join(_id: u64, _identity: str, _m: Message) -> Join { Join { accept: false } }
+    fn handle(_id: u64, _identity: str, _m: Message) -> Action { Action {} }
+    fn leave(_id: u64, _identity: str, _topic: str) {}
+}
+
+priv fn lookup_result() -> ConnectDecision {
+    let values: Map<str, std.json.Value> = Map.new()
+    values.insert("subject", .Str { value: "reader" })
+    .Continue(move values)
+}
+
+test "deferred authorization reserves a slot, preserves credentials and commits exactly once" {
+    provide { Lookup } {
+        let h = Hub.new(Limits { peers: 1 })
+        assert h.begin_connect(Connect {
+            target: "allowed", auth_token: .Some("private"), serializer: .V1,
+        })? == .Pending(1)
+        assert h.pending_connects() == 1 && h.connecting(1) && h.count() == 0
+        assert (try h.connect(Connect { target: "local" })).err() == .Some(.Capacity)
+        assert (try h.begin_connect(Connect { target: "local" })).err() == .Some(.Capacity)
+        assert h.take_connect(1)?.is_none()
+        assert h.complete_connect(1, lookup_result())
+        assert !h.complete_connect(1, .Reject)
+        assert h.completed_connections().len() == 1 && h.completed_connections()[0] == 1
+        h.acknowledge()
+        assert h.completed_connections().is_empty() && h.count() == 0
+        assert h.take_connect(1)? == .Some(1)
+        assert h.pending_connects() == 0 && h.count() == 1 && h.serializer(1) == .V1
+        assert (try h.take_connect(1)).err() == .Some(.Denied)
+        assert !h.complete_connect(1, lookup_result()) && !h.abort_connect(1)
+    }
+}
+
+test "abort before or after completion makes a ticket permanently unusable" {
+    provide { Lookup } {
+        let h = Hub.new(Limits { peers: 1 })
+        assert h.begin_connect(Connect { target: "a" })? == .Pending(1)
+        assert h.abort_connect(1) && !h.abort_connect(1) && h.connect_aborts() == 1
+        assert h.begin_connect(Connect { target: "a" })? == .Pending(2)
+        assert !h.complete_connect(1, lookup_result()) && h.complete_connect(2, lookup_result())
+        assert h.abort_connect(2) && h.connect_aborts() == 1 && h.completed_connections().is_empty()
+        assert (try h.take_connect(2)).err() == .Some(.Denied)
+        assert h.begin_connect(Connect { target: "local" })? == .Ready(1)
+        assert h.pending_connects() == 0 && h.count() == 1
+    }
+}
+
+test "lookup denial, overload, oversized metadata and final policy refusal all release admission" {
+    provide { Lookup } {
+        let h = Hub.new(Limits { peers: 1, state_bytes: 4 })
+        assert (try h.begin_connect(Connect { target: "busy" })).err() == .Some(.Capacity)
+        assert h.begin_connect(Connect { target: "a" })? == .Pending(1)
+        assert h.complete_connect(1, lookup_result())
+        assert (try h.take_connect(1)).err() == .Some(.Capacity)
+        assert h.begin_connect(Connect { target: "a" })? == .Pending(2)
+        assert h.complete_connect(2, .Reject)
+        assert (try h.take_connect(2)).err() == .Some(.Denied)
+        assert h.begin_connect(Connect { target: "revoked" })? == .Pending(3)
+        assert h.complete_connect(3, .Continue(Map.new()))
+        assert (try h.take_connect(3)).err() == .Some(.Denied)
+        assert h.pending_connects() == 0 && h.count() == 0
+    }
+}
+
+test "detailed refusal codes are one shot and ordinary transports see only access denied" {
+    provide { Lookup } {
+        let h = Hub.new(Limits { peers: 1 })
+        let local = Connect { target: "rate-limit" }
+        assert (try h.begin_connect(local.clone())).err() == .Some(.Denied)
+        let reason = try { let _ = h.begin_handshake(move local)?; 0u16 } catch {
+            ConnectRefusal { code } => code, _ => ?,
+        }
+        assert reason == 17 && h.pending_connects() == 0 && h.count() == 0
+        assert h.begin_handshake(Connect { target: "defer" })? == .Pending(1)
+        assert h.complete_connect(1, .Refuse(31)) && !h.complete_connect(1, .Refuse(32))
+        let remote = try { let _ = h.take_handshake(1)?; 0u16 } catch {
+            ConnectRefusal { code } => code, _ => ?,
+        }
+        assert remote == 31 && !h.abort_connect(1)
+        assert (try h.take_connect(1)).err() == .Some(.Denied)
+        assert h.begin_connect(Connect { target: "defer" })? == .Pending(2)
+        assert h.complete_connect(2, .Refuse(31))
+        assert (try h.take_connect(2)).err() == .Some(.Denied)
+        assert h.pending_connects() == 0 && h.count() == 0
+        assert h.begin_connect(Connect { target: "local" })? == .Ready(1)
+    }
+}

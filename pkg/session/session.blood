@@ -1,0 +1,249 @@
+namespace session
+
+/// Public settings never hold secrets. Disable secure only for local HTTP.
+pub struct Config {
+    pub name: str = "_eagle",
+    pub path: str = "/",
+    pub secure: bool = true,
+    pub same_site: http.SameSite = .Lax,
+    pub max_age_secs: u64 = 86400,
+    pub max_cookie_bytes: u64 = 4096,
+    pub origin: Option<str> = .None,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error { Configuration, Unavailable, TooLarge, Forbidden }
+
+/// A key ring accepts old cookies for a controlled transition. Always write
+/// with the current key. Neither the key ring nor Session derives Show or Json.
+pub struct Keys {
+    priv current: Vec<u8>,
+    priv previous: Vec<Vec<u8>>,
+}
+
+pub fn Keys.new(move current: Vec<u8>, move previous: Vec<Vec<u8>> = []) -> Keys fails { Error } {
+    if current.len() < 32 || previous.len() > 4 { fail Error.Configuration }
+    for key in previous {
+        if key.len() < 32 { fail Error.Configuration }
+    }
+    Keys { current, previous }
+}
+
+pub fn Keys.fresh() -> Keys needs { std.sys.Random } fails { Error } {
+    Keys.new(std.sys.Random.bytes(32) ?? fail Error.Unavailable)?
+}
+
+pub fn Keys.wipe(mut keys: Keys) {
+    std.mem.volatile_zero(mut keys.current)
+    for key in mut keys.previous { std.mem.volatile_zero(mut key) }
+    keys.current.clear()
+    keys.previous.clear()
+}
+
+@derive(std.Json)
+priv struct Data {
+    values: Map<str, str>,
+    flash: Map<str, str>,
+    csrf: str,
+}
+
+pub struct Session {
+    priv data: Data,
+    priv incoming: Map<str, str>,
+    priv dirty: bool,
+    priv discarded: bool = false,
+    priv stored: str = "",
+    priv version: Option<Version> = .None,
+    priv rotating: bool = false,
+}
+
+priv fn random_id() -> str needs { std.sys.Random } fails { Error } {
+    let bytes = std.sys.Random.bytes(32) ?? fail Error.Unavailable
+    if bytes.len() != 32 { fail Error.Unavailable }
+    std.enc.base64_str(bytes, .UrlNoPad)
+}
+
+priv fn fresh() -> Session needs { std.sys.Random } fails { Error } {
+    let data = Data { values: Map.new(), flash: Map.new(), csrf: random_id()? }
+    Session { data, incoming: Map.new(), dirty: true }
+}
+
+priv fn purpose(config: Config) -> str {
+    "blood-eagle/session/${config.name}/${config.path}"
+}
+
+priv fn restore(move data: Data, rotated: bool) -> Session {
+    let incoming = std.mem.replace<Map<str, str>>(mut data.flash, Map.new())
+    let dirty = rotated || incoming.len() > 0
+    Session { data, incoming, dirty }
+}
+
+priv fn options(config: Config, age: u64) -> http.CookieOptions {
+    http.CookieOptions {
+        path: config.path.clone(), http_only: true, secure: config.secure,
+        same_site: config.same_site, max_age: .Some(age),
+    }
+}
+
+pub fn validate(config: Config) fails { Error } {
+    if config.max_age_secs == 0 || config.max_cookie_bytes < 256 || config.max_cookie_bytes > 4096 ||
+            config.name.len() + config.path.len() > 192 {
+        fail Error.Configuration
+    }
+    if config.name.starts_with("__Host-") && (!config.secure || config.path != "/") { fail Error.Configuration }
+    if config.name.starts_with("__Secure-") && !config.secure { fail Error.Configuration }
+    if http.Cookie.format(config.name, "", options(config, 0)).is_none() { fail Error.Configuration }
+    if config.origin is .Some(origin) {
+        let url = std.url.parse(origin) ?? fail Error.Configuration
+        if url.origin() != origin || (url.scheme != "http" && url.scheme != "https") {
+            fail Error.Configuration
+        }
+    }
+}
+
+/// Open an existing, authenticated cookie. This lookup cannot create a
+/// replacement session or draw randomness. Missing, invalid, oversized
+/// and expired cookies produce None. Callers still authorize the account.
+pub fn existing(config: Config, keys: Keys, cookie: str, now: u64) -> Option<Session> fails { Error } {
+    validate(config)?
+    if keys.current.len() < 32 { fail Error.Configuration }
+    let .Some(value) = http.Cookie.get(cookie, config.name) else { return .None }
+    if value.len() > config.max_cookie_bytes { return .None }
+    let context = purpose(config)
+    let policy = token.Policy { max_age_secs: config.max_age_secs }
+    if (try token.decrypt<Data>(keys.current, context, value, now, policy)) is .Ok(data) {
+        return .Some(restore(move data, false))
+    }
+    for key in keys.previous {
+        if (try token.decrypt<Data>(key, context, value, now, policy)) is .Ok(data) {
+            return .Some(restore(move data, true))
+        }
+    }
+    .None
+}
+
+/// Missing, expired or invalid cookies are anonymous. A write must still
+/// pass the CSRF guard on this new session before the action is called.
+pub fn open(config: Config, keys: Keys, cookie: str, now: u64) -> Session needs { std.sys.Random } fails { Error } {
+    let .Some(state) = existing(config, keys, cookie, now)? else { return fresh()? }
+    move state
+}
+
+pub fn load(req: http.Request, config: Config, keys: Keys, now: u64) -> Session needs { std.sys.Random } fails { Error } {
+    open(config, keys, req.header("Cookie") ?? "", now)?
+}
+
+pub fn Session.get(s: Session, name: str) -> Option<str> { s.data.values.lookup_str(name) }
+
+pub fn Session.put(mut s: Session, name: str, move value: str) {
+    s.data.values.insert(name.clone(), move value)
+    s.dirty = true
+}
+
+pub fn Session.delete(mut s: Session, name: str) {
+    if s.data.values.remove(name).is_some() { s.dirty = true }
+}
+
+/// A staged message is available immediately and on the next request. Old
+/// messages expire unless explicitly retained or carried by .Redirects.
+pub fn Session.put_flash(mut s: Session, name: str, move message: str) {
+    s.data.flash.insert(name.clone(), move message)
+    s.dirty = true
+}
+
+pub fn Session.flash(s: Session, name: str) -> Option<str> {
+    if s.data.flash.lookup_str(name) is .Some(value) { return .Some(value) }
+    s.incoming.lookup_str(name)
+}
+
+pub fn Session.clear_flash(mut s: Session) {
+    s.data.flash.clear()
+    s.incoming.clear()
+    s.dirty = true
+}
+
+pub fn Session.renew(mut s: Session) needs { std.sys.Random } fails { Error } {
+    s.data.csrf = random_id()?
+    s.rotating = true
+    s.dirty = true
+}
+
+/// Clear data, pending messages and the previous CSRF value on sign-in.
+pub fn Session.reset(mut s: Session) needs { std.sys.Random } fails { Error } {
+    let next = fresh()?
+    next.stored = s.stored.clone()
+    next.version = std.mem.replace<Option<Version>>(mut s.version, .None)
+    next.rotating = true
+    s = move next
+}
+
+pub fn Session.discard(mut s: Session) {
+    s.data.values.clear()
+    s.clear_flash()
+    s.data.csrf = ""
+    s.discarded = true
+}
+
+pub fn Session.csrf(s: Session) -> str { s.data.csrf.clone() }
+
+pub fn Session.check(s: Session, method: http.Method, submitted: Option<str>) fails { Error } {
+    if method == .Get || method == .Head || method == .Options { return }
+    let supplied = submitted ?? fail Error.Forbidden
+    if s.discarded || s.data.csrf.is_empty() || !std.crypto.ct_eq(s.data.csrf, supplied) {
+        fail Error.Forbidden
+    }
+}
+
+/// Use the original request method, even when a POST form overrides the action.
+pub fn Session.protect(s: Session, config: Config, req: http.Request, field: Option<str> = .None) fails { Error } {
+    let verb = req.method()
+    if verb == .Get || verb == .Head || verb == .Options { return }
+    if config.origin is .Some(expected) {
+        if req.header("Origin") is .Some(actual) {
+            if expected != actual { fail Error.Forbidden }
+        }
+    }
+    let header = req.header("X-CSRF-Token")
+    if header.is_some() && field.is_some() && header != field { fail Error.Forbidden }
+    s.check(verb, if header.is_some() { header } else { field.clone() })?
+}
+
+priv fn seal_cookie(data: Data, config: Config, keys: Keys, now: u64) -> str
+    needs { std.sys.Random } fails { Error } {
+    try { token.encrypt<Data>(keys.current, purpose(config), data, now)? } catch {
+        token.Error.TooLarge => fail Error.TooLarge,
+        _ => fail Error.Unavailable,
+    }
+}
+
+/// Pass the final response status for redirect-based flash handling.
+/// Omit it to write only staged messages, regardless of response status.
+pub fn Session.header(s: Session, config: Config, keys: Keys, now: u64, flash_status: Option<u16> = .None)
+    -> Option<str> needs { std.sys.Random } fails { Error } {
+    if !s.stored.is_empty() { fail Error.Configuration }
+    if !s.dirty { return .None }
+    validate(config)?
+    let age = if s.discarded { 0 } else { config.max_age_secs }
+    let value = if s.discarded {
+        ""
+    } else if replacement_flash(s, flash_status) is .Some(messages) {
+        // The cookie API borrows the request state. Keep it available to
+        // the caller even if encoding or the cookie size check fails.
+        let data = Data { values: s.data.values.clone(), flash: messages, csrf: s.data.csrf.clone() }
+        seal_cookie(data, config, keys, now)?
+    } else { seal_cookie(s.data, config, keys, now)? }
+    let line = http.Cookie.format(config.name, value, options(config, age)) ?? fail Error.Configuration
+    if line.len() > config.max_cookie_bytes { fail Error.TooLarge }
+    .Some(line)
+}
+
+pub fn Session.commit(s: Session, config: Config, keys: Keys, now: u64, move response: http.Response,
+    flash: FlashPolicy = .Staged) -> http.Response needs { std.sys.Random } fails { Error } {
+    if response.header("Cache-Control").is_none() {
+        response = response.with_header("Cache-Control", "private, no-store")
+    }
+    if s.header(config, keys, now, flash_status(flash, response.status))? is .Some(line) {
+        return response.with_added_header("Set-Cookie", line)
+    }
+    move response
+}

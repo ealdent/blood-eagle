@@ -1,0 +1,72 @@
+/// Compare a one-row stream refresh with redrawing the eight-row
+/// window. Both include the actual unsolicited LiveSocket JSON.
+namespace phxboard
+
+@derive(Copy, Eq)
+priv enum SearchRender { Seed, Changed, Same }
+
+priv fn timed_matches(mut b: std.perf.Bencher, mode: SearchRender) -> u64 {
+    let list = guide_list("sample") ?? return 0
+    let data = Weather { root: "sample", csrf: "token", guide: .Some(empty_guide() ?? return 0) }
+    let page = pulse.Session.mount<Weather>(move data, { state => weather_frame(state)? }) ?? return 0
+    let wire = phxview.Projection.mount("weather-sample", page) ?? return 0
+    let before = pulse.Stream.new<GuideRow>(MATCHES) ?? return 0
+    for i in 0..MATCHES {
+        let _ = before.put("bird-$i", GuideRow { species: "Species $i", starred: false }) ?? return 0
+    }
+    let after = before.clone()
+    let _ = after.put("bird-4", GuideRow { species: "Species 4", starred: true }) ?? return 0
+    let total = 0u64
+    while b.step() {
+        let batch = if mode == .Seed {
+            list.seed(after, { _, row => guide_row(row)? }, true) ?? return 0
+        } else if mode == .Changed {
+            list.reconcile(before, after, { _, row => guide_row(row)? }) ?? return 0
+        } else {
+            list.reconcile(before, before, { _, row => guide_row(row)? }) ?? return 0
+        }
+        let size = if batch.len() == 0 { 0u64 } else {
+            let event = wire.stream_push(page, [batch]) ?? return 0
+            event.payload.size()
+        }
+        total = total.wrapping_add((1 + size).black_box())
+    }
+    total
+}
+
+pub fn bench_guide_seed(mut b: std.perf.Bencher) -> u64 { timed_matches(mut b, .Seed) }
+pub fn bench_guide_changed(mut b: std.perf.Bencher) -> u64 { timed_matches(mut b, .Changed) }
+pub fn bench_guide_unchanged(mut b: std.perf.Bencher) -> u64 { timed_matches(mut b, .Same) }
+
+/// Dequeue on the benchmark thread, alternate the ordering of a
+/// forty-sighting search and deliver both pending and complete messages.
+pub fn bench_guide_round_trip(mut b: std.perf.Bencher) -> u64 {
+    let board = timed_log(true) ?? return 0
+    install_station(mut board, "weather-ticket", .Socket, .Nested, true) ?? return 0
+    let client = phxview.TestClient.new("weather-sample") ?? return 0
+    let params = std.json.Value.parse(r#"{"_csrf_token":"token"}"#) ?? return 0
+    let request = client.child_join("weather-ticket", params) ?? return 0
+    let join = bind_weather(mut board, 5, "sample", request) ?? return 0
+    let _ = client.accept(join) ?? return 0
+    let jobs = pulse.Jobs.new<SurveyWork, SurveyAnswer>(1, 100) ?? return 0
+    defer jobs.release()
+    let attempt = 0u64
+    let total = 0u64
+    while b.step() {
+        attempt += 1
+        let order = if attempt % 2 == 1 { "log" } else { "reverse" }
+        let message = client.form("guide-search", [
+            ("_csrf_token", "token"), ("find", "Species"), ("order", order),
+        ]) ?? return 0
+        let sent = guide_submit(mut board, 5, "sample", jobs, message, .None, 1) ?? return 0
+        let .Ok(loading) = sent.reply else { return 0 }
+        if !jobs.step({ _, input => survey_run(input) }) { return 0 }
+        let notice = channels.Message {
+            topic: "lv:weather-sample", event: "guide-results", payload: count_notice_body(attempt),
+        }
+        let complete = guide_ready(mut board, 5, jobs, notice, 2) ?? return 0
+        if complete.pushes.len() != 1 { return 0 }
+        total = total.wrapping_add((loading.size() + complete.pushes[0].payload.size()).black_box())
+    }
+    total
+}

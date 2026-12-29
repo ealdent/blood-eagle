@@ -1,0 +1,102 @@
+/// Closing one log is a full document interaction. A second same-visitor
+/// tab can end a connected visit without mutating its last rendered frame.
+namespace phxboard
+
+priv fn close_page(title: str, body: html.Html) -> http.Response {
+    let head = html.strict"<link rel=\"stylesheet\" href=\"/log.css\">" ?? return unavailable()
+    let page = views.document(views.Page { title: "$title · Field log", head }, body) ?? return unavailable()
+    http.Response.html(200, page)
+}
+
+priv fn closed() -> http.Response {
+    let body = html.strict"""
+        <main id="closed">
+          <h1>Log closed</h1>
+          <p>This field log is no longer available. Other logs in this browser are unaffected.</p>
+          <a href="/">Start a new log</a>
+        </main>
+        """ ?? return unavailable()
+    close_page("Log closed", body)
+}
+
+priv fn confirm_close(root: str, csrf: str) -> http.Response {
+    let close = html.Url.parse_local("/log/$root/close") ?? return unavailable()
+    let cancel = html.Url.parse_local(summary_path(root)) ?? return unavailable()
+    let body = html.strict"""
+        <main id="confirm-close">
+          <h1>Close this log?</h1>
+          <p>This permanently removes this log’s sightings, survey details, drafts and imports.
+             It also ends the connected visit in any other tab.</p>
+          <p>Other logs and published team counts will stay available.</p>
+          <form method="post" action="$close">
+            <input type="hidden" name="_csrf_token" value="$csrf">
+            <button type="submit" name="confirm" value="close">Close this log</button>
+            <a href="$cancel">Keep this log</a>
+          </form>
+        </main>
+        """ ?? return unavailable()
+    close_page("Close this log?", body)
+}
+
+priv fn retire_log(
+    store: view pulse.Owners<Board>, owner: str, now: u64, form: controller.Params,
+) -> Board fails { pulse.Error } {
+    store.retire(owner, now, { board, _ =>
+        let token = form.require("_csrf_token") ?? fail pulse.Error.InvalidToken
+        if !equal_token(board.log.state().model.csrf, token) { fail pulse.Error.InvalidToken }
+        if form.pairs.len() != 2 || (form.require("confirm") ?? "") != "close" { fail pulse.Error.InvalidPatch }
+    })?
+}
+
+priv fn cancel_log_tasks(board: Board, controls: pulse.JobControl<SurveyWork, SurveyAnswer>) {
+    if pending_count(board) is .Some(ticket) { let _ = controls.cancel(ticket) }
+    let .Some(station) = board.station else { return }
+    let .Some(guide) = station.session.state().guide else { return }
+    if guide.task is .Some(ticket) { let _ = controls.cancel(ticket) }
+}
+
+/// The owner is already gone. No callback can recreate its state.
+priv fn release_log(
+    board: Board, controls: pulse.JobControl<SurveyWork, SurveyAnswer>, bus: publisher.Publisher, idle: bool,
+) {
+    cancel_log_tasks(board, controls)
+    if board.station is .Some(station) {
+        if waiting_report(station) is .Some(report) { let _ = bus.cancel_timer(report.value.timer) }
+    }
+    if board.main_target is .Some(target) {
+        let event = if idle { "log-expired" } else { "log-closed" }
+        let _ = bus.info(target, channels.Push { event })
+    }
+}
+
+priv fn close_log(
+    store: view pulse.Owners<Board>, req: http.Request, bus: publisher.Publisher,
+    controls: pulse.JobControl<SurveyWork, SurveyAnswer>,
+) -> http.Response needs { std.sys.Clock } {
+    let cookie = visitor(req.header("cookie") ?? "") ?? return expired()
+    let root = req.param(0) ?? return expired()
+    if root.len() != 36 { return expired() }
+    let owner = "$cookie-$root"
+    let now = now_ms()
+    if req.route_id == 25 {
+        let read = try store.with(owner, now, { mut board => board.log.state().model.csrf.clone() })
+        return match read {
+            .Ok(token) => confirm_close(root, token),
+            .Err(.Gone) => expired(),
+            .Err(_) => unavailable(),
+        }
+    }
+    let form = controller.form(req, text_limits()) ?? return http.Response.text(400, "Invalid form")
+    try {
+        let board = retire_log(store, owner, now, form)?
+        release_log(board, controls, bus, false)
+        http.Response.empty(303).with_header("Location", "/closed")
+    } catch {
+        reason => match reason {
+            .Gone => expired(),
+            .InvalidToken => http.Response.empty(403),
+            .InvalidPatch => http.Response.text(400, "Confirm that you want to close this log."),
+            _ => unavailable(),
+        },
+    }
+}

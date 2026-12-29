@@ -1,0 +1,125 @@
+namespace filestream
+
+priv fn request(id: u64, gen: u32 = 7) -> http.RequestMeta {
+    http.RequestMeta { request_id: id, conn_id: http.ConnId { slot: 3, gen } }
+}
+
+priv fn rejected(options: Options) needs { std.tasks.Tasks, std.sys.Fs } {
+    match try Pool.new(options) {
+        .Err(_) => (),
+        .Ok(pool) => { pool.release(); assert false },
+    }
+}
+
+test "reader count, block size and timeout are bounded before creating tasks" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs() } {
+        rejected(Options { readers: 0 })
+        rejected(Options { readers: 65 })
+        rejected(Options { chunk_bytes: 0 })
+        rejected(Options { chunk_bytes: 65_537 })
+        rejected(Options { max_bytes: 0 })
+        rejected(Options { idle_ms: 0 })
+        rejected(Options { idle_ms: 3_600_001 })
+    }
+}
+
+test "a slot never delivers another request or connection generation's data" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs() } {
+        let pool = Pool.new(Options { readers: 1 })?
+        defer pool.release()
+        let meta = request(4)
+        let id = http.FlightId.new(1)
+        let out = std.bytes.Bytes.new()
+        assert pool.pull(meta, id, mut out) == .Abort
+        assert claim(pool, meta) == .Some(0)
+        assert claim(pool, request(5)).is_none()
+        assert pool.pull(meta, id, mut out) == .Wait
+        let block = std.bytes.Bytes.new()
+        block.push_str("first")
+        assert publish(pool, 0, mut block, false) == .Some(true)
+        assert publish(pool, 0, mut block, true).is_none()
+        assert pool.pull(request(5), id, mut out) == .Abort
+        assert pool.pull(request(4, 8), id, mut out) == .Abort
+        assert pool.pull(meta, http.FlightId.new(0), mut out) == .Abort
+        assert pool.pull(meta, http.FlightId.new(2), mut out) == .Abort
+        pool.closed(request(4, 8))
+        assert out.is_empty()
+        assert pool.pull(meta, id, mut out) == .More
+        assert std.bytes.eq(out.view_of(), b"first")
+        out.clear()
+        assert pool.pull(meta, id, mut out) == .Wait
+        block.push_str("last")
+        assert publish(pool, 0, mut block, true) == .Some(true)
+        assert pool.pull(meta, id, mut out) == .Done
+        assert std.bytes.eq(out.view_of(), b"last")
+        out.clear()
+        assert pool.pull(meta, id, mut out) == .Abort
+        assert !free(pool, 0)
+        assert claim(pool, request(5)) == .Some(0)
+        pool.closed(meta)
+        assert phase(pool, 0) == .Reading
+        pool.closed(request(5))
+        assert phase(pool, 0) == .Stopped
+        assert publish(pool, 0, mut block, false).is_none()
+    }
+}
+
+priv fn opened() -> http.StaticReply needs { std.sys.Fs } {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("GET /archive HTTP/1.1\r\nHost: example.com\r\n\r\n")
+    let scan: u64 = 0
+    let .Whole { req } = http.next_request(raw.view_of(), mut scan, 512) else {
+        assert false
+        return .Reply(http.Response.status(500))
+    }
+    let wire = http.Request.from_wire(req, move raw)
+    http.open_static_file(std.path.OsPath.from_str("/files"), "/report", wire)
+}
+
+priv fn status(move outcome: http.Outcome) -> u16 {
+    if outcome is .Reply(res) { return res.status }
+    0
+}
+
+test "pending work holds the only permit and can be safely released without starting the pool" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs(), std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/files")?
+        std.sys.Fs.write("/files/report", b"report")?
+        let pool = Pool.new(Options { readers: 1, max_bytes: 6 })?
+        defer pool.release()
+        assert status(pool.send(request(1), opened(), .Some("bad\r\nvalue"))) == 500
+        let outcome = pool.send(request(1), opened())
+        assert outcome is .Pull
+        assert status(pool.send(request(2), opened())) == 503
+        pool.close()
+        pool.close()
+        assert status(pool.send(request(3), opened())) == 503
+    }
+}
+
+test "a first block needs no extra wake and a failed read wakes a waiting connection" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs() } {
+        let pool = Pool.new(Options { readers: 1 })?
+        defer pool.release()
+        let meta = request(1)
+        let id = http.FlightId.new(1)
+        let out = std.bytes.Bytes.new()
+        let block = std.bytes.Bytes.new()
+        block.push_str("hello")
+        assert claim(pool, meta) == .Some(0)
+        assert publish(pool, 0, mut block, false) == .Some(false)
+        assert pool.pull(request(2), id, mut out) == .Abort
+        assert pool.signals.view_linear()[0].len() == 0
+        assert pool.pull(meta, id, mut out) == .More
+        assert std.bytes.eq(out.view_of(), b"hello")
+        out.clear()
+        assert pool.pull(meta, id, mut out) == .Wait
+        assert free(pool, 0)
+        assert pool.pull(meta, id, mut out) == .Abort
+        assert claim(pool, meta) == .Some(0)
+        let cancelled = meta
+        cancelled.cancelled = true
+        assert pool.pull(cancelled, id, mut out) == .Abort
+        assert phase(pool, 0) == .Stopped
+    }
+}

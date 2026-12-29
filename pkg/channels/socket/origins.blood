@@ -1,0 +1,154 @@
+namespace socket
+
+/// Select the implicit request Host rule. Listed permits only explicitly
+/// configured origins. Missing Origin is controlled by require_origin.
+@derive(Copy, Eq, Show)
+pub enum OriginPolicy { Host, HttpHost, HttpsHost, Listed }
+
+/// A named mount can select its own policy. The default for an
+/// explicit rule set requires an Origin from a nonempty trusted list.
+pub struct OriginRules {
+    pub policy: OriginPolicy = .Listed
+    pub allowed_origins: Vec<str> = []
+    pub allowed_subdomains: Vec<str> = []
+    pub require_origin: bool = true
+}
+
+// An Origin is a scheme and an HTTP authority. Let the HTTP parser
+// validate the entire authority, including ports and bracketed IPv6.
+// Comparison always uses the original browser spelling.
+priv fn listed_origin(value: str, dns_only: bool) -> bool {
+    if value.len() > 267 { return false }
+    let secure = value.starts_with("https://")
+    if !secure && !value.starts_with("http://") { return false }
+    let start = if secure { 8u64 } else { 7u64 }
+    let authority = value[start..value.len()]
+    if !http.is_valid_host(authority) { return false }
+    let end = if authority.ends_with("]") { authority.len() } else { authority.rfind(":") ?? authority.len() }
+    if end < authority.len() {
+        let port = authority[end + 1..authority.len()]
+        if port.starts_with("0") || (secure && port == "443") || (!secure && port == "80") { return false }
+    }
+    let host = authority[0..end]
+    if host.starts_with("[") {
+        if dns_only { return false }
+        for i in 0..host.len() {
+            if std.text.is_ascii_upper(host.byte(i)) { return false }
+        }
+        return true
+    }
+    // Keep concrete browser origins such as a local host with an
+    // underscore or a fully qualified name ending in a dot. Suffix
+    // rules are restricted to DNS hostname labels.
+    let dns_end = if !dns_only && host.ends_with(".") { end - 1 } else { end }
+    if dns_labels(authority[0..dns_end], dns_only) { return true }
+    !dns_only && (try std.sys.Ipv4Addr.parse(host)).is_ok()
+}
+
+priv fn dns_labels(host: str, strict: bool) -> bool {
+    if host.is_empty() || host.len() > 253 { return false }
+    let start = 0u64
+    while start < host.len() {
+        let end = host.find_sub_in(start, host.len(), ".") ?? host.len()
+        let label = host[start..end]
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        // Browsers read a decimal or hexadecimal final label as an IPv4
+        // candidate. Only accept full dotted quads in the exact list.
+        let numeric = true
+        let hex = label.starts_with("0x")
+        for i in 0..label.len() {
+            let b = label.byte(i)
+            if b != '-' && !(b >= 'a' && b <= 'z') && !std.text.is_ascii_digit(b)
+                && (strict || b != '_') { return false }
+            if hex {
+                if i >= 2 && !std.text.is_ascii_hexdigit(b) { numeric = false }
+            } else if !std.text.is_ascii_digit(b) { numeric = false }
+        }
+        if end == host.len() { return !numeric }
+        start = end + 1
+    }
+    false
+}
+
+priv fn validate_origins(options: Options) fails { Configuration } {
+    validate_lists(options.origin_policy, options.allowed_origins, options.allowed_subdomains)?
+}
+
+pub fn OriginRules.validate(rules: OriginRules) fails { Configuration } {
+    validate_lists(rules.policy, rules.allowed_origins, rules.allowed_subdomains)?
+}
+
+priv fn validate_lists(policy: OriginPolicy, exact: [str], parents: [str]) fails { Configuration } {
+    if policy == .Listed && exact.is_empty() && parents.is_empty() { fail .InvalidOrigin }
+    for origin in exact {
+        if !listed_origin(origin, false) { fail .InvalidOrigin }
+    }
+    for parent in parents {
+        if !listed_origin(parent, true) { fail .InvalidOrigin }
+    }
+}
+
+priv fn host_origin(policy: OriginPolicy, host: str, origin: str) -> bool {
+    if host.is_empty() || policy == .Listed { return false }
+    let split = origin.find("://") ?? return false
+    if !std.text.eq_ignore_ascii_case(origin[split + 3..origin.len()], host) { return false }
+    let scheme = origin[0..split]
+    (policy != .HttpsHost && std.text.eq_ignore_ascii_case(scheme, "http")) ||
+        (policy != .HttpHost && std.text.eq_ignore_ascii_case(scheme, "https"))
+}
+
+priv fn permitted(policy: OriginPolicy, exact: [str], parents: [str], host: str, value: str) -> bool {
+    if host_origin(policy, host, value) { return true }
+    for allowed in exact { if allowed == value { return true } }
+    if parents.is_empty() || !listed_origin(value, true) { return false }
+    for parent in parents {
+        if value == parent { return true }
+        if value.len() <= parent.len() + 1 { continue }
+        if value.starts_with("https://") != parent.starts_with("https://") { continue }
+        let start = if parent.starts_with("https://") { 8u64 } else { 7u64 }
+        let suffix = parent[start..parent.len()]
+        if value.ends_with(suffix) && value.byte(value.len() - suffix.len() - 1) == '.' { return true }
+    }
+    false
+}
+
+/// Reuse the listener defaults with a validated Host and a single Origin.
+/// Use allows_origin_at for a listener with mount-specific policies.
+pub fn Options.allows_origin(options: Options, host: str, origin: Option<str>) -> bool {
+    let .Some(value) = origin else { return !options.require_origin }
+    permitted(options.origin_policy, options.allowed_origins, options.allowed_subdomains, host, value)
+}
+
+pub fn OriginRules.allows_origin(rules: OriginRules, host: str, origin: Option<str>) -> bool {
+    let .Some(value) = origin else { return !rules.require_origin }
+    permitted(rules.policy, rules.allowed_origins, rules.allowed_subdomains, host, value)
+}
+
+priv fn origin_override(paths: Paths, route: PathMatch) -> Option<view OriginRules> from { paths } {
+    if paths.policies.is_empty() { return .None }
+    paths.policies.get_view(route.index / 2)
+}
+
+/// Apply the effective policy for a reserved socket path. Validate the
+/// configuration and the Host header first. Unknown paths are refused.
+pub fn Options.allows_origin_at(options: Options, path: [u8], host: str, origin: Option<str>) -> bool {
+    if path.is_empty() || std.bytes.find_byte2(path, 0, path.len(), '?', '#') < path.len() { return false }
+    if options.mounts is .Some(paths) {
+        let .Some(route) = match_path(paths, path) else { return false }
+        if origin_override(paths, route) is .Some(rules) { return rules.allows_origin(host, origin) }
+    } else if !std.bytes.eq(path, options.websocket) && !std.bytes.eq(path, options.longpoll) { return false }
+    options.allows_origin(host, origin)
+}
+
+priv fn origin_required(server: Server, route: PathMatch) -> bool {
+    if origin_override(server.routes, route) is .Some(rules) { return rules.require_origin }
+    server.options.require_origin
+}
+
+priv fn origin_allowed(req: http.Request, server: Server, route: PathMatch) -> bool {
+    let origin = req.header("origin")
+    if origin.is_none() { return !origin_required(server, route) }
+    let host = req.header("host") ?? ""
+    if origin_override(server.routes, route) is .Some(rules) { return rules.allows_origin(host, origin) }
+    server.options.allows_origin(host, origin)
+}

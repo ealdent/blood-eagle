@@ -1,0 +1,119 @@
+namespace keyed
+
+/// Common requests go straight to their own pool. Only the reserved side
+/// maintains the per-key queues. Advancing one of those queues can never
+/// reclassify the request or move it to the common pool.
+pub layer Reserved(common: http.WorkerPool, separate: http.WorkerPool,
+    isolated: endpoint.Limits, policy: Policy): http.WorkerLane
+    needs { endpoint.Classifier, Partition, http.SseHub } {
+    let table: std.sync.Mutex<Schedule> = std.sync.Mutex.new<Schedule>(Schedule {})
+    defer release(move table)
+
+    fn is_active() -> bool { true }
+    fn is_closed() -> bool {
+        provide { endpoint.Split(common, separate) } { http.WorkerLane.is_closed() }
+    }
+    fn max_response_bytes() -> u64 {
+        provide { endpoint.Split(common, separate) } { http.WorkerLane.max_response_bytes() }
+    }
+    fn claim_reactor(id: u64, move wake: http.OffloadWake) -> bool {
+        if (try policy.validate(isolated)).is_err() { wake.release(); return false }
+        provide { endpoint.Split(common, separate) } { claim(table, id, move wake) }
+    }
+    fn release_reactor(id: u64) {
+        provide { endpoint.Split(common, separate) } { detach(table, id) }
+    }
+    fn try_submit(id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request,
+        move body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        if endpoint.Classifier.reserved(meta.route_id, req) {
+            provide { http.WorkerLane.FromPool(separate) } {
+                enqueue(table, isolated, policy, id, conn, meta, move req, move body)
+            }
+        } else {
+            provide { http.WorkerLane.FromPool(common) } {
+                http.WorkerLane.try_submit(id, conn, meta, move req, move body)
+            }
+        }
+    }
+    fn drain_into(id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        let a = provide { http.WorkerLane.FromPool(common) } { http.WorkerLane.drain_into(id, mut out) }
+        let b = provide { http.WorkerLane.FromPool(separate) } { drain(table, id, mut out) }
+        a + b
+    }
+    fn in_flight() -> u64 {
+        let waiting = std.sync.Mutex.with<Schedule, u64>(table, { s => s.waiting.len() })
+        common.in_flight() + separate.in_flight() + waiting
+    }
+}
+
+/// Apply the policy within the reservation. A request without a key still
+/// counts towards its class. Inline handlers skip both admission decisions.
+pub fn run_reserved(
+    move config: http.ServerConfig, limits: endpoint.Limits, reservation: endpoint.Reservation,
+    policy: Policy, signals: std.sys.SignalWatcher,
+) needs {
+    endpoint.Classifier, Partition, http.Exchange, http.WorkerHandler, http.Ticker, http.SseHub, http.PipeLane,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, endpoint.InvalidLimits } {
+    let (_, isolated) = reservation.split(limits)?
+    policy.validate(isolated)?
+    let (common, separate) = endpoint.reserved_pools(limits, reservation)?
+    defer common.release()
+    defer separate.release()
+    provide { endpoint.CheckAge(limits), Reserved(common, separate, isolated, policy) } {
+        endpoint.run_pools(move config, common, separate, signals)?
+    }
+}
+
+pub fn serve_reserved(
+    port: u16, move declarations: Vec<routes.Route>, limits: endpoint.Limits,
+    reservation: endpoint.Reservation, policy: Policy,
+) needs {
+    endpoint.Classifier, Partition, endpoint.Site, endpoint.Observer,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, endpoint.InvalidLimits } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    serve_reserved_on_signals(port, move declarations, limits, reservation, policy, signals)?
+}
+
+pub fn serve_reserved_on_signals(
+    port: u16, move declarations: Vec<routes.Route>, limits: endpoint.Limits, reservation: endpoint.Reservation,
+    policy: Policy, signals: std.sys.SignalWatcher,
+) needs {
+    endpoint.Classifier, Partition, endpoint.Site, endpoint.Observer,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, endpoint.InvalidLimits } {
+    let (_, isolated) = reservation.split(limits)?
+    policy.validate(isolated)?
+    let (common, separate) = endpoint.reserved_pools(limits, reservation)?
+    defer common.release()
+    defer separate.release()
+    provide { endpoint.SharedSite(move declarations), endpoint.Inline, endpoint.CheckedWorker(limits),
+        http.Ticker.None, http.SseHub.None, http.PipeLane.None, CheckPromotion(isolated),
+        Reserved(common, separate, isolated, policy) } {
+        endpoint.run_pools(http.ServerConfig { port, drain_ms: limits.drain_ms }, common, separate, signals)?
+    }
+}
+
+/// Key the reserved class and track clients in both classes.
+pub fn serve_reserved_linked_on_signals(
+    port: u16, move declarations: Vec<routes.Route>, limits: endpoint.Limits, reservation: endpoint.Reservation,
+    policy: Policy, links: endpoint.Links, signals: std.sys.SignalWatcher,
+) needs {
+    endpoint.Classifier, Partition, endpoint.Site, endpoint.Observer,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, endpoint.InvalidLimits } {
+    let (_, isolated) = reservation.split(limits)?
+    policy.validate(isolated)?
+    let (common, separate) = endpoint.reserved_pools(limits, reservation)?
+    defer common.release()
+    defer separate.release()
+    provide { http.SseHub.None, Watching(links), CheckPromotion(isolated), Reserved(common, separate, isolated, policy) } {
+        let group = Vec.new_linear<http.WorkerPool>()
+        group.push_linear(common.share())
+        group.push_linear(separate.share())
+        endpoint.run_linked(http.ServerConfig { port, drain_ms: limits.drain_ms }, move declarations,
+            limits, links, signals, move group)?
+    }
+}

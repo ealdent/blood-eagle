@@ -1,0 +1,135 @@
+namespace tracing
+
+priv const UPSTREAM: str = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+
+priv fn table() -> Vec<routes.Route> {
+    [routes.Route {
+        id: 1, method: .Get, pattern: "/shelf/{id}", handler: "show", middleware: ["check"],
+    }]
+}
+
+priv layer Demo(want_trace: bool): endpoint.Site needs { std.Log } {
+    fn enter(_step: str, req: http.Request, mut tx: endpoint.Exchange) -> bool {
+        assert tx.trace.is_some() == want_trace
+        if req.param(0) == .Some("skip") {
+            tx.reject(http.Response.empty(403))
+            return false
+        }
+        true
+    }
+    fn handle(_route: routes.Route, _req: http.Request, mut tx: endpoint.Exchange) {
+        assert tx.trace.is_some() == want_trace
+        if tx.trace is .Some(ctx) {
+            let child = std.Log.span_at(.Info, "app", .Some(ctx), "lookup")
+            child.end()
+        }
+        tx.response = http.Response.text(502, traceparent(tx) ?? "none")
+    }
+    fn leave(_step: str, mut tx: endpoint.Exchange) {
+        assert tx.trace.is_some() == want_trace
+        tx.response = tx.response.with_header("X-Left", "yes")
+    }
+    fn before_send(_req: http.Request, mut tx: endpoint.Exchange) {
+        assert tx.trace.is_none()
+        tx.response = tx.response.with_header("X-Finished", "yes")
+    }
+}
+
+test "trusted remote parent, child spans and controlled downstream propagation" {
+    let logbook = log.Ring.Buffer.new(10)
+    defer logbook.close()
+    provide { std.sys.Clock.Fixed, std.Log.Null, log.Ring(logbook), Demo(true), Trace(.Continue), endpoint.Silent,
+              endpoint.Adapter(table()) } {
+        let reply = http.call(.Get, "/shelf/private?q=secret", "traceparent: $UPSTREAM\r\nCookie: sid=hidden\r\n")
+        assert reply.status == 502 && reply.header("X-Left") == .Some("yes")
+        assert reply.header("X-Finished") == .Some("yes")
+        let entries = logbook.drain()
+        assert entries.len() == 4
+        let .Some(incoming) = std.log.SpanContext.parse_traceparent(UPSTREAM) else { assert false; return }
+        let .Some(ctx) = entries[0].ctx else { assert false; return }
+        assert entries[0].kind == .SpanBegin && entries[0].parent_id == .Some(incoming.span_id)
+        assert ctx.trace_id == incoming.trace_id && ctx.span_id != incoming.span_id && !ctx.is_remote
+        assert std.bytes.eq(reply.body.as_bytes(), ctx.to_traceparent())
+        assert entries[1].parent_id == .Some(ctx.span_id) && entries[1].msg == "lookup"
+        assert entries[3].kind == .SpanEnd && entries[3].status is .Error && entries[3].ctx == .Some(ctx)
+        assert !log.format_jsonl(entries[3]).contains("failure_")
+        for entry in entries {
+            let encoded = log.format_jsonl(entry)
+            assert !encoded.contains("private") && !encoded.contains("secret") && !encoded.contains("hidden")
+        }
+    }
+}
+
+test "ignore duplicate or malformed headers, run the rejection unwind, trace routing misses" {
+    let logbook = log.Ring.Buffer.new(12)
+    defer logbook.close()
+    provide { std.sys.Clock.Fixed, std.Log.Null, log.Ring(logbook), Demo(true), Trace(.Continue), endpoint.Silent,
+              endpoint.Adapter(table()) } {
+        let stop = http.call(.Get, "/shelf/skip", "traceparent: $UPSTREAM\r\nTraceParent: $UPSTREAM\r\n")
+        assert stop.status == 403 && stop.header("X-Left") == .Some("yes")
+        assert http.call(.Get, "/query?private", "traceparent: invalid\r\n").status == 404
+        let entries = logbook.drain()
+        assert entries.len() == 4
+        assert entries[0].parent_id.is_none() && entries[2].parent_id.is_none()
+        assert entries[0].kind == .SpanBegin && entries[1].kind == .SpanEnd
+        assert entries[2].kind == .SpanBegin && entries[3].kind == .SpanEnd
+        assert log.format_jsonl(entries[1]).contains("\"failure_source\":\"rejected\"")
+        assert log.format_jsonl(entries[1]).contains("\"failure_status\":403")
+        assert log.format_jsonl(entries[2]).contains("unmatched")
+        assert log.format_jsonl(entries[3]).contains("\"failure_source\":\"routing\"")
+        assert log.format_jsonl(entries[3]).contains("\"failure_status\":404")
+        assert !log.format_jsonl(entries[2]).contains("private")
+    }
+}
+
+test "fresh spans ignore request metadata and a disabled sink does not create a header" {
+    let logbook = log.Ring.Buffer.new(8)
+    defer logbook.close()
+    provide { std.sys.Clock.Fixed, std.Log.Null, log.Ring(logbook), Demo(true), Trace(.Fresh), endpoint.Silent,
+              endpoint.Adapter(table()) } {
+        let reply = http.call(.Get, "/shelf/skip", "traceparent: $UPSTREAM\r\n")
+        assert reply.status == 403
+        let entries = logbook.drain()
+        assert entries.len() == 2 && entries[0].parent_id.is_none()
+    }
+    provide { std.Log.Null, Demo(false), Trace(.Continue), endpoint.Silent, endpoint.Adapter(table()) } {
+        let reply = http.call(.Get, "/shelf/private", "traceparent: $UPSTREAM\r\n")
+        assert reply.status == 502 && std.bytes.eq(reply.body.as_bytes(), "none")
+    }
+}
+
+priv fn recover(_err: str) -> http.Response { http.Response.empty(409) }
+
+priv layer Manual: endpoint.Site {
+    fn middleware() -> endpoint.Middleware { .Explicit }
+    fn handle(_route: routes.Route, req: http.Request, mut tx: endpoint.Exchange) {
+        assert tx.trace.is_some()
+        if req.param(0) == .Some("failed") {
+            let result: Result<http.Response, str> = .Err("private cause")
+            tx.resolve(move result, recover)
+        }
+        tx.response = http.Response.status(201)
+    }
+    fn before_send(_req: http.Request, mut tx: endpoint.Exchange) {
+        assert tx.trace.is_none()
+        tx.response = http.Response.status(202)
+    }
+}
+
+test "tracing delegates explicit pipelines and records the response before the final hook" {
+    let logbook = log.Ring.Buffer.new(4)
+    defer logbook.close()
+    provide { std.sys.Clock.Fixed, std.Log.Null, log.Ring(logbook), Manual, Trace(.Fresh), endpoint.Silent,
+              endpoint.Adapter(table()) } {
+        assert http.call(.Get, "/shelf/no").status == 202
+        let entries = logbook.drain()
+        assert entries.len() == 2 && log.format_jsonl(entries[1]).contains("\"status\":201")
+        assert !log.format_jsonl(entries[1]).contains("failure_")
+        assert http.call(.Get, "/shelf/failed").status == 202
+        let retry = logbook.drain()
+        assert retry.len() == 2 && retry[1].status is .Unset
+        let fields = log.format_jsonl(retry[1])
+        assert fields.contains("\"status\":201") && fields.contains("\"failure_status\":409")
+        assert fields.contains("\"failure_source\":\"fallback\"") && !fields.contains("private cause")
+    }
+}

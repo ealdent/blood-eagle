@@ -1,0 +1,102 @@
+/// Partition a breadth-first load by application type, then restore the
+/// original order for the enclosing component transaction.
+namespace pulse
+
+/// Classify each request once, then load each kind once in first-seen
+/// order. The sub-batches keep their original relative order and prior
+/// instances. A single kind uses the caller's batch without scratch space.
+pub fn Batch.load_by<P, S: std.Storable, K: std.Hash + std.Eq + std.Storable>(
+    batch: Batch<P, S>,
+    kind: (Batch<P, S>, u64) -> K from {} fails E,
+    load: (K, Batch<P, S>) -> Vec<Replacement<S>> from {} fails E,
+) -> Vec<Replacement<S>> from {} fails { Error, E } {
+    if batch.len() == 0 { return [] }
+    let first = kind(batch, 0)?
+    for i in 1..batch.len() {
+        let tag = kind(batch, i)?
+        if tag != first {
+            return load_mixed(batch, move first, i, move tag, kind, load)?
+        }
+    }
+    let proposed = load(first, batch)?
+    validate_replacements(batch, proposed)?
+    proposed
+}
+
+/// Count requests in each group before packing. One dense request buffer
+/// holds every group, so we avoid a separate allocation for each subset.
+priv fn load_mixed<P, S: std.Storable, K: std.Hash + std.Eq + std.Storable>(
+    batch: Batch<P, S>, move first: K, prefix: u64, move other: K,
+    kind: (Batch<P, S>, u64) -> K from {} fails E,
+    load: (K, Batch<P, S>) -> Vec<Replacement<S>> from {} fails E,
+) -> Vec<Replacement<S>> from {} fails { Error, E } {
+    let counts: Map<K, u64> = Map.new()
+    counts.insert(move first, prefix)
+    counts.insert(move other, 1)
+    let order = Vec.with_capacity<u64>(batch.len())
+    for _ in 0..prefix { order.push(0) }
+    order.push(1)
+    for i in (prefix + 1)..batch.len() {
+        let tag = kind(batch, i)?
+        if counts.index_of_opt(tag) is .Some(index) {
+            let sizes = counts.values_view_mut()
+            sizes[index] += 1
+            order.push(index)
+        } else {
+            order.push(counts.len())
+            counts.insert(move tag, 1)
+        }
+    }
+    let packed = batch.requests.to_vec()
+    let ends = counts.values_view_mut()
+    pack_groups(mut order, mut packed, batch.requests, mut ends)
+    let result = Vec.with_capacity<Replacement<S>>(batch.len())
+    let start = 0u64
+    for i in 0..counts.len() {
+        let end = counts.values_view()[i]
+        let group = Batch<P, S> {
+            requests: packed.view_of()[start..end], inputs: batch.inputs, keys: batch.keys, old: batch.old,
+        }
+        let replacements = load(counts.keys_view()[i], group)?
+        validate_replacements(group, replacements)?
+        for edit in move replacements { result.push(move edit) }
+        start = end
+    }
+    restore_order(mut order, mut result)
+    result
+}
+
+/// Convert counts into exclusive ends and group indices into a map from
+/// each original position to its unique packed position.
+priv fn pack_groups(
+    mut order: Vec<u64>, mut packed: Vec<PendingChild>, entries: [PendingChild], mut ends: [u64],
+) {
+    let total = 0u64
+    for i in 0..ends.len() {
+        let count = ends[i]
+        ends[i] = total
+        total += count
+    }
+    for i in 0..entries.len() {
+        let index = order[i]
+        let position = ends[index]
+        packed[position] = entries[i]
+        order[i] = position
+        ends[index] += 1
+    }
+}
+
+/// Each swap puts one replacement into its final position. Mark that
+/// position visited before following the displaced element.
+priv fn restore_order<S: std.Storable>(mut order: Vec<u64>, mut result: Vec<Replacement<S>>) {
+    for i in 0..order.len() {
+        let at = i
+        while order[at] != i {
+            let from_index = order[at]
+            order[at] = at
+            result.swap(at, from_index)
+            at = from_index
+        }
+        order[at] = at
+    }
+}

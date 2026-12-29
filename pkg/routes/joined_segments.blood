@@ -1,0 +1,141 @@
+namespace routes
+
+/// Whether the caller has already encoded each individual path component.
+/// Independent from Route.encoding, which the matcher applies after joining.
+@derive(Copy, Eq, Show)
+pub enum SegmentFormat { Decoded, Encoded }
+
+/// The index is zero-based. Never retain the caller's path values in an error.
+@derive(Copy, Eq, Show)
+pub enum SegmentError {
+    Empty { index: u64 },
+    Dot { index: u64 },
+    Separator { index: u64 },
+    Control { index: u64 },
+    InvalidEncoding { index: u64 },
+    TooLong { index: u64 },
+}
+
+// The bytes std.url.encode_component leaves alone. A decoded '%' is data.
+@inline
+priv fn segment_unreserved(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~'
+}
+
+// RFC 3986 pchar, excluding '%' which starts an escape. Raw query and
+// fragment separators and unescaped non-ASCII bytes cannot be part of it.
+@inline
+priv fn segment_wire_byte(b: u8) -> bool {
+    segment_unreserved(b) || b == ':' || b == '@' || b == '!' || b == '$' ||
+        b == '&' || b == '\'' || b == '(' || b == ')' || b == '*' || b == '+' ||
+        b == ',' || b == ';' || b == '='
+}
+
+// Inspect one level of escaping. Preserve spelling and opaque octets in
+// .Encoded mode. The caller may use a byte-oriented matcher without ever
+// requesting a UTF-8 capture. An escaped slash never expands into a new
+// component, and only a route accepting encoded data can match it.
+@budget(max_heap_allocs: 0)
+priv fn segment_width(value: str, index: u64, format: SegmentFormat) -> u64 fails { SegmentError } {
+    let width = value.len()
+    let at = 0u64
+    let span = 0u64
+    let dots = true
+    while at < value.len() {
+        let b = value.byte(at)
+        at += 1
+        if format == .Encoded {
+            if b == '%' {
+                if value.len() - at < 2 { fail .InvalidEncoding { index } }
+                let hi = std.enc.hex_nibble(value.byte(at)) ?? fail .InvalidEncoding { index }
+                let lo = std.enc.hex_nibble(value.byte(at + 1)) ?? fail .InvalidEncoding { index }
+                b = (hi << 4) | lo
+                at += 2
+            } else if b == '/' {
+                fail .Separator { index }
+            } else if !segment_wire_byte(b) {
+                fail .InvalidEncoding { index }
+            }
+        } else if !segment_unreserved(b) { width += 2 }
+
+        if b < 32 || b == 127 { fail .Control { index } }
+        if b == '\\' { fail .Separator { index } }
+        if b == '/' {
+            if span == 0 { fail .Separator { index } }
+            if dots && span <= 2 { fail .Dot { index } }
+            span = 0
+            dots = true
+        } else {
+            if b != '.' { dots = false }
+            span += 1
+        }
+    }
+    if span == 0 { fail .Separator { index } }
+    if dots && span <= 2 { fail .Dot { index } }
+    width
+}
+
+// Bound even the initial scan before tripling any byte counts. With a
+// u32 limit the intermediate counts and the encoder's spare capacity fit
+// in u64. Validate before reserving or writing any part of the result.
+@budget(max_heap_allocs: 0)
+priv fn segment_reserve(parts: [str], format: SegmentFormat, max_bytes: u32) -> u64 fails { SegmentError } {
+    let limit = max_bytes.to_u64()
+    if limit == 0 { fail .TooLong { index: 0 } }
+    if parts.is_empty() { return 1 }
+    let size = 0u64
+    let reserve = 0u64
+    for i in 0..parts.len() {
+        let part = parts[i]
+        if part.len() >= limit - size { fail .TooLong { index: i } }
+        size += 1
+        if part.is_empty() {
+            if i == 0 || i + 1 != parts.len() { fail .Empty { index: i } }
+            break
+        }
+        let width = segment_width(part, i, format)?
+        size += width
+        if size > limit { fail .TooLong { index: i } }
+        // Long escaped components need 36 bytes of spare room while
+        // Blood 0.0.25's native encoder appends directly into the string.
+        if width > part.len() && part.len() >= 32 { reserve = size + 36 }
+    }
+    std.num.max(size, reserve)
+}
+
+/// Build an origin path in caller-owned storage. Clear the previous path
+/// even on failure. The byte limit counts the leading slash and all escapes.
+/// [] denotes '/', and only the final entry after another may be empty.
+pub fn segment_path_into(
+    mut path: str, parts: [str], format: SegmentFormat, max_bytes: u32 = std.u32.MAX,
+) fails { SegmentError } {
+    std.text.clear(mut path)
+    let reserve = segment_reserve(parts, format, max_bytes)?
+    std.text.reserve(mut path, reserve)
+    if parts.is_empty() { path.push("/") }
+    for part in parts {
+        path.push("/")
+        if format == .Decoded { std.url.encode_component(mut path, part) } else { path.push(part) }
+    }
+}
+
+/// Keep the resulting string alive while using a borrowed route_info result.
+pub fn segment_path(
+    parts: [str], format: SegmentFormat, max_bytes: u32 = std.u32.MAX,
+) -> str fails { SegmentError } {
+    let path = ""
+    segment_path_into(mut path, parts, format, max_bytes)?
+    path
+}
+
+/// Verify the joined path against the named declaration and its HTTP method.
+/// Add query fields and a fragment to the resulting destination separately.
+pub fn Links.from_segments(
+    urls: Links, id: u32, parts: [str], format: SegmentFormat, max_bytes: u32 = std.u32.MAX,
+) -> Destination fails { SegmentError, LinkError } {
+    let slot = urls.slots.find(id) ?? fail LinkError.UnknownRoute { id }
+    let method = urls.templates[slot].method
+    let target = segment_path(parts, format, max_bytes)?
+    verify_target(urls.router, method, id, target)?
+    Destination { method, target }
+}

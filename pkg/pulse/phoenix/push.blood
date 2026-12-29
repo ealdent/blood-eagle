@@ -1,0 +1,177 @@
+/// Unsolicited server updates have no client reference. Deliver all
+/// packets to the same authorized membership, in order.
+namespace phxview
+
+pub fn Projection.push<S>(
+    mut projection: Projection, session: pulse.Session<S>, patch: pulse.Patch,
+) -> channels.Push fails { Error } {
+    projection.push_with_streams(session, patch, [])?
+}
+
+priv fn active_component<S>(p: Projection, session: pulse.Session<S>, cid: u64) -> str fails { Error } {
+    if p.version != session.version() { fail .OutOfSync }
+    let key = p.key(cid) ?? fail Error.UnknownTarget
+    if session.frame().replacement_budget(key).is_none() { fail .OutOfSync }
+    key.to_owned()
+}
+
+/// Address one visible component in this exact projection, for example
+/// from a membership-scoped timer. Check application preconditions in
+/// update. Encode successfully before retaining the new state and revision.
+pub fn Projection.send_update<S: std.Storable>(
+    mut p: Projection, mut session: pulse.Session<S>, cid: u64,
+    update: (str, S) -> pulse.Component<S> from {} fails E,
+    move commands: Vec<pulse.Command> = [],
+) -> channels.Push fails { Error, pulse.Error, E } {
+    let version = session.version()
+    let key = active_component(p, session, cid)?
+    session.dispatch_region_with(version, key, { current =>
+        update(key, current)?
+    }, { candidate, patch =>
+        p.push(candidate, patch)?
+    }, move commands)?
+}
+
+/// Address a stateful child without copying the page or its siblings.
+/// The callback receives the resolved key, parent assign and local state.
+/// Only the local state and its region can change in this operation.
+pub fn Projection.send_child_update<M, P, S: std.Storable>(
+    mut p: Projection, mut session: pulse.Session<pulse.ComponentPage<M, P, S>>, cid: u64,
+    update: (str, P, S) -> pulse.Component<S> from {} fails E,
+    move commands: Vec<pulse.Command> = [],
+) -> channels.Push fails { Error, pulse.Error, E } {
+    let version = session.version()
+    let key = active_component(p, session, cid)?
+    session.dispatch_child_with(version, key, { input, local =>
+        update(key, input, local)?
+    }, { proposed, patch =>
+        p.push(proposed, patch)?
+    }, move commands)?
+}
+
+/// Deliver an update to one visible leaf of a recursive tree. The leaf
+/// owns its full region, and its new state must leave the shape unchanged.
+pub fn Projection.send_leaf_update<P, S: std.Storable>(
+    mut p: Projection, mut session: pulse.Session<pulse.ComponentTree<P, S>>, cid: u64,
+    update: (str, P, S) -> pulse.Component<S> from {} fails E,
+    move commands: Vec<pulse.Command> = [],
+) -> channels.Push fails { Error, pulse.Error, E } {
+    let version = session.version()
+    let key = active_component(p, session, cid)?
+    session.dispatch_leaf_with(version, key, { input, local =>
+        update(key, input, local)?
+    }, { proposed, patch =>
+        p.push(proposed, patch)?
+    }, move commands)?
+}
+
+priv fn active_components<S>(
+    p: Projection, session: pulse.Session<S>, cids: [u64], total: u64,
+) -> Vec<str> fails { Error, pulse.Error } {
+    if p.version != session.version() { fail Error.OutOfSync }
+    if cids.len() > total { fail pulse.Error.Full }
+    let keys: Vec<str> = Vec.with_capacity(cids.len())
+    for cid in cids { keys.push(active_component(p, session, cid)?) }
+    keys
+}
+
+/// Refresh distinct, currently visible stateful children in a single
+/// server push. Resolve all IDs before the application loads new values.
+pub fn Projection.send_child_updates<M, P, S: std.Storable>(
+    mut p: Projection, mut session: pulse.Session<pulse.ComponentPage<M, P, S>>, cids: [u64],
+    update: pulse.Batch<P, S> -> Vec<pulse.Replacement<S>> from {} fails E,
+    move commands: Vec<pulse.Command> = [],
+) -> channels.Push fails { Error, pulse.Error, E } {
+    let version = session.version()
+    let keys = active_components(p, session, cids, session.state().components.len())?
+    session.dispatch_children_with(version, keys, update, { proposed, patch =>
+        p.push(proposed, patch)?
+    }, move commands)?
+}
+
+/// Refresh a batch of distinct leaves without rebuilding the tree. All
+/// IDs must still address leaves in this exact projection.
+pub fn Projection.send_leaf_updates<P, S: std.Storable>(
+    mut p: Projection, mut session: pulse.Session<pulse.ComponentTree<P, S>>, cids: [u64],
+    update: pulse.Batch<P, S> -> Vec<pulse.Replacement<S>> from {} fails E,
+    move commands: Vec<pulse.Command> = [],
+) -> channels.Push fails { Error, pulse.Error, E } {
+    let version = session.version()
+    let keys = active_components(p, session, cids, session.state().len())?
+    session.dispatch_leaves_with(version, keys, update, { proposed, patch =>
+        p.push(proposed, patch)?
+    }, move commands)?
+}
+
+priv fn bare_navigation(commands: [pulse.Command]) -> bool {
+    for command in commands {
+        if command.kind == "push" || command.kind == "replace" || command.kind == "redirect" { return true }
+    }
+    false
+}
+
+/// Project one server-side diff. Use pushes for a navigation and diff.
+pub fn Projection.push_with_streams<S>(
+    mut projection: Projection, session: pulse.Session<S>, patch: pulse.Patch, streams: [StreamBatch],
+) -> channels.Push fails { Error } {
+    if bare_navigation(patch.commands) { fail .Unsupported }
+    let direct = direct_change(mut projection, session, patch, false,
+        { delta => channels.Payload.json(delta) }, streams)?
+    match direct {
+        .Some(payload) => return channels.Push { event: "diff", payload: move payload },
+        .None => (),
+    }
+    let reply = projection.reply_with_streams(session, patch, streams)?
+    let diff = reply.get_view("diff") ?? fail .OutOfSync
+    channels.Push { event: "diff", payload: channels.Payload.json(diff) }
+}
+
+/// Change history on the current view. The caller handles the new URL
+/// before sending. LiveSocket does not send a live_patch request back.
+pub fn push_patch(path: str, how: pulse.History = .Push) -> channels.Push fails { Error } {
+    let command = pulse.Command { kind: history_name(how)?, value: path.clone() }
+    channels.Push { event: "live_patch", payload: channels.Payload.json(navigation(command)?) }
+}
+
+/// Leave the current view and rejoin inside the same live session.
+pub fn push_navigate(path: str, how: pulse.History = .Push) -> channels.Push fails { Error } {
+    let command = pulse.Command { kind: history_name(how)?, value: path.clone() }
+    channels.Push { event: "live_redirect", payload: channels.Payload.json(navigation(command)?) }
+}
+
+/// Request an ordinary HTTP document navigation.
+pub fn push_redirect(path: str) -> channels.Push fails { Error } {
+    let command = pulse.Command { kind: "redirect", value: path.clone() }
+    channels.Push { event: "redirect", payload: channels.Payload.json(navigation(command)?) }
+}
+
+/// Navigation issued from an inbox, timer or asynchronous completion.
+/// LiveSocket expects a bare live_patch first, then the diff. A document
+/// redirect leaves this membership. Flush its events but skip the render.
+pub fn Projection.pushes<S>(
+    mut p: Projection, session: pulse.Session<S>, patch: pulse.Patch, streams: [StreamBatch] = [],
+) -> Vec<channels.Push> fails { Error } {
+    let direct = direct_change(mut p, session, patch, false,
+        { delta => channels.Payload.json(delta) }, streams)?
+    if direct is .Some(payload) { return [channels.Push { event: "diff", payload: move payload }] }
+    server_packets(p.reply_with_streams(session, patch, streams)?)?
+}
+
+/// A reply carries the navigation and its diff together. A server timer
+/// or inbox must emit separate packets in the order used by LiveSocket.
+priv fn server_packets(response: std.json.Value) -> Vec<channels.Push> from {} fails { Error } {
+    let diff = response.get_view("diff") ?? fail .OutOfSync
+    let packets: Vec<channels.Push> = []
+    if response.get_view("redirect") is .Some(target) {
+        if diff.get_view("e") is .Some(events) {
+            packets.push(channels.Push { event: "diff", payload: channels.Payload.json(member("e", events.to_owned())) })
+        }
+        packets.push(channels.Push { event: "redirect", payload: channels.Payload.json(target) })
+        return packets
+    }
+    if response.get_view("live_patch") is .Some(target) {
+        packets.push(channels.Push { event: "live_patch", payload: channels.Payload.json(target) })
+    }
+    if diff.len() > 0 { packets.push(channels.Push { event: "diff", payload: channels.Payload.json(diff) }) }
+    packets
+}

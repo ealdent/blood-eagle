@@ -1,0 +1,107 @@
+namespace testkit
+
+/// Construct reproducible multipart requests for an in-process HTTP client.
+/// Parts stay in insertion order, including repeated fields and empty files.
+pub struct Multipart {
+    priv boundary: str,
+    priv limit: u64,
+    priv contents: std.bytes.Bytes,
+}
+
+pub fn Multipart.new(max_bytes: u64 = 65536, boundary: str = "eagle-test-form") -> Multipart fails { Error } {
+    if boundary.is_empty() || boundary.len() > 70 || max_bytes < boundary.len() + 6 { fail Error.InvalidRequest }
+    let raw: [u8] = boundary
+    for c in raw {
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+           c == '-' || c == '_' { continue }
+        fail Error.InvalidRequest
+    }
+    Multipart { boundary: boundary.clone(), limit: max_bytes, contents: std.bytes.Bytes.new() }
+}
+
+priv fn quoted(value: str) -> str fails { Error } {
+    let raw: [u8] = value
+    let text: str = "\""
+    let begin: u64 = 0
+    for i in 0..raw.len() {
+        if raw[i] < 32 || raw[i] == 127 { fail Error.InvalidRequest }
+        if raw[i] == '"' || raw[i] == '\\' {
+            text.push(value[begin..i])
+            text.push("\\")
+            begin = i
+        }
+    }
+    text.push(value[begin..value.len()])
+    text.push("\"")
+    text
+}
+
+priv fn add(mut form: Multipart, name: str, suffix: str, data: [u8]) fails { Error } {
+    if name.is_empty() || name.len() > form.limit { fail Error.InvalidRequest }
+    let key = quoted(name)?
+    let head = "--${form.boundary}\r\nContent-Disposition: form-data; name=$key$suffix\r\n\r\n"
+    let available = form.limit - (form.boundary.len() + 6) - form.contents.len()
+    if available < head.len() + 2 || data.len() > available - head.len() - 2 { fail Error.InvalidRequest }
+    // Refuse a delimiter lookalike instead of silently changing a file.
+    let marker = "\r\n--${form.boundary}"
+    if std.bytes.find(data, 0, data.len(), marker) != data.len() { fail Error.InvalidRequest }
+    form.contents.push_str(head)
+    form.contents.push_bytes(data)
+    form.contents.push_str("\r\n")
+}
+
+pub fn Multipart.field(mut form: Multipart, name: str, value: str) fails { Error } {
+    add(mut form, name, "", value)?
+}
+
+priv fn append_fields(mut form: Multipart, encoded: str) fails { Error } {
+    // Bound the input as well as the expanded multipart message. No part
+    // that fits can use more than three input bytes per decoded byte.
+    let available = form.limit - form.contents.len()
+    if encoded.len() > available.saturating_mul(3) { fail Error.InvalidRequest }
+    let at = 0u64
+    while at < encoded.len() {
+        let pair = try { std.url.next_param(encoded, mut at)? } catch {
+            std.NotFound => break,
+            std.Malformed => fail Error.InvalidRequest,
+        }
+        form.field(pair.key, pair.value)?
+    }
+}
+
+/// Expand an application/x-www-form-urlencoded body into text parts.
+/// Keep order and repeated names. No leading question mark is expected.
+/// On any failure retain exactly the previous parts, including files.
+pub fn Multipart.encoded_fields(mut form: Multipart, encoded: str) fails { Error } {
+    let start = form.contents.len()
+    try { append_fields(mut form, encoded)? } catch {
+        err => {
+            form.contents.truncate(start)
+            fail err
+        },
+    }
+}
+
+pub fn Multipart.file(mut form: Multipart, name: str, filename: str, data: [u8],
+    media: str = "application/octet-stream") fails { Error } {
+    if filename.len() > form.limit || media.is_empty() || media.len() > form.limit { fail Error.InvalidRequest }
+    let bytes: [u8] = media
+    for c in bytes {
+        if c < 32 || c == 127 { fail Error.InvalidRequest }
+    }
+    let file = quoted(filename)?
+    add(mut form, name, "; filename=$file\r\nContent-Type: $media", data)?
+}
+
+/// Finish a form as an ordinary TestReq for additional headers or other verbs.
+pub fn Multipart.request(move form: Multipart, method: http.Method, path: str) -> http.TestReq {
+    form.contents.push_str("--${form.boundary}--\r\n")
+    http.TestReq.new(method, path)
+        .header("Content-Type", "multipart/form-data; boundary=${form.boundary}")
+        .body_bytes(form.contents.view_of())
+}
+
+pub fn Client.post_multipart(mut client: Client, path: str, move form: Multipart)
+    -> http.TestRes needs { http.Exchange } fails { Error } {
+    submit(mut client, form.request(.Post, path), .ContentType)?
+}

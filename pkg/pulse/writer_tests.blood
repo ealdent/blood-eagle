@@ -1,0 +1,86 @@
+namespace pulse
+
+priv fn sinks() -> Uploads fails { UploadError } {
+    Uploads.new(UploadLimits {
+        storage: .Writer, files: 3, total_bytes: 8, file_bytes: 6, chunk_bytes: 3, idle_ms: 10,
+        accepted: ["text/plain"],
+    })?
+}
+
+test "a writer sees validated chunks at exact offsets and the framework retains only metadata" {
+    let queue = sinks()?
+    let _ = queue.begin("one", text_file(5), 0)?
+    let calls = 0u64
+    assert (try queue.chunk("one", 0, "abc", 0)) == .Err(.WrongStorage)
+    let invalid = try queue.write_chunk("one", 0, "abcd", 1, { _, _, _, _ => calls += 1 })
+    assert invalid == .Err(.InvalidChunk) && calls == 0
+    let external: Vec<u8> = []
+    let first = queue.write_chunk("one", 0, "abc", 2, { key, file, offset, bytes =>
+        assert key == "one" && file.name == "titles.txt" && file.size == 5
+        assert offset == external.len()
+        external.push_bytes(bytes)
+    })?
+    assert first.received == 3 && !first.complete
+    let gap = try queue.write_chunk("one", 4, "e", 3, { _, _, _, _ => calls += 1 })
+    assert gap == .Err(.Offset(3)) && calls == 0
+    let excess = try queue.write_chunk("one", 3, "def", 4, { _, _, _, _ => calls += 1 })
+    assert excess == .Err(.TooLarge) && calls == 0
+    let early = try queue.consume_written("one", 4, { _, _ => calls += 1 })
+    assert early is .Err(.Incomplete) && calls == 0
+    let failed = try queue.write_chunk("one", 3, "de", 5, { _, _, _, _ => fail UploadError.InvalidType })
+    assert failed == .Err(.InvalidType) && queue.progress("one", 6)?.received == 3
+    let last = queue.write_chunk("one", 3, "de", 7, { _, _, offset, bytes =>
+        assert offset == external.len()
+        external.push_bytes(bytes)
+    })?
+    assert last.complete && queue.buffered() == 0 && queue.reserved() == 5
+    assert std.bytes.to_str(external)? == "abcde"
+    assert (try queue.consume("one", 8, { _, bytes => bytes.len() })) == .Err(.WrongStorage)
+    let rejected = try queue.consume_written("one", 8, { _, file =>
+        if file.size == 5 { fail UploadError.InvalidType }
+        0u64
+    })
+    assert rejected == .Err(.InvalidType) && queue.reserved() == 5
+    let size = queue.consume_written("one", 9, { key, file => assert key == "one"; file.size })?
+    assert size == 5 && queue.reserved() == 0 && queue.len() == 0
+}
+
+test "memory storage rejects writer callbacks and a failed writer does not refresh its deadline" {
+    let queue = imports()?
+    let _ = queue.begin("one", text_file(2), 0)?
+    let calls = 0u64
+    let wrong = try queue.write_chunk("one", 0, "ab", 1, { _, _, _, _ => calls += 1 })
+    assert wrong == .Err(.WrongStorage) && calls == 0
+    let _ = queue.chunk("one", 0, "ab", 2)?
+    assert queue.buffered() == 2
+    assert (try queue.consume_written_all(3, { files => files.len() })) == .Err(.WrongStorage)
+    assert (try queue.consume_written("one", 3, { _, file => file.size })) == .Err(.WrongStorage)
+    assert queue.consume("one", 3, { _, bytes => bytes.len() })? == 2
+    let active = sinks()?
+    let _ = active.begin("one", text_file(1), 10)?
+    let bad = try active.write_chunk("one", 0, "x", 19, { _, _, _, _ => fail UploadError.InvalidType })
+    assert bad == .Err(.InvalidType)
+    assert (try active.progress("one", 20)) == .Err(.Expired)
+    assert active.reserved() == 0
+}
+
+test "writer batches finalize once in admission order including empty files" {
+    let queue = sinks()?
+    queue.begin_many([("a", text_file(2)), ("b", text_file(0)), ("c", text_file(1))], 0)?
+    let _ = queue.write_chunk("c", 0, "c", 1, { _, _, _, _ => () })?
+    assert (try queue.consume_written_all(2, { files => files.len() })) == .Err(.Incomplete)
+    let _ = queue.write_chunk("a", 0, "ab", 3, { _, _, _, _ => () })?
+    assert (try queue.consume_all(4, { files => files.len() })) == .Err(.WrongStorage)
+    let refused = try queue.consume_written_all(4, { files =>
+        if files.len() > 1 { fail UploadError.InvalidName }
+        files.len()
+    })
+    assert refused == .Err(.InvalidName) && queue.reserved() == 3
+    let order = queue.consume_written_all(5, { files =>
+        let text = ""
+        files.for_each { key, file => text = "$text/$key=${file.size}" }
+        text
+    })?
+    assert order == "/a=2/b=0/c=1"
+    assert queue.len() == 0 && queue.reserved() == 0
+}

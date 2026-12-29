@@ -1,0 +1,162 @@
+namespace generator
+
+/// The member POST route is a method override endpoint for HTML forms. A browser
+/// presentation can allow edits, deletions, both or neither. Guard both
+/// the declared operations and the effective method before touching data.
+priv fn browser_actions(p: Project, f: Feature) -> str {
+    let create = exposes(f, "create")
+    let show = exposes(f, "show")
+    let update = exposes(f, "update")
+    let delete = exposes(f, "delete")
+    let index = exposes(f, "index")
+    let out = ""
+    if !f.actions.is_empty() {
+        let checks: Vec<str> = []
+        for name in f.actions {
+            checks.push("handler != \"@table@.$name\"")
+        }
+        if create { checks.push("handler != \"@table@.new\"") }
+        if update { checks.push("handler != \"@table@.edit\"") }
+        if override_enabled(f) { checks.push("handler != \"@table@.mutate\"") }
+        let absent = std.text.join(checks, " && ")
+        out.push("    if $absent { return controller.problem(.Html, 404) }\n")
+    }
+    if index {
+        out.push(r#"    if handler == "@table@.index" {
+@cursor@        return @key@_list(@store@.@index_service@(after)?, state, links)?
+    }
+"#.replace("@index_service@", index_service(p, f)))
+    }
+    if create {
+        out.push(r#"    if handler == "@table@.new" { return @key@_edit(.None, 0, controller.Params {}, [], state, links)? }
+"#)
+    }
+    if !create && !update && !delete {
+        if show {
+            out.push(r#"    if handler == "@table@.show" {
+@member@        return @key@_detail(@store@.get(n)?, state, links)?
+    }
+"#)
+        }
+        out.push("    controller.problem(.Html, 404)\n")
+        return out
+    }
+    let creating = if create { r#"handler == "@table@.create""# } else { "false" }
+    out.push("    let creating = $creating\n    let id: Option<@key_type@> = .None\n")
+    if has_members(f) {
+        out.push(r#"    if !creating {
+@member@        id = .Some(n)
+"#)
+        if show && update {
+            out.push(r#"        if handler == "@table@.show" || handler == "@table@.edit" {
+            let row = @store@.get(n)?
+            if handler == "@table@.show" { return @key@_detail(row, state, links)? }
+            return @key@_edit(id, row.version, @key@_values(row), [], state, links)?
+        }
+"#)
+        } else if show {
+            out.push(r#"        if handler == "@table@.show" { return @key@_detail(@store@.get(n)?, state, links)? }
+"#)
+        } else if update {
+            out.push(r#"        if handler == "@table@.edit" {
+            let row = @store@.get(n)?
+            return @key@_edit(id, row.version, @key@_values(row), [], state, links)?
+        }
+"#)
+        }
+        out.push("    }\n")
+    }
+    out.push(r#"    let form = controller.form(req)?
+    state.protect(config, req, form.optional("_csrf_token")?)?
+    let method = controller.method(req.method(), form)?
+    if creating != (method == .Post) { fail controller.Error.BadInput }
+"#)
+    if update != delete {
+        let blocked = if update { "method == .Delete" } else { "!creating && method != .Delete" }
+        let allow = if show { "GET, HEAD, POST" } else { "POST" }
+        allow.push(if update { ", PUT, PATCH" } else { ", DELETE" })
+        let refusal = r#"    if @blocked@ {
+        return controller.problem(.Html, 405).with_header("Allow", "@allow@")
+    }
+"#
+        out.push(refusal.replace("@blocked@", blocked).replace("@allow@", allow))
+    }
+    out.push(r#"    let version: i64 = if creating { 0 } else {
+        let value = std.num.parse_i64(form.require("version")?) ?? fail controller.Error.BadInput
+        if value <= 0 { fail controller.Error.BadInput }
+        value
+    }
+"#)
+    if delete {
+        let target = if index { "@model@HtmlRoute.Index.to_path(links)?" } else { "\"/\"" }
+        out.push(r#"    if method == .Delete {
+        @store@.delete(id ?? fail controller.Error.BadInput, version)?
+        state.put_flash("info", "@model@ deleted.")
+        return controller.redirect(@target@, 303)?
+    }
+"#.replace("@target@", target))
+    }
+    if !writes_body(f) {
+        out.push("    controller.problem(.Html, 400)\n")
+        return out
+    }
+    let target = if show { "Show(@row_id@)" } else if index { "Index" }
+        else if update { "Edit(@row_id@)" } else { "New" }
+    let saved = if show || (!index && update) { "row" } else { "_" }
+    let save = r#"    let attrs = form.nested("@key@")
+    let draft = match @data@validate_@key@(attrs.pairs) {
+        .Ok(valid) => valid,
+        .Err(errors) => return @key@_edit(id, version, attrs, errors, state, links)?,
+    }
+    let @saved@ = @save@
+    state.put_flash("info", "@model@ saved.")
+    controller.redirect(@model@HtmlRoute.@target@.to_path(links)?, 303)?
+"#
+    out.push(save.replace("@saved@", saved).replace("@target@", target))
+    out
+}
+
+priv fn browser_write(f: Feature) -> str {
+    if !exposes(f, "update") { return "@store@.create(draft)?" }
+    if !exposes(f, "create") {
+        return "@store@.update(id ?? fail controller.Error.BadInput, version, draft)?"
+    }
+    "if id is .Some(n) { @store@.update(n, version, draft)? } else { @store@.create(draft)? }"
+}
+
+priv fn browser_checks(f: Feature) -> str {
+    let out = ""
+    if exposes(f, "create") {
+        out.push(r#"                let result = http.call(.Get, "@mount_prefix@/@table@/new")
+                assert result.status == 200 && result.header("Set-Cookie").is_some()
+                let text = std.bytes.to_str(result.body.as_bytes())?
+                assert text.contains("_csrf_token") && text.contains("@key@[@first_field@]")
+                let rejected = http.call(.Post, "@mount_prefix@/@table@", "Content-Type: application/x-www-form-urlencoded\r\n", "")
+                assert rejected.status == 403
+                assert @store@.list(@first_page@)?.is_empty()
+"#)
+    }
+    if !has_members(f) && !exposes(f, "index") { return out }
+    let variable = if has_members(f) { "row" } else { "_" }
+    out.push(r#"                let .Ok(draft) = @data@validate_@key@([@examples@]) else { fail @data@Failure.Unavailable }
+                let @saved@ = @store@.create(draft)?
+"#.replace("@saved@", variable))
+    if exposes(f, "show") {
+        out.push(r#"                assert http.call(.Get, "@mount_prefix@/@table@/${row.id}").status == 200
+"#)
+    }
+    if exposes(f, "update") {
+        out.push(r#"                assert http.call(.Get, "@mount_prefix@/@table@/${row.id}/edit").status == 200
+"#)
+    }
+    if exposes(f, "index") {
+        out.push(r#"                assert http.call(.Get, "@mount_prefix@/@table@").status == 200
+"#)
+    }
+    if override_enabled(f) && !f.actions.is_empty() {
+        out.push(r#"                let denied = http.call(.Post, "@mount_prefix@/@table@/${row.id}", "Content-Type: application/x-www-form-urlencoded\r\n", "")
+                assert denied.status == 403
+"#)
+    }
+    out
+}

@@ -1,0 +1,122 @@
+namespace transactions
+
+priv enum OperationKind { Insert(str), Verify, Reject, Record }
+
+@derive(Copy, Eq, Show)
+priv enum Error { Missing, Refused, Storage(sql.Error) }
+
+@derive(Copy)
+priv struct Saved { count: i64 = 0, id: i64 = 0 }
+
+priv fn execute(tx: Context, cmd: OperationKind, prior: Saved) -> Saved needs { sql.Db } fails { Error } {
+    let saved = prior
+    provide { sql.InTx(tx.id()) } { apply_command(cmd, mut saved)? }
+    saved
+}
+
+priv fn apply_command(cmd: OperationKind, mut saved: Saved) needs { sql.Db } fails { Error } {
+    try {
+        match cmd {
+            .Insert(title) => {
+                let _ = sql"INSERT INTO books(title) VALUES($title)".exec()?
+                saved.id = sql"SELECT id FROM books WHERE title = $title".scalar<i64>()?
+            },
+            .Verify => {
+                saved.count = sql"SELECT COUNT(*) FROM books".scalar<i64>()?
+                if saved.count != 1 { fail Error.Missing }
+            },
+            .Reject => fail Error.Refused,
+            .Record => {
+                let _ = sql"INSERT INTO audit(book_id) VALUES(${saved.id})".exec()?
+            },
+        }
+    } catch {
+        Error.Missing => fail Error.Missing,
+        Error.Refused => fail Error.Refused,
+        Error.Storage(e) => fail Error.Storage(e),
+        e => fail Error.Storage(e),
+    }
+}
+
+test "successive commands use one transaction and see uncommitted results" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _ = sql"CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT UNIQUE)".exec()?
+        let _ = sql"CREATE TABLE audit (book_id INTEGER NOT NULL)".exec()?
+        let plan = Multi.new<OperationKind>(3)
+        plan.add("create", .Insert("First"))?
+        plan.add("verify", .Verify)?
+        plan.add("audit", .Record)?
+        let result = plan.write<OperationKind, Saved, Error>(Saved {}, { tx, cmd, saved =>
+            try execute(tx, cmd, saved)
+        })
+        assert result is .Ok(saved) && saved.count == 1 && saved.id == 1
+        assert sql"SELECT COUNT(*) FROM books".scalar<i64>()? == 1
+        assert sql"SELECT book_id FROM audit".scalar<i64>()? == 1
+    }
+}
+
+test "database failures and domain errors both roll back earlier writes and identify the step" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _ = sql"CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT UNIQUE)".exec()?
+        for duplicate in [false, true] {
+            let plan = Multi.new<OperationKind>(3)
+            plan.add("create", .Insert("Item"))?
+            plan.add("second", if duplicate { .Insert("Item") } else { .Reject })?
+            plan.add("skipped", .Verify)?
+            let ran = 0u64
+            let result = plan.write<OperationKind, Saved, Error>(Saved {}, { tx, cmd, saved =>
+                ran += 1
+                try execute(tx, cmd, saved)
+            })
+            assert result is .Err(.Step { index, name, .. }) && name == "second" && index == 1
+            if duplicate {
+                assert result is .Err(.Step { cause: .Storage(.UniqueViolation), .. })
+            } else {
+                assert result is .Err(.Step { cause: .Refused, .. })
+            }
+            assert ran == 2
+            assert sql"SELECT COUNT(*) FROM books".scalar<i64>()? == 0
+        }
+    }
+}
+
+test "begin and commit failures stay distinct and a failed commit attempts rollback" {
+    provide { sql.Recorder(.Sqlite) } {
+        let plan = Multi.new<u64>(1)
+        let empty = plan.write<u64, u64, str>(7, { _, _, _state => .Err("unexpected") })
+        assert empty is .Ok(7) && sql.RecorderCtrl.call_count() == 0
+        plan.add("single", 3)?
+        sql.RecorderCtrl.push_begin_err(.Busy)
+        let begin = plan.write<u64, u64, str>(0, { _, _, _state => .Err("unexpected") })
+        assert begin is .Err(.Begin(.Busy))
+        sql.RecorderCtrl.clear_calls()
+        sql.RecorderCtrl.push_begin(9)
+        sql.RecorderCtrl.push_commit_err(.Connection)
+        sql.RecorderCtrl.push_rollback_err(.Usage)
+        let commit = plan.write<u64, u64, str>(3, { _, item, sum => .Ok(sum + item) })
+        assert commit is .Err(.Commit { cause: .Connection, rollback_error: .Some(.Usage) })
+        assert sql.RecorderCtrl.calls() == [
+            sql.RecordedCall.Begin { mode: .Immediate },
+            sql.RecordedCall.Commit { tx_id: 9 },
+            sql.RecordedCall.Rollback { tx_id: 9 },
+        ]
+    }
+}
+
+test "a failed rollback preserves both the typed command failure and the driver failure" {
+    provide { sql.Recorder(.Sqlite) } {
+        let plan = Multi.new<str>(2)
+        plan.add("reserve", "book")?
+        plan.add("audit", "refused")?
+        sql.RecorderCtrl.push_begin(17)
+        sql.RecorderCtrl.push_rollback_err(.Connection)
+        let result = plan.write<str, str, str>("start", { _, cmd, prior =>
+            if cmd == "book" { .Ok(cmd.clone()) } else { .Err(prior.clone()) }
+        })
+        assert result is .Err(.Step { index: 1, name, cause, rollback_error: .Some(.Connection) }) &&
+            name == "audit" && cause == "book"
+        assert sql.RecorderCtrl.calls() == [
+            sql.RecordedCall.Begin { mode: .Immediate }, sql.RecordedCall.Rollback { tx_id: 17 },
+        ]
+    }
+}

@@ -1,0 +1,106 @@
+namespace streams
+
+@derive(Copy, Eq, Show)
+pub enum Error { InvalidTopic, InvalidFrame, Full, MissingHistory, InvalidCursor }
+
+@derive(Copy)
+pub struct EventOptions {
+    pub max_frame_bytes: u64 = 16_384
+    pub max_queue_bytes: u64 = 262_144
+    pub heartbeat_ms: u64 = 15_000
+    pub write_timeout_ms: u64 = 15_000
+}
+
+priv fn line(text: str) -> bool {
+    !text.contains("\r") && !text.contains("\n") && !text.contains("\x00")
+}
+
+priv fn validate(frame: http.SseFrame, options: EventOptions) fails { Error } {
+    if !line(frame.event) || !line(frame.id) || frame.event.len() + frame.id.len() + frame.data.len() > options.max_frame_bytes {
+        fail .InvalidFrame
+    }
+}
+
+priv fn check_topic(topic: str) fails { Error } {
+    if topic.is_empty() || topic.len() > 255 || !line(topic) { fail .InvalidTopic }
+}
+
+/// Count subscribers whose queue accepted this event. Slow subscribers have
+/// independent bounded queues and do not delay delivery to their peers.
+pub fn publish(topic: str, frame: http.SseFrame, options: EventOptions = EventOptions {})
+    -> u64 needs { http.SseHub } fails { Error } {
+    check_topic(topic)?
+    validate(frame, options)?
+    http.SseHub.publish(topic, frame)
+}
+
+pub fn push(conn: http.ConnId, frame: http.SseFrame, options: EventOptions = EventOptions {})
+    needs { http.SseHub } fails { Error } {
+    validate(frame, options)?
+    if !http.SseHub.push_to(conn, frame) { fail .Full }
+}
+
+/// Start inside the inline exchange so the reactor registers the connection
+/// before flushing the initial frames. Failed initialization cancels the lease.
+pub fn events(
+    meta: http.RequestMeta, topic: str, initial: [http.SseFrame], options: EventOptions = EventOptions {},
+) -> http.Outcome needs { http.SseHub } {
+    if meta.cancelled || (try check_topic(topic)).is_err() || options.max_queue_bytes == 0 ||
+        options.max_frame_bytes == 0 || options.write_timeout_ms == 0 {
+        return .Reply(http.Response.status(400))
+    }
+    if !http.SseHub.subscribe(meta.conn_id, topic) { return .Reply(http.Response.status(503)) }
+    for frame in initial {
+        if (try push(meta.conn_id, frame, options)).is_err() {
+            http.SseHub.unsubscribe_all(meta.conn_id)
+            return .Reply(http.Response.status(503))
+        }
+    }
+    .Sse {
+        head: http.ResponseHead.sse(),
+        config: http.SseConfig {
+            max_queue_bytes: options.max_queue_bytes, heartbeat_ms: options.heartbeat_ms,
+            write_timeout_ms: options.write_timeout_ms,
+        },
+    }
+}
+
+/// Keep a bounded replay window for one topic. Persist or replace this
+/// application-owned value to choose recovery behavior across restarts.
+pub struct History {
+    priv capacity: u64
+    priv serial: u64 = 0
+    priv frames: Map<u64, http.SseFrame> = Map.new()
+}
+
+pub fn History.new(capacity: u64) -> History { History { capacity } }
+pub fn History.cursor(history: History) -> u64 { history.serial }
+
+pub fn History.record(
+    mut history: History, event: str, data: str, options: EventOptions = EventOptions {},
+) -> http.SseFrame fails { Error } {
+    if history.capacity == 0 || history.serial == std.u64.MAX { fail .Full }
+    let id = history.serial + 1
+    let frame = http.SseFrame { id: "$id", event: event.clone(), data: data.clone() }
+    validate(frame, options)?
+    history.serial = id
+    if id > history.capacity { let _ = history.frames.remove(id - history.capacity) }
+    history.frames.insert(id, frame.clone())
+    frame
+}
+
+/// A missing or expired cursor asks the application for a new snapshot.
+pub fn History.after(history: History, last_id: str) -> Vec<http.SseFrame> fails { Error } {
+    if last_id.is_empty() { fail .MissingHistory }
+    let cursor = std.num.parse_u64(last_id) ?? fail .InvalidCursor
+    if cursor > history.serial { fail .InvalidCursor }
+    if history.serial - cursor > history.frames.len() { fail .MissingHistory }
+    let frames: Vec<http.SseFrame> = []
+    let id = cursor
+    while id < history.serial {
+        id += 1
+        let .Some(frame) = history.frames.get_view(id) else { fail .MissingHistory }
+        frames.push(frame.to_owned())
+    }
+    frames
+}

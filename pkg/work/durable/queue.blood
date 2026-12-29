@@ -1,0 +1,178 @@
+namespace durable
+
+@derive(Copy, Eq, Ord)
+priv struct Alarm {
+    at: u64
+    id: u64
+}
+
+pub struct Queue {
+    priv capacity: u64
+    priv last_id: u64
+    priv failed: bool = false
+    priv closed: bool = false
+    priv jobs: Map<u64, Job>
+    priv keys: Map<str, u64>
+    priv schedule: std.BinaryHeap<std.Reverse<Alarm>>
+    priv terminal: std.BinaryHeap<std.Reverse<Alarm>>
+}
+
+priv fn index(mut q: Queue, move job: Job, fresh: bool) {
+    let alarm = std.Reverse.new(Alarm { at: job.at, id: job.id })
+    if active(job.state) { q.schedule.push(alarm) }
+    else if job.state != .Review { q.terminal.push(alarm) }
+    if fresh { q.keys.insert(job.request.key.clone(), job.id) }
+    q.jobs.insert(job.id, move job)
+    // Lease changes may leave an old alarm in the heap. Bound the space
+    // regardless of how often a worker extends a single lease.
+    if q.schedule.len() > q.jobs.len() * 2 + 64 {
+        q.schedule.clear()
+        for item in q.jobs.values_view() {
+            if active(item.state) {
+                q.schedule.push(std.Reverse.new(Alarm { at: item.at, id: item.id }))
+            }
+        }
+    }
+}
+
+pub fn Queue.open(capacity: u64) -> Queue needs { Journal } fails { Error } {
+    if capacity == 0 || capacity > 1000000 { fail .Invalid }
+    let image = Journal.load(capacity)?
+    if image.jobs.len() > capacity { fail .Full }
+    let q = Queue {
+        capacity, last_id: image.last_id, jobs: Map.new(), keys: Map.new(),
+        schedule: std.BinaryHeap.new(), terminal: std.BinaryHeap.new(),
+    }
+    for job in move image.jobs {
+        if !valid_job(job) || job.id > q.last_id || q.jobs.contains(job.id) || q.keys.contains_str(job.request.key) {
+            fail .Storage
+        }
+        index(mut q, move job, true)
+    }
+    q
+}
+
+pub fn Queue.close(mut q: Queue) { q.closed = true }
+
+pub fn Queue.len(q: Queue) -> u64 fails { Error } {
+    if q.failed { fail .Storage }
+    q.jobs.len()
+}
+
+pub fn Queue.lookup(q: Queue, key: str) -> Option<Job> fails { Error } {
+    if q.failed { fail .Storage }
+    let id = q.keys.get_str(key) ?? return .None
+    q.jobs.lookup(id)
+}
+
+priv fn save(mut q: Queue, move job: Job, fresh: bool = false) needs { Journal } fails { Error } {
+    Journal.save(job, fresh) ?? { q.failed = true; fail Error.Storage }
+    if fresh { q.last_id = job.id }
+    index(mut q, move job, fresh)
+}
+
+/// Retained keys are idempotent across retries, process loss and replay.
+/// Reuse with a different payload or schedule is a conflict.
+pub fn Queue.submit(mut q: Queue, move request: Request) -> u64 needs { Journal } fails { Error } {
+    if q.failed { fail .Storage }
+    if !valid(request) { fail .Invalid }
+    if q.keys.lookup(request.key) is .Some(existing) {
+        let prior = q.jobs.get_view(existing) ?? fail Error.Storage
+        if prior.request != request { fail .Conflict }
+        return existing
+    }
+    if q.closed { fail .Closed }
+    if q.jobs.len() >= q.capacity { fail .Full }
+    if q.last_id == std.u64.MAX { fail .Exhausted }
+    let id = q.last_id + 1
+    let at = request.available
+    save(mut q, Job { id, request, at }, true)?
+    id
+}
+
+priv fn next_alarm(mut q: Queue) -> Option<Alarm> {
+    loop {
+        let .Some(top) = q.schedule.peek_cloned() else { return .None }
+        let alarm = top.value
+        if q.jobs.get_view(alarm.id) is .Some(job) {
+            if active(job.state) && job.at == alarm.at { return .Some(alarm) }
+        }
+        let _ = q.schedule.pop()
+    }
+}
+
+/// Includes the time a running lease becomes eligible for recovery.
+pub fn Queue.next_due(mut q: Queue) -> Option<u64> fails { Error } {
+    if q.failed { fail .Storage }
+    let .Some(alarm) = next_alarm(mut q) else { return .None }
+    .Some(alarm.at)
+}
+
+/// Recover at most 16 lost leases or expired jobs in one turn. Continue
+/// means release the owner to competing requests and poll again.
+pub fn Queue.poll(mut q: Queue, now: u64, duration_ms: u64) -> Poll needs { Journal } fails { Error } {
+    if q.failed { fail .Storage }
+    if duration_ms == 0 || duration_ms > MAX_INTERVAL || now == std.u64.MAX { fail .Invalid }
+    for _ in 0..16 {
+        let .Some(alarm) = next_alarm(mut q) else { return .Idle }
+        if alarm.at > now { return .Idle }
+        let .Some(job) = q.jobs.lookup(alarm.id) else { fail .Storage }
+        let _ = q.schedule.pop()
+        let result = job.poll(now, duration_ms)?
+        save(mut q, move job)?
+        if result is .Ready(_) { return move result }
+    }
+    .Continue
+}
+
+priv fn find_claim(q: Queue, lease: Lease) -> Job fails { Error } {
+    if q.failed { fail .Storage }
+    q.jobs.lookup(lease.id) ?? fail Error.Stale
+}
+
+/// Extend from now, subject to the original deadline. The prior lease
+/// becomes stale only after a successful extension.
+pub fn Queue.extend(mut q: Queue, lease: Lease, now: u64, duration_ms: u64) -> Lease
+    needs { Journal } fails { Error } {
+    let job = find_claim(q, lease)?
+    let updated = job.extend(lease, now, duration_ms)?
+    save(mut q, move job)?
+    updated
+}
+
+pub fn Queue.finish(mut q: Queue, lease: Lease, outcome: Outcome, now: u64) -> State
+    needs { Journal } fails { Error } {
+    let job = find_claim(q, lease)?
+    let next = job.finish(lease, outcome, now)?
+    save(mut q, move job)?
+    next
+}
+
+pub fn Queue.cancel(mut q: Queue, id: u64, now: u64) -> bool needs { Journal } fails { Error } {
+    if q.failed { fail .Storage }
+    let .Some(job) = q.jobs.lookup(id) else { fail .Missing }
+    if !job.cancel(now) { return false }
+    save(mut q, move job)?
+    true
+}
+
+/// Forget at most limit terminal jobs strictly older than before. Their
+/// keys become reusable, but IDs and therefore leases never repeat.
+pub fn Queue.prune(mut q: Queue, before: u64, limit: u64) -> u64 needs { Journal } fails { Error } {
+    if q.failed { fail .Storage }
+    if limit == 0 || limit > 4096 { fail .Invalid }
+    let remove: Vec<u64> = []
+    while remove.len() < limit {
+        let .Some(top) = q.terminal.peek_cloned() else { break }
+        if top.value.at >= before { break }
+        let _ = q.terminal.pop()
+        remove.push(top.value.id)
+    }
+    if remove.is_empty() { return 0 }
+    Journal.remove(remove.view_of()) ?? { q.failed = true; fail Error.Storage }
+    for id in remove {
+        let .Some(job) = q.jobs.remove(id) else { q.failed = true; fail .Storage }
+        let _ = q.keys.remove(job.request.key)
+    }
+    remove.len()
+}

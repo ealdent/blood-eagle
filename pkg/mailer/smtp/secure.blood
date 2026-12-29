@@ -1,0 +1,90 @@
+namespace smtp
+
+@derive(Copy, Eq, Show)
+pub enum ConfigError { Address, Identity, Greeting, Deadline }
+
+/// The network destination, authenticated server name and the sender's
+/// EHLO name are independent. Resolve the destination at startup.
+pub struct Relay {
+    priv address: std.sys.SocketAddr,
+    priv identity: tls.ServerName,
+    priv hello: str,
+    priv timeout_ms: u64,
+}
+
+pub fn Relay.new(address: std.sys.SocketAddr, identity: str, hello: str, timeout_ms: u64)
+    -> Relay fails { ConfigError } {
+    if address.port() == 0 { fail .Address }
+    if timeout_ms == 0 || timeout_ms > 60000 { fail .Deadline }
+    let server = tls.ServerName.parse(identity) ?? fail ConfigError.Identity
+    check_hello(hello) ?? fail ConfigError.Greeting
+    Relay { address, identity: server, hello: hello.clone(), timeout_ms }
+}
+
+/// Both modes verify the server identity. Neither permits cleartext mail.
+@derive(Copy, Eq, Show)
+pub enum Security { Implicit, StartTls }
+
+priv fn open_tls(relay: Relay, roots: std.sync.Shared<tls.TrustStore>, deadline: u64, mode: Security)
+    -> http.Socket needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll }
+    fails { mailer.DeliveryError } {
+    let fresh = std.sys.Random.bytes(32) ?? fail mailer.DeliveryError.Unavailable
+    defer fresh.zeroize()
+    if fresh.len() != 32 { fail mailer.DeliveryError.Unavailable }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = fresh[i] }
+    defer std.mem.volatile_zero(mut seed)
+    let now = std.sys.Clock.now()
+    if now >= deadline { fail mailer.DeliveryError.Unavailable }
+    let ns = deadline - now
+    let timeout = std.os.Timespec { sec: (ns / 1000000000).to_i64(), nsec: (ns % 1000000000).to_i64() }
+    let fd = std.sys.Net.connect(relay.address, .Some(timeout)) ?? fail mailer.DeliveryError.Unavailable
+    std.sys.Net.set_nonblocking(fd, true) catch {
+        _ => { std.sys.Net.close_quiet(move fd); fail mailer.DeliveryError.Unavailable },
+    }
+    if mode == .StartTls {
+        begin_tls(fd, relay.hello, deadline) catch {
+            err => { std.sys.Net.close_quiet(move fd); fail err },
+        }
+    }
+    let client = tls.Client.from_shared(relay.identity.clone(), roots.share(), [], [])
+    let handshake = tls.io.Handshake.from_client_manual(client, move fd, seed, std.sys.Clock.wall())
+    client.close()
+    http.Socket.handshake(move handshake, deadline) ?? fail mailer.DeliveryError.Unavailable
+}
+
+/// Require TLS from the first byte. No plaintext fallback. The application
+/// holds one reference to the trust store until all deliveries complete.
+pub layer ImplicitTls(relay: Relay, roots: std.sync.Shared<tls.TrustStore>): mailer.Adapter
+    needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } {
+    fn deliver(move message: mailer.Prepared) -> mailer.Outcome fails { mailer.DeliveryError } {
+        let end = std.sys.Clock.now().saturating_add(relay.timeout_ms * 1000000)
+        let socket = open_tls(relay, roots, end, .Implicit)?
+        submit(move socket, message, end, relay.hello)?
+    }
+}
+
+/// Require the STARTTLS extension and verify the relay before submitting.
+pub layer StartTls(relay: Relay, roots: std.sync.Shared<tls.TrustStore>): mailer.Adapter
+    needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } {
+    fn deliver(move message: mailer.Prepared) -> mailer.Outcome fails { mailer.DeliveryError } {
+        let end = std.sys.Clock.now().saturating_add(relay.timeout_ms * 1000000)
+        let socket = open_tls(relay, roots, end, .StartTls)?
+        converse(move socket, message, end, relay.hello, .StartTls, b"")?
+    }
+}
+
+/// Require AUTH PLAIN in the verified TLS session. Use one mechanism and
+/// one initial response. Never retry a credential or downgrade to anonymous.
+pub layer Authenticated(relay: Relay, roots: std.sync.Shared<tls.TrustStore>, mode: Security,
+    login: std.sync.Shared<std.sync.Mutex<Plain>>): mailer.Adapter
+    needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll } {
+    fn deliver(move message: mailer.Prepared) -> mailer.Outcome fails { mailer.DeliveryError } {
+        let end = std.sys.Clock.now().saturating_add(relay.timeout_ms * 1000000)
+        let socket = open_tls(relay, roots, end, mode)?
+        let line: [u8; 512] = [0; 512]
+        defer std.mem.volatile_zero(mut line)
+        let n = login_bytes(login, mut line)
+        converse(move socket, message, end, relay.hello, mode, line[0..n])?
+    }
+}

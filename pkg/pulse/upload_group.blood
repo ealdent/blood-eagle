@@ -1,0 +1,79 @@
+/// Atomic admission and batch consumption for related files. Keep partial
+/// transfers outside render state. Application storage remains a caller
+/// choice and must provide its own transaction for external side effects.
+namespace pulse
+
+/// Release all bytes and reservations in one operation.
+pub fn Uploads.clear(mut uploads: Uploads) {
+    uploads.entries.clear()
+    uploads.expiry = Expiry {}
+    uploads.reserved = 0
+}
+
+/// Validate and reserve the entire incoming selection before adding any
+/// new transfer. Existing unexpired files retain their received bytes.
+pub fn Uploads.begin_many(
+    mut uploads: Uploads, move files: Vec<(str, File)>, now_ms: u64,
+) fails { UploadError } {
+    uploads.begin_many_with(move files, now_ms, { _, _ => () })?
+}
+
+/// Check the entire batch against the built-in policy before offering any
+/// entry to the application. Validate in selection order before reserving
+/// the group. A failed callback cannot undo the caller's own side effects.
+pub fn Uploads.begin_many_with(
+    mut uploads: Uploads, move files: Vec<(str, File)>, now_ms: u64,
+    validate: (str, File) -> () from {} fails E,
+) fails { UploadError, E } {
+    if files.is_empty() { fail .Missing }
+    let _ = uploads.prune(now_ms)
+    if files.len() > uploads.limits.files - uploads.len() { fail .Full }
+    let seen = Map.with_capacity<str, ()>(files.len())
+    let total = uploads.reserved
+    for (key, file) in files {
+        validate_upload(uploads.limits, key, file)?
+        if uploads.entries.contains_str(key) || seen.contains_str(key) { fail .Exists }
+        if file.size > uploads.limits.total_bytes - total { fail .Full }
+        seen.insert_str_view(key, ())
+        total += file.size
+    }
+    for (key, file) in files { validate(key, file)? }
+    let external = uploads.limits.storage == .External
+    for (key, file) in move files {
+        uploads.entries.insert(move key, Transfer { file, touched: now_ms, awaiting_confirmation: external })
+    }
+    expiry_note(mut uploads.expiry, now_ms)
+    uploads.reserved = total
+}
+
+/// Read-only views of every completed transfer for one callback.
+@derive(Copy)
+pub struct CompletedFiles {
+    priv keys: [str]
+    priv entries: [Transfer]
+}
+
+pub fn CompletedFiles.len(files: CompletedFiles) -> u64 { files.entries.len() }
+
+pub fn CompletedFiles.for_each(
+    files: CompletedFiles, read: (str, File, [u8]) -> () from {} fails E,
+) fails E {
+    for i in 0..files.entries.len() {
+        read(files.keys[i], files.entries[i].file, files.entries[i].data.view_of())?
+    }
+}
+
+/// No callback runs until every file is complete. On callback failure
+/// all bytes remain available for a retry within the idle deadline.
+pub fn Uploads.consume_all<R>(
+    mut uploads: Uploads, now_ms: u64, save: CompletedFiles -> R from {} fails E,
+) -> R fails { UploadError, E } {
+    if uploads.limits.storage != .Memory { fail .WrongStorage }
+    if uploads.prune(now_ms) != 0 { fail .Expired }
+    if uploads.entries.is_empty() { fail .Missing }
+    let values = uploads.entries.values_view()
+    for item in values { if item.data.len() != item.file.size { fail .Incomplete } }
+    let result = save(CompletedFiles { keys: uploads.entries.keys_view(), entries: values })?
+    uploads.clear()
+    result
+}

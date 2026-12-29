@@ -1,0 +1,123 @@
+namespace routes
+
+@derive(Path, Eq, Show)
+@Path(pattern: "/{lang}/org/{tenant}")
+priv struct TeamPath { tenant: str, lang: str }
+
+@derive(Copy, Path, Eq, Show)
+@Path(pattern: "/")
+priv struct ScopeRoot {}
+
+priv fn team_routes(scope: Scope) -> Vec<Route> fails { DeclarationError } {
+    let table = scope.mount(fixtures())?
+    table.push(scope.route(Route { id: 12, method: .Get, pattern: pattern<AssetSegments>(), handler: "asset" })?)
+    table.push(scope.route(Route { id: 13, method: .Get, pattern: pattern<ScopeRoot>(), handler: "root" })?)
+    table.push(Route { id: 14, method: .Get, pattern: "/fr/org/Hall/books/7", handler: "special" })
+    table
+}
+
+test "bind a typed scope once and keep the leaf record usable outside it" {
+    let scope = Scope { prefix: pattern<TeamPath>() }
+    let table = team_routes(scope)?
+    let urls = links(table)?
+    let router = matcher(move table)?
+    let prefix = scope.link_prefix()?
+    let team = TeamPath { tenant: "A+B", lang: "fr" }
+    let bound = prefix.bind_typed<TeamPath>(team)?
+    let title = TitlePath { id: "C++ & café" }
+    let plain = links(fixtures())?
+    let ordinary = plain.typed<TitlePath>(90, title)?
+    let suffix = ordinary.path()
+    let destination = urls.typed_under<TitlePath>(bound, 90, title)?
+    let path = destination.path([("tenant", "ignored")])
+    assert path == "/fr/org/A%2BB$suffix?tenant=ignored"
+    let .Matched(hit) = router.route_info(.Head, path) else { assert false; return () }
+    let (parent, item) = hit.scoped_captures<TeamPath, TitlePath>(prefix)?
+    assert parent == team && item == title
+    let root = urls.typed_under<ScopeRoot>(bound, 13, ScopeRoot {})?
+    let home = root.path()
+    assert home == "/fr/org/A%2BB"
+    let .Matched(info) = router.route_info(.Get, home) else { assert false; return () }
+    let (owner, page) = info.scoped_captures<TeamPath, ScopeRoot>(prefix)?
+    assert owner == team && page == ScopeRoot {}
+    let file = AssetSegments { file: ["café", "two+three", ""] }
+    let asset = urls.typed_under<AssetSegments>(bound, 12, file)?
+    let link = asset.path()
+    assert link == "/fr/org/A%2BB/assets/caf%C3%A9/two%2Bthree/"
+    let .Matched(selected) = router.route_info(.Get, link) else { assert false; return () }
+    let (org, parts) = selected.scoped_captures<TeamPath, AssetSegments>(prefix)?
+    assert org == team && parts == file
+}
+
+test "typed scopes reject unrelated prefixes, alternate paths and shadowing in either part" {
+    let scope = Scope { prefix: pattern<TeamPath>() }
+    let table = team_routes(scope)?
+    let urls = links(table)?
+    let router = matcher(move table)?
+    let prefix = scope.link_prefix()?
+    let team = TeamPath { tenant: "Hall", lang: "fr" }
+    let bound = prefix.bind_typed<TeamPath>(team)?
+    let title = TitlePath { id: "7" }
+    assert (try urls.typed_under<TitlePath>(bound, 90, title)) is .Err(.Shadowed { id: 90, by: 14 })
+    assert (try urls.typed_under<TitlePath>(bound, 90, TitlePath { id: "featured" })) is .Err(.Shadowed { id: 90, by: 7 })
+    assert (try urls.typed_under<TitlePath>(bound, 14, title)) is .Err(.Unroutable { id: 14 })
+    assert (try urls.typed_under<FeaturedPath>(bound, 90, FeaturedPath {})) is .Err(.UnknownRoute { id: 90 })
+    assert (try prefix.bind_typed<TitlePath>(title)).is_err()
+    let bad = TeamPath { tenant: "secret/key", lang: "fr" }
+    let .Err(problem) = try prefix.bind_typed<TeamPath>(bad) else { assert false; return () }
+    assert problem.path == scope.prefix && !problem.reason.contains("secret")
+    let .Matched(hit) = router.route_info(.Get, "/en/org/Hall/books/7") else { assert false; return () }
+    assert (try hit.scoped_captures<TitlePath, TitlePath>(prefix)) is .Err(.UnknownRoute { id: 90 })
+    assert (try hit.scoped_captures<TeamPath, ScopeRoot>(prefix)) is .Err(.UnknownRoute { id: 90 })
+    // An implementation that asks for an extra field cannot read the leaf.
+    let reader = PathReader { source: .Matched(hit), limit: 2 }
+    assert (try reader.get<str>(2, "id")) is .Err(.MissingParam { id: 90, name: "id" })
+}
+
+test "hosted typed scopes apply the configured directory outside the local route" {
+    let scope = Scope { prefix: pattern<TeamPath>() }
+    let prefix = scope.link_prefix()?
+    let bound = prefix.bind_typed<TeamPath>(TeamPath { tenant: "A+B", lang: "fr" })?
+    let sites = hosts([Host { pattern: "*.example.org", table: team_routes(scope)? }])?
+    let public = Base.parse("https://books.example.org/library")?
+    let urls = sites.links([public.site("books", "*.example.org")])?
+    let value = TitlePath { id: "top 5" }
+    let link = urls.typed_url_under<TitlePath>("books", bound, 90, value, [("q", "C++")], "page 1")?
+    assert link == "https://books.example.org/library/fr/org/A%2BB/books/top%205?q=C%2B%2B#page%201"
+    let absent: Option<str> = try urls.typed_url_under<TitlePath>("shop.example.org", bound, 90, value)
+    assert absent.is_none()
+}
+
+priv layer TeamPages(move table: Vec<Route>, move urls: Links, move prefix: LinkPrefix): http.App {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        register(mut builder, table)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_id == 12 {
+            let (team, asset) = urls.scoped_captures<TeamPath, AssetSegments>(req, prefix) ?? return http.Response.status(400)
+            if team.lang == "fr" && team.tenant == "A+B" && asset.file == ["C++", "test"] {
+                return http.Response.status(204)
+            }
+            return http.Response.status(404)
+        }
+        let (team, book) = urls.scoped_captures<TeamPath, TitlePath>(req, prefix) ?? return http.Response.status(400)
+        let scope = prefix.bind_typed<TeamPath>(team) ?? return http.Response.status(400)
+        let next = urls.typed_under<TitlePath>(scope, 90, book) ?? return http.Response.status(409)
+        http.Response.text(200, next.path())
+    }
+}
+
+test "a routed request decodes parent and child fields independently before rebinding them" {
+    let scope = Scope { prefix: pattern<TeamPath>() }
+    let table = team_routes(scope)?
+    let urls = links(table)?
+    provide { TeamPages(move table, move urls, scope.link_prefix()?) } {
+        let response = http.call(.Get, "/fr/org/A+B/books/45?tenant=other")
+        assert response.status == 200
+        assert std.bytes.to_str(response.body.as_bytes())? == "/fr/org/A%2BB/books/45"
+        assert http.call(.Get, "/fr/org/A+B/assets/C%2B%2B/test").status == 204
+        assert http.call(.Get, "/fr/org/%FF/books/45").status == 400
+        assert http.call(.Get, "/fr/org/A+B/books/%FF").status == 400
+        assert http.call(.Get, "/fr/org/A+B/books/featured").status == 400
+    }
+}

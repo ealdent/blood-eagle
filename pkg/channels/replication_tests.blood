@@ -1,0 +1,177 @@
+namespace channels
+
+priv fn transfer(mut owner: Hub, node: u64, incarnation: u64, move batch: Vec<pubsub.Publication>) {
+    for publication in move batch { assert owner.relay(node, incarnation, move publication) }
+}
+
+test "late subscribers see prior remote devices and relayed broadcasts never form loops" {
+    provide { Rooms } {
+        let a = Hub.new(Limits {})
+        let b = Hub.new(Limits {})
+        assert a.replicate(1, 11) && b.replicate(2, 22)
+        let alice = a.connect(Connect { target: "reader" })?
+        let bob = b.connect(Connect { target: "reader" })?
+        let join = r#"["1","1","room:x","phx_join",{}]"#
+        assert a.receive(alice, join, false) == .Accepted
+        assert next_text(mut a, alice).contains("phx_reply")
+        assert next_text(mut a, alice).contains("1.11.1")
+        assert !a.has_publications()
+        assert a.attach(2, 22) && b.attach(1, 11)
+        assert !b.attach(1, 11)
+        transfer(mut b, 1, 11, a.local_snapshot() ?? [])
+        assert b.receive(bob, join, false) == .Accepted
+        assert next_text(mut b, bob).contains("phx_reply")
+        let initial = next_text(mut b, bob)
+        assert initial.contains("1.11.1") && initial.contains("2.22.1")
+        transfer(mut a, 2, 22, b.publications() ?? [])
+        assert next_text(mut a, alice).contains("2.22.1")
+        assert !a.has_publications()
+        assert a.receive(alice, r#"["1","2","room:x","others",{"text":"hello"}]"#, false) == .Accepted
+        assert a.pop(alice) is .None
+        transfer(mut b, 1, 11, a.publications() ?? [])
+        assert next_text(mut b, bob).contains("hello")
+        assert !b.has_publications()
+        let bin = Push { event: "blob", payload: Payload.binary([0u8, 255u8]) }
+        let _ = b.broadcast("room:x", .Some(bob), bin)?
+        transfer(mut a, 2, 22, b.publications() ?? [])
+        let packet = a.pop(alice) ?? Packet { binary: false, bytes: [] }
+        assert packet.binary && packet.bytes[packet.bytes.len() - 1] == 255
+        assert a.receive(alice, r#"["1","3","room:x","away",{}]"#, false) == .Accepted
+        transfer(mut b, 1, 11, a.publications() ?? [])
+        let updated = next_text(mut b, bob)
+        assert updated.contains("phx_ref_prev") && updated.contains("away")
+        assert b.detach(1, 11)
+        let lost = next_text(mut b, bob)
+        assert lost.contains("leaves") && lost.contains("1.11.2")
+        assert b.presence_state("room:x").get("reader")?.metas.len() == 1
+        assert b.attach(1, 33)
+        assert !b.detach(1, 11)
+        assert b.remote_count() == 1
+    }
+}
+
+test "link limits and an invalid remote update never change local authorization" {
+    let limits = Replication { nodes: 1, queue: pubsub.BufferLimits { messages: 1 } }
+    let h = Hub.new(Limits {})
+    assert h.replicate(8, 55, limits)
+    assert h.attach(9, 41)
+    assert !h.attach(10, 12)
+    assert !h.relay(9, 41, pubsub.Publication { topic: "room:x", event: "", body: [] })
+    assert !h.relay(9, 42, pubsub.Publication { topic: "room:x", event: "x", body: [0u8] })
+    assert h.presence_state("room:x").is_empty()
+    let _ = h.broadcast("room:x", .None, Push { event: "one" })?
+    let _ = h.broadcast("room:x", .None, Push { event: "two" })?
+    assert h.publications() is .None
+    assert h.count() == 0
+}
+
+test "large owner snapshots page by frame, retain shared keys and resume ordered updates" {
+    provide { Rooms } {
+        let a = Hub.new(Limits {})
+        let b = Hub.new(Limits {})
+        let config = Replication { max_publication_bytes: 256, queue: pubsub.BufferLimits { messages: 1 } }
+        assert a.replicate(1, 11, config) && b.replicate(2, 22, config)
+        for _ in 0..12 {
+            let id = a.connect(Connect { target: "reader" })?
+            assert a.receive(id, r#"["1","1","room:many","phx_join",{}]"#, false) == .Accepted
+        }
+        assert a.attach(2, 22) && b.attach(1, 11)
+        assert a.local_snapshot().is_none()
+        let .Some(batch) = a.local_snapshot(.Some(pubsub.BufferLimits { messages: 24 })) else {
+            assert false
+            return
+        }
+        assert batch.len() >= 2
+        for part in batch { assert part.size() <= config.max_publication_bytes }
+        transfer(mut b, 1, 11, move batch)
+        assert b.presence_state("room:many").get("reader")?.metas.len() == 12
+        assert a.disconnect(1)
+        transfer(mut b, 1, 11, a.publications() ?? [])
+        assert b.presence_state("room:many").get("reader")?.metas.len() == 11
+        assert b.detach(1, 11)
+        assert b.presence_state("room:many").is_empty()
+        assert b.attach(1, 11)
+        let next = a.local_snapshot(.Some(pubsub.BufferLimits {})) ?? []
+        transfer(mut b, 1, 11, move next)
+        assert b.presence_state("room:many").get("reader")?.metas.len() == 11
+    }
+}
+
+test "a snapshot with an indivisible oversized record returns nothing" {
+    provide { Rooms } {
+        let owner = Hub.new(Limits {})
+        assert owner.replicate(1, 1, Replication { max_publication_bytes: 32 })
+        let id = owner.connect(Connect { target: "one" })?
+        assert owner.receive(id, r#"["1","1","room:x","phx_join",{}]"#, false) == .Accepted
+        assert owner.local_snapshot(.Some(pubsub.BufferLimits {})).is_none()
+    }
+}
+
+test "relay validates unseen topics, preserves JSON values and rejects trailing data" {
+    provide { Rooms } {
+        let h = Hub.new(Limits {})
+        assert h.replicate(1, 11) && h.attach(2, 22)
+        for invalid in ["", "[]", "null", "{\"a\":1}{}", "{\"a\":1}x", "{\"a\":}"] {
+            let p = pubsub.Publication { topic: "public", event: "notice", body: std.bytes.of_str(invalid) }
+            assert !h.relay(2, 22, move p)
+        }
+        assert !h.relay(2, 22, pubsub.Publication {
+            topic: "public", event: "notice", body: ['{','"',255,'"',':','1','}'],
+        })
+        let value = "  {\"a\":1,\"body\":\"🌱\"} \n"
+        let p = pubsub.Publication { topic: "public", event: "notice", body: std.bytes.of_str(value) }
+        assert h.relay(2, 22, p.clone())
+        let id = h.connect(Connect { target: "reader" })?
+        assert h.receive(id, r#"["1","1","public","phx_join",{}]"#, false) == .Accepted
+        let _ = h.pop(id)
+        assert h.pop(id).is_none()
+        assert h.relay(2, 22, move p)
+        let packet = next_text(mut h, id)
+        let m = decode(packet, false, 512)?
+        assert m.payload.get("body")?.as_str() == .Some("🌱")
+        assert !h.has_publications()
+    }
+}
+
+test "a publication past the adapter frame limit invalidates earlier and later changes" {
+    let h = Hub.new(Limits {})
+    assert h.replicate(1, 11, Replication { max_publication_bytes: 10 })
+    assert h.attach(2, 22)
+    let small = Push { event: "x" }
+    let large = Push { event: "y", payload: Payload.binary(Vec.filled<u8>(9, 1)) }
+    let _ = h.broadcast("a", .None, small)?
+    let _ = h.broadcast("a", .None, large)?
+    let _ = h.broadcast("a", .None, small)?
+    assert h.has_publications() && h.publications().is_none()
+    let _ = h.broadcast("a", .None, small)?
+    assert (h.publications() ?? []).len() == 1
+}
+
+test "oversized aggregate departures close affected mailboxes without partial leaves" {
+    provide { Rooms } {
+        let h = Hub.new(Limits { queue_bytes: 260 })
+        assert h.replicate(1, 11) && h.attach(2, 22)
+        let reader = h.connect(Connect { target: "sam" })?
+        let other = h.connect(Connect { target: "pat" })?
+        assert h.receive(reader, r#"["1","1","room:demo","phx_join",{}]"#, false) == .Accepted
+        assert h.receive(other, r#"["1","1","public","phx_join",{}]"#, false) == .Accepted
+        for _ in 0..2 { let _ = h.pop(reader) }
+        let _ = h.pop(other)
+        let owner = presence.Tracker.new(presence.Limits {})
+        assert owner.set_origin(2, 22)
+        for i in 1..17 {
+            let addition = owner.track("room:demo", i, "reader", Map.new())?
+            let p = pubsub.Publication {
+                topic: "room:demo", event: "", body: std.bytes.of_str(std.json.encode(addition)),
+            }
+            assert h.relay(2, 22, move p)
+            assert next_text(mut h, reader).contains("presence_diff")
+        }
+        assert h.presence_by_key("room:demo", "reader").metas.len() == 16
+        h.acknowledge()
+        assert h.detach(2, 22) && h.remote_count() == 0
+        assert h.full(reader) && h.queued_bytes(reader) == 0 && h.pop(reader).is_none()
+        assert !h.full(other) && h.changed().len() == 1
+        assert h.presence_by_key("room:demo", "reader").metas.is_empty()
+    }
+}

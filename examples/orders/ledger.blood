@@ -1,0 +1,103 @@
+namespace orders
+
+@derive(std.Json, Copy)
+priv struct Order {
+    id: i64,
+    cents: i64,
+}
+
+priv fn migrate() -> u64 needs { sql.Db } fails { sql.Error, durable.Error } {
+    let plan = outbox.migrations(sql.Db.dialect(), 1)?
+    plan.push(sql.Migration {
+        version: 4, name: "orders",
+        up: "CREATE TABLE orders (id BIGINT PRIMARY KEY NOT NULL, cents BIGINT NOT NULL CHECK(cents > 0))",
+    })
+    plan.push(sql.Migration {
+        version: 5, name: "receipts",
+        up: "CREATE TABLE receipts (order_id BIGINT PRIMARY KEY NOT NULL REFERENCES orders(id), cents BIGINT NOT NULL)",
+    })
+    plan.push(sql.Migration {
+        version: 6, name: "order_mail",
+        up: """
+            CREATE TABLE order_mail (
+                order_id BIGINT PRIMARY KEY NOT NULL REFERENCES orders(id),
+                job_id BIGINT UNIQUE NOT NULL, created_ns BIGINT NOT NULL
+            )
+            """,
+    })
+    sql.migrate(plan.view_of())?
+}
+
+/// Keep the business key after the delivery record is pruned. A repeated
+/// order cannot emit another event, even when its first job has been removed.
+priv fn place(q: outbox.Queue, order: Order, mail: Option<outbox.Queue>) -> bool
+    needs { sql.Db, std.sys.Clock }
+    fails { sql.Error, durable.Error } {
+    sql.tx_write<bool>({ mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            let inserted = sql"""
+                INSERT INTO orders(id, cents) VALUES(${order.id}, ${order.cents})
+                ON CONFLICT(id) DO NOTHING
+                """.exec()?
+            if inserted == 1 {
+                let _ = q.submit(durable.Request {
+                    key: "order-${order.id}", payload: std.json.encode(order),
+                })?
+                if mail is .Some(queue) {
+                    let job = queue.submit(durable.Request {
+                        key: "order-${order.id}", payload: std.json.encode(order),
+                    })?
+                    let stamp = std.sys.Clock.wall().ns
+                    let n = sql"""
+                        INSERT INTO order_mail(order_id, job_id, created_ns)
+                        VALUES(${order.id}, ${job.to_i64()}, $stamp)
+                        """.exec()?
+                    if n != 1 { fail durable.Error.Storage }
+                }
+                true
+            } else {
+                let amount = sql"SELECT cents FROM orders WHERE id=${order.id}".scalar<i64>()?
+                let mailed = sql"SELECT COUNT(*) FROM order_mail WHERE order_id=${order.id}".scalar<i64>()?
+                if amount != order.cents || (mailed == 1) != mail.is_some() { fail durable.Error.Conflict }
+                false
+            }
+        }
+    })?
+}
+
+/// Model an independent destination that deduplicates by order number.
+/// The receipt commits before acknowledgment, so a crash can repeat the call.
+priv fn issue(work: durable.Delivery) -> bool needs { sql.Db } fails { sql.Error, durable.Error } {
+    let order = std.json.decode<Order>(work.payload) ?? fail durable.Error.Storage
+    if work.key != "order-${order.id}" { fail durable.Error.Storage }
+    let n = sql"""
+        INSERT INTO receipts(order_id, cents)
+        SELECT id, cents FROM orders WHERE id=${order.id} AND cents=${order.cents}
+        ON CONFLICT(order_id) DO NOTHING
+        """.exec()?
+    if n == 1 { return true }
+    let cents = sql"SELECT cents FROM receipts WHERE order_id=${order.id}".scalar<i64>()?
+    if cents != order.cents { fail durable.Error.Storage }
+    false
+}
+
+priv fn deliver(lease_ms: u64, hold: bool) -> u8 needs { durable.Consumer, sql.Db, std.sys.Stdio }
+    fails { sql.Error, durable.Error, std.sys.IoError } {
+    match durable.Consumer.poll(lease_ms)? {
+        .Idle => { std.sys.Stdio.write_out("idle\n")?; 0 },
+        .Continue => { std.sys.Stdio.write_out("rescan\n")?; 0 },
+        .Ready(work) => {
+            let status = if issue(work)? { "issued" } else { "existing" }
+            std.sys.Stdio.write_out("$status ${work.key} ${work.lease.attempt}\n")?
+            if hold { let _ = std.sys.Stdio.read_all_bytes(1)? }
+            try {
+                let _ = durable.Consumer.finish(work.lease, .Complete)?
+                std.sys.Stdio.write_out("completed\n")?
+                0
+            } catch {
+                durable.Error.Stale => { std.sys.Stdio.write_out("stale\n")?; 3 },
+                _ => ?,
+            }
+        },
+    }
+}

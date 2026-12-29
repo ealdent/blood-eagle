@@ -1,0 +1,88 @@
+namespace multiplex
+
+/// Only the delay simulation knows how to stop early. All other routes
+/// keep their normal handler. The probe is local to this example.
+priv layer CancelDelays(links: endpoint.Links): endpoint.Site needs { endpoint.Site, std.tasks.Tasks } {
+    let started: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let active: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    let stopped: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn handle(route: routes.Route, req: http.Request, mut tx: endpoint.Exchange) {
+        if route.handler == "delay" && tx.client is .Some(id) {
+            let delay = std.num.parse_u64(req.param(0) ?? "") ?? 5001
+            if delay > 5000 { tx.response = http.Response.status(400); return }
+            let .Some(source) = links.watch(id) else { tx.response = http.Response.empty(499); return }
+            defer source.close()
+            let _ = started.fetch_add(1, .AcqRel)
+            let _ = active.fetch_add(1, .AcqRel)
+            defer { let _ = active.fetch_sub(1, .AcqRel) }
+            let token = source.token()
+            if token.wait_timeout(delay * 1000000) {
+                let _ = stopped.fetch_add(1, .AcqRel)
+                tx.response = http.Response.empty(499)
+            } else { tx.response = http.Response.ok("done") }
+            return
+        }
+        endpoint.Site.handle(route, req, mut tx)
+        if route.handler == "health" {
+            tx.response = tx.response.with_header("X-Waiting", "${active.load(.Acquire)}")
+                .with_header("X-Started", "${started.load(.Acquire)}")
+                .with_header("X-Stopped", "${stopped.load(.Acquire)}")
+        }
+    }
+    ..
+}
+
+priv fn serve_linked(args: [str], port: u16, options: http2.Options, limits: endpoint.Limits,
+    move records: Vec<routes.Route>, admission: Admission) -> u8 needs {
+    endpoint.Site, endpoint.Observer, http.Exchange, http.SseHub, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.Signals, std.sys.Fs, std.tasks.Tasks
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, endpoint.InvalidLimits, socket.Configuration } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let listener = http.listen(port)?
+    defer std.sys.Net.close_quiet(move listener)
+    // POST /delay only waits. In the payload demo it is safe to stop
+    // that handler when its client leaves, like a delayed read.
+    let policy: endpoint.DisconnectPolicy = if admission == .Payload { .All } else { .Reads }
+    let links = endpoint.Links.new(policy)
+    defer links.release()
+    if admission == .Payload {
+        records.push(routes.Route {
+            id: 8, method: .Post, pattern: "/delay/{ms}", handler: "delay", max_body: .Some(131072),
+        })
+    }
+    let site = endpoint.LinkedSite.new(move records)
+    provide { CancelDelays(links), socket.Ingress.Buffered } {
+        let rooms_tcp = args.len() == 1 && args[0] == "--channels"
+        if args.is_empty() || rooms_tcp {
+            let transport = http.SocketTransport { listener: listener.borrow().raw_fd() }
+            provide { socket.Wire.Tcp(transport) } {
+                selected(listener, signals, false, rooms_tcp, options, limits, site, links, admission)?
+            }
+            return 0
+        }
+        let rooms = args.len() == 3 && args[2] == "--channels"
+        let both = rooms || (args.len() == 3 && args[2] == "--negotiate")
+        if args.len() != 2 && !both { return 2 }
+        let protocol: https.Protocol = if both { .Negotiate } else { .Http2 }
+        let identity = https.load("localhost", args[0], args[1], protocol) ?? return 2
+        let owner = if both { secure.Owner.negotiated(move identity) } else { secure.Owner.new(move identity, true) }
+        defer owner.close()
+        let cfg = options.clone()
+        cfg.negotiate = both
+        encrypted_linked(owner, listener, signals, cfg, limits, site, links, rooms, admission)?
+    }
+    0
+}
+
+priv fn encrypted_linked(owner: secure.Owner, listener: std.os.Fd, signals: std.sys.SignalWatcher,
+    options: http2.Options, limits: endpoint.Limits, site: endpoint.LinkedSite, links: endpoint.Links, rooms: bool,
+    admission: Admission) needs {
+    endpoint.Site, endpoint.Observer, socket.Ingress, http.Exchange, http.SseHub, std.sys.Net, std.sys.Poll,
+    std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, endpoint.InvalidLimits, socket.Configuration } {
+    provide { secure.Encrypted(owner) } {
+        selected(listener, signals, true, rooms, options, limits, site, links, admission)?
+    }
+}

@@ -1,0 +1,156 @@
+/// One opt-in local tally for this running application. Each visitor has a
+/// separate draft. Replace Census with an application repository that
+/// compares and increments the revision in the same write transaction.
+namespace phxboard
+
+@derive(Eq)
+priv struct SwiftCount {
+    revision: u64 = 0
+    count: u64 = 0
+    note: str = ""
+}
+
+priv linear struct Census {
+    enabled: bool
+    record: std.sync.Shared<std.sync.Mutex<SwiftCount>>
+}
+
+priv fn new_census(enabled: bool) -> Census {
+    Census { enabled, record: std.sync.Shared.new_mutex(SwiftCount {}) }
+}
+
+priv fn release_census(move census: Census) {
+    let Census { record, .. } = move census
+    std.sync.Shared.release_mutex(move record)
+}
+
+priv fn latest_count(census: Census) -> SwiftCount {
+    census.record.with_mutex { current => current.clone() }
+}
+
+/// Repeated wakeups do not copy or render the same record twice.
+priv fn newer_count(census: Census, revision: u64) -> Option<SwiftCount> {
+    census.record.with_mutex { current =>
+        if current.revision <= revision { return .None }
+        .Some(current.clone())
+    }
+}
+
+/// The mutex covers one conditional write. Do not render a page, interact
+/// with the publisher or borrow a visitor's session under this lock.
+priv fn publish_count(
+    census: Census, expected: u64, count: u64, note: str,
+) -> (SwiftCount, bool) fails { pulse.Error } {
+    if !census.enabled { fail .MissingKey }
+    if expected == std.u64.MAX { fail .Full }
+    if count > 9999 || !note.is_empty() && !valid_detail(note) { fail .InvalidPatch }
+    census.record.with_mutex { current =>
+        if current.revision != expected { return (current.clone(), false) }
+        current.revision += 1
+        current.count = count
+        current.note = note.clone()
+        (current.clone(), true)
+    }
+}
+
+@derive(Copy, Eq)
+priv enum CensusStage { Fresh, Draft, Invalid, Conflict(u64), Rebased, Adopted, Published, Delayed }
+
+priv struct TallyDraft {
+    base: u64
+    count: str
+    note: str
+    stage: CensusStage = .Draft
+}
+
+priv struct CensusView {
+    published: SwiftCount
+    draft: TallyDraft
+}
+
+priv fn tally_view(move published: SwiftCount, stage: CensusStage = .Fresh) -> CensusView {
+    let draft = TallyDraft {
+        base: published.revision, count: "${published.count}", note: published.note.clone(), stage,
+    }
+    CensusView { published, draft }
+}
+
+@derive(Copy, Eq)
+priv enum CensusEvent { Change, Recover, Submit }
+
+priv fn draft_number(raw: str) -> Option<u64> {
+    if raw.is_empty() || raw.len() > 4 { return .None }
+    for i in 0..raw.len() {
+        if raw.byte(i) < '0' || raw.byte(i) > '9' { return .None }
+    }
+    .Some(std.num.parse_u64(raw) ?? return .None)
+}
+
+priv fn draft_input(form: controller.Params) -> TallyDraft fails { pulse.Error } {
+    let base = std.num.parse_u64(form.require("tally_base") ?? "") ?? fail .InvalidPatch
+    let count = form.require("swifts") ?? fail .InvalidPatch
+    let note = form.require("tally_note") ?? fail .InvalidPatch
+    // Permit an invalid draft for review. Bound retained data separately
+    // from browser maxlength and the stricter published record.
+    if count.len() > 16 || note.len() > 384 { fail .InvalidPatch }
+    TallyDraft { base, count: move count, note: move note }
+}
+
+priv fn census_edit(
+    census: Census, view_now: CensusView, form: controller.Params, event: CensusEvent,
+) -> (CensusView, bool) fails { pulse.Error } {
+    if !census.enabled { fail .MissingKey }
+    let action = form.optional("tally_action") ?? fail .InvalidPatch
+    let draft = draft_input(form)?
+    let current = latest_count(census)
+    if draft.base > current.revision { fail .InvalidPatch }
+    let prior = view_now.draft
+    if event != .Submit {
+        // A reconnect can replay a form whose successful reply was lost.
+        // Never repeat the write or erase a newer edit from a stale change.
+        if draft.base < prior.base {
+            if event == .Change || draft_number(draft.count) == .Some(current.count) &&
+                draft.note.trim() == current.note {
+                return (CensusView { published: move current, draft: prior.clone() }, false)
+            }
+        }
+        if draft.base != prior.base {
+            draft.stage = .Conflict(current.revision)
+        } else if prior.stage is .Conflict(seen) {
+            // Editing a field does not acknowledge a newer publication.
+            draft.stage = .Conflict(seen)
+        }
+        return (CensusView { published: move current, draft: move draft }, false)
+    }
+    match action ?? "publish" {
+        "adopt" => return (tally_view(move current, .Adopted), false),
+        "review" => {
+            let seen = std.num.parse_u64(form.require("tally_seen") ?? "") ?? fail .InvalidPatch
+            // A second writer may have published during the comparison.
+            // Only the exact reviewed revision may become this draft's base.
+            if prior.stage == .Conflict(seen) && draft.base == prior.base && seen == current.revision {
+                draft.base = seen
+                draft.stage = .Rebased
+            } else { draft.stage = .Conflict(current.revision) }
+            return (CensusView { published: move current, draft: move draft }, false)
+        },
+        "publish" => (),
+        _ => fail .InvalidPatch,
+    }
+    if draft.base != prior.base || draft.base != current.revision || prior.stage is .Conflict(_) {
+        draft.stage = .Conflict(current.revision)
+        return (CensusView { published: move current, draft: move draft }, false)
+    }
+    let number = draft_number(draft.count)
+    let note = draft.note.trim()
+    if number.is_none() || !note.is_empty() && !valid_detail(note) {
+        draft.stage = .Invalid
+        return (CensusView { published: move current, draft: move draft }, false)
+    }
+    let (saved, success) = publish_count(census, draft.base, number ?? 0, note)?
+    if !success {
+        draft.stage = .Conflict(saved.revision)
+        return (CensusView { published: move saved, draft: move draft }, false)
+    }
+    (tally_view(move saved, .Published), true)
+}

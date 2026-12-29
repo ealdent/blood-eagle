@@ -1,0 +1,102 @@
+namespace generator
+
+priv fn deferred(kind: str, args: [str]) -> Feature fails { Error } {
+    let feature = feature(kind, args)?
+    feature.options.push("worker")
+    feature
+}
+
+test "channel workers are opt-in and can extend an existing public socket" {
+    let socket = extend(Project { name: "library" }, feature("socket", ["User"])?)?
+    assert !find_text(socket, "package.blood")?.contains("channelwork")
+    let channel = extend(saved(socket)?, deferred("channel", ["Room"])?)?
+    let ready = saved(channel)?
+    assert channel_workers(ready) && !scoped_socket(ready)
+    let registry = find_text(channel, "registry.blood")?
+    assert registry.contains("SocketRegistry, channels.Guard.Allow, SocketWorker")
+    assert registry.contains("channelhttp.serve_using_on(") && registry.contains("defer pool.release()")
+    assert registry.contains("worker_events: policy.events.clone()")
+    assert registry.contains("priv fn socket_event(")
+    assert find_text(channel, "package.blood")?.contains("pkg/channels/workers")
+    let source = find_text(channel, "socket_worker.blood")?
+    assert source.contains("events: [\"message\"]") && source.contains("ctx.cancelled()")
+    assert !source.contains("auth.Accounts")
+    let more = extend(ready, feature("presence", ["Room"])?)?
+    for edit in more.edits {
+        assert edit.path != "socket_worker.blood" && edit.path != "user_socket.blood"
+        if edit.path == "registry.blood" { assert edit.previous == .Some(registry.clone()) }
+    }
+    assert find_text(more, "registry.blood")?.contains("room_status(message)")
+    assert channel_workers(read(metadata(saved(more)?))?)
+}
+
+test "private socket workers revalidate the grant before using a subject" {
+    let p = Project { name: "library", layout: "workspace" }
+    let member = saved(extend(p, feature("auth", ["Accounts", "User", "users"])?)?)?
+    let request = protected("presence", ["Room"])?
+    request.options.push("worker")
+    let batch = extend(member, request)?
+    let app = saved(batch)?
+    assert channel_workers(app) && scoped_socket(app)
+    let worker = find_text(batch, "apps/library/socket_worker.blood")?
+    assert worker.contains("socket_worker_grant(ctx, token)") && worker.contains("principal.user.subject")
+    assert worker.contains("SocketSessions.resume(token") && worker.contains("while !ctx.cancelled()")
+    assert find_text(batch, "apps/library/socket_worker_tests.blood")?.contains("check_busy_worker(pool)")
+    assert !worker.contains("socket_event(ctx.peer, token")
+    let registry = find_text(batch, "apps/library/registry.blood")?
+    assert registry.contains("channels.Guard, SocketSessions")
+    assert registry.contains("SocketLookup(accounts, socket_reads)")
+    assert registry.contains(r#"message.topic == "room:$identity""#)
+    assert registry.contains("channelhttp.serve_using_on(") && !registry.contains("channels.Guard.Allow")
+    let more = extend(app, feature("channel", ["Feed"])?)?
+    assert find_text(more, "apps/library/registry.blood")?.contains("feed_event(")
+}
+
+test "only sockets, channels and presence can enable deferred transport work" {
+    let p = Project { name: "garden" }
+    let socket = extend(p, deferred("socket", [])?)?
+    assert find_text(socket, "registry.blood")?.contains("priv fn socket_event(_id:")
+    assert (try extend(p, deferred("json", ["Library", "Post", "posts", "name"])?)).is_err()
+    let invalid = deferred("channel", ["Room"])?
+    invalid.options.push("worker")
+    assert (try extend(p, invalid)).is_err()
+    assert (try extend(Project { name: "channelwork" }, deferred("socket", [])?)).is_err()
+}
+
+test "upgrade a declared socket, topic or presence without shifting later route IDs" {
+    let p = Project { name: "messenger" }
+    let sockets = saved(extend(p, feature("presence", ["Room"])?)?)?
+    let app = saved(extend(sockets, feature("json", ["Library", "Book", "books", "title"])?)?)?
+    for kind in ["socket", "channel", "presence"] {
+        let name = if kind == "socket" { "User" } else { "Room" }
+        let request = deferred(kind, [name])?
+        let batch = extend(app, request)?
+        let ready = saved(batch)?
+        assert channel_workers(ready) && ready.features.len() == app.features.len()
+        for i in 0..app.features.len() {
+            if app.features[i].kind != kind { assert ready.features[i] == app.features[i] }
+        }
+        for edit in batch.edits {
+            assert edit.previous.is_some() || edit.path == "socket_worker.blood" || edit.path == "socket_worker_tests.blood"
+        }
+        let registry = find_text(batch, "registry.blood")?
+        assert registry.contains("let policy = socket_worker_config()")
+        assert registry.contains("per_channel: policy.per_channel")
+        assert (try extend(ready, request)).is_err()
+    }
+}
+
+test "the first worker ledger keeps its original registry when another topic is added" {
+    let app = Project {
+        name: "messenger",
+        features: [Feature { kind: "socket", model: "User" }, deferred("channel", ["Room"])?],
+    }
+    app.validate()?
+    assert channel_workers(app) && !worker_limits(app)
+    let batch = extend(app, feature("channel", ["Feed"])?)?
+    let body = find_text(batch, "registry.blood")?
+    assert body.contains("worker_events: socket_worker_config().events")
+    assert !body.contains("policy.per_channel")
+    assert body.contains("pool.serve_on(") && !body.contains("channelhttp.")
+    assert !routed_socket(saved(batch)?)
+}

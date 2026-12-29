@@ -1,0 +1,131 @@
+namespace routes
+
+// Forward declarations and verified reverse links share this slot order.
+priv const FORWARD_METHODS: [http.Method; 9] = [
+    .Get, .Post, .Put, .Patch, .Delete, .Options, .Head, .Query, .Trace,
+]
+
+/// Forward a prefix and all its descendants to one application handler.
+/// Explicit method selection avoids exposing methods that an app never uses.
+pub struct Forward {
+    pub first_id: u32,
+    pub path: str,
+    pub handler: str,
+    pub methods: Vec<http.Method> = [.Get, .Post, .Put, .Patch, .Delete, .Options],
+    pub max_body: Option<u64> = .None,
+    /// Public labels for both the prefix and wildcard on each method.
+    pub metadata: Metadata = Metadata {},
+    pub source: str = "",
+    pub focused_test: str = "",
+    pub warn_on_verify: bool = false,
+}
+
+/// Two slots per method for the prefix itself and *rest. Subsets keep their
+/// slot numbers. GET provides the normal HEAD fallback.
+pub fn Scope.forward(scope: Scope, spec: Forward) -> Vec<Route> fails { DeclarationError } {
+    check_prefix(spec.path)?
+    if spec.path.is_empty() || spec.handler.is_empty() || spec.methods.is_empty() {
+        fail invalid(spec.path, "expected a forwarding prefix, handler and at least one method")
+    }
+    if spec.first_id.to_u64() + 2 * FORWARD_METHODS.len() > std.u32.MAX.to_u64() {
+        fail invalid(spec.path, "the forwarding route IDs must fit below u32.MAX")
+    }
+    let result: Vec<Route> = []
+    for i in 0..FORWARD_METHODS.len() {
+        let method = FORWARD_METHODS[i]
+        if !spec.methods.contains(method) { continue }
+        for j in 0..2 {
+            let path = if j == 0 { spec.path.clone() } else { join_path(spec.path, "/*rest") }
+            result.push(scope.route(Route {
+                id: spec.first_id + (2 * i + j).to_u32(), method, pattern: path,
+                handler: spec.handler.clone(), forward_prefix: spec.path.clone(),
+                max_body: spec.max_body, source: spec.source.clone(), focused_test: spec.focused_test.clone(),
+                metadata: spec.metadata.clone(),
+                warn_on_verify: spec.warn_on_verify,
+            })?)
+        }
+    }
+    if result.len() != spec.methods.len() * 2 {
+        fail invalid(spec.path, "forwarding requires distinct methods and excludes CONNECT")
+    }
+    result
+}
+
+// Validate every offset before mutating a borrowed request. No ownership
+// transfer is required in the terminal handler of a middleware pipeline.
+@budget(max_heap_allocs: 0)
+priv fn remount(route: Route, mut req: http.Request) fails { NotFound } {
+    if route.forward_prefix.is_empty() || req.route_id != route.id || req.pattern != route.pattern {
+        fail NotFound {}
+    }
+    let head = req.head
+    let child_len: u64 = 1
+    let bare = route.pattern == route.forward_prefix
+    if !bare {
+        if !route.pattern.ends_with("/*rest") || req.param_count == 0 || req.param_count > 16 { fail NotFound {} }
+        child_len += req.params[req.param_count.to_u64() - 1].len.to_u64()
+    }
+    if child_len > head.path_len.to_u64() || head.path_len > head.target.len
+        || head.target.off.to_u64() + head.target.len.to_u64() > req.rx.len() { fail NotFound {} }
+    let skip = head.path_len.to_u64() - child_len
+    let off = head.target.off.to_u64() + skip
+    if off > std.u32.MAX.to_u64() { fail NotFound {} }
+    if bare {
+        let slash = req.rx.slice_mut(off, off + 1)
+        slash[0] = '/'
+    } else {
+        let raw = req.rx.view_of()
+        if raw[off] != '/' || (child_len > 1 && raw[off + 1] == '/') { fail NotFound {} }
+    }
+    req.head.target = std.bytes.Span { off: off.to_u32(), len: head.target.len - skip.to_u32() }
+    req.head.path_len = child_len.to_u32()
+    req.head.authority = std.bytes.Span { off: 0, len: 0 }
+    req.route_id = http.NO_ROUTE
+    req.match_status = 0
+    req.param_count = 0
+    req.params = [std.bytes.Span { off: 0, len: 0 }; 16]
+    std.text.clear(mut req.pattern)
+    std.text.clear(mut req.allow)
+}
+
+/// A matched forward accepts a child request without exposing prefix captures
+/// or stale routing state. Reuse the owned buffer. Query, body, headers and
+/// trailers retain their spans. For a bare prefix, repurpose its final byte
+/// as a synthetic '/' immediately before the original query.
+pub fn Route.forwarded(route: Route, move req: http.Request) -> http.Request fails { NotFound } {
+    remount(route, mut req)?
+    move req
+}
+
+/// In-memory dispatch runs after buffering. Enforce any stricter child limit
+/// here as well as the outer limit registered at the transport.
+priv fn dispatch_checked(router: http.Router, mut req: http.Request) -> http.Response needs { http.App } {
+    if req.body_span.len != 0 {
+        let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0, len: 0 }; 16]
+        if router.match_bytes(req.method(), req.path(), mut spans) is .Found { index, .. } {
+            if router.policy(index.to_u32()) is .Some(policy) {
+                if policy.effective_max_body() is .Some(limit) {
+                    if req.body_span.len.to_u64() > limit { return http.Response.status(413) }
+                }
+            }
+        }
+    }
+    http.dispatch(router, mut req)
+}
+
+/// Invoke the supplied child http.App using its compiled router. The parent
+/// request remains intact for middleware unwinding and diagnostics.
+pub fn Route.forward_to(route: Route, req: http.Request, child: http.Router) -> http.Response needs { http.App } {
+    let next = req.clone()
+    route.forward_in_place(mut next, child)
+}
+
+/// Terminal mount. The request belongs to the child after a successful
+/// rewrite, even if the narrower child body limit subsequently returns 413.
+/// Read any parent fields needed for the response before calling this.
+pub fn Route.forward_in_place(
+    route: Route, mut req: http.Request, child: http.Router,
+) -> http.Response needs { http.App } {
+    remount(route, mut req) ?? return http.Response.status(400)
+    dispatch_checked(child, mut req)
+}

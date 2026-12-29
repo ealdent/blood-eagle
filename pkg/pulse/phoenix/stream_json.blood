@@ -1,0 +1,159 @@
+/// Serialize LiveView's one-shot stream descriptor from sealed rows.
+/// The only unescaped dynamic bytes here are stream and item identifiers
+/// checked against the restricted ASCII alphabet on admission.
+namespace phxview
+
+priv fn write_stream_id(id: str, key: str, mut out: [u8], mut at: u64) {
+    std.json.put(mut out, mut at, "\"")
+    std.json.put(mut out, mut at, id)
+    std.json.put(mut out, mut at, "-")
+    std.json.put(mut out, mut at, key)
+    std.json.put(mut out, mut at, "\"")
+}
+
+priv fn write_stream_body(batch: StreamBatch, mut out: [u8], mut at: u64, reset_seed: bool = false) {
+    let id = batch.stream.id
+    let keys = batch.edits.keys_view()
+    let items = batch.edits.values_view()
+    let container = stream_tag(batch.stream.options.kind)
+    let tag = item_tag(batch.stream.options.kind)
+    std.json.put(mut out, mut at, r#"{"s":["#)
+    std.json.put_str(mut out, mut at, stream_open(batch.stream))
+    std.json.put(mut out, mut at, r#","</"#)
+    std.json.put(mut out, mut at, container)
+    std.json.put(mut out, mut at, r#">"],"0":{"s":["<"#)
+    std.json.put(mut out, mut at, tag)
+    std.json.put(mut out, mut at, r#" id=\"","\">","</"#)
+    std.json.put(mut out, mut at, tag)
+    std.json.put(mut out, mut at, r#">"]"#)
+    let plan = row_plan(items)
+    if plan is .Some(layout) {
+        std.json.put(mut out, mut at, r#","p":{"0":["#)
+        let first = true
+        let sample = row_fields(items[layout.sample])
+        row_statics(sample, layout, { start, stop =>
+            if !first { std.json.put(mut out, mut at, ",") }
+            std.json.put_str(mut out, mut at, sample.body[start..stop])
+            first = false
+        })
+        std.json.put(mut out, mut at, "]}")
+    }
+    std.json.put(mut out, mut at, r#","k":{"#)
+    let count = 0u64
+    for i in 0..items.len() {
+        if items[i].operation == .Delete { continue }
+        std.json.put(mut out, mut at, "\"")
+        std.Json.to_json(count, mut out, mut at)
+        std.json.put(mut out, mut at, r#"":{"0":"#)
+        write_stream_id(id, keys[i], mut out, mut at)
+        std.json.put(mut out, mut at, r#","1":"#)
+        if plan is .Some(layout) {
+            std.json.put(mut out, mut at, r#"{"s":0"#)
+            let x = row_fields(items[i])
+            row_values(x, layout, { number, slot =>
+                std.json.put(mut out, mut at, ",\"")
+                std.Json.to_json(number, mut out, mut at)
+                std.json.put(mut out, mut at, "\":")
+                std.json.put_str(mut out, mut at, field_value(x, slot))
+            })
+            std.json.put(mut out, mut at, "}")
+        } else {
+            std.json.put_str(mut out, mut at, items[i].body.as_str())
+        }
+        std.json.put(mut out, mut at, "},")
+        count += 1
+    }
+    std.json.put(mut out, mut at, r#""kc":"#)
+    std.Json.to_json(count, mut out, mut at)
+    std.json.put(mut out, mut at, r#"},"stream":["#)
+    std.json.put_str(mut out, mut at, id)
+    std.json.put(mut out, mut at, ",[")
+    let comma = false
+    for i in 0..items.len() {
+        let row = items[i]
+        if row.operation == .Delete { continue }
+        std.json.put(mut out, mut at, if comma { ",[" } else { "[" })
+        write_stream_id(id, keys[i], mut out, mut at)
+        std.json.put(mut out, mut at, ",")
+        std.Json.to_json(row.at, mut out, mut at)
+        std.json.put(mut out, mut at, ",")
+        if row.limit == 0 { std.json.put(mut out, mut at, "null") }
+        else { std.Json.to_json(row.limit, mut out, mut at) }
+        std.json.put(mut out, mut at, if row.operation == .Update { ",true]" } else { ",false]" })
+        comma = true
+    }
+    std.json.put(mut out, mut at, "],[")
+    comma = false
+    for i in 0..items.len() {
+        if items[i].operation != .Delete && items[i].operation != .Move { continue }
+        if comma { std.json.put(mut out, mut at, ",") }
+        write_stream_id(id, keys[i], mut out, mut at)
+        comma = true
+    }
+    std.json.put(mut out, mut at, if reset_seed || batch.clearing { "],true]}}" } else { "]]}}" })
+}
+
+/// Emit one already validated stream component immediately after its
+/// opening quote. Callers provide the surrounding component map.
+priv fn write_stream_component(id: u64, batch: StreamBatch, mut out: [u8], mut at: u64) {
+    std.Json.to_json(id, mut out, mut at)
+    std.json.put(mut out, mut at, r#"":{"0":"#)
+    write_stream_body(batch, mut out, mut at)
+    std.json.put(mut out, mut at, "}")
+}
+
+@derive(Copy)
+priv struct StreamOutput {
+    batches: [StreamBatch]
+    ids: [u64]
+    envelope: bool
+}
+
+impl std.Json for StreamOutput {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        if x.envelope { std.json.put(mut out, mut at, r#"{"diff":"#) }
+        let started = false
+        for i in 0..x.batches.len() {
+            let batch = x.batches[i]
+            if batch.edits.is_empty() && !batch.clearing { continue }
+            std.json.put(mut out, mut at, if started { ",\"" } else { r#"{"c":{""# })
+            write_stream_component(x.ids[i], batch, mut out, mut at)
+            started = true
+        }
+        std.json.put(mut out, mut at, if started { "}}" } else { "{}" })
+        if x.envelope { std.json.put(mut out, mut at, "}") }
+    }
+
+    fn from_json(_bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { fail outbound(at) }
+    fn from_json_at(_bytes: [u8], mut at: u64, _depth: u64) -> Self fails { std.json.Bad } { fail outbound(at) }
+    fn absent() -> Self fails { std.json.Bad } { fail outbound(0) }
+}
+
+priv fn write_streams<S, R>(
+    p: Projection, session: pulse.Session<S>, streams: [StreamBatch], envelope: bool,
+    encode: StreamOutput -> R from {},
+) -> R fails { Error } {
+    if streams.len() == 1 {
+        if p.version != session.version() { fail .OutOfSync }
+        if session.frame().len() == 0 { fail .InvalidStream }
+        let id = check_stream(p, session.frame(), streams[0], false)?
+        return encode(StreamOutput { batches: streams, ids: [id], envelope })
+    }
+    let _ = stream_regions(p, session, streams, false)?
+    let ids = Vec.with_capacity<u64>(streams.len())
+    for batch in streams { ids.push(p.id(batch.stream.region_key) ?? fail .UnknownTarget) }
+    encode(StreamOutput { batches: streams, ids: ids.view_of(), envelope })
+}
+
+/// Encode a stream-only event reply without building a JSON value tree.
+pub fn Projection.stream_payload<S>(
+    p: Projection, session: pulse.Session<S>, streams: [StreamBatch],
+) -> channels.Payload fails { Error } {
+    write_streams(p, session, streams, true, { message => channels.Payload.json(message) })?
+}
+
+pub fn Projection.encode_stream<S>(
+    p: Projection, session: pulse.Session<S>, streams: [StreamBatch],
+) -> str fails { Error } {
+    write_streams(p, session, streams, true, { message => std.json.encode(message) })?
+}

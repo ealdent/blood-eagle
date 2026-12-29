@@ -1,0 +1,121 @@
+namespace http2
+
+/// Ready asks for another turn once the current socket write has drained.
+/// Waiting resumes on a timer, an event or an incoming WINDOW_UPDATE.
+@derive(Copy)
+priv enum Progress { Ready, Waiting, Credit, Finished(http.StreamCloseReason), Abort(http.StreamCloseReason) }
+
+priv fn send(mut conn: http.H2Conn, id: u32, data: [u8], end: bool, mut tx: std.bytes.Bytes) -> bool {
+    try {
+        conn.send_data(id, data, end, mut tx)?
+        true
+    } catch {
+        http.H2Error { .. } => false,
+    }
+}
+
+priv fn fill(mut body: Source, mut held: u64, now: u64, options: Options) -> Progress needs { http.Exchange } {
+    if !body.data.is_empty() { return .Ready }
+    if body.next > now { return .Waiting }
+    match body.producer {
+        .Pull(flight) => {
+            let step = http.Exchange.pull(body.meta, flight, mut body.data)
+            held += body.data.len()
+            if step == .Abort || (step == .More && body.data.is_empty()) || (step == .Wait && !body.data.is_empty()) {
+                return .Abort(.IoError)
+            }
+            if step == .Wait {
+                body.next = now.saturating_add(options.pull_retry_ms)
+                return .Waiting
+            }
+            if body.data.len() > options.chunk_bytes { return .Abort(.Overflow) }
+            body.end = step == .Done
+            body.next = 0
+        },
+        .Events(config) => {
+            body.data.push_str(": keepalive\n\n")
+            held += body.data.len()
+            if config.max_queue_bytes != 0 && body.data.len() > config.max_queue_bytes { return .Abort(.Overflow) }
+            body.until = now.saturating_add(write_limit(config, options))
+        },
+    }
+    if held > options.buffered_bytes { return .Abort(.Overflow) }
+    .Ready
+}
+
+priv fn step(mut body: Source, mut held: u64, mut conn: http.H2Conn, stream: u32, mut tx: std.bytes.Bytes,
+    now: u64, options: Options, draining: bool, blocked: bool) -> Progress needs { http.Exchange } {
+    if draining && body.producer is .Events(_) {
+        if !send(mut conn, stream, b"", true, mut tx) { return .Abort(.IoError) }
+        return .Finished(.Shutdown)
+    }
+    if now >= body.until { return .Abort(.WriteTimeout) }
+    let credit = conn.send_credit(stream)
+    if body.producer is .Pull(_) && credit <= 0 { return .Credit }
+    let room = options.buffered_bytes.saturating_sub(tx.len()).saturating_sub(9)
+    if body.producer is .Pull(_) && (blocked || room == 0) { return .Ready }
+    match fill(mut body, mut held, now, options) {
+        .Ready => (),
+        other => return move other,
+    }
+    if credit <= 0 { return .Credit }
+    if blocked || room == 0 { return .Ready }
+    let available = std.num.min(std.num.min(room, DATA_FRAME), credit.to_u64())
+    let left = body.data.len() - body.offset
+    let n = std.num.min(available, left)
+    let end = body.end && n == left
+    if !send(mut conn, stream, body.data.view_of()[body.offset..body.offset + n], end, mut tx) {
+        return .Abort(.IoError)
+    }
+    body.offset += n
+    if body.producer is .Events(config) {
+        body.until = now.saturating_add(write_limit(config, options))
+    }
+    if end { return .Finished(.Closed) }
+    if body.offset == body.data.len() {
+        held -= body.data.len()
+        body.offset = 0
+        if body.producer is .Events(config) {
+            body.data = std.bytes.Bytes.new()
+            body.until = std.u64.MAX
+            body.next = heartbeat(now, config)
+            return .Waiting
+        }
+        body.data.clear()
+    }
+    if conn.send_credit(stream) > 0 { .Ready } else { .Credit }
+}
+
+/// At most one 16 KiB DATA frame per live source per turn. Rotate the
+/// first source so a small connection window does not always favor it.
+priv fn pump(mut p: Peer, mut tickets: Tickets, now: http.Now, options: Options) needs { http.Exchange, http.SseHub } {
+    let count = p.sources.open.len()
+    let order = std.mem.replace<Vec<u32>>(mut p.sources.order, [])
+    order.clear()
+    for i in 0..count {
+        order.push(p.sources.open.keys_view()[(p.sources.cursor + i) % count])
+    }
+    p.sources.cursor = (p.sources.cursor + 1) % count
+    p.sources.due = std.u64.MAX
+    p.sources.ready = false
+    p.sources.waiting_credit = false
+    let blocked = p.pending_write || p.offset > 0
+    for id in order {
+        let i = p.sources.open.index_of_opt(id) ?? continue
+        let bodies = p.sources.open.values_view_mut()
+        let status = step(mut bodies[i], mut p.sources.held, mut p.conn, id, mut p.tx,
+            now.ms, options, p.draining, blocked)
+        match move status {
+            .Abort(reason) => { cancel_stream(mut p, mut tickets, id, reason); continue },
+            .Finished(reason) => { close_stream(mut p.sources, mut tickets, id, reason); continue },
+            .Ready => p.sources.ready = true,
+            .Credit => p.sources.waiting_credit = true,
+            .Waiting => (),
+        }
+        p.sources.due = std.num.min(p.sources.due, bodies[i].until)
+        if bodies[i].data.is_empty() && bodies[i].next > now.ms {
+            p.sources.due = std.num.min(p.sources.due, bodies[i].next)
+        }
+    }
+    p.sources.order = move order
+}

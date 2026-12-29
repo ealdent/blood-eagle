@@ -1,0 +1,176 @@
+namespace endpoint
+
+/// A listener could not retain more bytes before worker admission.
+/// A declared length is checked before accepting the buffered body.
+/// Otherwise offered_bytes is the size of one incoming block.
+@derive(Copy, std.Json)
+pub struct PendingBodyRefusal {
+    pub maximum_bytes: u64,
+    pub held_bytes: u64,
+    pub offered_bytes: u64,
+    pub declared: bool,
+}
+
+/// One payload budget may cover several listeners. Each listener needs
+/// its own LimitBodies layer so connection IDs stay local to the reactor.
+pub struct BodyBudget {
+    maximum: u64,
+    held: std.sync.Shared<std.sync.Atomic<u64>>,
+    refused: std.sync.Shared<std.sync.Atomic<u64>>,
+}
+
+@derive(Copy, std.Json)
+pub struct BodyUsage {
+    pub maximum_bytes: u64,
+    pub held_bytes: u64,
+    pub refused: u64,
+}
+
+pub fn BodyBudget.new(maximum_bytes: u64) -> BodyBudget fails { InvalidLimits } {
+    if maximum_bytes == 0 { fail InvalidLimits {} }
+    BodyBudget {
+        maximum: maximum_bytes,
+        held: std.sync.Shared.new_atomic<u64>(0),
+        refused: std.sync.Shared.new_atomic<u64>(0),
+    }
+}
+
+pub fn BodyBudget.share(b: BodyBudget) -> BodyBudget {
+    BodyBudget { maximum: b.maximum, held: b.held.share(), refused: b.refused.share() }
+}
+
+pub fn BodyBudget.release(move b: BodyBudget) {
+    let BodyBudget { held, refused, .. } = move b
+    std.sync.Shared.release_atomic(move held)
+    std.sync.Shared.release_atomic(move refused)
+}
+
+/// The two counters are sampled independently. held_bytes includes
+/// reservations in progress until the inner lane accepts or declines.
+pub fn BodyBudget.snapshot(b: BodyBudget) -> BodyUsage {
+    BodyUsage {
+        maximum_bytes: b.maximum,
+        held_bytes: std.sync.Shared.with<std.sync.Atomic<u64>, u64>(b.held, { c => c.load(.Relaxed) }),
+        refused: std.sync.Shared.with<std.sync.Atomic<u64>, u64>(b.refused, { c => c.load(.Relaxed) }),
+    }
+}
+
+priv fn reserve_payload(b: BodyBudget, amount: u64) -> bool {
+    let limit = b.maximum
+    let taken = std.sync.Shared.with<std.sync.Atomic<u64>, bool>(b.held, { c =>
+        let used = c.load(.Relaxed)
+        while amount <= limit - used {
+            let (seen, written) = c.compare_exchange(used, used + amount, .Relaxed, .Relaxed)
+            if written { return true }
+            used = seen
+        }
+        false
+    })
+    if !taken {
+        std.sync.Shared.with<std.sync.Atomic<u64>, ()>(b.refused, { c =>
+            let count = c.load(.Relaxed)
+            while count < std.u64.MAX {
+                let (seen, written) = c.compare_exchange(count, count + 1, .Relaxed, .Relaxed)
+                if written { break }
+                count = seen
+            }
+        })
+    }
+    taken
+}
+
+priv fn return_payload(b: BodyBudget, amount: u64) {
+    if amount == 0 { return }
+    std.sync.Shared.with<std.sync.Atomic<u64>, ()>(b.held, { c =>
+        let _ = c.fetch_sub(amount, .Relaxed)
+    })
+}
+
+priv struct Charges {
+    owner: Option<u64> = .None,
+    sizes: Map<u64, u64> = Map.new(),
+    bytes: u64 = 0,
+}
+
+priv fn retire_charge(mut ledger: Charges, key: u64) -> u64 {
+    let size = ledger.sizes.remove(key) ?? return 0
+    ledger.bytes -= size
+    size
+}
+
+priv fn finish_charges(b: BodyBudget, move charges: std.sync.Mutex<Charges>) {
+    let ledger = std.sync.Mutex.into_inner<Charges>(move charges)
+    return_payload(b, ledger.bytes)
+}
+
+/// Bind outside the final queue or split, inside any admission observer.
+/// The HTTP reactor serializes claim, offer, drain and detach on a lane.
+/// Only admitted payloads are charged. No request bytes are copied here.
+pub layer LimitBodies(budget: BodyBudget, limits: Limits): http.WorkerLane needs { http.WorkerLane } {
+    let charges: std.sync.Mutex<Charges> = std.sync.Mutex.new<Charges>(Charges {})
+    defer finish_charges(budget, move charges)
+
+    fn claim_reactor(id: u64, move wake: http.OffloadWake) -> bool {
+        let bound = std.sync.Mutex.with<Charges, bool>(charges, { ledger => ledger.owner.is_some() })
+        if bound { wake.release(); return false }
+        if !http.WorkerLane.claim_reactor(id, move wake) { return false }
+        std.sync.Mutex.with<Charges, ()>(charges, { mut ledger => ledger.owner = .Some(id) })
+        true
+    }
+
+    fn release_reactor(id: u64) {
+        let previous = std.sync.Mutex.with<Charges, Option<Charges>>(charges, { mut ledger =>
+            if ledger.owner != .Some(id) { return .None }
+            .Some(std.mem.replace<Charges>(mut ledger, Charges {}))
+        })
+        if previous is .Some(ledger) {
+            http.WorkerLane.release_reactor(id)
+            return_payload(budget, ledger.bytes)
+        }
+    }
+
+    fn try_submit(id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request,
+        move body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        let amount = req.body_bytes().len()
+        if amount == 0 {
+            return http.WorkerLane.try_submit(id, conn, meta, move req, move body)
+        }
+        let key = conn.raw()
+        let eligible = std.sync.Mutex.with<Charges, bool>(charges, { ledger =>
+            ledger.owner == .Some(id) && !ledger.sizes.contains(key)
+        })
+        if !eligible || !reserve_payload(budget, amount) {
+            let reason = http.Overloaded {
+                in_flight: http.WorkerLane.in_flight(), max_in_flight: limits.max_in_flight,
+                retry_after_secs: .Some(limits.retry_after_secs),
+            }
+            return .Err((reason, move req))
+        }
+        let result = http.WorkerLane.try_submit(id, conn, meta, move req, move body)
+        if result.is_err() { return_payload(budget, amount) }
+        else {
+            std.sync.Mutex.with<Charges, ()>(charges, { mut ledger =>
+                ledger.sizes.insert(key, amount)
+                ledger.bytes += amount
+            })
+        }
+        move result
+    }
+
+    fn drain_into(id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        let start = out.len()
+        let count = http.WorkerLane.drain_into(id, mut out)
+        if count == 0 { return 0 }
+        let released = std.sync.Mutex.with<Charges, u64>(charges, { mut ledger =>
+            if ledger.owner != .Some(id) || ledger.bytes == 0 { return 0 }
+            let total: u64 = 0
+            for i in start..(start + count) {
+                total += retire_charge(mut ledger, out[i].conn.raw())
+            }
+            total
+        })
+        return_payload(budget, released)
+        count
+    }
+    ..
+}

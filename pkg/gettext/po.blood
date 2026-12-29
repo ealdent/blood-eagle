@@ -1,0 +1,183 @@
+namespace gettext
+
+@derive(Copy, Eq)
+priv enum Field { Empty, Context, Single, Multiple, Form }
+
+priv struct Entry {
+    line: u64 = 0,
+    start_at: u64 = 0,
+    field: Field = .Empty,
+    fuzzy: bool = false,
+    context: str = "",
+    single: str = "",
+    multiple: str = "",
+    plural: bool = false,
+    forms: Vec<str> = [],
+}
+
+priv fn check_charset(value: str, line: u64) fails { Error } {
+    for part in value.split(";") {
+        let token = std.text.ascii_lower_str(part.trim())
+        let pos = token.find("=") ?? {
+            if token == "charset" { fail .Invalid { line, reason: .Charset } }
+            continue
+        }
+        if token[0..pos].trim() != "charset" { continue }
+        let label = token[pos + 1..token.len()].trim()
+        if label != "utf-8" && label != "utf8" && label != "\"utf-8\"" && label != "\"utf8\"" {
+            fail .Invalid { line, reason: .Charset }
+        }
+    }
+}
+
+priv fn metadata(domain: Domain, language: str, text: str, line: u64) -> Plurals fails { Error } {
+    let locale = false
+    let rule: Option<Plurals> = .None
+    for row in text.split("\n") {
+        if row.trim().is_empty() { continue }
+        let pos = row.find(":") ?? fail .Invalid { line, reason: .Header }
+        let name = std.text.ascii_lower_str(row[0..pos].trim())
+        let value = row[pos + 1..row.len()].trim()
+        if name == "language" {
+            if locale || (!value.is_empty() && tag_for(value, line)? != std.text.ascii_lower_str(language)) {
+                fail .Invalid { line, reason: .Language }
+            }
+            locale = true
+        }
+        if name == "content-type" { check_charset(value, line)? }
+        if name == "plural-forms" {
+            if rule.is_some() { fail .Invalid { line, reason: .Duplicate } }
+            let parsed = Plurals.parse(value) ?? fail .Invalid { line, reason: .Plurals }
+            rule = .Some(move parsed)
+        }
+    }
+    rule ?? domain.rule.clone()
+}
+
+priv fn install(mut domain: Domain, e: Entry, language: str, limits: Limits, header: bool) fails { Error } {
+    let line = e.line
+    if e.single.is_empty() {
+        if !header || !e.context.is_empty() || e.plural { fail .Invalid { line, reason: .Header } }
+        domain.rule = metadata(domain, language, e.forms[0], line)?
+        return ()
+    }
+    if e.fuzzy { return () }
+    let id = key(e.context, e.single)
+    if domain.entries.index_of_str_opt(id).is_some() { fail .Invalid { line, reason: .Duplicate } }
+    let single = pattern(e.single, line, limits)?
+    let multiple: Option<Pattern> = if e.plural {
+        if e.multiple.is_empty() || e.forms.len() != domain.rule.forms() {
+            fail .Invalid { line, reason: .Plurals }
+        }
+        .Some(pattern(e.multiple, line, limits)?)
+    } else { .None }
+    let forms: Vec<Pattern> = Vec.with_capacity(e.forms.len())
+    for text in e.forms {
+        let value = pattern(text, line, limits)?
+        verify_names(value, single, multiple, line)?
+        forms.push(move value)
+    }
+    domain.entries.insert(move id, Translation { single, multiple, forms })
+}
+
+priv fn Entry.start(mut e: Entry, keyword: str, line: u64) fails { Error } {
+    if e.field == .Empty { e.line = line }
+    if keyword == "msgctxt" && e.field == .Empty {
+        e.field = .Context
+    } else if keyword == "msgid" && (e.field == .Empty || e.field == .Context) {
+        if e.field == .Context && e.context.is_empty() { fail .Invalid { line, reason: .Syntax } }
+        e.field = .Single
+    } else if keyword == "msgid_plural" && e.field == .Single {
+        e.field = .Multiple
+        e.plural = true
+    } else if keyword == "msgstr" && e.field == .Single {
+        e.field = .Form
+        e.forms.push("")
+    } else if e.plural && keyword.starts_with("msgstr[") && keyword.ends_with("]") {
+        let next = e.forms.len()
+        if keyword != "msgstr[$next]" || next >= 16 { fail .Invalid { line, reason: .Plurals } }
+        e.field = .Form
+        e.forms.push("")
+    } else {
+        fail .Invalid { line, reason: .Syntax }
+    }
+}
+
+priv fn Entry.extend(mut e: Entry, text: str, line: u64, max: u64) fails { Error } {
+    match e.field {
+        .Empty => fail .Invalid { line, reason: .Syntax },
+        .Context => append(mut e.context, text, max)?,
+        .Single => append(mut e.single, text, max)?,
+        .Multiple => append(mut e.multiple, text, max)?,
+        .Form => {
+            let slot = e.forms.len() - 1
+            append(mut e.forms[slot], text, max)?
+        },
+    }
+}
+
+// Reading one entry at a time lets translation tools preserve the exact
+// source bytes of retained rows. Catalog loading needs no edit index.
+@derive(Copy)
+priv struct PoReader {
+    at: u64 = 0
+    line: u64 = 0
+    entries: u64 = 0
+}
+
+priv fn read_entry(mut cursor: PoReader, po: str, limits: Limits) -> Option<Entry> fails { Error } {
+    if po.len() > limits.bytes { fail .Limit }
+    let entry = Entry {}
+    while cursor.at < po.len() {
+        let line = cursor.line + 1
+        let start = cursor.at
+        let end = std.bytes.find_byte(po, start, po.len(), 10)
+        let raw = po[start..end].trim()
+        let boundary = raw.is_empty() || raw.starts_with("#")
+        let quote = if boundary { 0u64 } else { raw.find("\"") ?? fail .Invalid { line, reason: .Syntax } }
+        let keyword = raw[0..quote].trim()
+        if entry.field != .Empty && (boundary ||
+            (entry.field == .Form && (keyword == "msgid" || keyword == "msgctxt"))) {
+            // Leave the boundary for the next call. A flag applies to
+            // the entry that follows it, even without a separating line.
+            break
+        }
+        cursor.line = line
+        cursor.at = if end < po.len() { end + 1 } else { end }
+        if boundary {
+            // Obsolete #~ rows and previous #| strings are comments.
+            if raw.starts_with("#,") {
+                for flag in raw[2..raw.len()].clone().split(",") {
+                    if flag.trim() == "fuzzy" { entry.fuzzy = true }
+                }
+            }
+            if raw.is_empty() { entry.fuzzy = false }
+            continue
+        }
+        if !keyword.is_empty() {
+            if raw.byte(quote - 1) != ' ' && raw.byte(quote - 1) != '\t' {
+                fail .Invalid { line, reason: .Syntax }
+            }
+            if entry.field == .Empty { entry.start_at = start }
+            entry.start(keyword, line)?
+            if keyword == "msgid" {
+                cursor.entries += 1
+                if cursor.entries > limits.entries { fail .Limit }
+            }
+        }
+        let segment = quoted(raw[quote..raw.len()], line)?
+        entry.extend(segment, line, limits.message_bytes)?
+    }
+    if entry.field == .Empty { return .None }
+    if entry.field != .Form { fail .Invalid { line: entry.line, reason: .Syntax } }
+    .Some(move entry)
+}
+
+priv fn parse_po(po: str, language: str, limits: Limits) -> Domain fails { Error } {
+    let domain = Domain { rule: Plurals.parse("nplurals=2; plural=n != 1;")? }
+    let cursor = PoReader {}
+    while read_entry(mut cursor, po, limits)? is .Some(item) {
+        install(mut domain, item, language, limits, cursor.entries == 1)?
+    }
+    domain
+}

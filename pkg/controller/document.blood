@@ -1,0 +1,85 @@
+namespace controller
+
+/// An application-owned, immutable representation of a public GET resource.
+/// Construct once, after loading configuration. Choose one per distinct
+/// language or format. Do not store per-visitor data in shared documents.
+pub struct Document {
+    priv plain: Representation,
+    priv zipped: Option<Representation>,
+}
+
+priv struct Representation {
+    tag: str,
+    response: http.Response,
+}
+
+priv fn representation(move reply: http.Response, kind: str, gzip: bool) -> Representation {
+    // Bind the strong validator to the exact bytes sent, format and coding.
+    let digest = std.enc.base64_str(std.crypto.sha256(reply.body.as_bytes()), .UrlNoPad)
+    let code = if gzip { "gz" } else { "id" }
+    let tag = "\"$kind-$code-$digest\""
+    let response = reply.with_header("Vary", "Accept-Encoding")
+        .with_header("Cache-Control", "no-cache").with_header("ETag", tag)
+    if gzip { response = response.with_header("Content-Encoding", "gzip") }
+    Representation { tag, response }
+}
+
+priv fn document(move reply: http.Response, kind: str, gzip: bool) -> Document {
+    let zipped: Option<Representation> = .None
+    if gzip && reply.body.len() >= 512 {
+        let bytes = std.compress.gzip.compress(reply.body.as_bytes())
+        if bytes.len() < reply.body.len() {
+            let compressed = http.Response.bytes(200, move bytes).with_content_type(reply.content_type)
+            zipped = .Some(representation(move compressed, kind, true))
+        }
+    }
+    Document { plain: representation(move reply, kind, false), zipped }
+}
+
+pub fn Document.html(move page: html.Html, gzip: bool = true) -> Document {
+    document(http.Response.html(200, move page), "html", gzip)
+}
+
+pub fn Document.text(move text: str, gzip: bool = true) -> Document {
+    document(http.Response.text(200, move text).with_content_type("text/plain; charset=utf-8"), "txt", gzip)
+}
+
+pub fn Document.json<T: std.Json>(value: T, gzip: bool = true) -> Document {
+    document(http.Response.json(200, value), "json", gzip)
+}
+
+priv fn no_document(status: u16) -> http.Response {
+    http.Response.empty(status).with_header("Vary", "Accept-Encoding")
+}
+
+/// Evaluate the selected variant before copying any payload. A HEAD only
+/// declares the selected length. The caller handles authorization and
+/// varies on any additional fields used to select this document.
+pub fn Document.reply(doc: Document, req: http.Request) -> http.Response {
+    let method = req.method()
+    if method != .Get && method != .Head { return http.Response.wrong_method("GET, HEAD") }
+    let prefs = contentcoding.headers(req.rx.view_of(), req.head.headers)
+    if prefs.prefers_gzip() && doc.zipped is .Some(zip) {
+        return serve_document(req, zip)
+    }
+    if !prefs.accepts_identity() { return no_document(406) }
+    serve_document(req, doc.plain)
+}
+
+priv fn serve_document(req: http.Request, version: Representation) -> http.Response {
+    let res = version.response
+    match evaluate_tags(req, version.tag, false, false) {
+        .NotModified => return http.Response { status: 304, content_type: "", headers: res.headers.clone(), body: .Empty },
+        .PreconditionFailed => return no_document(412),
+        .InvalidCondition => return no_document(400),
+        .Proceed => (),
+        .InvalidValidator | .VersionRequired => return no_document(500),
+    }
+    if req.method() == .Head {
+        return http.Response {
+            status: 200, content_type: res.content_type.clone(),
+            headers: res.headers.clone(), body: .SizedEmpty(res.body.len()),
+        }
+    }
+    res.clone()
+}

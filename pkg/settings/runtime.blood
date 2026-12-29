@@ -1,0 +1,118 @@
+/// Application-owned runtime configuration. Parse and validate new settings
+/// outside the lock, then publish the complete replacement by generation.
+namespace settings
+
+@derive(Copy, Eq, Show)
+pub enum UpdateError { Stale, Exhausted, Capacity }
+
+@derive(Copy)
+pub struct Snapshot<T> {
+    pub value: T
+    pub generation: u64
+}
+
+priv struct State<T> {
+    snapshot: Snapshot<T>
+    cache: Map<str, str>
+    capacity: u64
+}
+
+pub struct Runtime<T> {
+    priv state: std.sync.Shared<std.sync.Mutex<State<T>>>
+}
+
+pub fn Runtime.new<T: std.Portable + std.Storable>(move value: T, capacity: u64 = 32) -> Runtime<T> {
+    let state = State<T> { snapshot: Snapshot<T> { value, generation: 1 }, cache: Map.new(), capacity }
+    Runtime<T> { state: std.sync.Shared.new_mutex(move state) }
+}
+
+pub fn Runtime.share<T: std.Portable + std.Storable>(runtime: Runtime<T>) -> Runtime<T> {
+    Runtime<T> { state: runtime.state.share() }
+}
+
+pub fn Runtime.release<T: std.Portable + std.Storable>(move runtime: Runtime<T>) {
+    let Runtime { state } = move runtime
+    std.sync.Shared.release_mutex(move state)
+}
+
+pub fn Runtime.snapshot<T: std.Portable + std.Storable + std.Clone>(runtime: Runtime<T>) -> Snapshot<T> {
+    runtime.state.with_mutex { state => state.snapshot.clone() }
+}
+
+/// Check the generation without copying the settings. An update can race
+/// after this call, so cache and replacement operations still check it.
+pub fn Runtime.generation<T: std.Portable + std.Storable>(runtime: Runtime<T>) -> u64 {
+    runtime.state.with_mutex { state => state.snapshot.generation }
+}
+
+priv fn advance<T>(mut state: State<T>, expected: u64) -> u64 fails { UpdateError } {
+    if state.snapshot.generation != expected { fail UpdateError.Stale }
+    if expected == std.u64.MAX { fail UpdateError.Exhausted }
+    state.snapshot.generation += 1
+    state.cache.clear()
+    state.snapshot.generation
+}
+
+pub fn Runtime.replace<T: std.Portable + std.Storable>(runtime: Runtime<T>, expected: u64, move value: T)
+    -> u64 fails { UpdateError } {
+    runtime.state.with_mutex { mut state =>
+        let next = advance(mut state, expected)?
+        state.snapshot.value = move value
+        next
+    }
+}
+
+pub fn Runtime.clear<T: std.Portable + std.Storable>(runtime: Runtime<T>, expected: u64)
+    -> u64 fails { UpdateError } {
+    runtime.state.with_mutex { mut state => advance(mut state, expected)? }
+}
+
+pub fn Runtime.cached<T: std.Portable + std.Storable>(runtime: Runtime<T>, expected: u64, key: str)
+    -> Option<str> fails { UpdateError } {
+    runtime.state.with_mutex { state =>
+        if state.snapshot.generation != expected { fail UpdateError.Stale }
+        state.cache.lookup(key)
+    }
+}
+
+/// Cache a derived string, such as a public URL. Compute it outside this
+/// method. Never publish it against a different configuration generation.
+pub fn Runtime.put<T: std.Portable + std.Storable>(
+    runtime: Runtime<T>, expected: u64, key: str, move value: str,
+) fails { UpdateError } {
+    runtime.state.with_mutex { mut state =>
+        if state.snapshot.generation != expected { fail UpdateError.Stale }
+        if !state.cache.contains_str(key) && state.cache.len() >= state.capacity { fail UpdateError.Capacity }
+        state.cache.insert(key.clone(), move value)
+    }
+}
+
+/// Cache only values safe to share across requests. An application
+/// can also return a one-use result without occupying a cache slot.
+pub enum Derived { Cache(str), Once(str) }
+
+/// Return a cached value, or compute from a snapshot outside the mutex.
+/// Concurrent misses may compute more than once. The first publication
+/// wins for this generation. A full cache never prevents a result.
+pub fn Runtime.derive<T: std.Portable + std.Storable + std.Clone>(
+    runtime: Runtime<T>, key: str, compute: (Snapshot<T>) -> Derived,
+) -> str fails { UpdateError } {
+    let found: Result<str, Snapshot<T>> = runtime.state.with_mutex { state =>
+        if state.cache.lookup(key) is .Some(value) { .Ok(move value) }
+        else { .Err(state.snapshot.clone()) }
+    }
+    let snapshot = match move found { .Ok(hit) => return move hit, .Err(current) => move current }
+    let expected = snapshot.generation
+    let decision = compute(snapshot)
+    runtime.state.with_mutex { mut state =>
+        if state.snapshot.generation != expected { fail UpdateError.Stale }
+        match move decision {
+            .Once(value) => move value,
+            .Cache(value) => {
+                if state.cache.lookup(key) is .Some(winner) { return move winner }
+                if state.cache.len() < state.capacity { state.cache.insert(key.clone(), value.clone()) }
+                move value
+            },
+        }
+    }
+}

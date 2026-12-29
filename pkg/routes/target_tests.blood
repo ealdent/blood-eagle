@@ -1,0 +1,174 @@
+namespace routes
+
+test "a typed service target keeps its encoded path and query through a named public directory" {
+    let api = library_api()?
+    let table = api.declarations.clone()
+    let urls = links(table)?
+    let base = Base.parse("https://reader.example.org:8443/release%201/")?
+    let sites = hosts([
+        Host { pattern: "*.example.org", table: table.clone() },
+        Host { pattern: "staff.example.org", table: [
+            Route { id: 4, method: .Get, pattern: "/orgs/{org}/books/{id}", handler: "admin" },
+        ] },
+    ])?
+    let exposed = sites.links([
+        base.site("reader", "*.example.org"),
+        Base.parse("https://staff.example.org")?.site("staff", "staff.example.org"),
+    ])?
+    let service = Library.Http.Url { prefix: "/orgs/4" }
+    let language = "fr & +/#"
+    let target = service.of(.Show { id: 27, language: .Some(language.clone()) })
+    assert target.starts_with("/orgs/4/books/27?lang=")
+    assert target.contains("%26") && target.contains("%2F") && target.contains("%23")
+    assert urls.verify(50, target.clone())? == target
+    assert urls.from_target(50, target.clone())?.path() == target
+    let path = exposed.verify_path("reader", 50, target.clone(), "part #1")?
+    assert path == "/release%201$target#part%20%231"
+    let url = exposed.verify_url("reader", 50, target.clone(), "part #1")?
+    assert url == "https://reader.example.org:8443$path"
+    assert urls.from_target(50, target.clone())?.path([], "part #1", .Url(base)) == url
+    let wrong_site: Option<str> = try exposed.verify_url("staff", 50, target.clone())
+    let unknown: Option<str> = try exposed.verify_url("private.example.org", 50, target.clone())
+    let external: Option<str> = try exposed.verify_path("reader", 50, "https://other.test/a")
+    assert wrong_site.is_none() && unknown.is_none() && external.is_none()
+    let editions = Editions.Http.Url { prefix: "/orgs/4/books/editions" }
+    let entry = editions.of(.Read { code: "shelf/25 + title" })
+    assert entry == "/orgs/4/books/editions/shelf%2F25%20%2B%20title"
+    assert exposed.verify_url("reader", 51, entry.clone())? == "https://reader.example.org:8443/release%201$entry"
+    assert (try base.url(entry)).is_err()
+    provide { LibraryImpl, BooksApi(move api) } {
+        let response = http.call(.Get, target)
+        assert response.status == 200 && std.bytes.to_str(response.body.as_bytes())? == "27/$language"
+        let read = http.call(.Get, entry)
+        assert read.status == 200 && std.bytes.to_str(read.body.as_bytes())? == "edition shelf/25 + title"
+    }
+}
+
+test "a checked target preserves empty queries and appends additional fields in order" {
+    let urls = links(link_table())?
+    for path in ["/books/7", "/books/7?", "/books/7?tag=&tag=2", "/books/7?x=a?"] {
+        assert urls.from_target(90, path.clone())?.path() == path
+    }
+    let pairs: Vec<(str, str)> = [("tag", "é +"), ("tag", "a&b/#?")]
+    let suffix = "tag=%C3%A9%20%2B&tag=a%26b%2F%23%3F"
+    assert urls.from_target(90, "/books/7")?.path(pairs) == "/books/7?$suffix"
+    assert urls.from_target(90, "/books/7?")?.path(pairs) == "/books/7?$suffix"
+    assert urls.from_target(90, "/books/7?x=a?")?.path(pairs) == "/books/7?x=a?&$suffix"
+    assert urls.from_target(90, "/books/7?x=a&")?.path(pairs) == "/books/7?x=a&$suffix"
+    assert urls.from_target(90, "/books/7?x=%26")?.path(pairs) == "/books/7?x=%26&$suffix"
+    let path = "/books/7?tag=one&tag=a+b&item=%2f%26%23#"
+    assert (try urls.from_target(90, path.clone())) is .Err(.Unroutable { id: 90 })
+    let original = "/books/7?tag=one&tag=a+b&item=%2f%26%23"
+    assert urls.from_target(90, original.clone())?.path(pairs, "#é") == "$original&$suffix#%23%C3%A9"
+    let filter = Filters { q: "fr & en", tag: ["a", "b"], limit: 5 }
+    let typed = http.format_query<Filters>(filter)
+    assert urls.from_target(90, original.clone())?.path_with<Filters>(filter) == "$original&$typed"
+    let form = form_query(r#"{"find":{"q":"two words"}}"#)?
+    assert urls.from_target(90, original.clone())?.path_query(form) == "$original&find[q]=two+words"
+    assert urls.from_target(90, "/books/7?")?.path_with<Filters>(filter) == "/books/7?$typed"
+    assert urls.from_target(90, "/books/7?")?.path_query(form) == "/books/7?find[q]=two+words"
+    for bad in ["//host", "https://host/x", "/books/7#x", "/books/7?broken=%", "/books/a%2fb", "/books/7?bad key"] {
+        assert (try urls.from_target(90, bad.clone())).is_err()
+    }
+    assert (try urls.from_target(90, "/books/featured?q=1")) is .Err(.Shadowed { id: 90, by: 7 })
+}
+
+test "nested and root mounts keep service query bytes separate from the child path" {
+    let table = Scope { prefix: "/org/{tenant}" }.forward(Forward {
+        first_id: 20, path: "/admin", handler: "admin", methods: [.Get, .Post],
+    })?
+    let params: Vec<(str, str)> = [("tenant", "A+B")]
+    let public = Base.parse("https://books.example.org/desk")?
+    let outer = hosts([Host { pattern: "*.example.org", table: table.clone() }])?
+    let exposed = outer.links([public.site("main", "*.example.org")])?
+    let parent = links(table)?
+    let root = links(Scope {}.forward(Forward {
+        first_id: 30, path: "/", handler: "child", methods: [.Get, .Post],
+    })?)?
+    let pages = links(child_table())?
+    let raw = "tag=first&tag=a+b&item=%2f%26%23&next=/a?x=1"
+    let leaf = pages.from_target(44, "/?$raw")?
+    let landing = root.forward(30, [], move leaf)?
+    let home = parent.forward(20, params, move landing)?.path()
+    assert home == "/org/A%2BB/admin?$raw"
+    let post = pages.from_target(45, "/logs/a%2bb?$raw")?
+    let delegated = root.forward(30, [], move post)?
+    let request = parent.forward(20, params, move delegated)?.path([("tag", "a/b#c")])
+    assert request == "/org/A%2BB/admin/logs/a%2bb?$raw&tag=a%2Fb%23c"
+    let filter = Filters { q: "red & blue", tag: ["x+y"], limit: 3 }
+    let encoded = http.format_query<Filters>(filter)
+    let typed = exposed.forward_url_with<Filters>("main", 20, params, pages.from_target(44, "/?$raw")?, filter)?
+    assert typed == "https://books.example.org/desk$home&$encoded"
+    let form = form_query(r#"{"find":{"q":"two words"}}"#)?
+    let href = exposed.forward_url_query("main", 20, params, pages.from_target(44, "/?$raw")?, form, "part 1")?
+    assert href == "https://books.example.org/desk$home&find[q]=two+words#part%201"
+    let empty = exposed.forward_url("main", 20, params, pages.from_target(44, "/?")?, [("x", "a+b")])?
+    assert empty == "https://books.example.org/desk/org/A%2BB/admin?x=a%2Bb"
+    let checked = parent.forward(20, params, pages.from_target(44, "/?")?)?
+    assert checked.path() == "/org/A%2BB/admin?"
+    provide { Parent(move table, compile(child_table())?) } {
+        let bare = http.call(.Get, home)
+        assert bare.status == 200 && std.bytes.to_str(bare.body.as_bytes())? == "44|/|$raw|||"
+        let response = http.call(.Post, request, "X-Marker: seen", "body")
+        assert response.status == 200 && std.bytes.to_str(response.body.as_bytes())? ==
+            "45|/logs/a%2bb|$raw&tag=a%2Fb%23c|seen|a%2bb|body"
+    }
+}
+
+test "generated child links obey parent routing policies after nested forwarding" {
+    let api = library_api()?
+    let pages = links(api.declarations)?
+    let section = links(Scope {}.forward(Forward {
+        first_id: 41, path: "/reports", handler: "reports", methods: [.Get],
+    })?)?
+    let table = Scope {}.forward(Forward {
+        first_id: 10, path: "/service", handler: "portal", methods: [.Get],
+    })?
+    table.push(Route { id: 100, method: .Get, pattern: "/service/reports/orgs/4/books/7", handler: "pinned" })
+    let main = links(table)?
+    let raw = "lang=fr%2Fca&tag=a%23b&tag=x%26y"
+    let checked = pages.from_target(50, "/orgs/4/books/8?$raw")?
+    let middle = section.forward(41, [], move checked)?
+    let href = main.forward(10, [], move middle)?.path([], "results")
+    assert href == "/service/reports/orgs/4/books/8?$raw#results"
+    let example = LinkExample { target: href, expected: .Some(50) }
+    let router = matcher(move table)?
+    let app = matcher(Scope {}.forward(Forward {
+        first_id: 41, path: "/reports", handler: "reports", methods: [.Get],
+    })?)?
+    let child = matcher(api.declarations.clone())?
+    let portal = CheckMount { first_id: 10, child: app }
+    let reports = CheckMount { first_id: 41, child }
+    assert router.check_links([example], [portal, reports]).is_empty()
+    let conflict = pages.from_target(50, "/orgs/4/books/7?$raw")?
+    let shadow = section.forward(41, [], move conflict)?
+    assert (try main.forward(10, [], move shadow)) is .Err(.Shadowed { id: 11, by: 100 })
+    // The child accepts slash data. The parent's catch-all cannot.
+    let edition = pages.from_target(51, "/orgs/4/books/editions/a%2Fb?$raw")?
+    assert (try section.forward(41, [], move edition)) is .Err(.Unroutable { id: 42 })
+}
+
+priv layer ServiceMount(move table: Vec<Route>, move outer: Links, move inner: Links): http.App {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        register(mut builder, table)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(response) { return response }
+        let mount = outer.mount(20, req) ?? return http.Response.status(400)
+        let target = inner.from_target(44, "/?lang=fr+ca&key=a%26b") ?? return http.Response.status(500)
+        let checked = mount.forward(move target) ?? return http.Response.status(409)
+        http.Response.text(200, checked.path([("lang", "fr/#")]))
+    }
+}
+
+test "request-selected mounts retain service queries and discard the incoming query and authority" {
+    let table = Scope { prefix: "/org/{tenant}" }.forward(Forward {
+        first_id: 20, path: "/admin", handler: "admin", methods: [.Get],
+    })?
+    let parent = links(table)?
+    provide { ServiceMount(move table, move parent, links(child_table())?) } {
+        let reply = http.call(.Get, "/org/A+B/admin/docs?incoming=secret", "Host: private.test")
+        assert reply.status == 200
+        assert std.bytes.to_str(reply.body.as_bytes())? == "/org/A%2BB/admin?lang=fr+ca&key=a%26b&lang=fr%2F%23"
+    }
+}

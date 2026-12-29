@@ -1,0 +1,112 @@
+namespace postage
+
+// Read the value actually exposed in the generated hidden input.
+priv fn csrf_field(page: str) -> str fails { std.NotFound } {
+    let marker = "name=\"_csrf_token\" value=\""
+    let pos = page.find(marker) ?? fail std.NotFound {}
+    let start = pos + marker.len()
+    let end = std.bytes.find_byte(page, start, page.len(), '"')
+    if end == page.len() || end == start { fail std.NotFound {} }
+    let token: view str = page[start..end]
+    token.to_owned()
+}
+
+test "real forms and native methods share the selected middleware, action ID and cookie path" {
+    let (declarations, tariffs) = rates(table()?)?
+    let site = provide { std.sys.Host } { catalog(declarations)? }
+    defer site.keys.wipe()
+    let selected = endpointtest.Errors.new()
+    defer selected.release()
+    provide { std.sys.Host, Postage(site), Pricing(tariffs, site.share), endpointtest.Record(selected),
+              endpoint.Silent, endpoint.SharedSite(move declarations),
+              endpoint.Inline, Version, QuoteWorker(site), Processing, endpointtest.Dispatch } {
+        let client = testkit.Client.with_config(framing(), "127.0.0.1:4086", false)?
+        let loaded = client.get("/quote/edit")?
+        let page = testkit.html(loaded, 200)?
+        assert selected.completion(loaded)?.route_id == .Some(EDITOR)
+        assert page.contains("<h1>Parcel estimate</h1>")
+        assert page.contains("action=\"/quote\" method=\"post\"")
+        assert page.contains("name=\"_method\" value=\"patch\"")
+        assert page.contains("name=\"_method\" value=\"delete\"")
+        assert page.contains("form=\"clear-estimate\"") && page.contains("id=\"clear-estimate\"")
+        assert page.contains("href=\"/quote/preferences\"") && page.contains(">Delivery preferences</a>")
+        let csrf = csrf_field(page)?
+        assert client.cookie("_postage", "/quote").is_some()
+        assert client.cookie("_postage").is_none()
+        let changed = client.post_form("/quote?_method=delete&units=64", [
+            ("_csrf_token", csrf.clone()), ("_method", "patch"), ("units", "3"),
+        ])?
+        assert testkit.redirected_to(changed, 303)? == "/quote/edit"
+        assert changed.header("X-Received-Method") == .Some("POST")
+        assert changed.header("X-Quote-Action") == .Some("PATCH")
+        assert changed.header("X-Quote-Guard") == .Some("quantity")
+        assert client.cookie("units", "/quote") == .Some("3")
+        let event = selected.completion(changed)?
+        assert event.method == .Patch && event.route_id == .Some(45) && event.failure.is_none()
+        let edits = testkit.html(client.follow(changed)?, 200)?
+        assert edits.contains("value=\"3\"") && edits.contains("236 cents") && csrf_field(edits)? == csrf
+
+        // A browser PUT override and a native PUT can reach the same action.
+        let form = testkit.Multipart.new(512, "m")?
+        form.field("_method", "put")?
+        form.field("_csrf_token", csrf)?
+        form.field("units", "5")?
+        let updated = client.send(form.request(.Post, "/quote"))?
+        assert updated.status == 303 && updated.header("X-Quote-Action") == .Some("PUT")
+        assert selected.completion(updated)?.route_id == .Some(46)
+        assert client.cookie("units", "/quote") == .Some("5")
+        let native = testkit.Multipart.new(512, "m")?
+        native.field("_method", "delete")?
+        native.field("units", "8")?
+        let replaced = client.send(native.request(.Put, "/quote")
+            .header("X-Quote-Version", "1").header("X-CSRF-Token", csrf))?
+        assert replaced.header("X-Received-Method") == .Some("PUT")
+        assert replaced.header("X-Quote-Action") == .Some("PUT")
+        assert selected.completion(replaced)?.route_id == .Some(46)
+        assert client.cookie("units", "/quote") == .Some("8")
+
+        let delete: Vec<(str, str)> = [("_csrf_token", csrf.clone()), ("_method", "delete")]
+        let cleared = client.post_form("/quote", delete)?
+        assert cleared.status == 303 && cleared.header("X-Quote-Action") == .Some("DELETE")
+        assert selected.completion(cleared)?.route_id == .Some(47)
+        assert client.cookie("units", "/quote").is_none()
+        let rejected = client.post_form("/quote", delete)?
+        assert rejected.header("X-Received-Method") == .Some("POST")
+        assert rejected.header("X-Quote-Guard") == .Some("quantity")
+        assert !rejected.has_header("X-Quote-Action")
+        let refused = selected.completion(rejected)?
+        assert refused.method == .Delete && refused.route_id == .Some(47)
+        assert refused.failure == .Some(.Rejected(404))
+    }
+}
+
+test "form refusals cannot set a quantity or reach the target action" {
+    let (declarations, tariffs) = rates(table()?)?
+    let site = provide { std.sys.Host } { catalog(declarations)? }
+    defer site.keys.wipe()
+    provide { std.sys.Host, Postage(site), Pricing(tariffs, site.share), endpoint.Silent,
+              endpoint.SharedSite(move declarations), endpoint.Inline, Version, QuoteWorker(site),
+              Processing, endpointtest.Dispatch } {
+        let client = testkit.Client.with_config(framing())?
+        let page = testkit.html(client.get("/quote/edit")?, 200)?
+        let csrf = csrf_field(page)?
+        let input: Vec<(str, str)> = [("_csrf_token", csrf.clone()), ("_method", "patch"), ("units", "3")]
+        let other = testkit.Client.with_config(framing())?
+        assert other.post_form("/quote", input)?.status == 403
+        assert client.post_form("/quote", [("_method", "patch"), ("units", "4")])?.status == 403
+        assert client.post_form("/quote?_method=put", [("_csrf_token", csrf.clone())])?.status == 400
+        assert client.post_json<Parcel>("/quote", Parcel { units: 7 })?.status == 415
+        let grouped: Vec<(str, str)> = [("_csrf_token", csrf.clone()), ("_csrf_token[]", "nested"),
+                                         ("_method", "patch"), ("units", "5")]
+        assert client.post_form("/quote", grouped)?.status == 400
+        input.push(("_method", "delete"))
+        assert client.post_form("/quote", input)?.status == 400
+        let large = client.post_form("/quote", [
+            ("_csrf_token", csrf.clone()), ("_method", "patch"), ("units", "9"),
+            ("padding", std.text.repeat("x", 220)),
+        ])?
+        assert large.status == 413 && large.header("Cache-Control") == .Some("no-store")
+        assert !large.has_header("X-Request-Id") && !large.has_header("X-Quote-Guard")
+        assert !large.has_header("Set-Cookie") && client.cookie("units", "/quote").is_none()
+    }
+}

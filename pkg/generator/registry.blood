@@ -1,0 +1,82 @@
+namespace generator
+
+priv fn prepare_site(p: Project) -> str {
+    if p.welcome.is_none() { return "" }
+    r#"    let pages = public_pages() ?? return startup_failed("cannot render public pages")
+"#
+}
+
+priv fn site_layer(p: Project) -> str {
+    if p.welcome.is_some() { "Web(move pages)" } else { "Web" }
+}
+
+priv fn basic_startup(p: Project) -> str {
+    let source = r#"priv fn serve(cfg: Config, move table: Vec<routes.Route>) -> u8 needs {
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks, std.sys.Stdio
+} {
+@setup@    provide { Installed, @web@, endpoint.Silent } {
+        try {
+            endpoint.serve_bounded(cfg.port, move table, endpoint.Limits {
+                @http_limits@,
+            })?
+            0
+        } catch {
+            std.sys.IoError { kind, path } => startup_failed("$path ${kind.message()}"),
+            http.WorkerLimitExceeded { .. } => startup_failed("too many workers"),
+            endpoint.InvalidLimits {} => startup_failed("invalid capacity"),
+            err => startup_failed(std.text.show(err)),
+        }
+    }
+}
+"#
+    source.replace("@setup@", prepare_site(p)).replace("@web@", site_layer(p))
+}
+
+priv fn account_deadline(p: Project) -> bool {
+    p.runtime >= 1 && contains_kind(p, "socket") && contains_kind(p, "auth")
+}
+
+/// Keep diagnostics independent of connection strings, SQL and key material.
+/// Older projects compare the complete registry before a generator update.
+priv fn startup_report(p: Project, message: str) -> str {
+    if p.runtime < 2 { return "startup_failed(\"$message\")" }
+    "{ std.sys.Stdio.eprintln(\"$message\"); 1 }"
+}
+
+priv fn registry(p: Project) -> str {
+    if library(p) { return library_registry(p) }
+    let source = r#"namespace @app@
+
+/// Generated from eagle.json. Add application-specific steps in app.blood.
+@timeout@priv fn generated_routes() -> Vec<routes.Route> fails { routes.DeclarationError } {
+@routes@
+}
+
+@docs@@installed@
+@resource_urls@@socket@@report@@database@
+priv fn startup_failed(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message)
+    1
+}
+
+@startup@"#
+    let startup = if contains_kind(p, "schema") { database_startup(p) }
+        else if contains_kind(p, "socket") || contains_kind(p, "auth") || contains_kind(p, "assets") || contains_kind(p, "logger") || contains_kind(p, "https") || container_release(p) || p.route_workers.is_some() { standalone_startup(p) }
+        else { basic_startup(p) }
+    let meter = if contains_kind(p, "vitals") { ", meter" } else { "" }
+    if contains_kind(p, "socket_vitals") { meter.push(", socket_meter") }
+    let limits = "workers: cfg.workers, max_in_flight: cfg.max_in_flight"
+    if p.max_worker_delay_ms.is_some() { limits.push(", max_worker_delay_ms: cfg.max_worker_delay_ms") }
+    startup = startup.replace("@meter_arg@", meter).replace("@http_limits@", limits)
+    // Keep slow password work off the transport loop. Allow extra time
+    // for the HTTP reply only when the listener serves account actions.
+    let budget: u64 = if !contains_kind(p, "socket") && !contains_kind(p, "https") { 0 } else if contains_kind(p, "auth") { 120000 } else { 15000 }
+    let timeout = if p.runtime >= 1 { "priv const SOCKET_RESPONSE_MS: u64 = $budget\n\n" } else { "" }
+    if reserves_vitals(p) { timeout.push(vitals_classifier(p)) }
+    source.replace("@timeout@", timeout).replace("@app@", p.name).replace("@socket@", socket_registry(p)).replace("@report@", runtime_report(p)).replace("@database@", database_source(p)).replace("@startup@", deployment_startup(p, with_accounts(p, startup)))
+        .replace("@docs@", project_docs(p)).replace("@routes@", web_routes(p)).replace("@installed@", installed(p))
+        .replace("@resource_urls@", resource_urls(p))
+        .replace("@database_error@", startup_report(p, "cannot open or migrate database"))
+        .replace("@transport_error@", startup_report(p, "invalid transport configuration or route table"))
+        .replace("@https_error@", startup_report(p, "invalid HTTPS transport configuration or route table"))
+}

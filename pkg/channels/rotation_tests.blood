@@ -1,0 +1,108 @@
+namespace channels
+
+priv fn assert_order(mut h: Hub, peer: u64, topics: [str]) {
+    for topic in topics {
+        let text = next_text(mut h, peer)
+        assert text.contains("\"$topic\",null,\"$topic\",\"view\"")
+    }
+    assert h.pop(peer).is_none()
+}
+
+test "rotating notifications keep one turn per active private group and one position per entire event" {
+    provide { GroupViews, GroupAccess, GroupInbox } {
+        let h = Hub.new(Limits { notification_order: .Rotating })
+        let peer = h.connect(Connect { target: "reader" })?
+        for topic in ["two", "both", "three", "other"] { group_join(mut h, peer, topic) }
+        let push = Push { event: "refresh" }
+        assert h.notify("private", push)?.delivered == 3
+        assert_order(mut h, peer, ["two", "both", "three"])
+        assert h.notify_owned("other", Push { event: "refresh" })?.delivered == 2
+        assert_order(mut h, peer, ["both", "other"])
+        assert h.groups.turns.len() == 2
+        let cursor = h.begin_notification("private", Push { event: "refresh" })?
+        assert h.advance_notification(mut cursor, 1).delivered == 1
+        assert_order(mut h, peer, ["both"])
+        assert h.notify("other", push)?.delivered == 2
+        assert_order(mut h, peer, ["other", "both"])
+        assert h.advance_notification(mut cursor, 1).delivered == 1
+        assert h.advance_notification(mut cursor, 1).delivered == 1 && cursor.remaining() == 0
+        assert_order(mut h, peer, ["three", "two"])
+        assert h.notify_owned("private", Push { event: "refresh" })?.delivered == 3
+        assert_order(mut h, peer, ["three", "two", "both"])
+        assert h.notify("private", push)?.delivered == 3
+        assert_order(mut h, peer, ["two", "both", "three"])
+        let .Some(binding) = h.member_reference(peer, "both") else { fail std.Malformed { at: 1 } }
+        let choice = Action { update_info_groups: .Some(["private"]) }
+        assert h.complete(peer, binding, move choice) == .Accepted
+        assert !h.groups.turns.contains("other") && h.groups.turns.len() == 1
+        assert h.disconnect(peer)
+        assert h.groups.turns.is_empty() && h.groups.addresses.is_empty()
+    }
+}
+
+test "reducing a rotating group clamps its next start and drops a singleton cursor" {
+    provide { GroupViews, GroupAccess, GroupInbox } {
+        let h = Hub.new(Limits { notification_order: .Rotating })
+        let a = h.connect(Connect { target: "reader" })?
+        let b = h.connect(Connect { target: "reader" })?
+        let c = h.connect(Connect { target: "reader" })?
+        group_join(mut h, a, "two")
+        group_join(mut h, b, "three")
+        group_join(mut h, c, "four")
+        let quiet = Push { event: "quiet" }
+        for _ in 0..2 { assert h.notify("private", quiet)?.delivered == 3 }
+        assert h.groups.turns.lookup("private") == .Some(2)
+        assert h.disconnect(c)
+        let cursor = h.begin_notification("private", Push { event: "refresh" })?
+        assert h.advance_notification(mut cursor, 1).delivered == 1
+        assert_order(mut h, a, ["two"])
+        assert h.disconnect(b)
+        assert h.groups.turns.is_empty()
+        let later = h.connect(Connect { target: "reader" })?
+        group_join(mut h, later, "four")
+        assert h.advance_notification(mut cursor, 2).filtered == 1
+        assert h.pop(later).is_none()
+        assert h.notify("private", quiet)?.delivered == 2
+        assert h.groups.turns.lookup("private") == .Some(1)
+        assert h.disconnect(later) && h.groups.turns.is_empty()
+        assert h.notify("private", quiet)?.delivered == 1
+        assert h.groups.turns.is_empty()
+    }
+}
+
+test "ordinary group order stays unchanged and creates no rotating cursor" {
+    provide { GroupViews, GroupAccess, GroupInbox } {
+        let h = Hub.new(Limits {})
+        let peer = h.connect(Connect { target: "reader" })?
+        group_join(mut h, peer, "two")
+        group_join(mut h, peer, "three")
+        for _ in 0..4 {
+            assert h.notify("private", Push { event: "refresh" })?.delivered == 2
+            assert_order(mut h, peer, ["two", "three"])
+            assert h.groups.turns.is_empty()
+        }
+    }
+}
+
+test "rotating through new private group names retires the previous cursor under a small group limit" {
+    provide { GroupViews, GroupAccess, channels.Inbox.Ignore } {
+        let h = Hub.new(Limits {
+            notification_order: .Rotating, info_groups: pubsub.Limits { topics: 2, per_topic: 2 },
+        })
+        let peer = h.connect(Connect { target: "reader" })?
+        group_join(mut h, peer, "two")
+        group_join(mut h, peer, "three")
+        for i in 0..256 {
+            let name = "private:regional-updates:tenant-$i"
+            for topic in ["two", "three"] {
+                let .Some(binding) = h.member_reference(peer, topic) else { fail std.Malformed { at: i } }
+                let choice = Action { update_info_groups: .Some([name.clone()]) }
+                assert h.complete(peer, binding, move choice) == .Accepted
+                assert h.groups.turns.is_empty()
+            }
+            assert h.notify(name, Push { event: "quiet" })?.filtered == 2
+            assert h.groups.turns.len() == 1 && h.groups.turns.lookup(name) == .Some(1)
+        }
+        assert h.disconnect(peer) && h.groups.turns.is_empty()
+    }
+}

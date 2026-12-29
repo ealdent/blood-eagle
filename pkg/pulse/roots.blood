@@ -1,0 +1,146 @@
+/// A root has a stable DOM id and its own state, frame and revision. The page
+/// owner decides which roots survive each change of the surrounding document.
+namespace pulse
+
+pub struct Root<S> {
+    priv id: str
+    priv session: Session<S>
+}
+
+pub struct RootEvent<T> {
+    pub root: str
+    pub version: u64
+    pub payload: T
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RootPatch {
+    pub root: str
+    pub patch: Patch
+}
+
+pub fn Root.new<S>(id: str, move session: Session<S>) -> Root<S> fails { Error } {
+    if !valid_key(id) { fail .InvalidKey }
+    Root<S> { id: id.clone(), session }
+}
+
+pub fn Root.id<S>(root: Root<S>) -> view str { root.id }
+pub fn Root.state<S>(root: Root<S>) -> view S { root.session.state() }
+pub fn Root.version<S>(root: Root<S>) -> u64 { root.session.version() }
+
+pub fn Root.fragment<S>(root: Root<S>) -> Fragment {
+    root.session.fragment(root.id)
+}
+
+pub fn Root.html<S>(root: Root<S>) -> html.Html fails { html.Error } {
+    root.session.root(root.id)?
+}
+
+pub fn Root.sync<S>(root: Root<S>, known: u64) -> RootPatch {
+    RootPatch { root: root.id.clone(), patch: root.session.sync(known) }
+}
+
+/// Reject a misaddressed event, even if two roots have the same revision.
+/// A stale request returns the current snapshot without calling the handler.
+/// The reset flag distinguishes that case from an accepted write.
+pub fn Root.dispatch<S: std.Storable, T: std.Storable>(
+    mut root: Root<S>, event: RootEvent<T>,
+    update: (S, T, Frame) -> Transition<S> from {} fails E,
+) -> RootPatch fails { Error, E } {
+    if root.check(event)? is .Some(reply) { return reply }
+    let patch = root.session.dispatch_with_frame(event.version, { state, frame =>
+        update(state, event.payload, frame)?
+    })?
+    RootPatch { root: root.id.clone(), patch }
+}
+
+/// Recover a lost local frame even when its revision number survived.
+pub fn Root.snapshot<S>(root: Root<S>) -> RootPatch {
+    RootPatch { root: root.id.clone(), patch: root.session.snapshot() }
+}
+
+priv fn Root.check<S, T>(root: Root<S>, event: RootEvent<T>) -> Option<RootPatch> fails { Error } {
+    if event.root != root.id { fail .MissingKey }
+    if event.version != root.version() { return .Some(root.snapshot()) }
+    .None
+}
+
+/// The outer event addresses the root. The optional message target selects
+/// one keyed region inside it. Both are checked before running any policy.
+pub fn Root.handle<S: std.Storable, T: std.Storable, H>(
+    mut root: Root<S>, event: RootEvent<Message<T>>, hooks: Hooks<H>,
+    before: (H, Message<T>, S) -> Decision<S> from {} fails E,
+    handle: (Message<T>, S, Frame) -> Transition<S> from {} fails E,
+) -> RootPatch fails { Error, E } {
+    if root.check(event)? is .Some(reply) { return reply }
+    let patch = root.session.handle(event.version, hooks, event.payload, before, handle)?
+    RootPatch { root: root.id.clone(), patch }
+}
+
+/// Encode a reply before advancing the named root. A stale event encodes
+/// a reset from the current session without entering application code.
+pub fn Root.dispatch_with<S: std.Storable, T: std.Storable, R>(
+    mut root: Root<S>, event: RootEvent<T>,
+    update: (S, T, Frame) -> Transition<S> from {} fails E,
+    encode: (str, Session<S>, Patch) -> R from {} fails E,
+) -> R fails { Error, E } {
+    if root.check(event)? is .Some(reply) { return encode(reply.root, root.session, reply.patch)? }
+    let id = root.id.clone()
+    root.session.dispatch_with(event.version, { state, frame =>
+        update(state, event.payload, frame)?
+    }, { proposed, patch => encode(id, proposed, patch)? })?
+}
+
+/// Apply lifecycle policies before preparing an encoded root reply.
+/// Misaddressed messages never reach the policy, handler or encoder.
+pub fn Root.handle_with<S: std.Storable, T: std.Storable, H, R>(
+    mut root: Root<S>, event: RootEvent<Message<T>>, hooks: Hooks<H>,
+    before: (H, Message<T>, S) -> Decision<S> from {} fails E,
+    handle: (Message<T>, S, Frame) -> Transition<S> from {} fails E,
+    encode: (str, Session<S>, Patch, Responder) -> R from {} fails E,
+) -> R fails { Error, E } {
+    if root.check(event)? is .Some(reply) { return encode(reply.root, root.session, reply.patch, .Reset)? }
+    let id = root.id.clone()
+    root.session.handle_with(event.version, hooks, event.payload, before, handle, { proposed, patch, source =>
+        encode(id, proposed, patch, source)?
+    })?
+}
+
+/// A test client for one root. Distinct clients can lag behind independently.
+pub struct TestRoot {
+    priv id: str
+    priv client: TestClient
+}
+
+pub fn TestRoot.mount<S>(root: Root<S>) -> TestRoot fails { Error } {
+    TestRoot { id: root.id.clone(), client: TestClient.mount(root.session)? }
+}
+
+pub fn TestRoot.client(client: TestRoot) -> view TestClient { client.client }
+
+pub fn TestRoot.event<T>(client: TestRoot, move payload: T) -> RootEvent<T> {
+    RootEvent<T> { root: client.id.clone(), version: client.client.version(), payload }
+}
+
+pub fn TestRoot.apply(mut client: TestRoot, reply: RootPatch) fails { Error } {
+    if reply.root != client.id { fail .MissingKey }
+    client.client.apply(reply.patch)?
+}
+
+pub fn TestRoot.reconnect<S>(mut client: TestRoot, root: Root<S>) -> bool fails { Error } {
+    let reply = root.sync(client.client.version())
+    client.apply(reply)?
+    reply.patch.reset
+}
+
+/// Deliver one addressed event through the ordinary application callback.
+/// A rejected event leaves the simulated browser unchanged.
+pub fn TestRoot.send<S: std.Storable, T: std.Storable>(
+    mut client: TestRoot, mut root: Root<S>, move payload: T,
+    deliver: (mut Root<S>, RootEvent<T>) -> RootPatch from {} fails E,
+) -> RootPatch fails { Error, E } {
+    let input = client.event(move payload)
+    let reply = deliver(mut root, input)?
+    client.apply(reply)?
+    reply
+}

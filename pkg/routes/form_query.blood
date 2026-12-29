@@ -1,0 +1,216 @@
+namespace routes
+
+/// A reusable, checked application/x-www-form-urlencoded query. Only the
+/// encoder introduces brackets, field delimiters and assignment signs.
+pub struct FormQuery { priv text: str }
+
+@derive(Copy, Eq, Show)
+pub enum FormQueryError {
+    ExpectedObject,
+    InvalidKey,
+    DuplicateKey,
+    InvalidShape,
+    TooDeep,
+    TooManyFields,
+    NameTooLong,
+    TooLarge,
+}
+
+// Keep these limits in step with the controller's default form decoder.
+// Count empty containers too, so even a tree with no output is bounded.
+priv const FORM_BYTES: u64 = 65536
+
+@derive(Copy)
+priv struct QueryPart {
+    start: u32,
+    end: u32,
+}
+
+priv struct QueryWriter {
+    fields: u64 = 256,
+    text: str = "",
+    parts: Vec<QueryPart> = [],
+    sort: bool,
+    ordered: bool = true,
+}
+
+@budget(max_heap_allocs: 0)
+priv fn compare_parts(text: str, left: QueryPart, right: QueryPart) -> std.Ordering {
+    let a: view str = text[left.start.to_u64()..left.end.to_u64()]
+    let b: view str = text[right.start.to_u64()..right.end.to_u64()]
+    std.text.cmp(a, b)
+}
+
+priv fn take_field(mut w: QueryWriter) fails { FormQueryError } {
+    if w.fields == 0 { fail .TooManyFields }
+    w.fields -= 1
+}
+
+// Mark structural brackets separately. Within a name or value, keep URI
+// unreserved characters and spell spaces with '+'. Blood's WHATWG form
+// codec also escapes '~' and preserves '*', which changes sorted links.
+priv fn encode_query_component(mut out: str, text: str) {
+    let bytes: [u8] = text
+    let at: u64 = 0
+    while at < text.len() {
+        let space = std.bytes.find_byte(bytes, at, text.len(), ' ')
+        if space > at { std.url.encode_component(mut out, text[at..space]) }
+        if space == text.len() { break }
+        out.push("+")
+        at = space + 1
+    }
+}
+
+priv fn push_leaf(mut w: QueryWriter, prefix: str, value: str) fails { FormQueryError } {
+    take_field(mut w)?
+    if !w.text.is_empty() {
+        if w.text.len() >= FORM_BYTES { fail .TooLarge }
+        w.text.push("&")
+    }
+    // Reject oversized input before encoding, then check expanded bytes.
+    let start = w.text.len()
+    let remaining = FORM_BYTES - start
+    if prefix.len() >= remaining || value.len() >= remaining - prefix.len() { fail .TooLarge }
+    w.text.push(prefix)
+    w.text.push("=")
+    encode_query_component(mut w.text, value)
+    if w.text.len() > FORM_BYTES { fail .TooLarge }
+    if w.sort {
+        let part = QueryPart { start: start.to_u32(), end: w.text.len().to_u32() }
+        if w.ordered && !w.parts.is_empty() {
+            let last = w.parts[w.parts.len() - 1]
+            w.ordered = compare_parts(w.text, last, part) != .Greater
+        }
+        w.parts.push(part)
+    }
+}
+
+priv fn scalar_field(mut w: QueryWriter, prefix: str, node: std.json.Value) fails { FormQueryError } {
+    match node {
+        .Null => push_leaf(mut w, prefix, "")?,
+        .Bool { value } => push_leaf(mut w, prefix, if value { "true" } else { "false" })?,
+        .Str { value } => push_leaf(mut w, prefix, value)?,
+        .Number { value } => {
+            // Number.text can also come from a hand-built JSON value.
+            if value.text.len() > FORM_BYTES - w.text.len() { fail .TooLarge }
+            let parsed = std.json.decode<std.json.Number>(value.text) ?? fail .InvalidShape
+            if parsed.text != value.text { fail .InvalidShape }
+            push_leaf(mut w, prefix, value.text)?
+        },
+        _ => fail .InvalidShape,
+    }
+}
+
+priv fn write_group(
+    mut w: QueryWriter, node: std.json.Value, prefix: str, name_bytes: u64, depth: u64,
+) fails { FormQueryError } {
+    match node {
+        .Object { keys, values } => {
+            if depth > 16 { fail .TooDeep }
+            if keys.len() != values.len() { fail .InvalidShape }
+            if keys.len() == 0 { take_field(mut w)?; return }
+            if keys.len() > w.fields { fail .TooManyFields }
+            let names: Set<str> = Set.new()
+            for i in 0..keys.len() {
+                let key = keys[i]
+                let brackets: u64 = if depth == 0 { 0 } else { 2 }
+                let size = name_bytes + brackets + key.len()
+                if size > 256 { fail .NameTooLong }
+                if key.is_empty() || key.contains("[") || key.contains("]") { fail .InvalidKey }
+                if keys.len() > 8 {
+                    if !names.insert(key.clone()) { fail .DuplicateKey }
+                } else {
+                    for j in 0..i {
+                        if keys[j] == key { fail .DuplicateKey }
+                    }
+                }
+                let next = std.text.with_capacity(prefix.len() + brackets + key.len())
+                if depth > 0 { next.push(prefix); next.push("[") }
+                encode_query_component(mut next, key)
+                if depth > 0 { next.push("]") }
+                write_group(mut w, values[i], next, size, depth + 1)?
+            }
+        },
+        .List { items } => {
+            if depth > 16 { fail .TooDeep }
+            if name_bytes + 2 > 256 { fail .NameTooLong }
+            if items.len() == 0 { take_field(mut w)?; return }
+            if items.len() > w.fields { fail .TooManyFields }
+            let key = "${prefix}[]"
+            for i in 0..items.len() { scalar_field(mut w, key, items[i])? }
+        },
+        _ => scalar_field(mut w, prefix, node)?,
+    }
+}
+
+/// Encode a JSON object of scalar, object and scalar-list fields. Verified
+/// links sort the encoded pairs by default. Pass false for ordered lists.
+pub fn FormQuery.encode(fields: std.json.Value, sort: bool = true) -> FormQuery fails { FormQueryError } {
+    if !fields.is_object() { fail .ExpectedObject }
+    let w = QueryWriter { sort }
+    write_group(mut w, fields, "", 0, 0)?
+    if w.ordered { return FormQuery { text: move w.text } }
+    // Sort bounded offsets into one buffer. No pair owns a separate string
+    // and the in-order case transfers that buffer without another copy.
+    let source = move w.text
+    w.parts.sort_by({ a, b => compare_parts(source, a, b) })
+    let text = std.text.with_capacity(source.len())
+    for i in 0..w.parts.len() {
+        if i > 0 { text.push("&") }
+        let part = w.parts[i]
+        text.push(source[part.start.to_u64()..part.end.to_u64()])
+    }
+    FormQuery { text }
+}
+
+/// Bare encoded query, excluding any leading question mark.
+pub fn FormQuery.as_str(query: FormQuery) -> view str { query.text }
+
+priv fn finish_form_query(move path: str, query: FormQuery, fragment: str, existing: u64 = 0) -> str {
+    if !query.text.is_empty() {
+        start_query(mut path, existing)
+        path.push(query.text)
+    }
+    append_fragment(mut path, fragment)
+    path
+}
+
+pub fn Links.path_query(
+    urls: Links, id: u32, params: [(str, str)], query: FormQuery, fragment: str = "",
+) -> str fails { LinkError } {
+    let path = render(urls, id, params, "", query.text.len() + fragment.len() + 2)?
+    finish_form_query(move path, query, fragment)
+}
+
+pub fn Links.url_query(
+    urls: Links, origin: Origin, id: u32, params: [(str, str)], query: FormQuery, fragment: str = "",
+) -> str fails { LinkError } {
+    let path = render(urls, id, params, origin.text, query.text.len() + fragment.len() + 2)?
+    finish_form_query(move path, query, fragment)
+}
+
+pub fn HostedLinks.url_query(
+    urls: HostedLinks, name: str, id: u32, params: [(str, str)], query: FormQuery, fragment: str = "",
+) -> str fails { OriginError, LinkError } {
+    let site = urls.origins.get_view_str(name) ?? fail OriginError.UnknownName
+    let url = render(urls.tables[site.slot], id, params, site.base.text, query.text.len() + fragment.len() + 2)?
+    finish_form_query(move url, query, fragment)
+}
+
+pub fn Destination.path_query(
+    move destination: Destination, query: FormQuery, fragment: str = "", via: Publication = .Local,
+) -> str {
+    let existing = destination.query_bytes
+    let path = publish(move destination, via, query.text.len() + fragment.len() + 2)
+    finish_form_query(move path, query, fragment, existing)
+}
+
+pub fn HostedLinks.forward_url_query(
+    urls: HostedLinks, name: str, first_id: u32, prefix_params: [(str, str)], move child: Destination,
+    query: FormQuery, fragment: str = "",
+) -> str fails { OriginError, LinkError } {
+    let site = urls.origins.get_view_str(name) ?? fail OriginError.UnknownName
+    let mounted = mount_path(urls.tables[site.slot], first_id, prefix_params, move child, site.base.text,
+        query.text.len() + fragment.len() + 2)?
+    mounted.path_query(query, fragment)
+}

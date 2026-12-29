@@ -1,0 +1,105 @@
+namespace postage
+
+test "delivery preferences save one marked list and preserve the omitted collection on every redirect" {
+    let (declarations, tariffs) = rates(table()?)?
+    let site = provide { std.sys.Host } { catalog(declarations)? }
+    defer site.keys.wipe()
+    provide { std.sys.Host, Postage(site), Pricing(tariffs, site.share), endpoint.Silent,
+              endpoint.SharedSite(move declarations), endpoint.Inline, Version, QuoteWorker(site),
+              Processing, endpointtest.Dispatch } {
+        let client = testkit.Client.with_config(framing(), "127.0.0.1:4086", false)?
+        let path = "/quote/preferences"
+        let events = "prefs[events][]"
+        let days = "prefs[days][]"
+        let page = testkit.html(client.get(path)?, 200)?
+        let token = csrf_field(page)?
+        assert page.contains("form=\"updates\" name=\"prefs[events][]\" value=\"\"")
+        assert page.contains("1 of 3 updates, 1 of 2 day groups") && !page.contains("<script")
+        let guest = testkit.Client.with_config(framing(), "127.0.0.1:4086", false)?
+        let body: Vec<(str, str)> = [
+            ("_csrf_token", token.clone()), (events.clone(), ""), (events.clone(), "sent"), (events.clone(), "arrived"),
+        ]
+        assert guest.post_form(path, body)?.status == 403
+        assert page.contains("name=\"intent\" value=\"save\" form=\"updates\">Save updates")
+        let uncommitted = body.clone()
+        uncommitted.push(("intent", "preview"))
+        assert guest.post_form(path, uncommitted)?.status == 403
+        let response = client.post_form("$path?intent=save", uncommitted)?
+        let draft = testkit.html(response, 200)?
+        assert !response.has_header("Set-Cookie") && !response.has_header("Location")
+        assert draft.contains("Preview only.") && draft.contains("2 of 3 updates, 1 of 2 day groups")
+        assert draft.contains("checked>Sent</label>") && !draft.contains("checked>Packed</label>")
+        let original = testkit.html(client.get(path)?, 200)?
+        assert original.contains("1 of 3 updates, 1 of 2 day groups") && original.contains("checked>Packed</label>")
+        uncommitted.push(("intent", "save"))
+        assert client.post_form(path, uncommitted)?.status == 400
+        let malformed = body.clone()
+        malformed.push(("intent", "unlisted"))
+        assert client.post_form(path, malformed)?.status == 400
+        let other = client.post_form(path, [("_csrf_token", token.clone()), (days.clone(), ""), ("intent", "save")])?
+        assert other.status == 400 && !other.has_header("Set-Cookie")
+        let excess = client.post_form(path, [
+            ("_csrf_token", token.clone()), (events.clone(), ""), (events.clone(), "packed"),
+            (events.clone(), "sent"), (events.clone(), "arrived"), ("intent", "preview"),
+        ])?
+        assert !excess.has_header("Set-Cookie")
+        let error = testkit.html(excess, 422)?
+        assert error.contains("No changes saved.") && error.contains("Select up to two distinct, enabled updates.")
+        assert !error.contains("Choose each available day group")
+        assert error.contains("checked>Packed</label>") && error.contains("checked>Sent</label>")
+        assert error.contains("checked>Delivered</label>") && error.contains("value=\"weekday\" selected")
+        assert error.contains("1 of 3 updates, 1 of 2 day groups")
+        let explicit = body.clone()
+        explicit.push(("intent", "save"))
+        let saved = client.post_form("$path?prefs[days][]=&intent=preview", explicit)?
+        assert testkit.redirected_to(saved, 303)? == path
+        assert saved.has_header("Set-Cookie")
+        assert std.bytes.to_str(saved.body.view_of())?.contains("Review delivery preferences")
+        let chosen = testkit.html(client.follow(saved)?, 200)?
+        assert chosen.contains("2 of 3 updates, 1 of 2 day groups")
+        assert chosen.contains("checked>Sent</label>") && chosen.contains("checked>Delivered</label>")
+        assert chosen.contains("value=\"weekday\" selected")
+        let clear = client.post_form(path, [("_csrf_token", token.clone()), (days.clone(), "")])?
+        assert testkit.html(client.follow(clear)?, 200)?.contains("2 of 3 updates, 0 of 2 day groups")
+        let refresh = testkit.html(client.get(path)?, 200)?
+        assert refresh.contains("2 of 3 updates, 0 of 2 day groups") && !refresh.contains(" selected>")
+        let wrong = client.post_form(path, [("_csrf_token", "other"), (events.clone(), "")])?
+        assert wrong.status == 403 && !wrong.has_header("Set-Cookie")
+        for invalid in ["unknown", "archived"] {
+            let denied = client.post_form(path, [
+                ("_csrf_token", token.clone()), (events.clone(), ""), (events.clone(), invalid.clone()),
+            ])?
+            assert denied.status == 422 && !denied.has_header("Set-Cookie")
+            assert !testkit.html(denied, 422)?.contains("unknown")
+        }
+        let duplicate = client.post_form(path, [
+            ("_csrf_token", token.clone()), (days.clone(), ""), (days.clone(), "sat"), (days.clone(), "sat"),
+        ])?
+        assert duplicate.status == 422 && !duplicate.has_header("Set-Cookie")
+        let days_error = testkit.html(duplicate, 422)?
+        assert days_error.contains("Choose each available day group at most once.")
+        assert days_error.contains("value=\"sat\" selected") && !days_error.contains("Select up to two")
+        assert days_error.contains("checked>Sent</label>") && days_error.contains("checked>Delivered</label>")
+        assert days_error.contains("2 of 3 updates, 0 of 2 day groups")
+        assert client.post_form(path, [("_csrf_token", token.clone()), (events.clone(), "sent")])?.status == 400
+        assert client.post_form(path, [("_csrf_token", token.clone()), (days.clone(), ""), (events.clone(), "")])?.status == 400
+        let unchanged = testkit.html(client.get(path)?, 200)?
+        assert unchanged.contains("2 of 3 updates, 0 of 2 day groups")
+        let reset = client.post_form(path, [("_csrf_token", token.clone()), (events.clone(), "")])?
+        assert testkit.html(client.follow(reset)?, 200)?.contains("0 of 3 updates, 0 of 2 day groups")
+        assert testkit.html(guest.get(path)?, 200)?.contains("1 of 3 updates, 1 of 2 day groups")
+        let defaults = "/quote/preferences/reset"
+        assert page.contains("action=\"/quote/preferences/reset\" method=\"post\"")
+        assert page.contains(">Restore defaults</button>")
+        assert client.post_form(defaults, [("_csrf_token", "different")])?.status == 403
+        assert client.post_form(defaults, body)?.status == 400
+        let unrelated = testkit.Multipart.new(512, "m")?
+        unrelated.field("other", "extra")?
+        let mixed = unrelated.request(.Post, defaults).header("X-CSRF-Token", token)
+        assert client.send(move mixed)?.status == 400
+        assert testkit.html(client.get(path)?, 200)?.contains("0 of 3 updates, 0 of 2 day groups")
+        let restored = client.post_form(defaults, [("_csrf_token", token.clone())])?
+        assert testkit.redirected_to(restored, 303)? == path
+        assert testkit.html(client.follow(restored)?, 200)?.contains("1 of 3 updates, 1 of 2 day groups")
+    }
+}

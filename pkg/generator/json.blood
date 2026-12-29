@@ -1,0 +1,158 @@
+namespace generator
+
+priv fn input_text(p: Project, f: Feature, schema: Feature) -> str {
+    let declaration = ""
+    let fields = ""
+    for field in schema.fields {
+        let name = field.name
+        declaration.push("    $name: std.FieldPatch<${value_type(p, field)}> = .Unchanged,\n")
+        let from_input = if value_type(p, field) == "str" { "value.clone()" } else { "std.json.encode(value)" }
+        let from_prior = display(p, field)
+        let pair = r#"    let v_@field@ = match input.@field@ {
+        .Set(value) => @from_input@, .Clear => "",
+        .Unchanged => if prior is .Some(row) { @from_prior@ } else { "" },
+    }
+    attrs.push(("@field@", v_@field@))
+"#
+        fields.push(pair.replace("@field@", name).replace("@from_input@", from_input).replace("@from_prior@", from_prior))
+    }
+    let source = r#"@derive(std.Json)
+priv struct @model@Input {
+@declaration@}
+
+/// A PATCH retains omitted values. Null and blank values both reach the
+/// required-field check. PUT instead requires a full replacement.
+priv fn @key@_attributes(input: @model@Input, prior: Option<@data@@model@>) -> Vec<(str, str)> {
+    let attrs: Vec<(str, str)> = []
+@fields@    attrs
+}
+"#
+    if has_optional(schema) {
+        source = source.replace("Null and blank values both reach the\n/// required-field check.",
+            "Null and blank values clear optional fields\n/// and fail required-field checks.")
+    }
+    template(source.replace("@declaration@", declaration).replace("@fields@", fields), p, f)
+}
+
+priv fn json_text(p: Project, f: Feature, schema: Feature, first: u64) -> str {
+    let source = r#"namespace @app@
+
+@routes@
+@docs@@input@
+@page@@derive(std.Json)
+priv struct @model@Problems { errors: Vec<changes.Issue> }
+
+@etag@priv fn @key@_action(handler: str, req: http.Request, @links@: routes.Links) -> http.Response
+    needs { @store@ } fails { @data@Failure, controller.Error@link_error@ } {
+    let query = controller.query(req)?
+    let _ = query.accepts(req, [.Json])?
+@actions@}
+
+priv fn @key@_json(handler: str, req: http.Request, links: routes.Links) -> http.Response needs { @store@ } {
+    let result: Result<http.Response, u16> = try {
+        .Ok(@key@_action(handler, req, links)?)
+    } catch {
+        @data@Failure.Missing => .Err(404),
+        @data@Failure.Stale => .Err(412),
+@constraints@        @data@Failure.Unavailable => .Err(503),
+        controller.Error.NotAcceptable => .Err(406),
+        controller.Error.BadInput | controller.Error.Missing | controller.Error.Duplicate => .Err(400),
+        controller.Error.TooLarge => .Err(413),
+        controller.Error.Unsupported => .Err(415),
+        _ => .Err(500),
+    }
+    let response = controller.action<u16>(move result, { code => controller.problem(.Json, code) })
+    response.with_header("Vary", "Accept")
+}
+"#
+    let constraints = if context_constraints(p, f) {
+        r#"        @data@Failure.Invalid(issue) => .Ok(http.Response.json(422, @model@Problems { errors: [issue.clone()] })),
+        @data@Failure.Referenced => .Err(409),
+"#
+    } else { "" }
+    let page = if exposes(f, "index") {
+        r#"@derive(std.Json)
+priv struct @model@Page {
+    entries: Vec<@data@@model@>,
+    next: Option<@id_type@>,
+}
+
+"#
+    } else { "" }
+    let etag = if has_members(f) || exposes(f, "create") {
+        r#"priv fn @key@_etag(row: @data@@model@) -> str { "\"@key@-${row.id}-${row.version}\"" }
+
+"#
+    } else { "" }
+    let location = exposes(f, "show") && exposes(f, "create")
+    let links = if location { "links" } else { "_links" }
+    let input = if writes_body(f) { input_text(p, f, schema) } else { "" }
+    source = source.replace("@actions@", json_handlers(f)).replace("@condition@", member_preconditions(f))
+        .replace("@page@", page).replace("@etag@", etag).replace("@links@", links)
+        .replace("@link_error@", if location { ", routes.LinkError" } else { "" })
+    if has_redacted(schema) { source = projected_json(p, schema, source) }
+    let out = source.replace("@cursor@", read_cursor(p)).replace("@member@", read_member(p, "id"))
+        .replace("@id_type@", id_type(p)).replace("@copy_id@", if binary_ids(p) { ".clone()" } else { "" })
+        .replace("@key_type@", key_type(p)).replace("@created_id@", stored_key(p, f, "created.id"))
+        .replace("@routes@", route_source(p, f, first)).replace("@input@", input)
+        .replace("@docs@", resource_docs(p, f, schema)).replace("@constraints@", constraints)
+    template(page_bounds(reply_deadline(p, move out, "Json"), p, f), p, f)
+}
+
+priv fn add_json(mut plan: Plan, p: Project, f: Feature, schema: Feature, first: u64) {
+    let tests = r#"namespace @app@
+
+priv layer @model@JsonTest(move links: routes.Links): Features needs { @store@ } {
+    fn respond(route: routes.Route, req: http.Request) -> http.Response {
+        @key@_json(route.handler, req, links)
+    }
+}
+
+test "@table@ JSON actions enforce validation and optimistic locking" {
+    provide { std.sys.Clock.Live@random_clock@, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        let _ = migrate()?
+@seed@        let queue = repo.Queue.new<Command, Result<Reply, Failure>>(8)?
+        defer queue.release()
+        let sender = queue.sender()
+        defer sender.release()
+        let table = @key@_json_routes()?
+        let links = routes.links(table)?
+        scope {
+            let owner = fork { database_owner(queue) }
+            defer { queue.close(); std.tasks.Task.join_ok<()>(move owner) }
+            provide { @model@Repository(sender), @model@JsonTest(move links), @test_site@, endpoint.Silent, endpoint.Adapter(move table) } {
+                let prefix = "@mount_prefix@/@table@"
+@requests@            }
+        }
+    }
+}
+"#
+    let requests = if f.actions.is_empty() {
+        r#"                let headers = "Content-Type: application/json\r\n"
+                assert http.call(.Post, prefix, headers, "{}").status == 422
+                let .Ok(draft) = @data@validate_@key@([@examples@]) else { fail @data@Failure.Unavailable }
+                let result = http.call(.Post, prefix, headers, std.json.encode(draft))
+                assert result.status == 201
+                let target = result.header("Location") ?? fail @data@Failure.Unavailable
+                let tag = result.header("ETag") ?? fail @data@Failure.Unavailable
+                assert http.call(.Get, target).status == 200
+                assert http.call(.Get, target, "If-None-Match: $tag\r\n").status == 304
+                assert http.call(.Delete, target).status == 428
+                let changed = http.call(.Patch, target, "${headers}If-Match: $tag\r\n", "{}")
+                assert changed.status == 200
+                assert http.call(.Delete, target, "If-Match: $tag\r\n").status == 412
+                let current = changed.header("ETag") ?? fail @data@Failure.Unavailable
+                assert http.call(.Delete, target, "If-Match: $current\r\n").status == 204
+                assert http.call(.Get, target).status == 404
+"#
+    } else { selected_requests(f) }
+    tests = tests.replace("@requests@", requests)
+    let stem = "${f.plural}_json"
+    plan.create(p.file("$stem.blood"), json_text(p, f, schema, first))
+    if all_optional(schema) {
+        tests = tests.replace(r#"headers, "{}").status == 422"#, r#"headers, "{}").status == 201"#)
+    }
+    if has_redacted(schema) { tests = projected_payload(p, schema, tests) }
+    let code = presentation_test(p, tests, schema).replace("@seed@", setup_fixture(schema))
+    plan.create(p.file("${stem}_tests.blood"), template(code.replace("@examples@", examples(p, schema)), p, f))
+}

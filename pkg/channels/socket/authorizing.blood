@@ -1,0 +1,99 @@
+namespace socket
+
+/// Keep the response out of the writable client buffer until the socket
+/// owner grants access. Neither a token nor a 101 may escape early.
+priv enum Greeting {
+    WebSocket(std.bytes.Bytes),
+    LongPoll { session: str, audience: str, path: str },
+}
+
+priv struct Handshake {
+    token: u64
+    greeting: Greeting
+}
+
+priv fn hold_handshake(mut server: Server, mut c: Client, now: http.Now, ticket: u64, move greeting: Greeting) {
+    if greeting is .LongPoll { server.verifying_polls += 1 }
+    server.handshakes.insert(ticket, Handshake { token: c.token, greeting: move greeting })
+    c.mode = .Authorizing
+    c.ticket = ticket
+    c.until_ms = now.ms + server.options.handshake_ms
+    c.again = false
+}
+
+priv fn remove_handshake(mut server: Server, ticket: u64) -> Option<Greeting> {
+    let .Some(entry) = server.handshakes.remove(ticket) else { return .None }
+    if entry.greeting is .LongPoll { server.verifying_polls -= 1 }
+    .Some(move entry.greeting)
+}
+
+priv fn drop_handshake(mut server: Server, ticket: u64) {
+    let _ = server.hub.abort_connect(ticket)
+    let _ = remove_handshake(mut server, ticket)
+}
+
+@derive(Copy)
+priv enum HandshakeFailure { Denied, Unavailable, Refused(u16) }
+
+priv fn reject_handshake(mut server: Server, mut c: Client, now: http.Now, failure: HandshakeFailure) {
+    let greeting = remove_handshake(mut server, c.ticket)
+    c.ticket = 0
+    if greeting is .Some(.LongPoll) {
+        poll_reply(mut c, if failure is .Unavailable { 500 } else { 403 }, now)
+        return
+    }
+    match failure {
+        .Denied => reject(mut c, 403, now),
+        .Unavailable => reject(mut c, 503, now),
+        .Refused(code) => refuse_upgrade(mut c, now, server.options, code),
+    }
+}
+
+/// A transport timeout or poll-token collision takes precedence over any
+/// completion already harvested during the same owner turn.
+priv fn finish_handshake(mut server: Server, mut c: Client, now: http.Now) needs { channels.SocketHandler } {
+    if server.stopping {
+        let _ = server.hub.abort_connect(c.ticket)
+        reject_handshake(mut server, mut c, now, .Unavailable)
+        return
+    }
+    let .Some(wait) = server.handshakes.get_view(c.ticket) else { reject(mut c, 503, now); return }
+    let collision = false
+    let transport: channels.Transport = .WebSocket
+    if wait.greeting is .LongPoll { session, .. } {
+        transport = .LongPoll
+        collision = server.sessions.contains(session)
+    }
+    if c.until_ms <= now.ms || collision {
+        let _ = server.hub.abort_connect(c.ticket)
+        if collision { server.hub.refusal(transport, .Capacity, 0, true) }
+        else { server.hub.refusal(transport, .Timeout) }
+        reject_handshake(mut server, mut c, now, .Unavailable)
+        return
+    }
+    let result = try { server.hub.take_handshake(c.ticket)? } catch {
+        channels.ConnectRefusal { code } => {
+            reject_handshake(mut server, mut c, now, .Refused(code))
+            return
+        },
+        channels.Access.Denied => { reject_handshake(mut server, mut c, now, .Denied); return },
+        channels.Access.Capacity => { reject_handshake(mut server, mut c, now, .Unavailable); return },
+    }
+    let .Some(peer) = result else { return }
+    let .Some(greeting) = remove_handshake(mut server, c.ticket) else {
+        let _ = server.hub.disconnect(peer)
+        reject(mut c, 503, now)
+        return
+    }
+    c.ticket = 0
+    match greeting {
+        .WebSocket(bytes) => {
+            c.tx = move bytes
+            accept_socket(mut server, mut c, now, peer)
+            c.again = !c.rx.is_empty()
+        },
+        .LongPoll { session, audience, path } => {
+            accept_poll(mut server, mut c, now, peer, move session, move audience, move path)
+        },
+    }
+}

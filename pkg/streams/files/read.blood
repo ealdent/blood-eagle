@@ -1,0 +1,69 @@
+namespace filestream
+
+/// Swap a completed block for the reactor's empty scratch buffer. Neither
+/// filesystem access nor a wait on a channel occurs under the slot lock.
+priv fn publish(pool: Pool, i: u64, mut block: std.bytes.Bytes, last: bool) -> Option<bool> {
+    std.sync.Mutex.with<Vec<Transfer>, Option<bool>>(pool.states, { mut slots =>
+        if slots[i].phase != .Reading { return .None }
+        std.mem.swap<std.bytes.Bytes>(mut slots[i].data, mut block)
+        slots[i].phase = if last { .Last } else { .Ready }
+        let wake = slots[i].waiting
+        slots[i].waiting = false
+        .Some(wake)
+    })
+}
+
+priv fn phase(pool: Pool, i: u64) -> Phase {
+    std.sync.Mutex.with<Vec<Transfer>, Phase>(pool.states, { slots => slots[i].phase })
+}
+
+priv fn read(pool: Pool, i: u64, move job: Slice, options: Options, server: http.ServerHandle) needs { std.sys.Fs } {
+    let Slice { file, offset, len } = move job
+    defer std.sys.Fs.close_quiet(move file)
+    let block = std.bytes.Bytes.new()
+    defer block.zeroize()
+    let done: u64 = 0
+    while done < len && !std.tasks.scope_cancelled() {
+        if phase(pool, i) != .Reading || pool.signals.view_linear()[i].is_closed() { return }
+        block.clear()
+        let want = std.num.min(options.chunk_bytes, len - done)
+        let n = std.sys.Fs.read_at(file, offset + done, want, mut block) ?? return
+        if n == 0 || n > want || block.len() != n { return }
+        done += n
+        let .Some(wake) = publish(pool, i, mut block, done == len) else { return }
+        // A server turn is already scheduled after worker completion, or
+        // by output becoming writable. Only an explicit Wait needs a wake.
+        if wake { server.wake() }
+        // The state is authoritative. A coalesced signal from the previous
+        // block cannot let a producer overwrite an unconsumed block.
+        loop {
+            let p = phase(pool, i)
+            if p == .Reading { break }
+            if p == .Stopped || p == .Free { return }
+            if pool.signals.view_linear()[i].recv_timeout(options.idle_ms * 1_000_000).is_err() { return }
+        }
+    }
+}
+
+priv fn worker(pool: Pool, i: u64, server: http.ServerHandle) needs { std.sys.Fs } {
+    while !std.tasks.scope_cancelled() {
+        let job = pool.jobs.view_linear()[i].recv() ?? break
+        if pool.stopping.load(.Acquire) { discard(move job); break }
+        read(pool, i, move job, pool.options, server)
+        if free(pool, i) { server.wake() }
+    }
+}
+
+/// One owner starts the pool for one bound listener. Close it when the
+/// listener stops and join before releasing the server handle or pool.
+pub fn Pool.run(pool: Pool, server: http.ServerHandle) needs { std.tasks.Tasks, std.sys.Fs } {
+    if pool.started.swap(true, .AcqRel) { return }
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..pool.options.readers {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { worker(pool, i, server) }
+            tasks.push_linear(move task)
+        }
+        for task in move tasks { std.tasks.Task.join_ok<()>(move task) }
+    }
+}

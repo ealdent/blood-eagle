@@ -1,0 +1,85 @@
+namespace phxview
+
+priv fn strict_report_rejected(
+    mut input: FileSet, p: Projection, message: channels.Message, now: u64,
+) -> bool fails { Error, pulse.UploadError } {
+    try { input.progress(p, 7, message, now)?; false }
+        catch { Error.InvalidMessage => true, _ => ? }
+}
+
+test "progress reports separate browser hints, byte receipts and final acknowledgement" {
+    let session = mounted()?
+    let p = Projection.mount("shelf", session)?
+    let selection = finished_second(p, .Memory)?
+    selection.join(p, 7, file_join()?, 5)?
+    let _ = selection.chunk(p, 7, bytes_message(b"a"), 6)?
+    let report = packet("progress", r#"{"ref":"list","cid":1,"entry_ref":"0","progress":91}"#)?
+    let first = selection.progress_event(p, 7, report, 7)?
+    let .Update { entry, percent, receipt, done } = first else { fail Error.InvalidMessage }
+    assert entry == "0" && percent == 91 && !done
+    assert receipt.received == 1 && receipt.total == 3 && !receipt.complete
+    let early = packet("progress", r#"{"ref":"list","cid":1,"entry_ref":"0","progress":100}"#)?
+    let refused = try { let _ = selection.progress_event(p, 7, early, 8)?; false }
+        catch { pulse.UploadError.Incomplete => true, _ => ? }
+    assert refused && selection.uploaded_entries().completed.is_empty()
+    let waiting = packet("progress", r#"{"ref":"list","cid":1,"entry_ref":"1","progress":50}"#)?
+    let more = selection.progress_event(p, 7, waiting, 9)?
+    let .Update { entry: key, receipt: received, done: accepted, .. } = more else { fail Error.InvalidMessage }
+    assert key == "1" && received.complete && !accepted
+    let final = selection.progress_event(p, 7, second_done()?, 10)?
+    assert final is .Update { percent: 100, done: true, .. }
+    assert selection.uploaded_entries().completed == ["1"]
+    let saved = selection.consume_entry(p, 7, "1", 11, { file, _ => pulse.UploadDecision<u64>.Consume(file.size) })?
+    assert saved is .Consume(2) && selection.reserved() == 3
+    let late = selection.progress_event(p, 7, second_done()?, 12)?
+    assert late is .Inactive && strict_report_rejected(mut selection, p, second_done()?, 13)?
+    let _ = selection.chunk(p, 7, bytes_message(b"bc"), 14)?
+    selection.progress(p, 7, early, 15)?
+    assert selection.consume(p, 7, 16, { completed => completed.len() })? == 1
+}
+
+test "only a current owner may ignore a well-formed late progress event" {
+    let session = mounted()?
+    let p = Projection.mount("shelf", session)?
+    let input = finished_second(p, .Writer)?
+    assert input.cancel(7, "1")
+    let in_flight = second_done()?
+    let stale = input.progress_event(p, 7, in_flight, 5)?
+    assert stale is .Inactive && input.reserved() == 3
+    let invalid = [
+        packet("progress", r#"{"ref":"list","cid":2,"entry_ref":"1","progress":1}"#)?,
+        packet("progress", r#"{"ref":"other","cid":1,"entry_ref":"1","progress":1}"#)?,
+        packet("progress", r#"{"ref":"list","cid":1,"entry_ref":"0","progress":1}"#)?,
+        packet("progress", r#"{"ref":"list","cid":1,"entry_ref":"01","progress":1}"#)?,
+        packet("progress", r#"{"ref":"list","cid":1,"entry_ref":"1","progress":101}"#)?,
+        packet("progress", r#"{"ref":"list","cid":1,"entry_ref":"1","progress":{"error":null}}"#)?,
+    ]
+    for message in invalid {
+        let rejected = try { let _ = input.progress_event(p, 7, message, 6)?; false }
+            catch { Error.InvalidMessage => true, _ => ? }
+        assert rejected && input.len() == 1
+    }
+    let other = try { let _ = input.progress_event(p, 8, in_flight, 31)?; false }
+        catch { Error.InvalidMessage => true, _ => ? }
+    assert other && input.reserved() == 3
+    let old = try { let _ = input.progress_event(p, 7, in_flight, 31)?; false }
+        catch { pulse.UploadError.Expired => true, _ => ? }
+    assert old && input.len() == 0
+}
+
+test "an external client error identifies one entry without certifying it or consuming its siblings" {
+    let session = mounted()?
+    let p = Projection.mount("shelf", session)?
+    let input = finished_second(p, .External)?
+    let error = packet("progress", r#"{"ref":"list","cid":1,"entry_ref":"0","progress":{"error":"provider stopped"}}"#)?
+    let previous = input.state()
+    let response = input.progress_event(p, 7, error, 5)?
+    let .ClientError { entry } = response else { fail Error.InvalidMessage }
+    assert entry == "0" && input.state() == previous && input.reserved() == 5
+    assert strict_report_rejected(mut input, p, error, 6)?
+    assert input.cancel(7, entry)
+    let old = input.progress_event(p, 7, error, 7)?
+    assert old is .Inactive
+    input.progress(p, 7, second_done()?, 8)?
+    assert input.consume_external(p, 7, 9, { files => files.len() })? == 1
+}

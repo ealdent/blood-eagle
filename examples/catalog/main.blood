@@ -1,0 +1,122 @@
+namespace catalog
+
+priv fn method(verb: str) -> Option<http.Method> {
+    let all_methods: Vec<http.Method> = [
+        .Get, .Head, .Post, .Put, .Delete, .Patch, .Options, .Trace, .Connect, .Query,
+    ]
+    for m in all_methods {
+        if http.method_name(m) == verb { return .Some(m) }
+    }
+    .None
+}
+
+priv layer ByBook: keyed.Partition {
+    fn key(route_id: u32, req: http.Request) -> Option<u64> {
+        if route_id == 2 { return .Some(7) }
+        book_id(req.param(0) ?? "")
+    }
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: catalog [serve|linked|compact|serial|reference|config|routes|openapi|inspect METHOD PATH]")
+    2
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, http.RouteConflict, routes.DeclarationError, http.WorkerLimitExceeded, endpoint.InvalidLimits } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let mode = args.get(0) ?? "serve"
+        let cfg = try { load_settings()? } catch {
+            err => {
+                std.sys.Stdio.eprintln(explain(err))
+                return 2
+            },
+        }
+        if mode == "inspect" {
+            if args.len() != 3 { return usage() }
+            let .Some(verb) = method(args[1]) else { return usage() }
+            let info = routes.inspect(catalog_routes(cfg.inline_json), verb, args[2])?
+            std.sys.Stdio.write_out("$info\n")?
+            return 0
+        }
+        if args.len() > 1 { return usage() }
+        if mode == "routes" || mode == "openapi" {
+            let table = catalog_routes(cfg.inline_json)
+            let info = if mode == "routes" { routes.inventory(table)? } else {
+                routes.openapi(table, "Folio catalog", "0.1")?
+            }
+            std.sys.Stdio.write_out("$info\n")?
+            return 0
+        }
+        if mode == "config" {
+            std.sys.Stdio.write_out("${std.json.encode(cfg)}\n")?
+            return 0
+        }
+        if mode != "serve" && mode != "reference" && mode != "compact" && mode != "linked" && mode != "serial" { return usage() }
+        if cfg.per_book_workers > 0 && mode != "serve" && mode != "linked" {
+            std.sys.Stdio.eprintln("BLOOD_PER_BOOK_WORKERS requires serve or linked mode")
+            return 2
+        }
+        if cfg.listeners > 1 && mode != "compact" {
+            std.sys.Stdio.eprintln("BLOOD_LISTENERS above one requires compact mode")
+            return 2
+        }
+        if mode == "compact" && cfg.html_workers > 0 {
+            std.sys.Stdio.eprintln("$mode mode uses one queue and does not accept BLOOD_HTML_WORKERS")
+            return 2
+        }
+
+        let links = endpoint.Links.new()
+        defer links.release()
+        provide { Shelf, Latency(cfg.delay_ms, cfg.delayed_id, cfg.timeout_ms, links) } {
+            if mode == "reference" {
+                provide { Reference } { endpoint.serve(cfg.port)? }
+            } else {
+                provide { Books, Trace(cfg.trace, cfg.trace_starts) } {
+                    let limits = endpoint.Limits {
+                        workers: cfg.workers, max_in_flight: cfg.max_in_flight, max_worker_delay_ms: cfg.max_worker_delay_ms,
+                    }
+                    let records = catalog_routes(cfg.inline_json)
+                    if mode == "serial" {
+                        provide { endpoint.Adapter(move records) } { endpoint.serve(cfg.port)? }
+                    } else if mode == "compact" && cfg.listeners > 1 {
+                        dispatch.serve_many(cfg.port, move records, limits, cfg.listeners)?
+                    } else if mode == "compact" {
+                        dispatch.serve(cfg.port, move records, limits)?
+                    } else {
+                        let signals = std.sys.Signals.open([.Int, .Term])?
+                        defer signals.close() ?? ()
+                        if cfg.per_book_workers > 0 {
+                            let policy = keyed.Policy {
+                                parallel: cfg.per_book_workers, max_in_flight: cfg.per_book_max_in_flight,
+                            }
+                            provide { ByBook } {
+                                if mode == "linked" {
+                                    keyed.serve_linked_on_signals(cfg.port, move records, limits, policy, links, signals)?
+                                } else {
+                                    keyed.serve_on_signals(cfg.port, move records, limits, policy, signals)?
+                                }
+                            }
+                        } else if cfg.html_workers > 0 {
+                            let budget = endpoint.Reservation {
+                                workers: cfg.html_workers, max_in_flight: cfg.html_max_in_flight,
+                            }
+                            provide { endpoint.ByRoute([3u32, 4u32]) } {
+                                if mode == "linked" {
+                                    endpoint.serve_reserved_linked_on_signals(cfg.port, move records, limits, budget, links, signals)?
+                                } else {
+                                    endpoint.serve_reserved_on_signals(cfg.port, move records, limits, budget, signals)?
+                                }
+                            }
+                        } else if mode == "linked" {
+                            endpoint.serve_linked_on_signals(cfg.port, move records, limits, links, signals)?
+                        } else {
+                            endpoint.serve_on_signals(cfg.port, move records, limits, signals)?
+                        }
+                    }
+                }
+            }
+        }
+        0
+    }
+}

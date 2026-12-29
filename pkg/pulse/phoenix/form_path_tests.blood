@@ -1,0 +1,189 @@
+namespace phxview
+
+priv fn path_event(move target: std.json.Value, name: str = "check") -> Event from {} {
+    Event {
+        kind: "form", name: name.clone(), target: .None,
+        value: string("_target=ignore&parcel%5Bproofs%5D%5B%5D=a&parcel%5Bproofs%5D%5B%5D=b"),
+        meta: member("_target", move target),
+    }
+}
+
+priv fn refused_path(events: FormEvents, event: Event, expected: Error, key: str = "") -> bool {
+    let result = try events.read_path(event, key)
+    match result { .Ok(_) => false, .Err(reason) => reason == expected }
+}
+
+test "form name paths drop list brackets and preserve every key and duplicate body value" {
+    let events = FormEvents { change: "check" }
+    let paths: Vec<(str, Vec<str>)> = [
+        ("", []), ("undefined", ["undefined"]), ("sku", ["sku"]),
+        ("parcel[proofs][]", ["parcel", "proofs"]),
+        ("parcel[label]", ["parcel", "label"]),
+        ("trip[rows][07][seen][]", ["trip", "rows", "07", "seen"]),
+        ("items[][name]", ["items", "name"]),
+        ("a+b[%C3%A9]", ["a b", "é"]),
+        ("café%5B%2B%5D", ["café", "+"]),
+        ("route[%2520]", ["route", "%20"]),
+        ("route[%26%3D]", ["route", "&="]),
+    ]
+    for (raw, keys) in paths {
+        let event = path_event(string(raw))
+        let old = events.read(event)?
+        assert old.field == .Some(raw)
+        let post = events.read_path(event)?
+        assert post.path == keys && post.phase == .Change
+        assert post.body == old.body && post.body == "_target=ignore&parcel%5Bproofs%5D%5B%5D=a&parcel%5Bproofs%5D%5B%5D=b"
+    }
+}
+
+test "literal target overrides bypass string decoding and leave the action under server control" {
+    let events = FormEvents { change: "check", submit: "save", recovery: .Event("restore") }
+    let event = path_event(std.json.Value.parse(r#"["save","0","a+b","%5B","x[y]"]"#)?)
+    assert (try events.read(event)) is .Err(.InvalidMessage)
+    let post = events.read_path(event)?
+    assert post.path == ["save", "0", "a+b", "%5B", "x[y]"] && post.phase == .Change
+    let restore = path_event(std.json.Value.parse(r#"["save"]"#)?, "restore")
+    let recovered = events.read_path(restore)?
+    assert recovered.phase == .Recover && recovered.path == ["save"]
+    for meta in ["null", r#"{"other":"_target"}"#, r#"{"_target":[]}"#] {
+        let submit = event.clone()
+        submit.meta = std.json.Value.parse(meta)?
+        submit.name = "save"
+        let saved = events.read_path(submit)?
+        assert saved.phase == .Submit && saved.path.is_empty() && saved.body.starts_with("_target=ignore&")
+    }
+}
+
+test "field paths require the exact form binding on the projected component" {
+    let events = FormEvents { target_cid: .Some(4), change: "check" }
+    let event = path_event(string("record[site]"))
+    assert refused_path(events, event, .UnknownTarget)
+    event.target = .Some("row")
+    event.cid = .Some(3)
+    assert refused_path(events, event, .UnknownTarget, "row")
+    event.cid = .Some(4)
+    assert refused_path(events, event, .UnknownTarget, "other")
+    assert events.read_path(event, "row")?.path == ["record", "site"]
+    event.kind = "click"
+    assert refused_path(events, event, .InvalidMessage, "row")
+    event.kind = "form"
+    event.name = "save"
+    assert refused_path(events, event, .InvalidMessage, "row")
+    events.submit = "check"
+    assert refused_path(events, event, .InvalidCommand, "row")
+    events.submit = "save"
+    event.value = .Null
+    assert refused_path(events, event, .InvalidMessage, "row")
+}
+
+test "malformed targets never fall back to a prefix or a form body field" {
+    let events = FormEvents { change: "check" }
+    let invalid = ["[]", "[x]", "a]", "a[x", "a[x[y]]", "a[x]y", "a[]]", "a=1", "a&b", "a%", "a%ZZ", "%FF", "a[%00]", "%0Aitem", "%7f"]
+    for raw in invalid {
+        let event = path_event(string(raw))
+        assert events.read(event)?.field == .Some(raw)
+        assert refused_path(events, event, .InvalidMessage)
+    }
+    let malformed = ["null", "1", "false", "{}", r#"["a",1]"#, r#"["a",["b"]]"#, r#"[""]"#, r#"["x\n"]"#]
+    for json in malformed {
+        let event = path_event(std.json.Value.parse(json)?)
+        assert refused_path(events, event, .InvalidMessage)
+    }
+    let event = path_event(string("site"))
+    event.meta = string("survey")
+    assert refused_path(events, event, .InvalidMessage)
+}
+
+test "field path limits include empty selectors, encoded bytes and the sum of literal keys" {
+    let events = FormEvents { change: "check" }
+    let nested = "form"
+    let full = ""
+    let escaped = ""
+    for _ in 0..16 { nested.push("[]") }
+    for _ in 0..256 {
+        full.push("a")
+        escaped.push("%61")
+    }
+    let accepted = path_event(string(nested))
+    assert events.read_path(accepted)?.path == ["form"]
+    let exact = path_event(string(escaped))
+    assert events.read_path(exact)?.path == [full.clone()]
+    for raw in ["$nested[]", "${full}a", "${escaped}a"] {
+        let event = path_event(string(raw))
+        assert refused_path(events, event, .CounterLimit)
+    }
+    let at_depth = path_event(std.json.Value.parse(r#"["x","1","2","3","4","5","6","7","8","9","a","b","c","d","e","f","g"]"#)?)
+    assert events.read_path(at_depth)?.path.len() == 17
+    let beyond_depth = path_event(std.json.Value.parse(r#"["x","1","2","3","4","5","6","7","8","9","a","b","c","d","e","f","g","h"]"#)?)
+    assert (try events.read_path(beyond_depth)) is .Err(.CounterLimit)
+    let extra = path_event(std.json.Value.parse("[\"$full\",\"b\"]")?)
+    assert (try events.read_path(extra)) is .Err(.CounterLimit)
+}
+
+test "an external multipart picker exposes a validation path and keeps its exact upload spelling" {
+    let events = FormEvents { change: "check", target_id: "desk-entry" }
+    let attrs = events.bind()?.attributes()?
+    let page = pulse.Session.mount<u64>(0, { _ =>
+        let frame = pulse.Frame.new()
+        frame.add("entry", html.strict"""
+            <form id="proofs" action="/parcel" method="post" enctype="multipart/form-data" $attrs>
+              <input type="hidden" name="revision" value="7">
+            </form>
+            """?)?
+        frame.add("tray", html.strict"""
+            <input type="file" multiple form="proofs" id="proof" name="parcel[proofs][]"
+              data-phx-upload-ref="documents" data-phx-active-refs="" data-phx-preflighted-refs="">
+            """?)?
+        frame
+    })?
+    let wire = Projection.mount("desk", page)?
+    let client = TestClient.new("desk")?
+    client.mount(wire.join(page)?.get("rendered")?)?
+    let (_, message) = client.select_files("proofs", "proof", [
+        (1u64, test_file("one.txt", 3)), (2u64, test_file("two.txt", 4)),
+    ])?
+    assert (try wire.read(message, "")) is .Err(.Unsupported)
+    let .Event(event) = wire.read(message, "", true)? else { fail Error.InvalidMessage }
+    let post = events.read_path(event, "entry")?
+    assert post.phase == .Change && post.path == ["parcel", "proofs"]
+    assert post.body == "revision=7"
+    assert events.read(event, "entry")?.field == .Some("parcel[proofs][]")
+    let files = event.uploads.get("documents")?
+    assert files.len() == 2
+    for i in 0..files.len() {
+        let file = files.at_view(i) ?? fail Error.InvalidMessage
+        assert file.get("path")?.as_str() == .Some("parcel[proofs][]")
+    }
+}
+
+test "changing or clearing a repeated selection preserves the empty marker and wire order" {
+    let events = FormEvents { change: "check" }
+    let page = pulse.Session.mount<u64>(0, { _ =>
+        let frame = pulse.Frame.new()
+        frame.add("entry", html.strict"""
+            <form id="entry" phx-change="check" action="/parcel" method="post">
+              <input type="hidden" name="parcel[tags][]" value="">
+              <input type="checkbox" name="parcel[tags][]" value="air">
+              <input type="checkbox" name="parcel[tags][]" value="secure" checked>
+            </form>
+            """?)?
+        frame
+    })?
+    let wire = Projection.mount("desk", page)?
+    let client = TestClient.new("desk")?
+    client.mount(wire.join(page)?.get("rendered")?)?
+    let key = "parcel[tags][]"
+    for checked in [true, false] {
+        let edits = if checked {
+            FormFill { values: [(key.clone(), "secure"), (key.clone(), "air")] }
+        } else { FormFill { clear: [key.clone()] } }
+        let expected = if checked {
+            "parcel%5Btags%5D%5B%5D=&parcel%5Btags%5D%5B%5D=air&parcel%5Btags%5D%5B%5D=secure"
+        } else { "parcel%5Btags%5D%5B%5D=" }
+        let sent = client.change_form("entry", key, edits)?
+        let .Event(event) = wire.read(sent, "")? else { fail Error.InvalidMessage }
+        let post = events.read_path(event)?
+        assert post.path == ["parcel", "tags"] && post.body == expected
+        assert client.native_form("entry", edits)?.encoded()? == expected
+    }
+}

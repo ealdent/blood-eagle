@@ -1,0 +1,102 @@
+namespace generator
+
+test "v1 ledgers remain exact while a new constrained context is added" {
+    let text = r#"{
+  "name": "legacy",
+  "revision": "2afe4ac79a326969b8e0175556d7c49a2ecdbcf5",
+  "layout": "standalone",
+  "features": [
+    {
+      "kind": "schema",
+      "context": "",
+      "model": "Book",
+      "plural": "books",
+      "fields": [
+        {
+          "name": "title",
+          "kind": "str"
+        }
+      ],
+      "options": []
+    },
+    {
+      "kind": "context",
+      "context": "Library",
+      "model": "Book",
+      "plural": "books",
+      "fields": [],
+      "options": []
+    }
+  ],
+  "format": 1
+}
+"#
+    let legacy = read(text)?
+    assert metadata(legacy) == text
+    let rich = feature("context", ["Library", "Note", "notes", "book_id:references:books", "posted:date", "slug:unique"])?
+    let plan = extend(legacy, rich)?
+    let app = saved(plan)?
+    assert metadata(read(metadata(app))?) == metadata(app)
+    assert app.features[0] == legacy.features[0] && app.features[1] == legacy.features[1]
+    assert app.features[2].fields[2].kind == "str:unique"
+    let _ = extend(app, feature("html", ["Library", "Note", "notes"])?)?
+    for edit in plan.edits {
+        assert edit.path != "library_books.blood" && edit.path != "book_schema.blood"
+        if edit.path == MANIFEST { assert edit.previous == .Some(text.clone()) }
+        if edit.path == "registry.blood" {
+            let before = edit.previous ?? fail reject("expected former registry")
+            assert before.contains("@derive(Copy, Eq, Show)\npriv enum Failure { Missing, Stale, Unavailable }")
+            assert edit.text.contains("Invalid(changes.Issue)")
+        }
+    }
+}
+
+test "field declarations preserve type, choices and canonical modifiers in the plan" {
+    let schema = feature("schema", [
+        "Author", "authors", "name:string:unique", "code:uuid", "born:date", "edited_at:utc_datetime",
+        "state:enum:draft:live", "priority:int:unique",
+    ])?
+    let p = Project { name: "shelf" }
+    let plan = extend(p, schema)?
+    let text = find_text(plan, "author_schema.blood")?
+    assert text.contains("UNIQUE (name)") && text.contains("UNIQUE (priority)")
+    assert text.contains("CHECK (state IN ('draft', 'live'))")
+    assert text.contains("std.Uuid.parse") && text.contains("std.time.parse_date") && text.contains("std.time.parse_rfc3339")
+    assert text.contains("code: str") && text.contains("priority: i64")
+    let pages = extend(saved(plan)?, feature("resource", ["Library", "Author", "authors"])?)?
+    let view = find_text(pages, "authors_pages.blood")?
+    assert view.contains(".input(.Date)") && view.contains("field_state.select(")
+    assert view.contains("value: \"draft\", label: \"Draft\"")
+    let api = find_text(pages, "authors_json.blood")?
+    assert api.contains("FieldPatch<str>") && api.contains("FieldPatch<i64>") && api.contains("Failure.Invalid(issue)")
+}
+
+test "ownership is part of foreign keys, duplicate lookup and parent indexes" {
+    let p = Project { name: "shelf" }
+    let accounts = saved(extend(p, feature("auth", ["Accounts", "User", "users"])?)?)?
+    let parent = saved(extend(accounts, protected("schema", ["Author", "authors", "name"])?)?)?
+    let fields: Vec<str> = ["Library", "Book", "books", "author_id:references:authors", "title:unique"]
+    assert (try extend(parent, feature("context", fields)?)).is_err()
+    let books = extend(parent, protected("context", fields)?)?
+    let schema = find_text(books, "book_schema.blood")?
+    assert schema.contains("UNIQUE (owner_subject, title)")
+    assert schema.contains("FOREIGN KEY (owner_subject, author_id) REFERENCES authors(owner_subject, id)")
+    assert schema.contains("ON authors(owner_subject, id)")
+    let context = find_text(books, "library_books.blood")?
+    assert context.contains("SELECT id FROM authors WHERE owner_subject=")
+    assert context.contains("SELECT id FROM books WHERE owner_subject=")
+    assert find_text(books, "book_schema_tests.blood")?.contains("INSERT INTO authors(owner_subject, name)")
+}
+
+test "bad modifiers, missing references and database constraints on embedded values fail planning" {
+    let app = Project { name: "shelf" }
+    for spec in ["name:unique:unique", "id:references", "email:enum:yes", "state:enum:draft:draft",
+        "name:enum:ok:bad'", "author_id:references:users);", "a:integer:more", "name:"] {
+        assert (try feature("schema", ["Book", "books", spec.clone()])).is_err()
+    }
+    for spec in ["title:unique", "author_id:references:authors"] {
+        assert (try extend(app, feature("embedded", ["Book", spec.clone()])?)).is_err()
+    }
+    let missing = feature("schema", ["Book", "books", "author_id:references:authors"])?
+    assert (try extend(app, missing)).is_err()
+}

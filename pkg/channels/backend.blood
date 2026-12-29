@@ -1,0 +1,94 @@
+namespace channels
+
+/// Install a transport before accepting any local connections. Enforce
+/// its maximum publication size and require authentication for controls.
+pub fn Hub.use_backend<B: pubsub.Backend + ?Discard>(mut h: Hub, backend: B, config: Replication = Replication {}) -> bool {
+    let profile = pubsub.Backend.profile(backend)
+    if profile.routed { return false }
+    install_backend(mut h, profile, config)
+}
+
+priv fn install_backend(mut h: Hub, profile: pubsub.Profile, config: Replication) -> bool {
+    if profile.frame_bytes == 0 || config.max_publication_bytes == 0 { return false }
+    if config.allow_disconnect && !profile.authenticated { return false }
+    let limits = config.clone()
+    limits.max_publication_bytes = std.num.min(limits.max_publication_bytes, profile.frame_bytes)
+    h.replicate(profile.source.node, profile.source.incarnation, limits)
+}
+
+priv fn same_backend(h: Hub, profile: pubsub.Profile) -> bool {
+    h.bridge.node != 0 && h.bridge.node == profile.source.node &&
+        h.bridge.incarnation == profile.source.incarnation &&
+        h.bridge.config.max_publication_bytes <= profile.frame_bytes &&
+        h.bridge.routes.restricted() == profile.routed &&
+        ((!h.bridge.config.allow_disconnect && !h.bridge.directed) || profile.authenticated)
+}
+
+/// Flush before polling the backend, so earlier local changes reach only
+/// previously attached links. A missing batch forces the backend to reset
+/// every affected link. Their Down events still need processing.
+pub fn Hub.flush_backend<B: pubsub.Backend + ?Discard>(mut h: Hub, mut backend: B) -> bool {
+    if h.bridge.outbox.directed() || !same_backend(h, pubsub.Backend.profile(backend)) { return false }
+    if !h.has_publications() { return true }
+    let .Some(batch) = h.publications() else {
+        pubsub.Backend.reset(mut backend)
+        return false
+    }
+    for packet in move batch { pubsub.Backend.publish(mut backend, move packet) }
+    true
+}
+
+priv fn reject_remote<B: pubsub.Backend + ?Discard>(mut h: Hub, mut backend: B, origin: pubsub.Origin) {
+    pubsub.Backend.reject(mut backend, origin)
+    let _ = h.detach(origin.node, origin.incarnation)
+}
+
+/// Apply one ordered turn after flushing previous local publications.
+/// Unrestricted links can share one initial snapshot. Otherwise encode
+/// only the topics allowed on each link, with an independent budget.
+pub fn Hub.apply_changes<B: pubsub.Backend + ?Discard, N: pubsub.Report + std.Storable>(
+    mut h: Hub, mut backend: B, move changes: Vec<N>,
+) -> bool {
+    if changes.is_empty() { return true }
+    let pending = ChannelEndings {}
+    apply_turn<B, N>(mut h, mut backend, move changes, mut pending)
+}
+
+priv fn apply_turn<B: pubsub.Backend + ?Discard, N: pubsub.Report + std.Storable>(
+    mut h: Hub, mut backend: B, move changes: Vec<N>, mut pending: ChannelEndings,
+) -> bool {
+    let profile = pubsub.Backend.profile(backend)
+    if h.has_publications() || !same_backend(h, profile) { return false }
+    let initial: Option<Vec<pubsub.Publication>> = .None
+    let prepared = false
+    for change in move changes {
+        match pubsub.Report.change(move change) {
+            .Up(origin) => {
+                if !h.attach(origin.node, origin.incarnation) {
+                    pubsub.Backend.reject(mut backend, origin)
+                    continue
+                }
+                if profile.routed {
+                    initial = h.local_snapshot_for(origin.node, .Some(profile.snapshot))
+                } else if !prepared {
+                    initial = h.local_snapshot(.Some(profile.snapshot))
+                    prepared = true
+                }
+                let .Some(batch) = initial else {
+                    reject_remote(mut h, mut backend, origin)
+                    continue
+                }
+                if !pubsub.Backend.initialize(mut backend, origin, batch) {
+                    reject_remote(mut h, mut backend, origin)
+                }
+            },
+            .Down(origin) => { let _ = h.detach(origin.node, origin.incarnation) },
+            .Message { origin, publication } => {
+                if !relay_packet(mut h, origin.node, origin.incarnation, move publication, mut pending) {
+                    reject_remote(mut h, mut backend, origin)
+                }
+            },
+        }
+    }
+    true
+}

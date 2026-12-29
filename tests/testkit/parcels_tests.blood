@@ -1,0 +1,129 @@
+namespace postage
+
+priv fn parcel_input(csrf: str, revision: u64, action: str, rows: [(u64, str)]) -> Vec<(str, str)> {
+    let input: Vec<(str, str)> = [
+        ("_csrf_token", csrf.clone()), ("_revision", "$revision"), ("boxes[_edit]", action.clone()),
+    ]
+    for (key, units) in rows {
+        input.push(("boxes[_order][]", "$key"))
+        input.push(("boxes[$key][units]", units.clone()))
+    }
+    move input
+}
+
+test "edits require the current parcel snapshot, then save only a valid shipment total" {
+    let (declarations, tariffs) = rates(table()?)?
+    let site = provide { std.sys.Host } { catalog(declarations)? }
+    defer site.keys.wipe()
+    provide { std.sys.Host, Postage(site), Pricing(tariffs, site.share), endpoint.Silent,
+              endpoint.SharedSite(move declarations), endpoint.Inline, Version, QuoteWorker(site),
+              Processing, endpointtest.Dispatch } {
+        let client = testkit.Client.with_config(framing(), "127.0.0.1:4086", false)?
+        let path = "/quote/parcels"
+        let first = testkit.html(client.get(path)?, 200)?
+        let token = csrf_field(first)?
+        assert first.contains("Units in parcel 1") && !first.contains("Remove parcel")
+        let add = parcel_input(token, 1, "append", [(1, "<&")])
+        let guest = testkit.Client.with_config(framing(), "127.0.0.1:4086", false)?
+        assert guest.post_form(path, add)?.status == 403
+        assert guest.cookie("_postage", "/quote").is_none()
+        assert client.post_form(path, parcel_input("wrong", 1, "append", [(1, "")]))?.status == 403
+        assert client.post_form(path, parcel_input(token, 1, "drop:1", [(1, "")]))?.status == 400
+        let added = client.post_form(path, add)?
+        assert testkit.redirected_to(added, 303)? == path
+        let fresh = testkit.html(client.follow(added)?, 200)?
+        assert fresh.contains("value=\"&lt;&amp;\"") && fresh.contains("Units in parcel 2")
+        assert client.post_form(path, add)?.status == 409
+        let forged = parcel_input(token, 2, "append", [(1, "2"), (2, "3"), (3, "1")])
+        assert client.post_form(path, forged)?.status == 400
+        let more = parcel_input(token, 2, "save", [(1, "2"), (2, "3")])
+        more.push(("other", "3"))
+        assert client.post_form(path, more)?.status == 400
+        let duplicate = parcel_input(token, 2, "save", [(1, "2"), (2, "3")])
+        duplicate.push(("boxes[_edit]", "drop:2"))
+        assert client.post_form(path, duplicate)?.status == 400
+        let move_up = parcel_input(token, 2, "earlier:2", [(1, "2"), (2, "3")])
+        assert client.post_form(path, move_up)?.status == 303
+        let wrong_order = parcel_input(token, 3, "save", [(1, "2"), (2, "3")])
+        assert client.post_form(path, wrong_order)?.status == 400
+        let remove = parcel_input(token, 3, "drop:1", [(2, "3"), (1, "2")])
+        assert client.post_form(path, remove)?.status == 303
+        assert client.post_form(path, parcel_input(token, 4, "prepend", [(2, "3")]))?.status == 303
+        let invalid = parcel_input(token, 5, "save", [(3, "bad"), (2, "3")])
+        let errors = testkit.html(client.post_form(path, invalid)?, 422)?
+        assert errors.contains("Enter 1 to 1000 units.") && errors.contains("value=\"bad\"")
+        let excessive = parcel_input(token, 6, "save", [(3, "998"), (2, "3")])
+        let total = testkit.html(client.post_form(path, excessive)?, 422)?
+        assert total.contains("keep the total at or below 1000 units.") && !total.contains("Enter 1 to 1000 units.")
+        assert client.cookie("units", "/quote").is_none()
+        let valid = parcel_input(token, 7, "save", [(3, "4"), (2, "3")])
+        let saved = client.post_form(path, valid)?
+        assert testkit.redirected_to(saved, 303)? == "/quote/edit"
+        assert client.cookie("units", "/quote") == .Some("7")
+        let summary = testkit.html(client.follow(saved)?, 200)?
+        assert summary.contains("284 cents")
+    }
+}
+
+test "parcel handling follows the key through omission, explicit clear and row movement" {
+    let draft = Draft { revision: 3, next_key: 5, boxes: [
+        Box { key: 2, units: "1", care: ["fragile"] }, Box { key: 4, units: "2" },
+    ] }
+    let up = parcel_input("ok", 3, "earlier:4", [(2, "1"), (4, "2")])
+    up.push(("boxes[4][care][]", ""))
+    up.push(("boxes[4][care][]", "upright"))
+    let action = apply_boxes(mut draft, controller.Params { pairs: up })?
+    assert action == .Earlier(4)
+    assert draft.boxes[0].key == 4 && draft.boxes[0].care == ["upright"]
+    assert draft.boxes[1].key == 2 && draft.boxes[1].care == ["fragile"]
+    let save = parcel_input("ok", 4, "save", [(4, "2"), (2, "1")])
+    save.push(("boxes[2][care][]", ""))
+    for unknown in ["other", ""] {
+        let rejected = save.clone()
+        rejected.push(("boxes[2][care][]", unknown.clone()))
+        let result = try apply_boxes(mut draft, controller.Params { pairs: rejected })
+        assert result is .Err(.BadInput)
+        assert draft.revision == 4 && draft.boxes[1].care == ["fragile"]
+    }
+    let duplicate = save.clone()
+    duplicate.push(("boxes[2][care][]", "fragile"))
+    duplicate.push(("boxes[2][care][]", "fragile"))
+    let result = try apply_boxes(mut draft, controller.Params { pairs: duplicate })
+    assert result is .Err(.BadInput)
+    assert apply_boxes(mut draft, controller.Params { pairs: save })? == .Save
+    assert draft.boxes[0].care == ["upright"] && draft.boxes[1].care.is_empty()
+}
+
+test "a full four-parcel submission with both handling notes per parcel fits the editor route" {
+    let (declarations, tariffs) = rates(table()?)?
+    let site = provide { std.sys.Host } { catalog(declarations)? }
+    defer site.keys.wipe()
+    provide { std.sys.Host, Postage(site), Pricing(tariffs, site.share), endpoint.Silent,
+              endpoint.SharedSite(move declarations), endpoint.Inline, Version, QuoteWorker(site),
+              Processing, endpointtest.Dispatch } {
+        let client = testkit.Client.with_config(framing(), "127.0.0.1:4086", false)?
+        let path = "/quote/parcels"
+        let first = testkit.html(client.get(path)?, 200)?
+        let csrf = csrf_field(first)?
+        let rows: Vec<(u64, str)> = []
+        for n in 1..5 {
+            rows.push((n, "$n"))
+            let action = if n < 4 { "append" } else { "save" }
+            let controls = parcel_input(csrf, n, action, rows)
+            for (id, _) in rows {
+                let key = "boxes[$id][care][]"
+                controls.push((key.clone(), ""))
+                controls.push((key.clone(), "fragile"))
+                controls.push((key.clone(), "upright"))
+            }
+            if n == 4 { assert controls.len() == 23 }
+            let response = client.post_form(path, controls)?
+            let target: view str = if n == 4 { "/quote/edit" } else { path }
+            assert testkit.redirected_to(response, 303)? == target
+        }
+        assert client.cookie("units", "/quote") == .Some("10")
+        let stored = testkit.html(client.get(path)?, 200)?
+        assert stored.contains("Handling for parcel 4")
+        assert stored.contains("value=\"fragile\" selected") && stored.contains("value=\"upright\" selected")
+    }
+}

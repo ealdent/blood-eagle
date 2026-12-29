@@ -1,0 +1,166 @@
+namespace endpoint
+
+/// Bound TCP listener and one shared worker budget. Consume exactly once.
+pub linear struct Bound {
+    priv server: http.BoundServer,
+    priv engine: Engine,
+}
+
+/// One checked route inventory and the shared admission budget for a
+/// single listener. Keep both until the listener and workers have joined.
+pub linear struct Engine {
+    pub pool: http.WorkerPool,
+    pub limits: Limits,
+    pub table: ProfileTable,
+}
+
+/// Share the validated choices with request workers. Only the listener
+/// owns the engine, including its pool and cleanup responsibility.
+pub struct ProfileTable {
+    priv records: Vec<routes.Route>,
+    priv index: routes.Index,
+    priv choices: Vec<Selection>,
+    priv selected: std.sync.Shared<std.sync.Mutex<Intent>>,
+}
+
+/// Only this type can launch the local acceptor. TCP-only callers keep
+/// the smaller Net requirement, including when a manager owns the task.
+pub linear struct UnixBound { priv inner: Bound }
+
+priv service Binder {
+    fn open(move config: http.ServerConfig) -> (http.BoundServer, http.ServerHandle) fails { std.sys.IoError }
+}
+
+priv layer BindTcp: Binder needs { std.sys.Net } {
+    fn open(move config: http.ServerConfig) -> (http.BoundServer, http.ServerHandle) fails { std.sys.IoError } {
+        http.BoundServer.bind(move config)?
+    }
+}
+
+priv layer BindUnix(path: str): Binder needs { std.sys.Net, std.sys.Unix } {
+    fn open(move config: http.ServerConfig) -> (http.BoundServer, http.ServerHandle) fails { std.sys.IoError } {
+        http.BoundServer.bind_unix(path, move config)?
+    }
+}
+
+/// The first profile is initially active. Binding port zero lets the OS
+/// select a port. No tasks start until the application runs the listener.
+pub fn bind(move config: http.ServerConfig, move records: Vec<routes.Route>, variants: [Profile], limits: Limits)
+    -> (Bound, Control) needs { std.tasks.Tasks, std.sys.Net }
+    fails { std.sys.IoError, ProfileError, http.RouteConflict, http.WorkerLimitExceeded, InvalidLimits } {
+    provide { BindTcp } { bind_using(move config, move records, variants, limits)? }
+}
+
+/// Bind inside an application-owned directory. The caller owns the path.
+/// Neither binding nor closing removes a pre-existing filesystem entry.
+pub fn bind_unix(path: str, move config: http.ServerConfig, move records: Vec<routes.Route>, variants: [Profile], limits: Limits)
+    -> (UnixBound, Control) needs { std.tasks.Tasks, std.sys.Net, std.sys.Unix }
+    fails { std.sys.IoError, ProfileError, http.RouteConflict, http.WorkerLimitExceeded, InvalidLimits } {
+    let (inner, control) = provide { BindUnix(path) } { bind_using(move config, move records, variants, limits)? }
+    (UnixBound { inner }, move control)
+}
+
+pub fn Bound.server_info(bound: Bound) -> http.BoundAddr { bound.server.addr() }
+
+pub fn UnixBound.server_info(bound: UnixBound) -> http.BoundAddr { bound.inner.server_info() }
+
+pub fn UnixBound.close(move bound: UnixBound) needs { std.sys.Net } {
+    let UnixBound { inner } = move bound
+    inner.close()
+}
+
+priv fn bind_using(move config: http.ServerConfig, move records: Vec<routes.Route>, variants: [Profile], limits: Limits)
+    -> (Bound, Control) needs { std.tasks.Tasks, Binder }
+    fails { std.sys.IoError, ProfileError, http.RouteConflict, http.WorkerLimitExceeded, InvalidLimits } {
+    let index = routes.index(records)
+    let Profiles { names, choices } = prepare(records, index, variants)?
+    let pool = worker_pool(limits)?
+    errdefer pool.release()
+    let (server, handle) = Binder.open(move config)?
+    let health = Probe { handle, enabled: std.sync.Shared.new_atomic<bool>(false) }
+    let selected = std.sync.Shared.new_mutex(Intent {})
+    let control = Control { health, selected: selected.share(), names }
+    let table = ProfileTable { records, index, choices, selected }
+    let engine = Engine { pool, limits, table }
+    let listener = Bound { server, engine }
+    (move listener, move control)
+}
+
+/// Hand off the validated listener to a different HTTP driver. The caller
+/// must run or close the server exactly once, join workers and release the engine.
+pub fn Bound.into_parts(move bound: Bound) -> (http.BoundServer, Engine) {
+    let Bound { server, engine } = move bound
+    (move server, move engine)
+}
+
+pub fn Engine.release(move engine: Engine) {
+    let Engine { pool, table, .. } = move engine
+    let ProfileTable { selected, .. } = move table
+    pool.release()
+    std.sync.Shared.release_mutex(move selected)
+}
+
+pub fn Bound.close(move bound: Bound) needs { std.sys.Net } {
+    let (server, engine) = bound.into_parts()
+    server.close()
+    engine.release()
+}
+
+priv service Driver {
+    fn listen(move server: http.BoundServer) fails { std.sys.IoError, http.RouteConflict }
+}
+
+priv layer TaskDriver: Driver needs {
+    http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock,
+} {
+    fn listen(move server: http.BoundServer) fails { std.sys.IoError, http.RouteConflict } {
+        server.run()?
+    }
+}
+
+priv layer SignalDriver(signals: std.sys.SignalWatcher): Driver needs {
+    http.Exchange, http.Ticker, http.SseHub, http.WorkerLane, http.PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
+} {
+    fn listen(move server: http.BoundServer) fails { std.sys.IoError, http.RouteConflict } {
+        server.run_on_signals(signals)?
+    }
+}
+
+priv fn serve_managed(move server: http.BoundServer, pool: http.WorkerPool) needs {
+    Driver, http.WorkerHandler, http.SseHub, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict } {
+    scope {
+        let workers = fork { pool.run() }
+        defer {
+            pool.close()
+            std.tasks.Task.join_ok<()>(move workers)
+        }
+        Driver.listen(move server)?
+    }
+}
+
+pub fn Bound.run(move bound: Bound) needs {
+    Site, Observer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict } {
+    let (server, engine) = bound.into_parts()
+    defer engine.release()
+    provide {
+        SwitchingSite(engine.table), Inline, CheckedWorker(engine.limits), http.WorkerLane.FromPool(engine.pool),
+        http.Ticker.None, http.SseHub.None, http.PipeLane.None, TaskDriver,
+    } {
+        serve_managed(move server, engine.pool)?
+    }
+}
+
+pub fn Bound.run_on_signals(move bound: Bound, signals: std.sys.SignalWatcher) needs {
+    Site, Observer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict } {
+    let (server, engine) = bound.into_parts()
+    defer engine.release()
+    provide {
+        SwitchingSite(engine.table), Inline, CheckedWorker(engine.limits), http.WorkerLane.FromPool(engine.pool),
+        http.Ticker.None, http.SseHub.None, http.PipeLane.None, SignalDriver(signals),
+    } {
+        serve_managed(move server, engine.pool)?
+    }
+}

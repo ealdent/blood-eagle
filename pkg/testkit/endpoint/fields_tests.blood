@@ -1,0 +1,96 @@
+namespace endpointtest
+
+@derive(http.Query, Eq, Show)
+priv struct Filter {
+    title: str,
+    tag: Vec<str>,
+    page: u32,
+    cursor: Option<str> = .None,
+}
+
+@derive(std.Json)
+priv struct Echo { method: str, query: str, form: str, media: str }
+
+priv layer FieldsApi: endpoint.Application {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let id = 1u32
+        for method in [http.Method.Get, .Post, .Put, .Patch, .Delete] {
+            b.add_with_plan(method, "/filter", id, .Worker {})?
+            id += 1
+        }
+    }
+
+    fn reply(_req: http.Request) -> http.Response { http.Response.empty(500) }
+
+    fn worker_reply(req: http.Request, _start_ns: u64) -> Option<http.Response> {
+        .Some(http.Response.json(200, Echo {
+            method: http.method_name(req.method()),
+            query: std.bytes.to_str(req.query()) ?? "",
+            form: std.bytes.to_str(req.body_bytes()) ?? "",
+            media: req.header("Content-Type") ?? "",
+        }))
+    }
+}
+
+test "route forms retain array order, nested names, empty values and escaped delimiters" {
+    let object = std.json.decode<std.json.Value>(
+        r#"{"order":{"tag":["z","a","z"],"name":"a +&?=#/β","empty":null},"count":3}"#)?
+    let body = Fields.nested(object)?
+    let filters = Fields.pairs([("mode", "a & b"), ("tag", "z"), ("tag", ""), ("tag", "a")])
+    assert body.as_str() == "order[tag][]=z&order[tag][]=a&order[tag][]=z&order[name]=a+%2B%26%3F%3D%23%2F%CE%B2&order[empty]=&count=3"
+    let prepared = Fields.prepared(routes.FormQuery.encode(object)?)
+    assert prepared.as_str().starts_with("count=3&")
+    provide { FieldsApi, endpoint.Inline, endpoint.Worker, Dispatch } {
+        let client = testkit.Client.new()?
+        for method in [http.Method.Post, .Put, .Patch, .Delete] {
+            let request = form(method, "/filter?mode=prior%2b", body, filters)?
+            let response = testkit.json<Echo>(client.send(move request)?, 200)?
+            assert response.method == http.method_name(method)
+            assert response.form == body.as_str()
+            assert response.query == "mode=prior%2b&mode=a+%26+b&tag=z&tag=&tag=a"
+            assert response.media == "application/x-www-form-urlencoded"
+        }
+        let response = testkit.json<Echo>(client.send(query(.Get, "/filter", body)?)?, 200)?
+        assert response.query == body.as_str() && response.form.is_empty() && response.media.is_empty()
+    }
+}
+
+test "typed query and form fields use the same HTTP codec and preserve empty query syntax" {
+    let model = Filter { title: "space ?#+", tag: ["a/b", "A&B", "a/b"], page: 7 }
+    let fields = Fields.typed<Filter>(model)
+    provide { FieldsApi, endpoint.Inline, endpoint.Worker, Dispatch } {
+        let client = testkit.Client.new()?
+        let page = query(.Get, "/filter?", fields)?
+        let response = testkit.json<Echo>(client.send_and_recycle(move page)?, 200)?
+        assert http.parse_query<Filter>(response.query)? == model
+        let submitted = testkit.json<Echo>(client.send(form(.Patch, "/filter", fields)?)?, 200)?
+        assert http.parse_query<Filter>(submitted.form)? == model
+        assert submitted.query.is_empty()
+    }
+    let empty = Fields.pairs([])
+    let tag = Fields.pairs([("tag", "#")])
+    assert empty.target("/x?")? == "/x?"
+    assert tag.target("/x?note=?")? == "/x?note=?&tag=%23"
+    assert tag.target("/x?tag=%20&")? == "/x?tag=%20&tag=%23"
+    assert query(.Get, "/x", empty)?.req_target() == "/x"
+    assert query(.Get, "/x?", empty)?.req_target() == "/x?"
+    assert query(.Get, "/x?note=?", tag)?.req_target() == "/x?note=?&tag=%23"
+    assert query(.Get, "/x?note=&", tag)?.req_target() == "/x?note=&tag=%23"
+    assert query(.Get, "/x&", tag)?.req_target() == "/x&?tag=%23"
+}
+
+test "form methods, local targets and nested shape errors fail before dispatch" {
+    let object = std.json.decode<std.json.Value>(r#"{"invalid[key]":1}"#)?
+    assert (try Fields.nested(object)) is .Err(.InvalidKey)
+    let array = std.json.decode<std.json.Value>(r#"{"tag":[{"a":"x"}]}"#)?
+    assert (try Fields.nested(array)) is .Err(.InvalidShape)
+    let empty = Fields.pairs([])
+    for target in ["", "//example.test/x", "http://host/x", "/x#frag", "/a\\b"] {
+        assert (try empty.target(target)) is .Err(.InvalidTarget)
+        assert (try query(.Get, target, empty)) is .Err(.InvalidTarget)
+        assert (try form(.Post, target, empty)) is .Err(.InvalidTarget)
+    }
+    for method in [http.Method.Get, .Head, .Options, .Connect, .Trace] {
+        assert (try form(method, "/filter", empty)) is .Err(.InvalidFormMethod)
+    }
+}

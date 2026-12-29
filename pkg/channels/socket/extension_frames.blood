@@ -1,0 +1,128 @@
+namespace socket
+
+/// After successful negotiation, decode at most one frame beginning at
+/// offset 'at'. Use the same Fragments value for plain, compressed and
+/// control frames on a connection. The receive buffer is restored before
+/// return. Advance by Step.consumed and keep all bytes when it is zero.
+pub fn Deflate.decode(config: Deflate, mut state: Fragments, mut rx: std.bytes.Bytes, at: u64,
+    limit: u64, max_fragments: u64 = 128, frame_bytes: u64 = std.u64.MAX) -> Step {
+    if !valid_deflate(config) { return Step { consumed: 0, event: .Reject(1002) } }
+    if at >= rx.len() { return Step { consumed: 0, event: .More } }
+    let header = rx.byte(at)
+    let marked = header & 64 != 0
+    let opcode = header & 15
+    if !marked && (opcode != 0 || state.inflating.is_none()) {
+        return state.step(rx.view_range(at, rx.len()), limit, max_fragments, frame_bytes)
+    }
+    if marked {
+        if (opcode != 1 && opcode != 2) || state.opcode != 0 {
+            return Step { consumed: 0, event: .Reject(1002) }
+        }
+        // Present compressed text as binary to validate UTF-8 only after
+        // inflation. Restore its header even on an incomplete read.
+        // Preserve FIN and all unsupported reserved bits for validation.
+        rx.set(at, (header & 0xb0) | http.WS_OPCODE_BINARY)
+    }
+    let cap = std.num.min(limit, config.wire_bytes)
+    let decoded = state.step(rx.view_range(at, rx.len()), cap, max_fragments, frame_bytes)
+    if marked { rx.set(at, header) }
+    let Step { consumed, event } = move decoded
+    let result = match move event {
+        .Continue => {
+            if marked { state.inflating = .Some(opcode == http.WS_OPCODE_BINARY) }
+            Event.Continue
+        },
+        .Data(packet) => {
+            let binary = if marked { opcode == http.WS_OPCODE_BINARY } else { state.inflating ?? false }
+            state.inflating = .None
+            inflate_event(move packet, binary, limit, config)
+        },
+        other => move other,
+    }
+    Step { consumed, event: move result }
+}
+
+/// A key identifies one exact packet in this owner's mailboxes. The
+/// listener uses identical reset and window settings for every negotiated
+/// client, so a framed broadcast can be reused across recipients. An empty
+/// value marks an incompressible packet. Control frames never enter here.
+priv struct DeflateCache {
+    frames: Map<u64, Vec<u8>> = Map.new()
+    bytes: u64 = 0
+}
+
+priv fn discard_compressed(mut cache: DeflateCache) {
+    cache.frames.clear()
+    cache.bytes = 0
+}
+
+priv struct CompressedBatch {
+    cache: DeflateCache
+    key: u64 = 0
+    tx: std.bytes.Bytes
+    config: Deflate
+    logical: u64 = 0
+}
+
+/// The encoder emits a complete raw stream. RFC 7692 §7.2.3.4 permits
+/// BFINAL=1 followed by a single empty-block header byte. An incompressible
+/// packet can always use normal framing, even after negotiation.
+pub fn Deflate.append(config: Deflate, mut tx: std.bytes.Bytes, packet: channels.Packet) {
+    let size = packet.bytes.len()
+    if valid_deflate(config) && config.outbound_bytes != 0 && size >= config.min_bytes && size <= config.outbound_bytes {
+        let compressed = std.compress.deflate.deflate_level(packet.bytes, 1)
+        if compressed.len() + 1 < size {
+            compressed.push(0)
+            let opcode = if packet.binary { http.WS_OPCODE_BINARY } else { http.WS_OPCODE_TEXT }
+            let start = tx.len()
+            http.ws_encode_frame_into(mut tx, true, opcode, compressed, .None)
+            tx.set(start, 0xc0 | opcode)
+            return
+        }
+    }
+    append_websocket(mut tx, packet)
+}
+
+priv fn append_compressed(mut batch: CompressedBatch, packet: channels.Packet) {
+    let size = packet.bytes.len()
+    batch.logical += size + 4
+    if batch.key == 0 || size < batch.config.min_bytes || size > batch.config.outbound_bytes {
+        batch.config.append(mut batch.tx, packet)
+        return
+    }
+    if batch.cache.frames.get_view(batch.key) is .Some(frame) {
+        if frame.is_empty() { append_websocket(mut batch.tx, packet) }
+        else { batch.tx.push_bytes(frame.view_of()) }
+        return
+    }
+    let start = batch.tx.len()
+    batch.config.append(mut batch.tx, packet)
+    if batch.cache.frames.len() >= 16 { return }
+    let bytes: Vec<u8> = []
+    if batch.tx.byte(start) & 64 != 0 {
+        let size = batch.tx.len() - start
+        if size > batch.config.shared_bytes - batch.cache.bytes { return }
+        bytes.push_bytes(batch.tx.view_range(start, batch.tx.len()))
+        batch.cache.bytes += size
+    }
+    batch.cache.frames.insert(batch.key, move bytes)
+}
+
+/// Keep the existing uncompressed byte budget even when the wire output
+/// is small. An unusually large first packet still has a turn of its own.
+priv fn prepare_compressed(mut hub: channels.Hub, mut cache: DeflateCache, mut c: Client,
+    config: Deflate, frames: u64) {
+    let tx = std.mem.replace<std.bytes.Bytes>(mut c.tx, std.bytes.Bytes.new())
+    let saved = std.mem.replace<DeflateCache>(mut cache, DeflateCache {})
+    let batch = CompressedBatch { tx: move tx, config, cache: move saved }
+    for i in 0..frames {
+        if batch.logical >= WRITE_BATCH_BYTES - 4 { break }
+        let max = if i == 0 { std.u64.MAX } else { WRITE_BATCH_BYTES - 4 - batch.logical }
+        // Look up the next key only when reuse is enabled. The normal
+        // mailbox writer still consumes every recipient's own packet.
+        if config.shared_bytes != 0 { batch.key = hub.shared_packet_key(c.peer) ?? 0 }
+        if !channels.Hub.write_next<CompressedBatch>(mut hub, c.peer, mut batch, append_compressed, max) { break }
+    }
+    c.tx = move batch.tx
+    cache = move batch.cache
+}

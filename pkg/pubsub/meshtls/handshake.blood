@@ -1,0 +1,83 @@
+namespace meshtls
+
+priv fn begin_handshake(owner: Owner, slot: u64, expected: u64) -> bool needs { std.sys.Clock, std.sys.Random } {
+    if slot >= 64 { return false }
+    let seed: [u8; 32] = [0; 32]
+    let fresh = std.sys.Random.bytes(32) ?? return false
+    defer fresh.zeroize()
+    for i in 0..32 { seed[i] = fresh[i] }
+    defer std.mem.volatile_zero(mut seed)
+    if expected == 0 {
+        store(owner, slot, .Accept(owner.server.handshake(seed)))
+    } else {
+        let .Some(i) = find(owner.peers, expected) else { return false }
+        let name = tls.ServerName.parse(owner.peers[i].name) ?? return false
+        let client = tls.Client.from_shared(move name, owner.roots.share(), [ALPN], [])
+        let hs = client.handshake(seed, std.sys.Clock.wall())
+        client.close()
+        store(owner, slot, .Dial { remote: expected, hs })
+    }
+    true
+}
+
+priv fn failed() -> mesh.Input { mesh.Input { failed: true } }
+
+/// The server waits for the client credential after completing TLS. The
+/// client validates certificate path, time, DNS name and ALPN before
+/// disclosing that credential. Each direction then binds to one node ID.
+priv fn client_step(owner: Owner, slot: u64, remote: u64, move hs: tls.TlsHandshake,
+    mut incoming: std.bytes.Bytes, mut outgoing: std.bytes.Bytes) -> mesh.Input {
+    let next = hs.step(mut incoming, mut outgoing) ?? return failed()
+    match move next {
+        .NeedMore { hs: pending } => {
+            store(owner, slot, .Dial { remote, hs: move pending })
+            mesh.Input {}
+        },
+        .Established { session, peer } => {
+            if peer.alpn != .Some(ALPN) || !send_proof(owner, remote, mut session, mut outgoing) {
+                session.abort()
+                return failed()
+            }
+            store(owner, slot, .Active { remote, session })
+            mesh.Input { peer: remote, progressed: true }
+        },
+    }
+}
+
+priv fn server_step(owner: Owner, slot: u64, move hs: tls.ServerHandshake,
+    mut incoming: std.bytes.Bytes, mut outgoing: std.bytes.Bytes) -> mesh.Input {
+    let next = hs.step(mut incoming, mut outgoing) ?? return failed()
+    match move next {
+        .NeedMore { hs: pending } => {
+            store(owner, slot, .Accept(move pending))
+            mesh.Input {}
+        },
+        .Established { session, peer } => {
+            if peer.alpn != .Some(ALPN) { session.abort(); return failed() }
+            // Space for a partial credential followed by one full TLS record.
+            store(owner, slot, .Authorize { session, auth: std.bytes.Bytes.with_capacity(16_440) })
+            mesh.Input { progressed: true }
+        },
+    }
+}
+
+priv fn authorization_step(owner: Owner, slot: u64, move session: tls.Session, move auth: std.bytes.Bytes,
+    mut incoming: std.bytes.Bytes, mut outgoing: std.bytes.Bytes, mut plain: std.bytes.Bytes) -> mesh.Input {
+    let step = session.open(mut incoming, mut auth, mut outgoing) ?? {
+        auth.zeroize()
+        session.abort()
+        return failed()
+    }
+    if step == .PeerClosed { auth.zeroize(); session.abort(); return failed() }
+    let remote = authorize(owner.node, owner.peers, auth, mut plain) ?? {
+        auth.zeroize()
+        session.abort()
+        return failed()
+    }
+    if remote == 0 { store(owner, slot, .Authorize { session, auth }) }
+    else {
+        auth.zeroize()
+        store(owner, slot, .Active { remote, session })
+    }
+    mesh.Input { peer: remote, progressed: step != .NeedMore }
+}

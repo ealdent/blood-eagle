@@ -1,0 +1,124 @@
+namespace http2
+
+@derive(Copy, Eq, Show)
+priv struct Refusal { code: u16 }
+
+/// Input has already passed H2Conn's decoded field and framing checks.
+/// Preserve request spans and the same parser limits as the HTTP/1 adapter.
+priv fn parse_headers(fields: [http.H2Field], secure: bool, end: bool) -> (http.Request, u64) fails { Refusal } {
+    let invalid = Refusal { code: 400 }
+    let method = fields.len()
+    let target = fields.len()
+    let authority = fields.len()
+    let host = fields.len()
+    let scheme = false
+    for i in 0..fields.len() {
+        let f = fields[i]
+        if f.named(":method") { method = i }
+        else if f.named(":path") { target = i }
+        else if f.named(":authority") { authority = i }
+        else if f.named("host") { host = i }
+        else if f.named(":scheme") {
+            let expected = if secure { "https" } else { "http" }
+            scheme = std.bytes.eq(f.value.view_of(), expected)
+        }
+    }
+    if method == fields.len() { fail invalid }
+    if std.bytes.eq(fields[method].value.view_of(), "CONNECT") { fail Refusal { code: 501 } }
+    if !scheme || target == fields.len() { fail invalid }
+    if authority == fields.len() { authority = host }
+    if authority == fields.len() || fields[authority].value.is_empty() { fail invalid }
+    if host != fields.len() && fields[authority].value != fields[host].value { fail invalid }
+    let rx = std.bytes.Bytes.with_capacity(256)
+    rx.push_bytes(fields[method].value.view_of())
+    rx.push_byte(' ')
+    rx.push_bytes(fields[target].value.view_of())
+    rx.push_str(" HTTP/1.1\r\nHost: ")
+    rx.push_bytes(fields[authority].value.view_of())
+    rx.push_str("\r\n")
+    let cookie = false
+    for f in fields {
+        if f.name.is_empty() || f.name[0] == ':' || f.named("host") || f.named("content-length") { continue }
+        if f.named("cookie") { cookie = true; continue }
+        rx.push_bytes(f.name.view_of())
+        rx.push_str(": ")
+        rx.push_bytes(f.value.view_of())
+        rx.push_str("\r\n")
+    }
+    if cookie {
+        rx.push_str("cookie: ")
+        let first = true
+        for f in fields {
+            if !f.named("cookie") { continue }
+            if !first { rx.push_str("; ") }
+            rx.push_bytes(f.value.view_of())
+            first = false
+        }
+        rx.push_str("\r\n")
+    }
+    let length_at = rx.len()
+    if end {
+        let needs_length = std.bytes.eq(fields[method].value.view_of(), "POST") ||
+            std.bytes.eq(fields[method].value.view_of(), "PUT") || std.bytes.eq(fields[method].value.view_of(), "PATCH")
+        end_headers(mut rx, 0, needs_length)
+        return (complete_request(move rx, 0, [])?, length_at)
+    }
+    // Put the original length fields together at the end. The head
+    // parser sees all of them, including repeated or padded values.
+    for f in fields {
+        if !f.named("content-length") { continue }
+        rx.push_str("content-length: ")
+        rx.push_bytes(f.value.view_of())
+        rx.push_str("\r\n")
+    }
+    rx.push_str("\r\n")
+    let cursor = 0u64
+    let head = match http.next_head(rx.view_of(), mut cursor) {
+        .Whole { head, .. } => head,
+        .Refused { status, .. } => fail Refusal { code: status },
+        .More => fail invalid,
+    }
+    let body = std.bytes.Span { off: rx.len().to_u32(), len: 0 }
+    (http.Request.from_wire(http.WireRequest { head, body }, move rx), length_at)
+}
+
+priv fn end_headers(mut rx: std.bytes.Bytes, size: u64, needs_length: bool) {
+    if size > 0 || needs_length {
+        rx.push_str("Content-Length: ")
+        rx.push_u64(size)
+        rx.push_str("\r\n")
+    }
+    rx.push_str("\r\n")
+}
+
+priv fn complete_request(move rx: std.bytes.Bytes, size: u64, trailers: [http.H2Field]) -> http.Request fails { Refusal } {
+    let cursor = 0u64
+    let wire = match http.next_request(rx.view_of(), mut cursor, size) {
+        .Whole { req } => req,
+        .Refused { status, .. } => fail Refusal { code: status },
+        .More => fail Refusal { code: 400 },
+    }
+    if wire.body.len.to_u64() != size { fail Refusal { code: 400 } }
+    if !trailers.is_empty() {
+        let from = rx.len()
+        for f in trailers {
+            rx.push_bytes(f.name.view_of())
+            rx.push_str(": ")
+            rx.push_bytes(f.value.view_of())
+            rx.push_str("\r\n")
+        }
+        wire.trailers = std.bytes.Span { off: from.to_u32(), len: (rx.len() - from).to_u32() }
+    }
+    http.Request.from_wire(wire, move rx)
+}
+
+priv fn route(router: http.Router, move buffer: InputBuffer, tail: [u8], trailers: [http.H2Field],
+    paths: socket.Paths) -> endpoint.Routed {
+    let req = try { finish_buffer(move buffer, tail, trailers)? } catch {
+        Refusal { code } => return .Early(http.Response.status(code)),
+    }
+    // The reserved long-poll path belongs to the socket owner. Its response
+    // may outlive this turn, but it never occupies an application worker.
+    if paths.has_poll() && paths.transport(req.path()) == .Some(.LongPoll) { return .Inline(move req) }
+    endpoint.buffered_request(router, move req)
+}

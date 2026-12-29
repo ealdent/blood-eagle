@@ -1,0 +1,168 @@
+namespace socket
+
+/// Opt in to dispatching a large, validated POST over multiple listener
+/// turns. The pending limits cover all such bodies on one owner.
+@derive(Copy, Eq, Show)
+pub struct PollDispatch {
+    pub packets: u64 = 16
+    pub pending: u64 = 16
+    pub pending_packets: u64 = 1024
+    /// Count wire bodies and larger normalized application frames.
+    pub pending_bytes: u64 = 524_288
+    /// Optional exact JSON charge across all pending batches. A value
+    /// of zero still allows batches containing only binary frames.
+    pub pending_json_values: u64 = std.u64.MAX
+}
+
+priv fn valid_dispatch(work: PollDispatch) -> bool {
+    work.packets > 0 && work.packets <= 1024 && work.pending > 0 && work.pending <= 256 &&
+        work.pending_packets > work.packets && work.pending_packets <= 65_536 &&
+        work.pending_bytes > 0 && work.pending_bytes <= 67_108_864
+}
+
+priv struct Post {
+    packets: Vec<channels.Prepared>
+    // Admission caps a batch at 1,024 frames and 64 MiB. Keep the
+    // larger JSON counter without enlarging every pending map slot.
+    count: u32
+    bytes: u32
+    values: u64
+}
+
+priv fn cancel_post(mut server: Server, peer: u64) {
+    if server.posts.remove(peer) is .Some(post) {
+        server.post_bytes -= post.bytes.to_u64()
+        server.post_packets -= post.count.to_u64()
+        server.post_values -= post.values
+    }
+}
+
+priv fn dispatch_packet(mut hub: channels.Hub, guarded: bool, peer: u64, move packet: channels.Prepared)
+    -> u16 needs { channels.SocketHandler, channels.Guard } {
+    if guarded && !hub.active(peer) { return 403 }
+    match hub.receive_prepared(peer, move packet) {
+        .Accepted => 200,
+        .Ignored => 200,
+        .Malformed => 400,
+        .TooLarge => 413,
+        .Full => 500,
+        .Offline => 410,
+    }
+}
+
+priv fn post_cost(batch: [channels.Prepared], wire: u64, custom: bool, count_values: bool) -> (u64, u64) {
+    if !custom && !count_values { return (wire, 0) }
+    let bytes = 0u64
+    let values = 0u64
+    for frame in batch {
+        if custom { bytes = bytes.saturating_add(frame.admission_bytes()) }
+        if count_values { values = values.saturating_add(frame.json_value_bound()) }
+    }
+    (std.num.max(wire, bytes), values)
+}
+
+// None parks the caller until dispatch finishes. No frame has run at that
+// point, so a peer relay can refuse a reservation without side effects.
+priv fn submit(mut server: Server, mut c: Client, now: http.Now, peer: u64, req: http.Request)
+    -> Option<u16> needs { channels.SocketHandler, channels.Guard } {
+    if !server.posts.is_empty() && server.posts.contains(peer) {
+        server.hub.refusal(.LongPoll, .Session, peer, true)
+        return .Some(500)
+    }
+    let content_type = req.header("content-type") ?? ""
+    let end = content_type.find(";") ?? content_type.len()
+    let ndjson = std.text.eq_ignore_ascii_case(content_type[0..end].trim(), "application/x-ndjson")
+    let serializer = server.hub.serializer(peer)
+    let batch = try { decode_poll(req.body_bytes(), server.options, ndjson, serializer)? } catch {
+        PollError.Batch => {
+            server.hub.refusal(.LongPoll, .Batch, peer)
+            return .Some(400)
+        },
+        PollError.JsonValues => {
+            server.hub.refusal(.LongPoll, .JsonValues, peer)
+            return .Some(413)
+        },
+        PollError.MessageBytes => {
+            server.hub.refusal(.LongPoll, .MessageBytes, peer)
+            return .Some(413)
+        },
+    }
+    if server.options.poll_dispatch is .Some(work) && batch.len() > work.packets {
+        let count = batch.len()
+        let (bytes, values) = post_cost(batch, req.body_bytes().len(), serializer == .Custom,
+            work.pending_json_values != std.u64.MAX)
+        if server.posts.len() >= work.pending || bytes > work.pending_bytes - server.post_bytes ||
+            count > work.pending_packets - server.post_packets ||
+            values > work.pending_json_values - server.post_values {
+            server.hub.refusal(.LongPoll, .Capacity, peer, true)
+            return .Some(500)
+        }
+        // Consume in wire order using pop. Reuse the already allocated
+        // vector and release each decoded payload when it runs.
+        batch.reverse()
+        server.posts.insert(peer, Post {
+            packets: move batch, count: count.to_u32(), bytes: bytes.to_u32(), values,
+        })
+        server.post_packets += count
+        server.post_bytes += bytes
+        server.post_values += values
+        c.posting = true
+        c.mode = .Pending
+        c.poll_peer = peer
+        c.until_ms = now.ms + server.options.response_ms
+        return .None
+    }
+    for packet in move batch {
+        let status = dispatch_packet(mut server.hub, server.guarded, peer, move packet)
+        if status != 200 { return .Some(status) }
+    }
+    .Some(200)
+}
+
+priv fn finish_post(mut server: Server, mut c: Client, token: str, slot: u64, status: u16, now: http.Now) {
+    if status == 403 {
+        let peer = server.sessions.values_view()[slot].peer
+        revoke_session(mut server, token, peer)
+    }
+    if status == 200 && server.options.poll_receive_idle_ms.is_none() {
+        let sessions = server.sessions.values_view_mut()
+        sessions[slot].until_ms = now.ms + server.options.idle_ms
+    }
+    poll_reply(mut c, status, now)
+}
+
+priv fn dispatch_turn(mut hub: channels.Hub, guarded: bool, peer: u64, mut post: Post, limit: u64)
+    -> Option<u16> needs { channels.SocketHandler, channels.Guard } {
+    for _ in 0..limit {
+        let .Some(packet) = post.packets.try_pop() else { return .Some(200) }
+        let status = dispatch_packet(mut hub, guarded, peer, move packet)
+        if status != 200 { return .Some(status) }
+    }
+    if post.packets.is_empty() { .Some(200) } else { .None }
+}
+
+priv fn advance_post(mut server: Server, c: Client, now: http.Now)
+    -> Option<u16> needs { channels.SocketHandler, channels.Guard } {
+    let peer = c.poll_peer
+    let work = server.options.poll_dispatch ?? return .Some(500)
+    let slot = server.poll_slots.lookup(peer) ?? return .Some(410)
+    let session = server.sessions.values_view()[slot]
+    if server.stopping || session.until_ms <= now.ms || !server.hub.connected(peer) { return .Some(410) }
+    if c.until_ms <= now.ms {
+        server.hub.refusal(.LongPoll, .Timeout, peer)
+        return .Some(500)
+    }
+    let index = server.posts.index_of_opt(peer) ?? return .Some(410)
+    let posts = server.posts.values_view_mut()
+    dispatch_turn(mut server.hub, server.guarded, peer, mut posts[index], work.packets)
+}
+
+priv fn continue_post(mut server: Server, mut c: Client, now: http.Now)
+    needs { channels.SocketHandler, channels.Guard } {
+    let .Some(status) = advance_post(mut server, c, now) else { return }
+    cancel_post(mut server, c.poll_peer)
+    c.posting = false
+    let token = std.mem.replace<str>(mut c.session, "")
+    let .Some(slot) = server.poll_slots.lookup(c.poll_peer) else { poll_reply(mut c, 410, now); return }
+    finish_post(mut server, mut c, token, slot, status, now)
+}

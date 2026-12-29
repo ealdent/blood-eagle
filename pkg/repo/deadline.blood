@@ -1,0 +1,68 @@
+namespace repo
+
+/// Busy and Closed refuse the command. Expired means the caller withdrew it
+/// before execution. Unconfirmed means the owner already claimed it and an
+/// effect may be in progress or complete. Never assume a write was rolled back.
+@derive(Copy, Eq, Show)
+pub enum WaitError { Busy, Closed, Expired, Unconfirmed }
+
+priv fn first(permit: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    std.sync.Shared.with<std.sync.Atomic<bool>, bool>(permit, { taken => !taken.swap(true, .AcqRel) })
+}
+
+priv fn begin(move permit: Option<std.sync.Shared<std.sync.Atomic<bool>>>) -> bool {
+    let .Some(token) = move permit else { return true }
+    defer std.sync.Shared.release_atomic(move token)
+    first(token)
+}
+
+/// A finite wait for a reply. The timeout starts after nonblocking admission.
+/// A withdrawn job consumes a queue slot until an owner reaches it.
+pub fn call_for<Q: std.Portable, R: std.Portable>(
+    sender: Sender<Q, R>, move command: Q, timeout_ns: u64,
+) -> R fails { WaitError } {
+    wait_for<Q, R>(sender, move command, timeout_ns, { => 0u64 })?
+}
+
+/// Use one command and one owner claim through a series of bounded
+/// waits. The caller supplies a nonblocking budget function returning
+/// nanoseconds until its next check. A zero before admission skips
+/// submission. A later zero attempts to withdraw an unclaimed job.
+/// Include an absolute deadline to bound the entire operation.
+pub fn call_while<Q: std.Portable, R: std.Portable>(
+    sender: Sender<Q, R>, move command: Q, allowance: () -> u64,
+) -> R fails { WaitError } {
+    let first_ns = allowance()
+    wait_for<Q, R>(sender, move command, first_ns, allowance)?
+}
+
+priv fn wait_for<Q: std.Portable, R: std.Portable>(
+    sender: Sender<Q, R>, move command: Q, timeout_ns: u64, again: () -> u64,
+) -> R fails { WaitError } {
+    if timeout_ns == 0 { fail WaitError.Expired }
+    let permit = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move permit)
+    let channel = std.sync.Channel.new<R>(1)
+    defer channel.release()
+    let job = Job { command, reply: channel.sink(), permit: .Some(permit.share()) }
+    match sender.sink.try_send(move job) {
+        .Ok(()) => (),
+        .Err(.Full { item }) => { reject<Q, R>(move item); fail WaitError.Busy },
+        .Err(.Closed { item }) => { reject<Q, R>(move item); fail WaitError.Closed },
+    }
+    let slice = timeout_ns
+    loop {
+        match channel.recv_timeout(slice) {
+            .Ok(value) => return move value,
+            .Err(reason) => {
+                if reason == .Timeout {
+                    slice = again()
+                    if slice > 0 { continue }
+                }
+                if !first(permit) { fail WaitError.Unconfirmed }
+                if reason == .Timeout { fail WaitError.Expired }
+                fail WaitError.Closed
+            },
+        }
+    }
+}

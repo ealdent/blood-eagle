@@ -1,0 +1,126 @@
+namespace inspector
+
+priv fn allowed(req: http.Request, key: str) -> bool {
+    if key.is_empty() { return false }
+    if req.bearer() is .Some(token) { return std.crypto.ct_eq(key, token) }
+    let header = req.header("authorization") ?? return false
+    if !header.starts_with("Basic ") { return false }
+    let decoded = std.enc.base64_decode_vec(header[6..header.len()], .Standard) ?? return false
+    std.crypto.ct_eq("operator:$key", decoded)
+}
+
+priv fn view() -> socketview.Options {
+    socketview.Options { details: .Some("/_inspect") }
+}
+
+priv fn inspect_socket(req: http.Request, meter: diagnostics.Meter) -> http.Response {
+    let id = std.num.parse_u64(req.param(0) ?? "") ?? return http.Response.empty(400)
+    if id == 0 { return http.Response.empty(400) }
+    let member = req.route_id == 6 || req.route_id == 8
+    let reply = if member { meter.inspect_membership(id) } else { meter.inspect_peer(id) }
+    let status: u16 = match reply {
+        .Disabled => 503,
+        .Busy => 429,
+        .Pending => 202,
+        .Ready(sample) => match sample.result.status {
+            .Connected => 200,
+            .Absent => 404,
+            .Disabled => 503,
+        },
+    }
+    if req.route_id < 7 {
+        if reply is .Ready(sample) { return http.Response.json(status, sample) }
+        return http.Response.empty(status)
+    }
+    let kind: socketview.Resource = if member { .Membership } else { .Peer }
+    let doc = socketview.detail(kind, id, reply, view()) ?? return http.Response.empty(500)
+    let response = http.Response.html(status, move doc)
+    // Retry once without occupying a worker between samples. Another
+    // operator might have taken the answer, so keep a manual link too.
+    if status == 202 && req.query().is_empty() {
+        let path = if member { "memberships" } else { "peers" }
+        return response.with_header("Refresh", "1; url=/_inspect/$path/$id/view?once")
+    }
+    response
+}
+
+priv fn render(req: http.Request, meter: diagnostics.Meter, key: str) -> http.Response {
+    if !allowed(req, key) {
+        return http.Response.empty(401).with_header("WWW-Authenticate", "Basic realm=\"Socket inventory\"")
+    }
+    if req.route_id >= 5 && req.route_id <= 8 { return inspect_socket(req, meter) }
+    let sample = meter.snapshot()
+    match req.route_id {
+        2 => {
+            let doc = socketview.page(sample, view()) ?? return http.Response.empty(500)
+            http.Response.html(200, move doc)
+        },
+        3 => http.Response.json(200, sample),
+        4 => http.Response.text(200, diagnostics.prometheus(sample))
+            .with_content_type("text/plain; version=0.0.4; charset=utf-8"),
+        _ => http.Response.empty(404),
+    }
+}
+
+priv layer Dashboard(meter: diagnostics.Meter, key: str, enabled: bool): socket.Requests {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 1)?
+        if enabled {
+            b.add(.Get, "/_inspect", 2)?
+            b.add(.Get, "/_inspect.json", 3)?
+            b.add(.Get, "/metrics", 4)?
+            b.add(.Get, "/_inspect/peers/{id}", 5)?
+            b.add(.Get, "/_inspect/memberships/{id}", 6)?
+            b.add(.Get, "/_inspect/peers/{id}/view", 7)?
+            b.add(.Get, "/_inspect/memberships/{id}/view", 8)?
+        }
+    }
+    fn reply(req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(response) { return move response }
+        if req.route_id == 1 { return http.Response.text(200, "ok") }
+        render(req, meter, key)
+            .with_header("Cache-Control", "no-store")
+            .with_header("Referrer-Policy", "no-referrer")
+            .with_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'")
+    }
+}
+
+pub fn main() -> u8 fails {
+    diagnostics.Invalid, std.sys.IoError, http.RouteConflict, socket.Configuration, http.WorkerLimitExceeded,
+} {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let port = std.num.parse_u64(std.sys.Env.var("BLOOD_PORT") ?? "4140") ?? 0
+        if port == 0 || port > 65535 { return 2 }
+        let key = std.sys.Env.var("BLOOD_INSPECT_TOKEN") ?? ""
+        let enabled = (std.sys.Env.var("BLOOD_OBSERVE") ?? "1") != "0"
+        if enabled && (key.len() < 24 || key.len() > 512) {
+            std.sys.Stdio.eprintln("Supply BLOOD_INSPECT_TOKEN with a fresh 24 to 512 byte secret")
+            return 2
+        }
+        let required = std.sys.Env.var("BLOOD_SOCKET_TOKEN") ?? ""
+        let meter = diagnostics.Meter.new(diagnostics.Config { sample_ms: 100, recent: 32, peer_queries: 8, answer_ms: 5000 })?
+        defer meter.release()
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        let listener = http.listen(port.to_u16())?
+        defer std.sys.Net.close_quiet(move listener)
+        let options = socket.Options { poll_ms: 500, poll_sessions: 8 }
+        if !chat.configure_drain(mut options) { return 2 }
+        let workers = http.WorkerConfig { workers: 2 }
+        provide { Dashboard(meter, key, enabled), chat.Rooms(required) } {
+            if enabled {
+                provide { socket.Attachment.None, diagnostics.Hooks.Silent, diagnostics.Observe(meter) } {
+                    socket.serve_bounded_linked_on(listener, signals, options, workers)?
+                }
+            } else { socket.serve_bounded_on(listener, signals, options, workers)? }
+        }
+        // A single terminal report after leaving the owner loop. No
+        // console I/O, credential or application data in the callbacks.
+        if enabled && options.websocket_drain.is_some() {
+            if meter.drain_progress() is .Some(summary) {
+                std.sys.Stdio.write_out(std.bytes.of_str(std.json.encode(summary)))?
+            }
+        }
+        0
+    }
+}

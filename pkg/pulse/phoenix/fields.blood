@@ -1,0 +1,200 @@
+/// A structured region becomes a nested LiveView Rendered. Keep the
+/// previous escaped body only for opted-in regions. The static comparison
+/// is exact and never relies on a hash.
+namespace phxview
+
+priv struct Layout {
+    body: str
+    slots: Vec<pulse.Slot>
+    budget: u64
+    groups: Vec<pulse.Repeated> = []
+}
+
+priv struct Fields {
+    body: view str
+    slots: [pulse.Slot]
+    groups: Option<[pulse.Repeated]> = .None
+    prior: Option<view Layout> = .None
+}
+
+priv fn fields(layout: Layout) -> Fields {
+    let x = Fields { body: layout.body, slots: layout.slots.view_of() }
+    if !layout.groups.is_empty() { x.groups = .Some(layout.groups.view_of()) }
+    x
+}
+
+/// Reserve a few bytes for toggled labels. Never keep an old large
+/// draft alive after a shrink, even across many small successive edits.
+priv fn layout_text(text: str) -> (str, u64) {
+    let budget = text.len() + 16
+    let body = std.text.with_capacity(budget)
+    body.push(text)
+    (move body, budget)
+}
+
+priv fn refresh_layout(mut layout: Layout, text: str, slots: [pulse.Slot]) {
+    if text.len() <= layout.budget && layout.budget - text.len() <= 64 {
+        std.text.clear(mut layout.body)
+        layout.body.push(text)
+    } else {
+        let (body, budget) = layout_text(text)
+        layout.body = move body
+        layout.budget = budget
+    }
+    if layout.slots.len() == slots.len() {
+        for i in 0..slots.len() { layout.slots[i] = slots[i] }
+    } else {
+        layout.slots = slots.to_vec()
+    }
+}
+
+priv fn refresh_groups(mut layout: Layout, source: Option<[pulse.Repeated]>) {
+    let .Some(rows) = source else {
+        if !layout.groups.is_empty() { layout.groups = [] }
+        return
+    }
+    if rows.len() == layout.groups.len() {
+        for i in 0..rows.len() { layout.groups[i].refresh(rows[i]) }
+    } else {
+        layout.groups = rows.to_vec()
+    }
+}
+
+priv fn remember(mut p: Projection, frame: pulse.Frame, key: str) {
+    if frame.slots(key) is .Some(slots) {
+        let .Some(body) = frame.body(key) else { return }
+        let source = frame.repeats(key)
+        if p.layouts.index_of_str_opt(key) is .Some(index) {
+            let entries = p.layouts.values_view_mut()
+            refresh_layout(mut entries[index], body.as_str(), slots)
+            refresh_groups(mut entries[index], source)
+        } else {
+            let groups = if source is .Some(rows) { rows.to_vec() } else { [] }
+            let (text, budget) = layout_text(body.as_str())
+            let entry = Layout { body: text, slots: slots.to_vec(), budget, groups }
+            p.layouts.insert_str_view(key, move entry)
+        }
+    } else if !p.layouts.is_empty() {
+        let _ = p.layouts.remove(key)
+    }
+}
+
+/// Body changes are committed after every entry, stream and effect has
+/// validated. Preserve the transmitted split across moves and unchanged
+/// bodies, even if the application used a new renderer for identical HTML.
+priv fn retain_layouts(mut current: Projection, mut next: Projection) {
+    if current.layouts.is_empty() { return }
+    next.layouts = std.mem.replace(mut current.layouts, Map.new())
+    let removed: Vec<str> = []
+    for key in next.layouts.keys_view() {
+        if !next.ids.contains_str(key) { removed.push(key.clone()) }
+    }
+    for key in removed { let _ = next.layouts.remove(key) }
+}
+
+/// Exact bytes in the extra retained HTML, excluding vector and map storage.
+pub fn Projection.layout_bytes(p: Projection) -> u64 {
+    let total = 0u64
+    for layout in p.layouts.values_view() { total += layout.body.len() }
+    total
+}
+
+/// Number of (start, end) byte pairs retained for structured fields.
+pub fn Projection.layout_slots(p: Projection) -> u64 {
+    let total = 0u64
+    for layout in p.layouts.values_view() {
+        total += layout.slots.len()
+        for group in layout.groups {
+            for row in group.rows() { total += 1 + row.slots().len() }
+        }
+    }
+    total
+}
+
+priv fn literal(x: Fields, index: u64) -> view str {
+    let start = if index == 0 { 0u64 } else { x.slots[index - 1].end.to_u64() }
+    let end = if index == x.slots.len() { x.body.len() } else { x.slots[index].start.to_u64() }
+    x.body[start..end]
+}
+
+priv fn field_value(x: Fields, index: u64) -> view str {
+    let slot = x.slots[index]
+    x.body[slot.start.to_u64()..slot.end.to_u64()]
+}
+
+/// MAX_SLOTS limits the numerical field indices to 0..63. Compute one
+/// mask before the JSON writer sizes and emits a single-component update.
+@derive(Copy)
+priv struct Selection {
+    full: bool = true
+    mask: u64 = 0
+}
+
+priv fn select_fields(x: Fields, previous: Option<view Layout>) -> Selection {
+    let .Some(prior) = previous else { return Selection {} }
+    compare_fields(x, fields(prior))
+}
+
+priv fn compare_fields(x: Fields, old: Fields) -> Selection {
+    if old.slots.len() != x.slots.len() { return Selection {} }
+    let mask = 0u64
+    for i in 0..x.slots.len() {
+        if literal(x, i) != literal(old, i) { return Selection {} }
+        if field_value(x, i) != field_value(old, i) ||
+            ((x.groups.is_some() || old.groups.is_some()) && !same_repeat(x, old, i)) {
+            mask = mask | (1u64 << i)
+        }
+    }
+    let end = x.slots.len()
+    if literal(x, end) != literal(old, end) { return Selection {} }
+    Selection { full: false, mask }
+}
+
+priv fn changed(selection: Selection, i: u64) -> bool {
+    selection.full || (selection.mask & (1u64 << i)) != 0
+}
+
+priv fn field_body(x: Fields, selection: Selection) -> std.json.Value {
+    let obj = std.json.object()
+    if selection.full {
+        let fragments = std.buf.new<std.json.Value>()
+        for i in 0..(x.slots.len() + 1) { fragments.push(.Str { value: literal(x, i).to_owned() }) }
+        put(mut obj, "s", .List { items: fragments })
+    }
+    for i in 0..x.slots.len() {
+        if changed(selection, i) {
+            if repeated(x, i) is .Some(group) {
+                put(mut obj, "$i", repeated_body(x, group, selection.full))
+            } else { put(mut obj, "$i", .Str { value: field_value(x, i).to_owned() }) }
+        }
+    }
+    obj.finish()
+}
+
+/// Equivalent direct encoding for joins and single-component updates.
+priv fn write_fields(
+    x: Fields, selection: Selection, mut out: [u8], mut at: u64,
+) {
+    std.json.put(mut out, mut at, "{")
+    if selection.full {
+        std.json.put(mut out, mut at, r#""s":["#)
+        for i in 0..(x.slots.len() + 1) {
+            if i > 0 { std.json.put(mut out, mut at, ",") }
+            std.json.put_str(mut out, mut at, literal(x, i))
+        }
+        std.json.put(mut out, mut at, "]")
+    }
+    let comma = selection.full
+    for i in 0..x.slots.len() {
+        if changed(selection, i) {
+            std.json.put(mut out, mut at, if comma { ",\"" } else { "\"" })
+            std.Json.to_json(i, mut out, mut at)
+            std.json.put(mut out, mut at, "\":")
+            if repeated(x, i) is .Some(group) {
+                write_repeated(x, group, selection.full, mut out, mut at)
+            } else { std.json.put_str(mut out, mut at, field_value(x, i)) }
+            comma = true
+        }
+    }
+    std.json.put(mut out, mut at, "}")
+}

@@ -1,0 +1,201 @@
+namespace channels
+
+priv layer Rooms: SocketHandler {
+    fn connect(req: Connect) -> Option<str> {
+        if req.target == "denied" { .None } else { .Some(req.target.clone()) }
+    }
+    fn join(_id: u64, identity: str, m: Message) -> Join {
+        if m.topic == "public" { return Join { accept: true } }
+        if !m.topic.starts_with("room:") { return Join { accept: false } }
+        Join { accept: true, presence: .Some(Tracking { key: identity.clone() }) }
+    }
+    fn handle(_id: u64, _identity: str, m: Message) -> Action {
+        let event = Push { event: "changed", payload: Payload.json(m.payload) }
+        let answer = Reply.Ok(Payload.empty())
+        match m.event {
+            "say" => Action { reply: answer, broadcasts: [event] },
+            "others" => Action { broadcast_from: [event] },
+            "echo" => Action { pushes: [event] },
+            "away" => {
+                let meta: Map<str, std.json.Value> = Map.new()
+                meta.insert("status", .Str { value: "away" })
+                Action { reply: answer, update_presence: .Some(move meta) }
+            },
+            "stop" => Action { close: true },
+            _ => Action { reply: .Error(Payload.empty()) },
+        }
+    }
+    fn leave(_id: u64, _identity: str, _topic: str) {}
+}
+
+priv fn next_text(mut h: Hub, id: u64) -> str {
+    let .Some(p) = h.pop(id) else { return "" }
+    std.bytes.to_str(p.bytes) ?? ""
+}
+
+test "connect, reject, join, leave, heartbeat and disconnect use independent lifetimes" {
+    provide { Rooms } {
+        let h = Hub.new(Limits { peers: 1, membership: pubsub.Limits { per_subscriber: 1 } })
+        assert (try h.connect(Connect { target: "denied" })).err() == .Some(.Denied)
+        let id = h.connect(Connect { target: "a" })?
+        assert (try h.connect(Connect { target: "b" })).err() == .Some(.Capacity)
+        assert h.receive(id, r#"[null,"1","phoenix","heartbeat",{}]"#, false) == .Accepted
+        assert next_text(mut h, id) == r#"[null,"1","phoenix","phx_reply",{"status":"ok","response":{}}]"#
+        assert h.receive(id, r#"["2","2","secret","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("error")
+        assert !h.joined(id, "secret")
+        assert h.receive(id, r#"["3","3","public","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("ok")
+        assert h.receive(id, r#"["4","4","room:2","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("capacity")
+        assert h.receive(id, r#"["3","5","public","phx_leave",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("ok")
+        assert next_text(mut h, id).contains("phx_close")
+        assert h.receive(id, r#"["3","6","public","say",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("unmatched topic")
+        assert h.disconnect(id)
+        assert !h.disconnect(id)
+        assert h.receive(id, "bad", false) == .Offline
+        assert h.count() == 0
+        assert h.connect(Connect { target: "a" })? != id
+    }
+}
+
+test "join snapshots, broadcasts, changes and disconnect diffs reach the right connections" {
+    provide { Rooms } {
+        let h = Hub.new(Limits {})
+        let a = h.connect(Connect { target: "reader" })?
+        let b = h.connect(Connect { target: "reader" })?
+        let c = h.connect(Connect { target: "another" })?
+        let join = r#"["1","1","room:1","phx_join",{}]"#
+        assert h.receive(a, join, false) == .Accepted
+        assert next_text(mut h, a).contains("phx_reply")
+        assert next_text(mut h, a) == r#"["1",null,"room:1","presence_state",{"reader":{"metas":[{"phx_ref":"1"}]}}]"#
+        assert h.receive(b, join, false) == .Accepted
+        assert next_text(mut h, b).contains("phx_reply")
+        assert next_text(mut h, b).contains(r#"[{"phx_ref":"1"},{"phx_ref":"2"}]"#)
+        assert next_text(mut h, a).contains("presence_diff")
+        assert h.receive(c, r#"["1","1","room:2","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut h, c).contains("phx_reply")
+        assert next_text(mut h, c).contains("presence_state")
+        assert h.receive(a, r#"["1","2","room:1","say",{"body":"hi"}]"#, false) == .Accepted
+        assert next_text(mut h, a).contains("phx_reply")
+        assert next_text(mut h, a) == next_text(mut h, b)
+        assert h.receive(a, r#"["1","3","room:1","others",{}]"#, false) == .Accepted
+        assert h.pop(a).is_none()
+        assert next_text(mut h, b).contains("changed")
+        assert h.receive(b, r#"["1","4","room:1","away",{}]"#, false) == .Accepted
+        assert next_text(mut h, b).contains("phx_reply")
+        assert next_text(mut h, b).contains("away")
+        assert next_text(mut h, a).contains("phx_ref_prev")
+        assert h.disconnect(a)
+        assert next_text(mut h, b).contains(r#""leaves":{"reader":"#)
+        assert h.pop(c).is_none()
+        assert h.disconnect_identity("reader") == [b]
+        assert h.members("room:1").len() == 0
+        assert h.members("room:2").len() == 1
+    }
+}
+
+test "duplicate join closes only its old generation and ignores stale events" {
+    provide { Rooms } {
+        let h = Hub.new(Limits {})
+        let id = h.connect(Connect { target: "reader" })?
+        assert h.receive(id, r#"["1","1","public","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("ok")
+        assert h.receive(id, r#"["2","2","public","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut h, id) == r#"["1","1","public","phx_close",{}]"#
+        assert next_text(mut h, id).contains("ok")
+        assert h.receive(id, r#"["1","3","public","phx_leave",{}]"#, false) == .Ignored
+        assert h.receive(id, r#"["1","4","public","say",{}]"#, false) == .Ignored
+        assert h.pop(id).is_none()
+        assert h.joined(id, "public")
+        assert h.receive(id, r#"[null,"5","public","echo",{}]"#, false) == .Accepted
+        assert next_text(mut h, id) == r#"["2",null,"public","changed",{}]"#
+        assert h.receive(id, r#"["2","6","public","stop",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("phx_close")
+        assert !h.joined(id, "public")
+    }
+}
+
+test "a slow peer is marked for disconnection without affecting unrelated subscribers" {
+    provide { Rooms } {
+        let h = Hub.new(Limits { queue_packets: 1, message_bytes: 64 })
+        let slow = h.connect(Connect { target: "slow" })?
+        let ready = h.connect(Connect { target: "ready" })?
+        let join = r#"["1","1","public","phx_join",{}]"#
+        assert h.receive(slow, join, false) == .Accepted
+        assert h.receive(ready, join, false) == .Accepted
+        assert next_text(mut h, ready).contains("ok")
+        let before = h.queued_bytes(slow)
+        let result = h.broadcast("public", .None, Push { event: "notice" })?
+        assert result.delivered == 1 && result.refused == 1
+        assert h.full(slow) && !h.full(ready)
+        assert h.queued_bytes(slow) == before
+        assert h.receive(slow, join, false) == .Full
+        assert next_text(mut h, ready).contains("notice")
+        assert h.queued_bytes(ready) == 0
+        assert h.receive(ready, "bad", false) == .Malformed
+        let large = Vec.filled<u8>(65, 0)
+        assert h.receive(ready, large, true) == .TooLarge
+        assert h.disconnect(slow)
+        assert h.members("public").len() == 1
+    }
+}
+
+test "byte limits apply independently and a rejected presence has no leftover membership" {
+    provide { Rooms } {
+        let h = Hub.new(Limits { queue_bytes: 16 })
+        let id = h.connect(Connect { target: "reader" })?
+        let join = r#"["1","1","room:1","phx_join",{}]"#
+        assert h.receive(id, join, false) == .Full
+        assert h.queued_bytes(id) == 0
+        assert h.disconnect(id)
+        let other = Hub.new(Limits { metadata_bytes: 1 })
+        let peer = other.connect(Connect { target: "reader" })?
+        assert other.receive(peer, join, false) == .Accepted
+        assert next_text(mut other, peer).contains("invalid presence")
+        assert !other.joined(peer, "room:1")
+    }
+}
+
+test "mailbox notifications coalesce, survive queue pressure and clear on disconnect" {
+    provide { Rooms } {
+        let h = Hub.new(Limits { queue_packets: 2 })
+        let id = h.connect(Connect { target: "reader" })?
+        let beat = r#"[null,"1","phoenix","heartbeat",{}]"#
+        assert h.changed().len() == 0
+        assert h.receive(id, beat, false) == .Accepted
+        assert h.receive(id, beat, false) == .Accepted
+        assert h.changed().len() == 1 && h.changed()[0] == id
+        h.acknowledge()
+        assert h.changed().len() == 0
+        assert h.queued_bytes(id) > 0
+        assert h.receive(id, beat, false) == .Full
+        assert h.changed().len() == 1
+        assert h.disconnect(id)
+        assert h.changed().len() == 0
+    }
+}
+
+test "prepared frames check the receiving hub's limits and live membership on every dispatch" {
+    provide { Rooms } {
+        let h = Hub.new(Limits { message_bytes: 40 })
+        let id = h.connect(Connect { target: "reader" })?
+        let join = prepare(r#"["1","1","public","phx_join",{}]"#, false, 128)?
+        let echo = prepare(r#"["1","2","public","echo",{}]"#, false, 128)?
+        let stale = prepare(r#"["1","3","public","echo",{}]"#, false, 128)?
+        let large = prepare(r#"["1","4","public","echo",{"data":"must be discarded"}]"#, false, 128)?
+        assert h.receive_prepared(id, move join) == .Accepted
+        assert h.receive_prepared(id, move echo) == .Accepted
+        assert h.receive_prepared(id, move large) == .TooLarge
+        assert next_text(mut h, id).contains("ok")
+        assert next_text(mut h, id) == r#"["1",null,"public","changed",{}]"#
+        assert h.pop(id).is_none()
+        assert h.receive(id, r#"["5","5","public","phx_join",{}]"#, false) == .Accepted
+        assert h.receive_prepared(id, move stale) == .Ignored
+        assert h.disconnect(id)
+        let offline = prepare(r#"[null,"6","phoenix","heartbeat",{}]"#, false, 128)?
+        assert h.receive_prepared(id, move offline) == .Offline
+    }
+}

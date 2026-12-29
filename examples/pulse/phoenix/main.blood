@@ -1,0 +1,142 @@
+namespace phxboard
+
+@derive(Eq, Copy)
+priv enum Mode { Native, Socket, Polling, Automatic, External }
+
+priv struct Assets {
+    mode: Mode
+    team: bool = false
+    css: str
+    observer_template: views.Template
+    bootstrap: str = ""
+    script: str = "/log.js"
+    uploader: str = ""
+    phoenix: str = ""
+    liveview: str = ""
+}
+
+/// Only the opt-in module gets a release path. The server never interprets
+/// a request path as an asset filename.
+priv fn script_path(mode: Mode, release: str) -> Option<str> {
+    if mode == .Native || release.is_empty() { return .Some("/log.js") }
+    if release.len() > 64 { return .None }
+    for i in 0..release.len() {
+        let c = release.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+                c >= '0' && c <= '9' || c == '-' || c == '_') { return .None }
+    }
+    .Some("/assets/log-${release}.js")
+}
+
+priv fn load(mode: Mode, dir: str) -> Assets needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, views.TemplateError } {
+    let observer = observer_template(std.sys.Fs.read_text("$dir/observer.html")?)?
+    let assets = Assets { mode, css: std.sys.Fs.read_text("$dir/log.css")?, observer_template: move observer }
+    if mode == .External { assets.uploader = std.sys.Fs.read_text("$dir/external.js")? }
+    if mode != .Native {
+        assets.bootstrap = std.sys.Fs.read_text("$dir/log.js")?
+        assets.phoenix = std.sys.Fs.read_text("$dir/node_modules/phoenix/priv/static/phoenix.mjs")?
+        assets.liveview = std.sys.Fs.read_text("$dir/node_modules/phoenix_live_view/priv/static/phoenix_live_view.esm.js")?
+    }
+    assets
+}
+
+priv fn mode_arg() -> Option<Mode> needs { std.sys.Env } {
+    let args = std.os.args()
+    if args.is_empty() { return .Some(.Native) }
+    if args.len() != 1 { return .None }
+    match args[0] {
+        "--javascript" => .Some(.Socket),
+        "--auto-upload" => .Some(.Automatic),
+        "--external-upload" => .Some(.External),
+        "--long-poll" => .Some(.Polling),
+        _ => .None,
+    }
+}
+
+priv fn serve(bus: publisher.Publisher, store: pulse.Owners<Board>, assets: Assets, port: u16) needs {
+    std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { pulse.TaskError, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, socket.Configuration } {
+    let mode = assets.mode
+    let options = socket.Options {
+        websocket: "/live/websocket", longpoll: if mode == .Polling { "/live/longpoll" } else { "" },
+        // Same-origin GET polling has no Origin header. The application
+        // checks Sec-Fetch-Site for this specific route in Room.connect.
+        require_origin: mode != .Polling,
+        http_body_bytes: 16384,
+        channels: channels.Limits { message_bytes: 8192, queue_bytes: 524288 },
+    }
+    let workers = http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: 16 } }
+    let owner = std.sync.Shared.new_mutex(store.share())
+    defer std.sync.Shared.release_mutex_with(move owner, |move handle: pulse.Owners<Board>| { handle.release() })
+    let census = new_census(assets.team)
+    defer release_census(move census)
+    let listener = http.listen(port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let jobs = pulse.Jobs.new<SurveyWork, SurveyAnswer>(32, 30000)?
+    defer jobs.release()
+    let controls = std.sync.Shared.new_mutex(jobs.control())
+    defer std.sync.Shared.release_mutex_with(move controls, |move handle: pulse.JobControl<SurveyWork, SurveyAnswer>| {
+        handle.release()
+    })
+    provide {
+        Pages(owner, assets, bus, census.record, controls), Room(store, port, mode, bus, jobs, census),
+        Reports(store, jobs, census, bus), channels.Calls.Ignore, channels.Guard.Allow,
+    } {
+        if mode == .Native {
+            bus.serve_on(listener, signals, options, workers)?
+        } else {
+            let readers = jobs.workers()
+            defer pulse.release_workers(move readers)
+            scope {
+                let worker = fork {
+                    pulse.run_worker_ready(readers, { _, input => survey_run(input) },
+                        { _, input => survey_notify(bus, input) })
+                }
+                defer {
+                    jobs.close()
+                    std.tasks.Task.join_ok<()>(move worker)
+                }
+                bus.serve_on(listener, signals, options, workers)?
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 fails {
+    publisher.Invalid, std.sys.IoError, std.Malformed, views.TemplateError, pulse.Error, pulse.TaskError, http.RouteConflict, socket.Configuration, http.WorkerLimitExceeded,
+} {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let port = std.num.parse_u64(std.sys.Env.var("BLOOD_PORT") ?? "4200") ?? 0
+        if port == 0 || port > 65535 {
+            std.sys.Stdio.eprintln("BLOOD_PORT must be between 1 and 65535")
+            return 2
+        }
+        let mode = mode_arg() ?? {
+            std.sys.Stdio.eprintln("usage: phxboard [--javascript | --long-poll | --auto-upload | --external-upload]")
+            return 2
+        }
+        let script = script_path(mode, std.sys.Env.var("PHXBOARD_RELEASE") ?? "") ?? {
+            std.sys.Stdio.eprintln("PHXBOARD_RELEASE accepts up to 64 ASCII letters, digits, underscores or hyphens")
+            return 2
+        }
+        let assets = load(mode, std.sys.Env.var("PHXBOARD_ASSETS") ?? "examples/pulse/phoenix")?
+        assets.script = move script
+        assets.team = match std.sys.Env.var("PHXBOARD_TEAM") ?? "0" {
+            "1" => true, "0" => false,
+            _ => {
+                std.sys.Stdio.eprintln("PHXBOARD_TEAM accepts 1 to enable the shared team survey or 0 to disable it")
+                return 2
+            },
+        }
+        let store = pulse.Owners.new<Board>(128, 1200000, 1, .Collect)?
+        defer store.release()
+        let bus = publisher.Publisher.new(publisher.Config {
+            messages: 64, bytes: 65536, batch: 8, timers: 128, timer_bytes: 65536,
+        })?
+        defer bus.release()
+        serve(bus, store, assets, port.to_u16())?
+        0
+    }
+}

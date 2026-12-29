@@ -1,0 +1,113 @@
+namespace channels
+
+priv struct TableLink {
+    secure: bool = true
+    table: pubsub.PeerRoutes
+    seen: Map<u64, Vec<str>> = Map.new()
+    refused: Vec<pubsub.Origin> = []
+    resets: u64 = 0
+}
+
+impl pubsub.Routed for TableLink {
+    fn routes(link: Self) -> pubsub.PeerRoutes { link.table.clone() }
+}
+
+impl pubsub.Directed for TableLink {
+    fn publish_to(mut _link: Self, _peer: pubsub.Origin, move _p: pubsub.Publication) -> bool { false }
+}
+
+impl pubsub.Backend for TableLink {
+    fn profile(link: Self) -> pubsub.Profile {
+        pubsub.Profile {
+            source: pubsub.Origin { node: 1, incarnation: 11 }, authenticated: link.secure, routed: true,
+            frame_bytes: 1024, snapshot: pubsub.BufferLimits { messages: 1, bytes: 1024 },
+        }
+    }
+    fn publish(mut link: Self, move _p: pubsub.Publication) { link.resets += 1 }
+    fn initialize(mut link: Self, remote: pubsub.Origin, packets: [pubsub.Publication]) -> bool {
+        let topics: Vec<str> = []
+        for packet in packets {
+            if !link.table.permits(remote.node, packet) { return false }
+            topics.push(packet.topic.clone())
+        }
+        link.seen.insert(remote.node, move topics)
+        true
+    }
+    fn reject(mut link: Self, remote: pubsub.Origin) { link.refused.push(remote) }
+    fn reset(mut link: Self) { link.resets += 1 }
+}
+
+priv fn tables() -> TableLink fails { pubsub.RouteError } {
+    TableLink { table: pubsub.PeerRoutes.only([
+        pubsub.PeerRoute { node: 2, topics: [.Exact("room:1")] },
+        pubsub.PeerRoute { node: 3, topics: [.Prefix("room:2")] },
+        pubsub.PeerRoute { node: 4 },
+    ])? }
+}
+
+test "snapshot budgets cover only topics for the authenticated destination, including after restart" {
+    provide { Rooms } {
+        let h = Hub.new(Limits {})
+        let link = tables()?
+        assert !Hub.use_backend<TableLink>(mut h, link)
+        assert !Hub.use_direct_backend<TableLink>(mut h, link)
+        link.secure = false
+        assert !Hub.use_routed_backend<TableLink>(mut h, link)
+        link.secure = true
+        assert Hub.use_routed_backend<TableLink>(mut h, link)
+        let id = h.connect(Connect { target: "sam" })?
+        assert h.receive(id, JOIN_ROOM, false) == .Accepted
+        assert h.receive(id, JOIN_OTHER, false) == .Accepted
+        assert h.receive(id, r#"["3","3","room:hidden","phx_join",{}]"#, false) == .Accepted
+        assert h.local_snapshot().is_none() && h.local_snapshot_for(5).is_none()
+        let a = pubsub.Origin { node: 2, incarnation: 22 }
+        let b = pubsub.Origin { node: 3, incarnation: 33 }
+        let quiet = pubsub.Origin { node: 4, incarnation: 44 }
+        let unknown = pubsub.Origin { node: 5, incarnation: 55 }
+        let all: Vec<pubsub.Change> = [.Up(a), .Up(b), .Up(quiet), .Up(unknown)]
+        assert Hub.apply_changes<TableLink, pubsub.Change>(mut h, mut link, move all)
+        assert h.remote_count() == 3 && link.refused == [unknown]
+        assert link.seen.get(2)? == ["room:1"] && link.seen.get(3)? == ["room:2"]
+        assert link.seen.get(4)?.is_empty()
+        let replacement = pubsub.Origin { node: 2, incarnation: 23 }
+        assert Hub.apply_changes<TableLink, pubsub.Change>(mut h, mut link, [.Down(a), .Up(replacement)])
+        assert h.remote_count() == 3 && link.seen.get(2)? == ["room:1"]
+        assert h.destinations("room:1") == [replacement] && h.destinations("room:20") == [b]
+        assert h.destinations_at_most(2).is_none() && h.destinations_at_most(0, "private").is_some()
+        assert h.destinations_at_most(1, "room:1").is_some()
+        let event = Push { event: "changed" }
+        assert h.broadcast_to(a, "room:1", event) == .Stale
+        assert h.broadcast_to(replacement, "room:2", event) == .Unavailable
+        assert h.broadcast_to(quiet, "room:1", event) == .Unavailable && !h.has_publications()
+        assert h.broadcast_to(replacement, "room:1", event) == .Queued
+    }
+}
+
+test "a local topic cannot overflow the shared outbox or inject messages through a blocked peer" {
+    provide { Rooms } {
+        let h = Hub.new(Limits {})
+        let link = tables()?
+        assert Hub.use_routed_backend<TableLink>(mut h, link, Replication { allow_disconnect: true })
+        let broker = pubsub.Broker.new(pubsub.Selection { topics: ["room:2"] })?
+        defer broker.release()
+        assert broker.subscribe(0, "room:2") == .Added && h.watch_broadcasts(broker.selection())
+        assert h.enable_disconnects() && h.attach(2, 22)
+        let id = h.connect(Connect { target: "reader" })?
+        assert h.receive(id, JOIN_OTHER, false) == .Accepted
+        let _ = h.pop(id)
+        let _ = h.pop(id)
+        let data = Push { event: "large", payload: Payload.binary(Vec.filled<u8>(1025, 5)) }
+        assert h.broadcast("room:2", .None, data)?.delivered == 1
+        let _ = h.pop(id)
+        assert h.has_broadcasts() && !h.has_publications()
+        h.collect_broadcasts(broker)
+        assert broker.receive(0) is .Message(m) && m.publication.event == "large"
+        assert h.publish_disconnect("room:1") && !h.has_publications()
+        assert Hub.flush_direct_backend<TableLink>(mut h, mut link) && link.resets == 0
+        let packet = pubsub.Publication { topic: "room:2", event: "private", body: [123u8, 125u8] }
+        assert h.relay(2, 22, packet.clone()) && h.pop(id).is_none() && !h.has_broadcasts()
+        assert h.attach(3, 33)
+        assert h.relay(3, 33, move packet) && next_text(mut h, id).contains("private")
+        assert h.has_broadcasts()
+    }
+}

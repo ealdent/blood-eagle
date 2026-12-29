@@ -1,0 +1,143 @@
+namespace phxview
+
+test "rendered element selection decodes text, matches class tokens and triggers the actual binding" {
+    let command = Actions.new()
+    command.focus("notice")?
+    command.push("save", "notice")?
+    let click = command.encode()
+    let body = html.strict"""
+        <button class="small   tools active" data-action="save &amp; close" data-ready=""
+            value="a" phx-value-key="1" phx-click="$click"> Save
+            <span>coast &amp; <b>marsh</b></span> now </button>
+        <button class="tools-extra" data-action="save &amp; close" phx-click="later">Save later</button>
+        <button class="tools" data-ready="" phx-click="open">Reopen</button>
+        """?
+    let client = controls_client(body)?
+    let query = ElementQuery { tag: "button", text: .Some("Save") }
+    assert client.count_elements(query)? == 2 && client.has_element(query)?
+    assert client.count_elements(ElementQuery { tag: "button", class_name: "tools" })? == 2
+    assert client.count_elements(ElementQuery { tag: "button", present: ["data-ready"] })? == 2
+    assert (try client.element(query)) is .Err(.DuplicateItem)
+    assert (try client.trigger_element(query)) is .Err(.DuplicateItem)
+    query.class_name = "tools"
+    query.present = ["phx-click"]
+    query.attrs = [("data-action", "save & close"), ("data-ready", "")]
+    let selected = client.element(query)?
+    assert selected.tag == "button" && selected.component == "toolbar" && selected.row.is_empty()
+    assert selected.text == "Save coast & marsh now" && selected.attr("data-action") == .Some("save & close")
+    assert selected.attr("id").is_none() && !selected.disabled
+    let request = client.trigger_element(query)?
+    assert request.payload.get("cid")?.as_u64() == client.id("editor")
+    assert request.payload.get("event")?.as_str() == .Some("save")
+    assert request.payload.get("value")?.get("key")?.as_str() == .Some("1")
+    query.exact = true
+    assert !client.has_element(query)?
+    query.text = .Some(selected.text.clone())
+    assert read_element(body, query)?.text == selected.text
+    query.attrs = [("missing", "")]
+    assert !client.has_element(query)?
+    query.class_name = "tools active"
+    assert (try client.count_elements(query)) is .Err(.InvalidCommand)
+}
+
+test "rendered element selection sees disabled controls but refuses their events" {
+    let client = controls_client(html.strict"""
+        <fieldset disabled>
+          <legend><button phx-keydown="cancel" phx-key="Escape">Cancel</button></legend>
+          <button phx-click="go">Go</button>
+          <input name="title" phx-focus="edit">
+        </fieldset>
+        <button phx-click="other" disabled>Other</button>
+        """?)?
+    let cancel = ElementQuery { tag: "button", text: .Some("Cancel") }
+    assert !client.element(cancel)?.disabled
+    let key = client.trigger_element(cancel, .Keydown, ControlInput { key: "Escape" })?
+    assert key.payload.get("event")?.as_str() == .Some("cancel")
+    for name in ["Go", "Other"] {
+        let query = ElementQuery { tag: "button", text: .Some(name.clone()) }
+        assert client.element(query)?.disabled
+        assert (try client.trigger_element(query)) is .Err(.InvalidCommand)
+    }
+    let field = client.element(ElementQuery { tag: "input" })?
+    assert field.text.is_empty() && field.attr("name") == .Some("title") && field.disabled
+    client.disconnect()
+    assert (try client.has_element(cancel)) is .Err(.NotJoined)
+    assert (try client.element(cancel)) is .Err(.NotJoined)
+    assert (try client.trigger_element(cancel)) is .Err(.NotJoined)
+}
+
+test "rendered element selection excludes inactive contents and independent roots" {
+    let page = html.strict"""
+        <section>
+          <template><button phx-click="hidden">Outside</button></template>
+          <noscript>Ordinary</noscript>
+          <div id="child" data-phx-session="ticket" data-phx-parent-id="shelf">
+            <div><button phx-click="child">Outside</button></div>
+          </div>
+          <p>Below <span>sea</span><em>level</em><!--hidden-->&amp;lt;</p>
+        </section>
+        """?
+    let client = controls_client(page)?
+    let query = ElementQuery { tag: "button" }
+    assert !client.has_element(query)?
+    let text = client.element(ElementQuery { tag: "section" })?
+    assert text.text == "Below sealevel&lt;"
+    let raw = r#"Example <span>label</span><!-- </section> --> &amp; <i>value</i></section>"#
+    assert element_caption(raw, 0, "section", true)? == "Example label & value"
+    let malformed = try element_caption("abc<span></span>", 0, "section", true)
+    assert malformed is .Err(.MalformedMarkup)
+    let native = ElementQuery { tag: "noscript" }
+    assert !client.has_element(native)? && read_element(page, native)?.text == "Ordinary"
+    let wrong = ElementQuery { tag: "section", component: "toolbar" }
+    assert (try read_element(page, wrong)) is .Err(.Unsupported)
+}
+
+test "rendered element selection follows native and live links without an id" {
+    let path = "/books?tag=coast&tag=tern#results"
+    let attrs = link_attrs(path, .Patch, .Replace)?
+    let page = html.strict"""
+        <a $attrs>Browse <span>coast</span></a>
+        <a href="/help">Help</a>
+        """?
+    let client = controls_client(page)?
+    let coast = ElementQuery { tag: "a", text: .Some("coast") }
+    let plain = read_link_element(page, coast)?
+    let live = client.link_element(coast)?
+    assert plain.kind == .Redirect && plain.path == path
+    assert live.kind == .Patch(.Replace) && live.path == plain.path
+    assert (try client.link_element(ElementQuery { tag: "a" })) is .Err(.DuplicateItem)
+    assert (try client.link_element(ElementQuery { tag: "button" })) is .Err(.UnknownTarget)
+}
+
+test "rendered element selection follows a stream row across edits and stops on removal" {
+    let stream = Stream.new("weather", "observations", "records")?
+    let page = stream_fixture(stream)?
+    let wire = Projection.mount("weather", page)?
+    let client = TestClient.new("weather")?
+    let seed = stream.batch()
+    for n in 1..3 {
+        seed.insert("r$n", html.strict"""
+            <button phx-click="show" phx-target="#weather-observations" phx-value-id="$n">Show</button>
+            """?)?
+    }
+    let _ = client.accept(channels.Join { accept: true, response: wire.join_stream_payload(page, [seed])? })?
+    let query = ElementQuery { tag: "button", component: "observations", text: .Some("Show") }
+    assert client.count_elements(query)? == 2
+    query.row = "r2"
+    let prior = client.element(query)?
+    assert prior.row == "r2" && prior.attr("phx-value-id") == .Some("2")
+    let click = client.trigger_element(query)?
+    assert click.payload.get("cid")?.as_u64() == client.id("observations")
+    assert click.payload.get("value")?.get("id")?.as_str() == .Some("2")
+    let edits = stream.batch()
+    edits.update("r2", html.strict"<button phx-click=\"open\">Show</button>"?)?
+    let _ = client.reply(wire.stream_payload(page, [edits])?)?
+    let next = client.trigger_element(query)?
+    assert next.payload.get("event")?.as_str() == .Some("open")
+    assert next.payload.get_view("cid").is_none() && prior.attr("phx-click") == .Some("show")
+    let drop = stream.batch()
+    drop.delete("r2")?
+    let _ = client.reply(wire.stream_payload(page, [drop])?)?
+    assert !client.has_element(query)?
+    assert (try client.trigger_element(query)) is .Err(.UnknownTarget)
+}

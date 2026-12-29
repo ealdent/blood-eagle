@@ -1,0 +1,107 @@
+namespace socket
+
+test "origin policies select a scheme or opt out of implicit Host matching" {
+    let host = "books.example:8443"
+    for policy in [OriginPolicy.Host, OriginPolicy.HttpHost, OriginPolicy.HttpsHost, OriginPolicy.Listed] {
+        let options = Options { origin_policy: policy, allowed_origins: ["https://read.example"] }
+        options.validate()?
+        assert options.allows_origin(host, .None)
+        options.require_origin = true
+        assert !options.allows_origin(host, .None)
+        assert options.allows_origin(host, .Some("https://read.example"))
+        assert !options.allows_origin(host, .Some("https://nested.read.example"))
+        assert !options.allows_origin(host, .Some("https://books.example"))
+        assert !options.allows_origin(host, .Some("ftp://$host"))
+        assert !options.allows_origin(host, .Some("null"))
+        assert options.allows_origin(host, .Some("http://$host")) == (policy == .HttpHost || policy == .Host)
+        assert options.allows_origin(host, .Some("https://BOOKS.example:8443")) == (policy == .HttpsHost || policy == .Host)
+    }
+}
+
+test "subdomain matches require a complete label and the same scheme and port" {
+    let options = Options {
+        origin_policy: .Listed, require_origin: true,
+        allowed_subdomains: ["https://books.example:8443", "http://local.example"],
+    }
+    options.validate()?
+    for good in ["https://books.example:8443", "https://one.two.books.example:8443", "http://editor.local.example"] {
+        assert options.allows_origin("listener.example", .Some(good.clone()))
+    }
+    for bad in ["https://books.example", "http://books.example:8443", "https://one.books.example:8444",
+        "https://notbooks.example:8443", "https://one.books.example:8443/path", "https://u@one.books.example:8443",
+        "https://one..books.example:8443", "https://-bad.books.example:8443", "https://*.books.example:8443",
+        "http://local.example.invalid", "https://editor.local.example", "http://.local.example"] {
+        assert !options.allows_origin("listener.example", .Some(bad.clone()))
+    }
+}
+
+test "startup validates canonical configured origins and DNS-only subdomain parents" {
+    let empty = Options { origin_policy: .Listed }
+    assert (try empty.validate()).err() == .Some(.InvalidOrigin)
+    let local = Options { allowed_origins: [
+        "https://[::1]:8443", "http://127.0.0.1", "https://127.example", "https://xn--bcher-kva.example",
+        "http://[2001:db8::1]", "https://[::ffff:c000:201]:8080", "https://a_b.local", "http://local.",
+    ] }
+    local.validate()?
+    for name in local.allowed_origins { assert local.allows_origin("", .Some(name.clone())) }
+    assert !local.allows_origin("", .Some("https://[::1]"))
+    assert !local.allows_origin("", .Some("http://[::1]:8443"))
+    assert !local.allows_origin("", .Some("http://local"))
+    for bad in ["*", "http://", "https://x.invalid/", "https://a@x.invalid", "https://a.invalid?",
+        "https://a.invalid#fragment", "ftp://files.invalid", "https://*.example", "https://books.invalid:443",
+        "https://example:0", "https://example:088", "https://user@example:123", "https://books..example",
+        "https://0x7f000001", "https://127.1", "https://0177.0.0.1", "https://example.22",
+        "https://[::1]:443", "http://[::1]:80", "https://[::1]:044", "https://[::1]:65536",
+        "https://[2001:DB8::1]", "https://[::1", "http://[::1]x", "http://[::1]@test",
+        "https://[v2.abcd]", "https://b%C3%BCcher.example", "https://bücher.example"] {
+        let options = Options { allowed_origins: [bad.clone()] }
+        assert (try options.validate()).err() == .Some(.InvalidOrigin)
+    }
+    for bad in ["http://127.0.0.1", "https://[::1]", "https://a..example", "https://*.example",
+        "http://a_b.local", "https://example.", "http://[2001:db8::1]:9443"] {
+        let options = Options { allowed_subdomains: [bad.clone()] }
+        assert (try options.validate()).err() == .Some(.InvalidOrigin)
+    }
+}
+
+test "named origin rules replace listener settings for both transports and validate at compilation" {
+    let public = "https://public.example"
+    let desk = "https://[2001:db8::1]:8443"
+    let rules = OriginRules { allowed_origins: [desk.clone()], allowed_subdomains: ["https://staff.example"] }
+    let shared = Paths.compile([
+        Mount.at("public", "/socket"),
+        Mount.at("reader", "/reader/{name}", .Some(move rules)),
+        Mount { name: "ops", longpoll: "/ops", origins: .Some(OriginRules { policy: .HttpsHost }) },
+    ])?
+    let options = Options { mounts: .Some(move shared), allowed_origins: [public.clone()] }
+    options.validate()?
+    for tail in ["websocket", "longpoll"] {
+        let root = "/socket/$tail"
+        let named = "/reader/sam/$tail"
+        assert options.allows_origin_at(root, "localhost", .None)
+        assert options.allows_origin_at(root, "localhost", .Some(public.clone()))
+        assert !options.allows_origin_at(root, "localhost", .Some(desk.clone()))
+        assert !options.allows_origin_at(named, "localhost", .None)
+        assert !options.allows_origin_at(named, "localhost", .Some(public.clone()))
+        assert !options.allows_origin_at(named, "localhost", .Some("https://localhost"))
+        assert options.allows_origin_at(named, "localhost", .Some("https://one.staff.example"))
+        assert options.allows_origin_at(named, "localhost", .Some(desk.clone()))
+        assert !options.allows_origin_at(named, "localhost", .Some("https://[2001:db8::1]"))
+    }
+    assert !options.allows_origin_at("/unknown", "localhost", .None)
+    assert !options.allows_origin_at("/socket/websocket?x", "localhost", .None)
+    assert options.allows_origin_at("/ops", "desk", .Some("https://desk"))
+    assert !options.allows_origin_at("/ops", "desk", .Some("http://desk"))
+    assert !options.allows_origin_at("/ops", "desk", .None)
+    let unset = Mount.at("empty", "/empty", .Some(OriginRules {}))
+    assert (try Paths.compile([unset])).err() == .Some(.InvalidOrigin)
+    let bad = OriginRules { allowed_origins: ["https://[::1]:443"] }
+    assert (try Paths.compile([Mount.at("bad", "/bad", .Some(bad))])).err() == .Some(.InvalidOrigin)
+}
+
+test "default socket path origin lookup refuses unrelated and disabled paths" {
+    let settings = Options { longpoll: "" }
+    assert settings.allows_origin_at("/socket/websocket", "localhost", .Some("http://localhost"))
+    assert !settings.allows_origin_at("/socket/longpoll", "localhost", .None)
+    assert !settings.allows_origin_at("", "localhost", .None)
+}

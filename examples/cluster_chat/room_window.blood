@@ -1,0 +1,153 @@
+namespace cluster_chat
+
+// The companion to room_profile.blood measures every departure on each
+// owner. Keep the original single-threshold fixture unchanged.
+priv const WINDOW_HIGH: u64 = 80
+priv const WINDOW_LOW: u64 = 16
+
+@derive(Copy, std.Json)
+priv struct Slowest {
+    paired_ns: u64 = 0
+    paired_at: u64 = 0
+    local_ns: u64 = 0
+    local_at: u64 = 0
+    replica_ns: u64 = 0
+    replica_at: u64 = 0
+}
+
+@derive(std.Json)
+priv struct WindowCost {
+    rooms: u64
+    peak_per_room: u64
+    remaining_per_room: u64
+    wide: bool
+    status: bool
+    live: u64
+    heap_bytes: u64
+    allocations: u64
+    rss_before: Option<u64>
+    rss_after: Option<u64>
+    peak_rss: Option<u64>
+    duration_ns: u64
+    slowest: Vec<Slowest>
+    // Room-major. One quadruple per departure from 80 through 16
+    // survivors, in order. The last two counters include both owners.
+    samples: Vec<u64>
+}
+
+priv fn observe(mut slow: Slowest, left: u64, local_ns: u64, replica_ns: u64) {
+    let paired = local_ns + replica_ns
+    if paired > slow.paired_ns || slow.paired_at == 0 {
+        slow.paired_ns = paired
+        slow.paired_at = left
+    }
+    if local_ns > slow.local_ns || slow.local_at == 0 {
+        slow.local_ns = local_ns
+        slow.local_at = left
+    }
+    if replica_ns > slow.replica_ns || slow.replica_at == 0 {
+        slow.replica_ns = replica_ns
+        slow.replica_at = left
+    }
+}
+
+// Removing IDs in ascending order swaps the high tail into the vacated
+// prefix. Once half the room has left, all further removals trim the
+// tail. Check the surviving order and references independently of either
+// owner, after the allocation and RSS measurements.
+priv fn window_agrees(
+    tracker: presence.Tracker, peer: presence.Replica, topic: str,
+    keep: u64, peak: u64, offset: u64, origin: u64, status: bool,
+) -> bool {
+    let local = tracker.list(topic)
+    let remote: Map<str, presence.Group> = Map.new()
+    peer.append(topic, mut remote)
+    if local.len() != keep || std.json.encode(local) != std.json.encode(remote) { return false }
+    for i in 0..keep {
+        let id = peak - 1 - i
+        let serial = offset + id + 1
+        if local.keys_view()[i] != "reader-$id" { return false }
+        let group = local.values_view()[i]
+        if group.metas.len() != 1 { return false }
+        if status {
+            let .Some(field) = group.metas[0].get_view("status") else { return false }
+            let .Str { value: reading } = field else { return false }
+            if reading != "reading" || group.metas[0].len() != 2 { return false }
+        } else if group.metas[0].len() != 1 { return false }
+        let .Some(value) = group.metas[0].get_view("phx_ref") else { return false }
+        let .Str { value: reference } = value else { return false }
+        if reference != "$origin.$origin.$serial" { return false }
+    }
+    true
+}
+
+priv fn profile_window() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let rooms = 128u64
+    let keep = 8u64
+    let peak = std.num.parse_u64(std.sys.Env.var("BLOOD_ROOM_PEAK") ?? "1024") ?? return 2
+    if peak <= WINDOW_HIGH || peak > 4096 { return 2 }
+    let wide = std.sys.Env.var("BLOOD_ROOM_WIDE") == .Some("1")
+    let status = std.sys.Env.var("BLOOD_ROOM_STATUS") == .Some("1")
+    let origin = if wide { std.u64.MAX } else { 1u64 }
+    let bound = peak + keep * (rooms - 1)
+    let slowest = Vec.with_capacity<Slowest>(rooms)
+    // Touch the sample buffer before reading RSS or heap counters.
+    let samples = Vec.filled<u64>(rooms * (WINDOW_HIGH - WINDOW_LOW + 1) * 4, 1)
+    let at = 0u64
+    let rss_before = std.perf.rss_bytes()
+    let heap_start = std.perf.heap_bytes()
+    let alloc_start = std.perf.heap_allocs()
+    let start = std.perf.now_ns()
+    let tracker = presence.Tracker.new(presence.Limits { membership: pubsub.Limits { subscribers: bound } })
+    if !tracker.set_origin(origin, origin) { return 2 }
+    let peer = presence.Replica.new(origin, origin, presence.ReplicaLimits { per_topic: peak, records: bound })
+    for i in 0..rooms {
+        let topic = "books-$i"
+        let offset = i * peak
+        let slow = Slowest {}
+        for index in 0..peak {
+            let fields: Map<str, std.json.Value> = Map.new()
+            if status { fields.insert("status", .Str { value: "reading" }) }
+            let join = tracker.track(topic, offset + index, "reader-$index", move fields) ?? return 2
+            peer.apply_owned(topic, move join) ?? return 2
+        }
+        for index in 0..peak-keep {
+            let remaining = peak - 1 - index
+            let bytes = std.perf.heap_bytes()
+            let allocs = std.perf.heap_allocs()
+            let before = std.perf.now_ns()
+            let .Some(left) = tracker.untrack(topic, offset + index) else { return 2 }
+            let between = std.perf.now_ns()
+            peer.apply_owned(topic, move left) ?? return 2
+            let after = std.perf.now_ns()
+            let local_ns = between - before
+            let replica_ns = after - between
+            observe(mut slow, remaining, local_ns, replica_ns)
+            if remaining >= WINDOW_LOW && remaining <= WINDOW_HIGH {
+                samples[at] = local_ns
+                samples[at + 1] = replica_ns
+                samples[at + 2] = std.perf.heap_allocs() - allocs
+                samples[at + 3] = std.perf.heap_bytes() - bytes
+                at += 4
+            }
+        }
+        slowest.push(slow)
+    }
+    let duration_ns = std.perf.now_ns() - start
+    let heap_bytes = std.perf.heap_bytes() - heap_start
+    let allocations = std.perf.heap_allocs() - alloc_start
+    let rss_after = std.perf.rss_bytes()
+    let peak_rss = std.perf.peak_rss_bytes()
+    let live = peer.count()
+    if at != samples.len() || tracker.topics().len() != rooms || live != keep * rooms { return 2 }
+    for i in 0..rooms {
+        if !window_agrees(tracker, peer, "books-$i", keep, peak, i * peak, origin, status) { return 2 }
+    }
+    let result = WindowCost {
+        rooms, peak_per_room: peak, remaining_per_room: keep, wide, status, live,
+        heap_bytes, allocations, rss_before, rss_after, peak_rss, duration_ns,
+        slowest: move slowest, samples: move samples,
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str(std.json.encode(result)))?
+    0
+}

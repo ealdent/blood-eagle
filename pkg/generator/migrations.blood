@@ -1,0 +1,88 @@
+namespace generator
+
+/// Maximum bytes of SQL for each database dialect. The plan embeds
+/// application-owned text without opening the application's database.
+pub const MAX_MIGRATION_BYTES: u64 = 262144
+
+@derive(std.Json, Eq, Show)
+pub struct MigrationInfo {
+    pub version: u64,
+    pub name: str,
+    pub source: str,
+}
+
+priv fn migration_file(label: str) -> str { "eagle_migration_$label.blood" }
+
+/// Inventory the declarations in generation order. Version numbers are
+/// the original feature slots, including gaps for web and external tables.
+pub fn migrations(p: Project) -> Vec<MigrationInfo> fails { Error } {
+    p.validate()?
+    let entries: Vec<MigrationInfo> = []
+    for i in 0..p.features.len() {
+        let item = p.features[i]
+        if item.kind == "schema" && !external_table(item) {
+            entries.push(MigrationInfo {
+                version: i + 1, name: "create_${sql_table(item)}",
+                source: domain_file(p, "${snake(item.model)}_schema.blood"),
+            })
+        } else if item.kind == "migration" {
+            entries.push(MigrationInfo {
+                version: i + 1, name: "custom_${item.options[0]}",
+                source: domain_file(p, migration_file(item.options[0])),
+            })
+        }
+    }
+    entries
+}
+
+/// Use a raw string delimiter longer than any terminator in the SQL.
+/// Literal dollar-quoting, comments, interpolation syntax and line endings
+/// survive unchanged. No template expansion ever follows this operation.
+priv fn script_literal(text: str) -> str fails { Error } {
+    if text.len() > MAX_MIGRATION_BYTES || text.trim().is_empty() {
+        fail reject("expected 1 to $MAX_MIGRATION_BYTES bytes of nonblank SQL")
+    }
+    let longest: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 0 { fail reject("NUL in migration SQL") }
+        i += 1
+        if b != '"' { continue }
+        let start = i
+        while i < text.len() && text.byte(i) == '#' { i += 1 }
+        if i - start > longest { longest = i - start }
+    }
+    let hashes = "#"
+    for _ in 0..longest { hashes.push("#") }
+    "r$hashes\"$text\"$hashes"
+}
+
+/// Append a new forward-only migration. Store only its label in the
+/// ledger. As with generated schemas, the compiled source owns the SQL.
+/// A dialect-specific override lets a PostgreSQL application run the
+/// same ordered migrations during its in-memory SQLite tests.
+pub fn migration(p: Project, label: str, script: str, sqlite: Option<str> = .None) -> Plan fails { Error } {
+    p.validate()?
+    if !postgres(p) && sqlite.is_some() { fail reject("--sqlite only applies to PostgreSQL projects") }
+    let next = p.clone()
+    next.features.push(Feature { kind: "migration", options: [label.clone()] })
+    next.validate()?
+    let up = script_literal(script)?
+    let effects = ""
+    if sqlite is .Some(alternate) {
+        effects.push(" needs { sql.Db }")
+        up = "if sql.Db.dialect() == .Postgres {\n            $up\n        } else {\n            ${script_literal(alternate)?}\n        }"
+    }
+    let app = p.data_name()
+    let source = "namespace $app\n\n"
+    source.push("priv fn eagle_step_${label}_sql() -> sql.Migration$effects {\n")
+    source.push("    sql.Migration {\n        version: ${next.features.len()}, name: \"custom_$label\",\n")
+    source.push("        up: $up,\n    }\n}\n")
+    let plan = Plan {}
+    plan.create(domain_file(p, migration_file(label)), move source)
+    if split_layout(p) { update_domain(mut plan, p, next) }
+    else { plan.update(p.file("registry.blood"), registry(p), registry(next)) }
+    plan.update(MANIFEST.clone(), metadata(p), metadata(next))
+    plan
+}

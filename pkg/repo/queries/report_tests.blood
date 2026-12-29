@@ -1,0 +1,148 @@
+namespace queries
+
+priv fn reporting() -> Source fails { Error } {
+    let rules = fields()
+    rules[1].groupable = true
+    rules[1].aggregates = [.CountDistinct]
+    rules[2].groupable = true
+    rules[2].aggregates = [.Count, .Minimum, .Maximum, .Sum, .Average]
+    source<Article>(rules, Limits { keys: 2, rows: 5 })?
+}
+
+@derive(sql.Row, Show, Eq)
+priv struct Breakdown {
+    title: str,
+    entries: i64,
+    dated: i64,
+    earliest: Option<i64>,
+    latest: Option<i64>,
+    total: Option<i64>,
+    mean: Option<f64>,
+}
+
+priv fn by_title() -> Report {
+    Report {
+        group_by: ["title"],
+        measures: [
+            Measure { name: "entries", function: .Count },
+            Measure { name: "dated", function: .Count, field: "date" },
+            Measure { name: "earliest", function: .Minimum, field: "date" },
+            Measure { name: "latest", function: .Maximum, field: "date" },
+            Measure { name: "total", function: .Sum, field: "date" },
+            Measure { name: "mean", function: .Average, field: "date" },
+        ],
+        order: [Sort { field: "entries", direction: .Desc }],
+    }
+}
+
+test "grouped reports preserve scope, group ties and null aggregate semantics in one query" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        fixture()?
+        let set = reporting()?
+        let visible = sql"owner = ${7i64}"
+        let plan = by_title()
+        provide { sql.QueryBudget(1) } {
+            let rows = set.report(visible, [], plan)?.query_as<Breakdown>()?
+            assert sql.QueryBudgetCtrl.used() == 1
+            assert rows.len() == 3
+            assert rows[0].title == "a" && rows[0].entries == 3 && rows[0].dated == 2
+            assert rows[0].earliest == .Some(2001) && rows[0].latest == .Some(2001)
+            assert rows[0].total == .Some(4002) && rows[0].mean == .Some(2001.0)
+            assert rows[1].title == "b" && rows[1].entries == 1 && rows[1].dated == 0
+            assert rows[1].mean.is_none() && rows[1].total.is_none() && rows[1].latest.is_none()
+            assert rows[2].title == "z" && rows[2].dated == 1 && rows[2].entries == 1
+        }
+        let limited = plan.clone()
+        limited.take = .Some(2)
+        let filtered = [compare("date", .AtLeast, sql.int(2000))]
+        let both = sql"owner = ${7i64} OR owner = ${8i64}"
+        let rows = set.report(both, filtered, limited)?.query_as<Breakdown>()?
+        assert rows.len() == 2 && rows[0].title == "a" && rows[0].entries == 2 && rows[1].title == "r"
+        let empty = [compare("title", .Equal, sql.text("missing"))]
+        assert set.report(visible, empty, plan)?.query_as<Breakdown>()?.is_empty()
+        let distinct = Report { measures: [Measure { name: "titles", function: .CountDistinct, field: "title" }] }
+        assert set.report(visible, [], distinct)?.scalar<i64>()? == 3
+        assert set.report(visible, empty, distinct)?.scalar<i64>()? == 0
+    }
+}
+
+@derive(sql.Row)
+priv struct ByDate {
+    date: Option<i64>,
+    title: str,
+    entries: i64,
+}
+
+test "multiple group columns use public result names, physical keys, NULLS LAST and bound inputs" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        fixture()?
+        let set = reporting()?
+        let plan = Report {
+            group_by: ["date", "title"], measures: [Measure { name: "entries", function: .Count }],
+            order: [Sort { field: "date", direction: .Desc }],
+        }
+        let visible = sql"owner = ${7i64}"
+        let rows = set.report(visible, [], plan)?.query_as<ByDate>()?
+        assert rows.len() == 4 && rows[0].date == .Some(2001) && rows[0].entries == 2
+        assert rows[1].date == .Some(2000) && rows[2].date.is_none() && rows[2].title == "a"
+        assert rows[3].date.is_none() && rows[3].title == "b"
+        let filtered = [compare("title", .Equal, sql.text("River's account"))]
+        let query = set.report(visible, filtered, plan)?
+        let (pg, args) = query.build(.Postgres)?
+        assert !pg.contains("River") && pg.contains("$3") && pg.contains("NULLS LAST")
+        assert args == [sql.int(7), sql.text("River's account"), sql.int(5)]
+    }
+}
+
+test "grouping and aggregation are explicit and every output must have one portable SQL name" {
+    let set = reporting()?
+    let all = unrestricted()
+    let plan = by_title()
+    assert (try set.report(sql.frag(""), [], plan)) is .Err(.EmptyScope)
+    assert (try set.report(sql.list<i64>([]), [], plan)) is .Err(.InvalidScope)
+    assert (try schema()?.report(all, [], plan)) is .Err(.Denied)
+    plan.group_by = ["id"]
+    assert (try set.report(all, [], plan)) is .Err(.Denied)
+    plan.group_by = ["owner"]
+    assert (try set.report(all, [], plan)) is .Err(.UnknownField)
+    plan.group_by = ["title", "title"]
+    assert (try set.report(all, [], plan)) is .Err(.DuplicateField)
+    plan.group_by = ["title"]
+    plan.measures[0].name = "TITLE"
+    assert (try set.report(all, [], plan)) is .Err(.DuplicateField)
+    for bad in ["", "two words", "title.x", "123", "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijkl"] {
+        plan.measures[0].name = bad.clone()
+        assert (try set.report(all, [], plan)) is .Err(.InvalidOutput)
+    }
+    plan.measures[0].name = "entries"
+    plan.measures[0].field = "title"
+    assert (try set.report(all, [], plan)) is .Err(.Denied)
+    plan.measures[0].field = ""
+    plan.measures[0].function = .Minimum
+    assert (try set.report(all, [], plan)) is .Err(.InvalidAggregate)
+    plan.measures = []
+    assert (try set.report(all, [], plan)) is .Err(.InvalidAggregate)
+}
+
+test "reports reject unbounded pages and ambiguous or hidden sort keys before querying" {
+    let set = reporting()?
+    let all = unrestricted()
+    let plan = by_title()
+    plan.take = .Some(6)
+    assert (try set.report(all, [], plan)) is .Err(.InvalidSize)
+    plan.take = .Some(0)
+    assert (try set.report(all, [], plan)) is .Err(.InvalidSize)
+    plan.take = .Some(1)
+    plan.order = [Sort { field: "owner" }]
+    assert (try set.report(all, [], plan)) is .Err(.InvalidOrder)
+    plan.order = [Sort { field: "title" }, Sort { field: "title" }]
+    assert (try set.report(all, [], plan)) is .Err(.InvalidOrder)
+    plan.order = []
+    plan.group_by = []
+    assert (try set.report(all, [], plan)) is .Err(.InvalidSize)
+    let wrong = fields()
+    wrong[1].aggregates = [.Average]
+    assert (try source<Article>(wrong)) is .Err(.InvalidAggregate)
+    wrong[1].aggregates = [.Minimum, .Minimum]
+    assert (try source<Article>(wrong)) is .Err(.InvalidAggregate)
+}

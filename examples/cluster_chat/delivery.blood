@@ -1,0 +1,81 @@
+namespace cluster_chat
+
+/// The example uses the public, self-selected display name. Applications
+/// should choose the fields available to their policy when accepting a join.
+priv fn preferences(reader: str, mode: str) -> Option<Map<str, std.json.Value>> {
+    if mode != "normal" && mode != "private" && mode != "muted" && mode != "summary"
+        && mode != "once" && mode != "refresh" { return .None }
+    let assigns: Map<str, std.json.Value> = Map.new()
+    assigns.insert("reader", .Str { value: reader.clone() })
+    assigns.insert("mode", .Str { value: mode.clone() })
+    .Some(move assigns)
+}
+
+// The recipient and the common message outlive this synchronous write.
+// Keep the encoded result, without cloning the input tree for each tab.
+@derive(Copy)
+priv struct Addressed {
+    reader: view str
+    message: view std.json.Value
+}
+
+priv fn outgoing_only(at: u64) -> std.json.Bad {
+    std.json.Bad { at, expected: "an outgoing addressed message", found: .Missing }
+}
+
+impl std.Json for Addressed {
+    fn to_json(body: Self, mut out: [u8], mut at: u64) {
+        std.json.put(mut out, mut at, r#"{"reader":"#)
+        std.json.put_str(mut out, mut at, body.reader)
+        std.json.put(mut out, mut at, r#","message":"#)
+        std.Json.to_json(body.message, mut out, mut at)
+        std.json.put(mut out, mut at, "}")
+    }
+    fn from_json(_bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } { fail outgoing_only(at) }
+    fn from_json_at(_bytes: [u8], mut at: u64, _depth: u64) -> Self fails { std.json.Bad } { fail outgoing_only(at) }
+    fn absent() -> Self fails { std.json.Bad } { fail outgoing_only(0) }
+}
+
+@derive(Copy, std.Json)
+priv struct Tally { count: u64 }
+
+// Replace the complete private map. Neither the previous event nor the
+// original body is needed to render a total on the next delivery.
+priv fn summarize(reader: channels.Recipient, name: str) -> channels.Outgoing {
+    let count = 1u64
+    if reader.assigns.get_view("count") is .Some(value) && value.as_str_view() is .Some(previous) {
+        let n = std.num.parse_u64(previous) ?? return .Suppress
+        count = n.saturating_add(1)
+    }
+    let fields: Map<str, std.json.Value> = Map.new()
+    fields.insert("mode", .Str { value: "summary" })
+    fields.insert("count", .Str { value: "$count" })
+    let push = channels.Push { event: name.clone(), payload: channels.Payload.json(Tally { count }) }
+    .Update { assigns: move fields, delivery: .Replace(move push) }
+}
+
+priv fn deliver(reader: channels.Recipient, event: channels.Message) -> channels.Outgoing {
+    let .Some(setting) = reader.assigns.get_view("mode") else { return .Suppress }
+    let .Some(mode) = setting.as_str_view() else { return .Suppress }
+    if event.event == "chapter_end" {
+        if mode == "once" { return .Close }
+        if mode == "refresh" { return .Rejoin }
+        return .Forward
+    }
+    if mode == "normal" || mode == "once" || mode == "refresh" { return .Forward }
+    if mode == "summary" { return summarize(reader, "unread") }
+    if mode != "private" { return .Suppress }
+    let .Some(value) = reader.assigns.get_view("reader") else { return .Suppress }
+    let .Some(name) = value.as_str_view() else { return .Suppress }
+    let payload = if event.binary is .Some(bytes) { channels.Payload.binary(bytes.clone()) }
+        else { channels.Payload.json(Addressed { reader: name, message: event.payload }) }
+    .Replace(channels.Push { event: "addressed", payload: move payload })
+}
+
+priv fn preference_change(identity: str, m: channels.Message) -> channels.Action {
+    let error = channels.Action { reply: .Error(channels.Payload.empty()) }
+    let value = m.payload.get("delivery") ?? return move error
+    let mode = value.as_str() ?? return move error
+    let fields = preferences(identity, mode) ?? return move error
+    channels.Action { reply: .Ok(channels.Payload.empty()), update_assigns: .Some(move fields) }
+}

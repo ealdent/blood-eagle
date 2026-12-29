@@ -1,0 +1,69 @@
+namespace reloader
+
+/// An optional application check for a newly started development server.
+/// Run once per candidate, including rollback. Exit successfully only when
+/// the application is ready. The command owns any retries within the limit.
+pub struct Readiness {
+    pub program: str
+    pub args: Vec<str> = []
+    pub cwd: str = ""
+    pub timeout_ms: u64 = 5000
+}
+
+pub fn Readiness.validate(check: Readiness) fails { Error } {
+    if !valid_command(check.program, check.cwd, check.args) ||
+        check.timeout_ms == 0 || check.timeout_ms > 120000 {
+        fail Error.Configuration
+    }
+}
+
+@derive(Copy, Eq)
+priv enum Launch { Ready, Failed, Interrupted }
+
+/// A check has no inherited terminal and no shell. Poll the process
+/// group alongside the server, watchers and the session's stop signal.
+priv fn confirm(check: Readiness, mut active: Active, signals: std.sys.SignalWatcher,
+    mut running: Vec<Running>, watchers: [Watcher]) -> Launch needs {
+    std.sys.Process, std.sys.Clock, std.sys.Signals, std.sys.Stdio,
+} fails { std.sys.IoError } {
+    let cmd = std.sys.command(check.program)
+    cmd.args = check.args.clone()
+    cmd.cwd = check.cwd.clone()
+    let until = std.sys.Clock.now().saturating_add(check.timeout_ms * 1000000)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true,
+    }) ?? {
+        std.sys.Stdio.eprintln("eagle: could not start the readiness check")
+        return .Failed
+    }
+    loop {
+        tick(mut running, watchers)
+        let delay = std.num.min(until.saturating_sub(std.sys.Clock.now()), 25000000u64)
+        let stop = std.sys.Signals.wait(signals, .Some(delay)) catch {
+            err => { child.abort(); fail err },
+        }
+        if stop.is_some() { child.abort(); return .Interrupted }
+        let gone = reap(mut active) catch {
+            err => { child.abort(); fail err },
+        }
+        if gone {
+            child.abort()
+            std.sys.Stdio.eprintln("eagle: application exited during readiness check")
+            return .Failed
+        }
+        let done = child.try_wait() catch {
+            err => { child.abort(); fail err },
+        }
+        if done.is_some() {
+            let exit = child.close_exit()?
+            if exit is .Code { code: 0 } { return .Ready }
+            std.sys.Stdio.eprintln("eagle: readiness check failed")
+            return .Failed
+        }
+        if std.sys.Clock.now() >= until {
+            child.abort()
+            std.sys.Stdio.eprintln("eagle: readiness check timed out")
+            return .Failed
+        }
+    }
+}

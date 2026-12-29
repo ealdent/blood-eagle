@@ -1,0 +1,224 @@
+namespace publisher_chat
+
+/// One return address is enough for this demo. Applications can retain
+/// separate targets for multiple in-flight requests or recipients.
+priv struct Saved {
+    activity: Activity = Activity {}
+    leases: Map<u64, channels.Lease> = Map.new()
+    timer: Option<publisher.Timer> = .None
+    target: Option<publisher.Target> = .None
+    awaiting: bool = false
+    version: u64 = 0
+}
+
+priv struct Address {
+    groups: bool
+    watch: u64
+    inbox: u64
+    profile_delay: u64
+    follow_metadata: bool
+    follow_public_keys: bool
+    timers: u64
+    slot: std.sync.Mutex<Saved>
+    subscribers: u64
+    feed_readers: u64
+    feed_batch: u64
+    inbox_workers: u64
+    inbox_delay: u64
+    leases: u64
+    lease_epoch: str
+}
+
+priv fn save_address(p: publisher.Publisher, book: Address, id: u64, m: channels.Message) {
+    let to = p.target(id, m)
+    std.sync.Mutex.with<Saved, ()>(book.slot, { mut current =>
+        if current.version == std.u64.MAX {
+            current.awaiting = false
+            current.target = .None
+            return
+        }
+        current.version += 1
+        current.target = move to
+        current.awaiting = m.event == "delay"
+    })
+}
+
+priv fn read_address(book: Address) -> Option<publisher.Target> {
+    std.sync.Mutex.with<Saved, Option<publisher.Target>>(book.slot, { current =>
+        current.target.clone()
+    })
+}
+
+/// Concurrent HTTP producers can acknowledge a delayed request only once.
+/// A full mailbox leaves the reply available for a later retry.
+priv fn answer_once(p: publisher.Publisher, book: Address, move payload: channels.Payload)
+    -> Option<publisher.Admission> {
+    let (version, address) = std.sync.Mutex.with<Saved, (u64, Option<publisher.Target>)>(book.slot, { mut current =>
+        if current.awaiting {
+            current.awaiting = false
+            (current.version, current.target.clone())
+        } else { (0u64, .None) }
+    })
+    let .Some(to) = move address else { return .None }
+    // Publisher admission can wake the listener. Never hold this caller's
+    // tracked mutex across it. A later saved request wins over rollback.
+    let status = p.reply(to, true, move payload)
+    if !(status is .Queued(_)) {
+        std.sync.Mutex.with<Saved, ()>(book.slot, { mut current =>
+            if current.version == version { current.awaiting = true }
+        })
+    }
+    .Some(status)
+}
+
+priv layer Rooms(p: publisher.Publisher, book: Address): channels.SocketHandler {
+    fn connect(req: channels.Connect) -> Option<str> {
+        let start = req.target.find("?") ?? return .None
+        let fields = http.Form.parse(req.target[start + 1..req.target.len()])
+        let .Some(name) = http.Form.get_cloned(fields, "name") else { return .None }
+        if name.is_empty() || name.len() > 32 { return .None }
+        .Some(name.clone())
+    }
+    fn assign_socket(req: channels.Connect, _identity: str, mut setup: channels.SocketSetup) {
+        if book.groups { setup.assign<channels.Transport>(req.transport) }
+    }
+    fn join(_id: u64, identity: str, m: channels.Message) -> channels.Join {
+        // Only these two views subscribe to the private group. The public
+        // room with the same spelling is unrelated.
+        if m.topic == "panel:books" || m.topic == "panel:totals" {
+            return channels.Join { accept: true, info_groups: ["room:books"] }
+        }
+        if m.topic == "room:alerts" {
+            let rule = channels.Subscriptions { handle: headline }
+            if (try m.payload.get("original")) is .Ok(flag) && flag.as_bool() == .Some(true) {
+                rule.handle = forward_book
+            }
+            return channels.Join { accept: true, subscriptions: .Some(move rule) }
+        }
+        if m.topic != "room:books" { return channels.Join { accept: false } }
+        channels.Join { accept: true, presence: .Some(channels.Tracking { key: identity.clone() }) }
+    }
+    fn after_join(id: u64, _identity: str, m: channels.Message) {
+        if m.topic != "room:books" { return }
+        if (try m.payload.get("subscribe")) is .Ok(flag) {
+            if flag.as_bool() == .Some(true) { save_address(p, book, id, m) }
+        }
+    }
+    fn handle(id: u64, _identity: str, m: channels.Message) -> channels.Action {
+        if m.topic == "panel:books" || m.topic == "panel:totals" {
+            // The client can toggle only the group authorized for these panels.
+            let groups: Vec<str> = if m.event == "resume" { ["room:books"] }
+                else if m.event == "pause" { [] }
+                else { return channels.Action { reply: .Error(channels.Payload.empty()) } }
+            return channels.Action { reply: .Ok(channels.Payload.empty()), update_info_groups: .Some(move groups) }
+        }
+        if m.topic == "room:alerts" {
+            // Never select arbitrary topics from a request. This channel
+            // authorizes only public messages on the one fixed source.
+            let topics: Vec<str> = if m.event == "watch_books" { ["room:books"] }
+                else if m.event == "unwatch_books" { [] }
+                else { return channels.Action { reply: .Error(channels.Payload.empty()) } }
+            return channels.Action { reply: .Ok(channels.Payload.empty()), update_subscriptions: .Some(move topics) }
+        }
+        if m.topic != "room:books" { return channels.Action { reply: .Error(channels.Payload.empty()) } }
+        if m.event == "reading" && book.profile_delay != 0 {
+            // Change only a server-selected field on this device.
+            let patch = channels.PresencePatch {}
+            patch.put.insert("reading", .Bool { value: true })
+            return channels.Action { reply: .Ok(channels.Payload.empty()), tracking: .Patch(move patch) }
+        }
+        if m.event == "remember" || m.event == "delay" {
+            save_address(p, book, id, m)
+            if m.event == "delay" { return channels.Action {} }
+            return channels.Action { reply: .Ok(channels.Payload.empty()) }
+        }
+        if m.event == "state" { return channels.Action { reply: .Ok(channels.Payload.json(m.state)) } }
+        channels.Action { reply: .Error(channels.Payload.empty()) }
+    }
+    fn leave(_id: u64, _identity: str, _topic: str) {}
+}
+
+priv fn visible_book(m: channels.Message) -> bool {
+    m.topic == "room:books" && m.event == "message" && m.binary.is_none()
+}
+
+priv fn forward_book(_recipient: channels.Recipient, m: channels.Message) -> channels.Outgoing {
+    if visible_book(m) { .Forward } else { .Suppress }
+}
+
+priv fn headline(_recipient: channels.Recipient, m: channels.Message) -> channels.Outgoing {
+    if !visible_book(m) { return .Suppress }
+    .Replace(channels.Push { event: "headline", payload: channels.Payload.json(m.payload) })
+}
+
+priv fn change(m: channels.Message, event: str) -> Option<channels.Action> {
+    if m.event != "change" { return .None }
+    let fields: Map<str, std.json.Value> = Map.new()
+    fields.insert("last", m.payload.clone())
+    let updated = channels.Push { event: event.clone(), payload: channels.Payload.json(fields) }
+    .Some(channels.Action { pushes: [updated], update_state: .Some(move fields) })
+}
+
+priv fn notice(m: channels.Message) -> Option<channels.Action> {
+    if m.event == "feed_burst" { return feed_burst(m) }
+    if m.event == "refresh" && (m.topic == "panel:books" || m.topic == "panel:totals") {
+        let values: Map<str, std.json.Value> = Map.new()
+        // Pauses also advance the internal revision. Count only
+        // visible refreshes in this panel's own state.
+        let next = 1u64
+        if m.state.get_view("version") is .Some(value) {
+            let last = value.as_str() ?? return .None
+            if last.len() < 2 { return .None }
+            let count = std.num.parse_u64(last[1..last.len()]) ?? return .None
+            next = count.saturating_add(1)
+        }
+        values.insert("version", .Str { value: "v$next" })
+        let visible = channels.Push { event: "updated", payload: channels.Payload.json(values) }
+        return .Some(channels.Action { pushes: [visible], update_state: .Some(move values) })
+    }
+    change(m, "updated")
+}
+
+// Optional delay for the owner-side control in the worker comparison.
+// It deliberately blocks the listener while enabled.
+priv fn wait_for_data(delay: u64) needs { std.sys.Clock } {
+    if delay != 0 { std.sys.Clock.sleep(std.time.millis(delay.to_i64())) }
+}
+
+/// Only the owner can deliver this server event. A client sending the
+/// same name to Rooms.handle receives an application error.
+priv layer Notices(delay: u64): channels.Inbox needs { std.sys.Clock } {
+    fn socket_id(identity: str) -> Option<str> { .Some("user:$identity") }
+    fn assigned_group(identity: str, fields: channels.SocketAssigns) -> Option<str> {
+        match fields.read<channels.Transport>() {
+            .Some(.WebSocket) => .Some("socket:ws:$identity"),
+            .Some(.LongPoll) => .Some("socket:poll:$identity"),
+            _ => .None,
+        }
+    }
+    fn handle_info(_peer: u64, _identity: str, m: channels.Message) -> Option<channels.Action> {
+        wait_for_data(delay)
+        notice(m)
+    }
+    fn handle_cast(_peer: u64, _identity: str, m: channels.Message) -> Option<channels.Action> {
+        wait_for_data(delay)
+        change(m, "casted")
+    }
+}
+
+/// A query returns the latest saved value and its caller's own correlation
+/// object. Only the authenticated HTTP worker can issue these requests.
+priv fn inspect_state(m: channels.Message) -> Option<channels.Answer> {
+    if m.event != "inspect" { return .None }
+    let fields = std.json.object()
+    fields.push("query", m.payload)
+    if m.state.get_view("last") is .Some(value) { fields.push("last", value) }
+    .Some(channels.Answer { value: fields.finish() })
+}
+
+priv layer Queries(delay: u64): channels.Calls needs { std.sys.Clock } {
+    fn handle_call(_peer: u64, _identity: str, m: channels.Message) -> Option<channels.Answer> {
+        wait_for_data(delay)
+        inspect_state(m)
+    }
+}

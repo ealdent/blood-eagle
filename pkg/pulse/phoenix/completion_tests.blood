@@ -1,0 +1,112 @@
+namespace phxview
+
+priv fn task_input(n: u64) -> u64 from {} { n + 2 }
+
+priv fn unexpected_update(_n: u64, _previous: pulse.Frame) -> pulse.Transition<u64> fails { Error } {
+    fail .InvalidCommand
+}
+
+test "a page result can wait in a bounded queue without retaining the page lease" {
+    let pages = Pages.new<u64>("https://pulse.local", 1, 100)?
+    defer pages.release()
+    let jobs = pulse.Jobs.new<u64, u64>(1, 1000)?
+    defer jobs.release()
+    let _ = pages.open("key", 0, "counter", "ticket", sample_session()?)?
+    let client = TestClient.new("counter")?
+    let request = client.join("ticket", "https://pulse.local/count")?
+    let _ = client.accept(pages.join("key", 7, 1, request, { _, _, _ => true })?)?
+    let (pending, data) = pages.capture("key", 7, 2, task_input)?
+    let job = jobs.start(data, 3)?
+    // A browser changes the same page before the worker returns.
+    let edit = client.event("hook", "increment", "value")?
+    let action = pages.handle("key", 7, 4, edit, { _, count, _ => sample_change(count + 1)? })?
+    let _ = client.action(action)?
+    assert jobs.step({ _, n => 10 * n })
+    let result = jobs.take(job, 5)? ?? fail Error.InvalidMessage
+    assert result == 30 && jobs.len() == 0
+    let stale = try {
+        let _ = pages.complete(pending, 7, 6, { _, _ => sample_change(result)? })?
+        false
+    } catch { pulse.Error.Stale { current } => current == 1, _ => ? }
+    assert stale && client.markup("value") == .Some("<output>2</output>")
+    let (delayed, _) = pages.capture("key", 7, 7, task_input)?
+    let expired = try {
+        let _ = pages.complete(delayed, 7, 150, unexpected_update)?
+        false
+    } catch { pulse.Error.Gone => true, _ => ? }
+    assert expired && pages.metrics().sessions == 0
+}
+
+test "a page result fences competing work and sends a patch before its diff" {
+    let pages = Pages.new<u64>("https://pulse.local", 1, 5000)?
+    defer pages.release()
+    let _ = pages.open("key", 0, "counter", "ticket", sample_session()?)?
+    let client = TestClient.new("counter")?
+    let packet = client.join("ticket", "https://pulse.local/count")?
+    let _ = client.accept(pages.join("key", 4, 1, packet, { _, _, _ => true })?)?
+    let worker = pages.share()
+    defer worker.release()
+    let (first, input) = pages.capture("key", 4, 2, task_input)?
+    let (second, same) = pages.capture("key", 4, 3, task_input)?
+    assert input == 3 && input == same && pages.metrics().in_flight == 0
+    let wrong = try {
+        let _ = worker.complete(first, 8, 4, unexpected_update)?
+        false
+    } catch { pulse.Error.NotJoined => true, _ => ? }
+    assert wrong
+    let invalid = try {
+        let _ = worker.complete(first, 4, 5, { _, _ =>
+            sample_change(19)?.send(pulse.Command { kind: "push", value: "//other" })
+        })?
+        false
+    } catch { Error.InvalidCommand => true, _ => ? }
+    assert invalid
+    let reply = worker.complete(first, 4, 6, { n, _ =>
+        sample_change(n + input)?.send(pulse.Command.navigate("/count?mode=day", .Replace)?)
+    })?
+    assert reply.len() == 2 && reply[0].event == "live_patch" && reply[1].event == "diff"
+    let visit = client.pushes(reply.view_of())? ?? fail Error.InvalidMessage
+    assert visit.kind == .Patch(.Replace) && visit.path == "/count?mode=day"
+    assert client.markup("value") == .Some("<output>4</output>")
+    let stale = try {
+        let _ = worker.complete(second, 4, 7, unexpected_update)?
+        false
+    } catch { pulse.Error.Stale { current } => current == 1, _ => ? }
+    assert stale
+    let now = pages.pushes("key", 4, 8, 1, { n, _ => sample_change(n + 1)? })?
+    assert now.len() == 1 && client.pushes(now.view_of())?.is_none()
+    assert client.markup("value") == .Some("<output>5</output>")
+}
+
+test "a page result cannot cross a same-id rejoin or a replacement owner" {
+    let pages = Pages.new<u64>("https://pulse.local", 1, 5000)?
+    defer pages.release()
+    let _ = pages.open("key", 0, "counter", "ticket", sample_session()?)?
+    let client = TestClient.new("counter")?
+    let packet = client.join("ticket", "https://pulse.local/count")?
+    let _ = pages.join("key", 7, 1, packet, { _, _, _ => true })?
+    let (first, _) = pages.capture("key", 7, 2, task_input)?
+    assert pages.leave("key", 7) == .Some(0)
+    let _ = pages.join("key", 7, 3, packet, { _, _, _ => true })?
+    let (second, _) = pages.capture("key", 7, 4, task_input)?
+    let gone = try {
+        let _ = pages.complete(first, 7, 5, unexpected_update)?
+        false
+    } catch { pulse.Error.NotJoined => true, _ => ? }
+    assert gone && pages.leave("key", 7) == .Some(0) && pages.close("key")?
+    let _ = pages.open("key", 6, "counter", "ticket", sample_session()?)?
+    let _ = pages.join("key", 7, 7, packet, { _, _, _ => true })?
+    let (third, _) = pages.capture("key", 7, 8, task_input)?
+    let replaced = try {
+        let _ = pages.complete(second, 7, 9, unexpected_update)?
+        false
+    } catch { pulse.Error.NotJoined => true, _ => ? }
+    assert replaced
+    let denied = try {
+        let _ = pages.join("key", 8, 10, packet, { _, _, _ => false }, .Resume)?
+        false
+    } catch { Error.InvalidTicket => true, _ => ? }
+    assert denied
+    let value = pages.complete(third, 7, 11, { n, _ => sample_change(n + 2)? })?
+    assert value.len() == 1 && value[0].event == "diff"
+}

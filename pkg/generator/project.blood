@@ -1,0 +1,159 @@
+namespace generator
+
+priv fn guide(p: Project) -> str {
+    let intro = if p.layout == "member" {
+        "Add this package directory to the enclosing Blood Eagle workspace's `members` list.\n"
+    } else {
+        "Use Blood ${TOOLCHAIN} and Clang 16 or newer. Run the commands from this directory.\n"
+    }
+    let template = r#"# @app@
+
+@intro@
+```sh
+blood pkg lock
+blood test
+blood build @app@.main --dev -o ./server
+./server routes
+./server inspect GET /health
+./server openapi
+./server config
+./server serve
+```
+
+The listener binds to loopback on port 4000. Try
+`curl http://127.0.0.1:4000/health`. Set `BLOOD_PORT` to choose a different
+port. `BLOOD_WORKERS` controls the task count and `BLOOD_MAX_IN_FLIGHT`
+bounds all worker requests including queued work. A full queue returns 503.
+
+Edit `@site@` for your own routes and middleware. The generator reserves
+IDs from 100 onward. `registry.blood` and `eagle.json` hold the wiring for
+generated modules. Keep the application and module files under version
+control. Rerun `blood pkg lock` when dependencies change, review the lock
+and run `blood test` before serving.
+"#
+    let text = template.replace("@app@", p.name).replace("@intro@", intro).replace("@site@", p.file("app.blood"))
+    if p.welcome.is_some() {
+        text.push(r#"
+Open [the home page](http://127.0.0.1:4000/) in a browser to see the
+application name, health check and local development commands. Clients
+without an HTML preference receive a plain text greeting.
+
+In `@site@`, `public_pages` renders the shared welcome and error pages
+once at startup. Edit `home` and `unmatched` to choose the responses at
+request time. Keep personal data and session tokens out of the shared
+pages. Update `@tests@` when changing these responses.
+"#.replace("@site@", p.file("app.blood")).replace("@tests@", p.file("app_tests.blood")))
+    }
+    if !p.api_prefix.is_empty() {
+        text.push("\nNew JSON resources use the API prefix `${p.api_prefix}` by default.\n")
+    }
+    if binary_ids(p) { text.push(id_guide().replace("@data@", domain_prefix(p))) }
+    if split_layout(p) {
+        text.push("\n")
+        text.push(workspace_guide(p))
+    }
+    if postgres(p) {
+        text = text.replace("The SQLite owner", "The database owner")
+            .replace("SQLite and JSON", "The SQLite test database and JSON")
+        text.push(postgres_guide(p))
+    } else if p.database_workers is .Some(limit) {
+        let guide = r#"
+## SQLite readers
+
+The application uses up to @limit@ database workers in one process.
+Set `BLOOD_DB_WORKERS` from 1 to @limit@ to lower this limit. A shared
+queue has room for 16 waiting commands. SQLite uses one writer and
+requests up to one read-only connection per additional worker. Separate
+readers depend on write-ahead logging. The driver can fall back to the
+writer when readers are unavailable. Concurrent writes can commit out
+of ID order. Keep database constraints and version checks in place.
+"#
+        text.push(guide.replace("@limit@", "$limit"))
+    }
+    if p.route_workers is .Some(n) {
+        let guide = r#"
+## HTTP workers per route
+
+Each route can use up to @n@ HTTP workers by default, bounded by the
+size of the global pool. Set
+`BLOOD_ROUTE_WORKERS` to a positive value no larger than `BLOOD_WORKERS`.
+`BLOOD_ROUTE_MAX_IN_FLIGHT` defaults to that route limit. Increase it
+to let requests for a busy route wait in order, up to the overall
+`BLOOD_MAX_IN_FLIGHT`. Excess work receives a 503 with `Retry-After`.
+Inline handlers such as health checks bypass the queue. Socket events
+keep their own limits. Use `eagle config --explain` to see the HTTP limits.
+
+The `RouteKeys` layer in `@file@` groups work by route ID. Keep the
+classifier quick. It runs on the listener before middleware. To protect
+a shared service, return the same key for the routes using that service.
+"#
+        text.push(guide.replace("@n@", "$n").replace("@file@", p.file("app.blood")))
+        if p.runtime >= 3 {
+            text.push(r#"
+Check `http_budget.outside_one_key` in that report. It shows how many
+workers and in-flight slots one saturated key would leave for other
+routes. If either number is zero, that key can block unrelated worker
+requests. A Vitals reservation reduces the application limits first.
+Several keys together can still use the whole application budget.
+
+Run `eagle inspect GET / --capacity --table` for one route. It uses your
+classifier with the method and path only. It reports the pool and any
+per-key limits without running the handler or printing the key.
+"#)
+        }
+    }
+    if p.max_worker_delay_ms is .Some(age) {
+        let instruction = r#"
+## HTTP worker delay
+
+The age limit for starting an HTTP action defaults to @age@ ms. Set
+`BLOOD_MAX_WORKER_DELAY_MS` to 1 through 60000, or 0 to disable it.
+A worker checks age before running the action. A stale request gets
+503 with `Retry-After`. Age includes the wait for a worker. Depending
+on when the listener timestamps the request, it can include body input.
+Inline routes skip the check. Work already running keeps its own deadline.
+"#
+        text.push(instruction.replace("@age@", "$age"))
+    }
+    deadline_guide(p, move text)
+}
+
+priv fn add_web_package(mut plan: Plan, p: Project) {
+    plan.create(p.file("package.blood"), package_text(p))
+    plan.create(p.file("main.blood"), entry_text(p))
+    plan.create(p.file("app.blood"), linked_interface(p, site_text(p), true))
+    plan.create(p.file("app_tests.blood"), linked_interface(p, home_tests(p), false))
+    plan.create(p.file("registry.blood"), registry(p))
+}
+
+pub fn project(p: Project) -> Plan fails { Error } {
+    p.validate()?
+    if !p.features.is_empty() { fail reject("new applications must start with an empty feature list") }
+    if library(p) { return library_project(p) }
+    let plan = Plan {}
+    if workspace(p) { plan.create("workspace.blood", workspace_text(p)) }
+    if split_layout(p) { create_domain(mut plan, p) }
+    add_web_package(mut plan, p)
+    plan.create(".gitignore", ".blood/\n/build/\n/server\n*.sqlite3*\n.env\n")
+    plan.create("README.md", guide(p))
+    plan.create(MANIFEST.clone(), metadata(p))
+    plan
+}
+
+/// Repin the framework only. Running the compiler's lock command remains an
+/// explicit step so callers choose when to fetch and review dependencies.
+pub fn pin(p: Project, revision: str = REVISION) -> Plan fails { Error } {
+    p.validate()?
+    if local_member(p) { fail reject("workspace members use local framework packages") }
+    if needs_ui_upgrade(p) {
+        fail reject("repinning cannot migrate gen.live sources. Run eagle upgrade --dry-run first")
+    }
+    let next = p.clone()
+    next.revision = revision.clone()
+    next.validate()?
+    let plan = Plan {}
+    if split_layout(p) { update_domain(mut plan, p, next) }
+    plan.update(p.file("package.blood"), package_text(p), package_text(next))
+    plan.update(MANIFEST.clone(), metadata(p), metadata(next))
+    plan
+}

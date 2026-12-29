@@ -1,0 +1,94 @@
+namespace routes
+
+priv fn translations() -> Vec<Route> {
+    [
+        Route {
+            id: 55, method: .Get, pattern: "/{locale}/docs/*pages", handler: "docs.page",
+            source: "docs.blood:8", focused_test: "translated docs",
+        },
+        Route { id: 56, method: .Get, pattern: "/en/docs/info", handler: "about" },
+        Route { id: 57, method: .Get, pattern: "/old", handler: "retired", warn_on_verify: true },
+    ]
+}
+
+// A custom plug supports only a subset of its published pattern. Share
+// the rule between standalone matching and the verification pass.
+priv fn available(page: RouteInfo, languages: Vec<str>) -> bool {
+    if page.route.id != 55 { return page.route.id == 56 }
+    let language = page.capture<str>("locale") ?? return false
+    if !languages.contains(language) { return false }
+    let parts = page.segments("pages") ?? return false
+    parts == ["books", "café"] || parts == ["guide"]
+}
+
+test "a terminal rule checks only the final child after ordinary route and mount checks" {
+    let outer = matcher(Scope { prefix: "/{tenant}" }.forward(Forward {
+        first_id: 10, path: "/portal", handler: "portal", methods: [.Get],
+    })?)?
+    let middle = matcher(Scope {}.forward(Forward {
+        first_id: 20, path: "/manual", handler: "manual", methods: [.Get],
+    })?)?
+    let inner = matcher(translations())?
+    let portal = CheckMount { first_id: 10, child: middle }
+    let manual = CheckMount { first_id: 20, child: inner }
+    let examples: Vec<LinkExample> = [
+        LinkExample { target: "/a/portal/manual/en/docs/books/caf%C3%A9", method: .Head, expected: .Some(55) },
+        LinkExample { target: "/a/portal/manual/fr/docs/guide?debug=0#main" },
+        LinkExample { target: "/a/portal/manual/en/docs/info", expected: .Some(56) },
+        LinkExample {
+            target: "/private/portal/manual/es/docs/guide?key=secret#hidden",
+            expected: .Some(55), source: "navbar.blood:24",
+        },
+        LinkExample { target: "/a/portal/manual/fr/docs/something-private" },
+        LinkExample { target: "/a/portal/manual/unknown" },
+        LinkExample { target: "/a/portal/manual/en/docs/info", expected: .Some(55) },
+        LinkExample { target: "/a/portal/manual/old" },
+        LinkExample { target: "/a/portal/manual/en/docs/guide", method: .Post },
+        LinkExample { target: "/a/portal/manual/%FF/docs/guide" },
+    ]
+    let languages: Vec<str> = ["en", "fr"]
+    let report = outer.check_links_where(examples, { hit => available(hit, languages) }, [portal, manual])
+    assert report.len() == 7 && report[0].index == 3 && report[6].index == 9
+    assert report[0].declined() && report[0].depth == 2 && report[0].actual == .Some(55)
+    assert report[0].pattern == "/{locale}/docs/*pages" && report[0].route_source == "docs.blood:8"
+    assert report[0].source == "navbar.blood:24" && report[0].focused_test == "translated docs"
+    assert report[1].declined() && report[2].problem == .Missing && !report[2].declined()
+    assert report[3].problem == .UnexpectedRoute && report[4].problem == .WarnOnVerify
+    assert report[5].problem == .WrongMethod && report[5].depth == 0 && report[6].declined()
+    let encoded = std.json.encode(report)
+    assert !encoded.contains("private") && !encoded.contains("secret") && !encoded.contains("hidden")
+    assert !encoded.contains("%FF") && std.json.decode<Vec<LinkIssue>>(encoded)? == report
+    assert outer.check_links(examples, [portal, manual]).len() == 4
+    assert outer.check_links_where(examples, { _ => true }, [manual])[0].problem == .WrongMount
+    assert outer.check_links_where(examples, { _ => true }, [portal])[0].problem == .MissingChild
+}
+
+test "the same rule filters standalone matches without replacing dispatch failures" {
+    let router = matcher(translations())?
+    let languages: Vec<str> = ["en", "fr"]
+    let yes = router.route_info(.Head, "/fr/docs/books/caf%C3%A9?language=es")
+    let .Matched(page) = yes.filter({ hit => available(hit, languages) }) else { assert false; return () }
+    assert page.route.id == 55 && page.method == .Head && page.capture<str>("locale")? == "fr"
+    let no = router.route_info(.Get, "/es/docs/guide?language=en")
+    assert no.filter({ hit => available(hit, languages) }) is .Missing
+    assert router.route_info(.Get, "/en/docs/info").filter({ _ => false }) is .Missing
+    assert router.route_info(.Post, "/fr/docs/guide").filter({ _ => false }) is .WrongMethod { .. }
+    assert router.route_info(.Get, "/bad%XX").filter({ _ => true }) is .BadTarget
+    assert router.route_info(.Options, "*").filter({ _ => false }) is .Options { .. }
+    assert router.route_info(.Get, "/absent").filter({ _ => true }) is .Missing
+    assert router.inventory().contains("docs.page")
+}
+
+test "a hosted rule sees configured metadata only after host and TLS selection" {
+    let sites = hosts([Host { pattern: "*.example.org", table: translations() }])?
+    let checks: Vec<LinkExample> = [LinkExample { target: "/fr/docs/guide" }]
+    let reports = sites.check_links_where("private.example.org", checks, { hit =>
+        hit.host_pattern == "*.example.org" && available(hit, ["fr"])
+    })?
+    assert reports.is_empty()
+    let declined = sites.check_links_where("private.example.org", checks, { _ => false })?
+    assert declined[0].declined() && !std.json.encode(declined).contains("private.example.org")
+    let sni: [u8] = "different.example.org"
+    assert (try sites.check_links_where("private.example.org", checks, { _ => true }, [], .Some(sni))) is .Err(HostError { status: 421 })
+    assert (try sites.check_links_where("unknown.test", checks, { _ => true })) is .Err(HostError { status: 404 })
+}

@@ -1,0 +1,285 @@
+namespace channels
+
+@derive(Copy, Eq, Show)
+pub enum Invalid { TooLarge, Shape, Metadata, Payload }
+
+pub struct Packet {
+    pub binary: bool
+    pub bytes: Vec<u8>
+}
+
+priv fn valid_name(name: str) -> bool { !name.is_empty() && name.len() <= 255 }
+
+priv fn valid_ref(value: Option<str>) -> bool {
+    if value is .Some(name) { return valid_name(name) }
+    true
+}
+
+priv fn text_field(mut input: std.json.Pull) -> Option<str> fails { Invalid } {
+    let .Some(kind) = input.next_elem_kind() ?? fail .Shape else { fail .Shape }
+    if kind == .Null {
+        input.read_null() ?? fail .Shape
+        return .None
+    }
+    if kind != .Str { fail .Metadata }
+    .Some(input.read_str() ?? fail .Shape)
+}
+
+priv fn decode_text(bytes: [u8]) -> Message fails { Invalid } {
+    let input = std.json.Pull.new(bytes)
+    input.enter_array() ?? fail .Shape
+    let join_ref = text_field(mut input)?
+    let reply_ref = text_field(mut input)?
+    let topic = text_field(mut input)? ?? fail .Metadata
+    let event = text_field(mut input)? ?? fail .Metadata
+    let message = Message { join_ref, reply_ref, topic, event }
+    check_metadata(message)?
+    let .Some(kind) = input.next_elem_kind() ?? fail .Shape else { fail .Shape }
+    if kind != .Object { fail .Payload }
+
+    // The payload is the final field. Decode it at depth one directly
+    // inside the envelope, then require its closing bracket and EOF.
+    // A bounded cursor would first walk the entire object to find its end.
+    let at = input.offset()
+    message.payload = std.Json.from_json_at<std.json.Value>(bytes, mut at, 1) ?? fail .Shape
+    let close = std.json.skip_ws(bytes, at)
+    if close >= bytes.len() || bytes[close] != ']' || std.json.skip_ws(bytes, close + 1) != bytes.len() {
+        fail .Shape
+    }
+    move message
+}
+
+priv fn binary_ref(bytes: [u8]) -> Option<str> fails { Invalid } {
+    if bytes.len() == 0 { return .None }
+    .Some(std.bytes.to_str(bytes) ?? fail .Metadata)
+}
+
+/// Incoming v2 binary pushes carry four one-byte lengths. The server's
+/// outgoing binary push, reply and broadcast layouts are deliberately distinct.
+priv fn binary_header(bytes: [u8], serializer: Serializer) -> (Message, u64) fails { Invalid } {
+    if serializer != .V2 { fail .Payload }
+    if bytes.len() < 5 || bytes[0] != 0 { fail .Shape }
+    let a = 5u64 + bytes[1].to_u64()
+    let b = a + bytes[2].to_u64()
+    let c = b + bytes[3].to_u64()
+    let d = c + bytes[4].to_u64()
+    if d > bytes.len() { fail .Shape }
+    let message = Message {
+        join_ref: binary_ref(bytes[5..a])?,
+        reply_ref: binary_ref(bytes[a..b])?,
+        topic: std.bytes.to_str(bytes[b..c]) ?? fail .Metadata,
+        event: std.bytes.to_str(bytes[c..d]) ?? fail .Metadata,
+    }
+    check_metadata(message)?
+    (move message, d)
+}
+
+priv fn check_metadata(m: Message) fails { Invalid } {
+    if !valid_name(m.topic) || !valid_name(m.event)
+        || !valid_ref(m.join_ref) || !valid_ref(m.reply_ref) { fail .Metadata }
+}
+
+/// Count every container, scalar and key, including ignored and repeated
+/// fields. The standard lexer borrows the input and handles escaped strings.
+/// Full syntax and Phoenix shape checks remain in the selected serializer.
+priv fn count_values(bytes: [u8], limit: u64) -> u64 fails { Invalid } {
+    let at = 0u64
+    let count = 0u64
+    loop {
+        match std.json.lex(bytes, mut at) {
+            .End => return count,
+            .Other | .Missing => fail .Shape,
+            .Comma | .Colon | .Close | .CloseList => (),
+            _ => {
+                if count == limit { fail .TooLarge }
+                count += 1
+            },
+        }
+    }
+}
+
+/// Accept exactly one frame in the selected Phoenix serializer. Check the
+/// byte limit first. Every JSON value requires at least one source byte,
+/// so a short frame cannot exceed its structural budget.
+pub fn decode(bytes: [u8], binary: bool, limit: u64, serializer: Serializer = .V2,
+    json_values: u64 = std.u64.MAX) -> Message fails { Invalid } {
+    if bytes.len() > limit { fail .TooLarge }
+    if !binary && bytes.len() > json_values { let _ = count_values(bytes, json_values)? }
+    decode_frame(bytes, binary, serializer)?
+}
+
+priv fn decode_frame(bytes: [u8], binary: bool, serializer: Serializer) -> Message fails { Invalid } {
+    if binary {
+        let (message, offset) = binary_header(bytes, serializer)?
+        message.binary = .Some(bytes[offset..bytes.len()].to_vec())
+        return move message
+    }
+    if serializer == .V2 { return decode_text(bytes)? }
+    if serializer != .V1 { fail .Shape }
+    let m = decode_v1(bytes)?
+    check_metadata(m)?
+    move m
+}
+
+// A wire frame never carries socket assignments, join lifetime, state
+// revision or the owner's state map. Keep those out of a parked batch.
+priv enum DecodedBody { Json(std.json.Value), Binary(Vec<u8>) }
+
+/// One fully validated inbound frame. A transport can validate a batch
+/// before dispatching any member without decoding the same JSON twice.
+pub struct Prepared {
+    priv header: Header
+    priv body: DecodedBody
+    priv size: u64
+    priv serializer: Serializer
+    priv custom_version: str = ""
+    priv value_bound: u64
+}
+
+priv fn prepared_frame(move message: Message, size: u64, serializer: Serializer, value_bound: u64,
+    move custom_version: str = "") -> Prepared {
+    let Message { topic, event, join_ref, reply_ref, payload, binary, .. } = move message
+    let body: DecodedBody = match move binary {
+        .Some(bytes) => .Binary(move bytes),
+        .None => .Json(move payload),
+    }
+    Prepared { header: Header { topic, event, join_ref, reply_ref }, body, size, serializer, value_bound, custom_version }
+}
+
+// The owner checks admission before giving this frame its current state.
+priv fn unpack_prepared(move packet: Prepared) -> Message {
+    let Prepared { header, body, .. } = move packet
+    let Header { topic, event, join_ref, reply_ref } = move header
+    let message = Message { topic, event, join_ref, reply_ref }
+    match move body {
+        .Json(value) => message.payload = move value,
+        .Binary(bytes) => message.binary = .Some(move bytes),
+    }
+    move message
+}
+
+/// A finite JSON value budget requests an exact count. Without a budget
+/// use the input length as a conservative bound and avoid a second scan.
+pub fn prepare(bytes: [u8], binary: bool, limit: u64, serializer: Serializer = .V2,
+    json_values: u64 = std.u64.MAX) -> Prepared fails { Invalid } {
+    if bytes.len() > limit { fail .TooLarge }
+    let value_bound = if binary { 0u64 } else if json_values == std.u64.MAX { bytes.len() }
+        else { count_values(bytes, json_values)? }
+    prepared_frame(decode_frame(bytes, binary, serializer)?, bytes.len(), serializer, value_bound)
+}
+
+priv fn take_binary(move bytes: Vec<u8>, serializer: Serializer) -> Message fails { Invalid } {
+    let (message, offset) = binary_header(bytes, serializer)?
+    bytes.consume(offset)
+    message.binary = .Some(move bytes)
+    move message
+}
+
+/// Take a decoded binary frame from a transport. Keep its entire wire
+/// size for dispatch, then compact the body in the original allocation.
+pub fn prepare_binary(move bytes: Vec<u8>, limit: u64, serializer: Serializer = .V2)
+    -> Prepared fails { Invalid } {
+    let size = bytes.len()
+    if size > limit { fail .TooLarge }
+    prepared_frame(take_binary(move bytes, serializer)?, size, serializer, 0)
+}
+
+/// A finite JSON budget gives an exact charge. Application codecs use the
+/// greater of the declared wire count and the normalized payload count.
+pub fn Prepared.json_value_bound(frame: Prepared) -> u64 { frame.value_bound }
+
+/// Bytes charged at channel admission. An application codec must fit
+/// both its original packet and the normalized header plus payload.
+pub fn Prepared.admission_bytes(frame: Prepared) -> u64 { frame.size }
+
+/// Prepare according to this peer's serializer and the owner's budgets.
+/// Admission and current membership are checked again at dispatch.
+pub fn Hub.prepare(h: Hub, peer: u64, bytes: [u8], binary: bool) -> Prepared fails { Invalid } {
+    let wire = h.serializer(peer)
+    if wire == .Custom { return prepare_custom(h.limits, bytes, binary)? }
+    prepare(bytes, binary, h.limits.message_bytes, wire, h.limits.json_values)?
+}
+
+priv fn put_ref(mut out: std.bytes.Bytes, value: Option<str>) {
+    if value is .Some(name) { std.json.push_str(mut out, name) }
+    else { out.push_str("null") }
+}
+
+priv fn text_packet(
+    join_ref: Option<str>, reply_ref: Option<str>, topic: str, event: str, payload: Payload, status: Option<bool>,
+    serializer: Serializer,
+) -> Packet fails { Invalid } {
+    if !payload.text.starts_with("{") { fail .Payload }
+    let out = std.bytes.Bytes.with_capacity(96 + payload.text.len() + topic.len() + event.len())
+    if serializer == .V1 { begin_v1(mut out, reply_ref, topic, event) }
+    else {
+        out.push_byte('[')
+        put_ref(mut out, join_ref)
+        out.push_byte(',')
+        put_ref(mut out, reply_ref)
+        out.push_byte(',')
+        std.json.push_str(mut out, topic)
+        out.push_byte(',')
+        std.json.push_str(mut out, event)
+        out.push_byte(',')
+    }
+    if status is .Some(ok) {
+        out.push_str(r#"{"status":"#)
+        std.json.push_str(mut out, if ok { "ok" } else { "error" })
+        out.push_str(r#","response":"#)
+    }
+    out.push_str(payload.text)
+    if status.is_some() { out.push_byte('}') }
+    out.push_byte(if serializer == .V1 { '}' } else { ']' })
+    Packet { binary: false, bytes: out.into_vec() }
+}
+
+priv fn binary_packet(kind: u8, fields: Vec<str>, bytes: [u8]) -> Packet {
+    let out = std.bytes.Bytes.with_capacity(32 + bytes.len())
+    out.push_byte(kind)
+    for field in fields { out.push_byte(field.len().to_u8()) }
+    for field in fields { out.push_str(field) }
+    out.push_bytes(bytes)
+    Packet { binary: true, bytes: out.into_vec() }
+}
+
+priv fn field(value: Option<str>) -> str {
+    if value is .Some(s) { return s.clone() }
+    ""
+}
+
+pub fn encode_push(topic: str, join_ref: Option<str>, push: Push, serializer: Serializer = .V2) -> Packet fails { Invalid } {
+    if serializer == .Custom { fail .Shape }
+    if !valid_name(topic) || !valid_ref(join_ref) || !valid_name(push.event) { fail .Metadata }
+    if push.payload.bytes is .Some(data) {
+        if serializer == .V1 { fail .Payload }
+        return binary_packet(0, [field(join_ref), topic.clone(), push.event.clone()], data)
+    }
+    text_packet(join_ref, .None, topic, push.event, push.payload, .None, serializer)?
+}
+
+priv fn check_broadcast(topic: str, push: Push) fails { Invalid } {
+    if !valid_name(topic) || !valid_name(push.event) { fail .Metadata }
+    if push.payload.bytes.is_none() && !push.payload.text.starts_with("{") { fail .Payload }
+}
+
+pub fn encode_broadcast(topic: str, push: Push, serializer: Serializer = .V2) -> Packet fails { Invalid } {
+    if serializer == .Custom { fail .Shape }
+    check_broadcast(topic, push)?
+    if push.payload.bytes is .Some(data) {
+        if serializer == .V1 { fail .Payload }
+        return binary_packet(2, [topic.clone(), push.event.clone()], data)
+    }
+    text_packet(.None, .None, topic, push.event, push.payload, .None, serializer)?
+}
+
+pub fn encode_reply(m: Message, ok: bool, response: Payload, serializer: Serializer = .V2) -> Packet fails { Invalid } {
+    if serializer == .Custom { fail .Shape }
+    if !valid_name(m.topic) || !valid_ref(m.join_ref) || !valid_ref(m.reply_ref) { fail .Metadata }
+    let status = if ok { "ok" } else { "error" }
+    if response.bytes is .Some(data) {
+        if serializer == .V1 { fail .Payload }
+        return binary_packet(1, [field(m.join_ref), field(m.reply_ref), m.topic.clone(), status], data)
+    }
+    text_packet(m.join_ref, m.reply_ref, m.topic, "phx_reply", response, .Some(ok), serializer)?
+}

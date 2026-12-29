@@ -1,0 +1,166 @@
+namespace publisher
+
+priv layer Questions: channels.Calls {
+    fn handle_call(_peer: u64, _identity: str, m: channels.Message) -> Option<channels.Answer> {
+        if m.event == "unknown" { return .None }
+        let answer = channels.Answer {
+            value: .Str { value: m.event.clone() },
+            action: channels.Action { pushes: [event(m.event)] },
+        }
+        if m.event == "reply" { answer.action.reply = .Ok(channels.Payload.empty()) }
+        .Some(move answer)
+    }
+}
+
+priv fn wait_for(p: Publisher, count: u64) {
+    let flag = std.sync.WaitFlag.new()
+    for _ in 0..2000 {
+        if p.pending() == count { break }
+        let _ = flag.wait_timeout(1_000_000)
+    }
+    assert p.pending() == count
+}
+
+priv fn ask(p: Publisher, to: Target, name: str) -> str {
+    let result = p.call(to, event(name), 5000)
+    if result is .Answer(value) { return value.as_str() ?? "" }
+    ""
+}
+
+priv fn call_target() -> channels.Message {
+    channels.Message { generation: 1, topic: "room", event: "remember", join_ref: .Some("1") }
+}
+
+test "mixed calls and broadcasts keep one FIFO and private response channels" {
+    provide { std.tasks.PoolTasks, Public, channels.Guard.Allow, channels.Inbox.Ignore, Questions } {
+        let p = Publisher.new()?
+        defer p.release()
+        let hub = channels.Hub.new(channels.Limits {})
+        let id = room(mut hub)
+        assert p.target(id, call_target()).is_none()
+        assert start(p, Owner { first: 1 }, false, .None)
+        let .Some(to) = p.target(id, call_target()) else { assert false; return }
+        assert p.call(to, event("abandoned"), 2) is .Timeout
+        scope {
+            let first = fork { ask(p, to, "first") }
+            wait_for(p, 2)
+            assert p.broadcast(.Local, "room", event("between")) == .Queued(3)
+            let second = fork { ask(p, to, "second") }
+            wait_for(p, 4)
+            drain(p, mut hub)
+            assert std.tasks.Task.join_ok<str>(move first) == "first"
+            assert std.tasks.Task.join_ok<str>(move second) == "second"
+        }
+        for name in ["first", "between", "second"] { assert text(mut hub, id).contains(name) }
+        assert hub.pop(id).is_none() && p.stats().answered == 2 && p.stats().applied == 3
+        assert p.answers.len() == 0 && p.stats().stale == 1 && p.stats().timeouts == 1
+    }
+}
+
+test "timeouts, refusal and shutdown consume their own reply ports without invoking queued work" {
+    provide { std.tasks.PoolTasks, Public, channels.Guard.Allow, channels.Inbox.Ignore, Questions } {
+        let p = Publisher.new(Config { messages: 1 })?
+        defer p.release()
+        let hub = channels.Hub.new(channels.Limits {})
+        let id = room(mut hub)
+        assert start(p, Owner { first: 1 }, false, .None)
+        let .Some(to) = p.target(id, call_target()) else { assert false; return }
+        assert p.call(to, event("none"), 0) is .Rejected(.Invalid)
+        assert p.call(to, event("long"), 30001) is .Rejected(.Invalid)
+        assert p.call(to, event("late"), 2) is .Timeout
+        assert p.call(to, event("full")) is .Rejected(.Full)
+        assert p.stats().timeouts == 1 && p.pending() == 1
+        drain(p, mut hub)
+        assert hub.pop(id).is_none() && p.stats().stale == 1 && p.answers.len() == 0
+        scope {
+            let blocked = fork { p.call(to, event("halt"), 5000) }
+            wait_for(p, 1)
+            p.close()
+            assert std.tasks.Task.join_ok<CallResult>(move blocked) is .Closed
+        }
+        assert p.call(to, event("closed")) is .Rejected(.Closed)
+        assert p.answers.len() == 0 && p.stats().discarded == 1
+    }
+}
+
+test "server call failures cannot acknowledge unrelated clients or leak oversized and stale effects" {
+    provide { std.tasks.PoolTasks, Public, channels.Inbox.Ignore, Questions } {
+        let p = Publisher.new(Config { response_bytes: 8 })?
+        defer p.release()
+        let hub = channels.Hub.new(channels.Limits {})
+        let id = room(mut hub)
+        assert start(p, Owner { first: 1 }, false, .None)
+        let .Some(to) = p.target(id, call_target()) else { assert false; return }
+        scope {
+            let large = fork { p.call(to, event("oversized"), 5000) }
+            let reply = fork { p.call(to, event("reply"), 5000) }
+            let unknown = fork { p.call(to, event("unknown"), 5000) }
+            wait_for(p, 3)
+            provide { channels.Guard.Allow } { drain(p, mut hub) }
+            assert std.tasks.Task.join_ok<CallResult>(move large) is .Failed(.TooLarge)
+            assert std.tasks.Task.join_ok<CallResult>(move reply) is .Failed(.Invalid)
+            assert std.tasks.Task.join_ok<CallResult>(move unknown) is .Failed(.Unhandled)
+        }
+        scope {
+            let stale = fork { p.call(to, event("stale"), 5000) }
+            wait_for(p, 1)
+            provide { Revoked } { drain(p, mut hub) }
+            assert std.tasks.Task.join_ok<CallResult>(move stale) is .Failed(.Stale)
+        }
+        assert p.stats().stale == 1 && p.stats().failed == 3 && hub.pop(id).is_none()
+    }
+}
+
+priv layer Delayed(replies: std.sync.Channel<channels.CallSender>): channels.Calls {
+    fn start_call(_id: u64, _identity: str, _message: channels.Message, move port: channels.CallSender)
+        -> channels.CallStart {
+        match replies.try_send(move port) {
+            .Ok(()) => .Deferred,
+            .Err(.Full { item }) => .Busy(move item),
+            .Err(.Closed { item }) => .Busy(move item),
+        }
+    }
+    fn handle_call(_id: u64, _identity: str, _message: channels.Message) -> Option<channels.Answer> { .None }
+}
+
+priv fn answer_in_reverse(replies: std.sync.Channel<channels.CallSender>) {
+    let .Ok(first) = replies.try_recv() else { assert false; return }
+    let .Ok(second) = replies.try_recv() else { first.close(); assert false; return }
+    second.reject(.Unhandled)
+    first.timeout()
+}
+
+test "private delayed calls retain their own replies across interleaved reads, refusal and publisher close" {
+    let replies = std.sync.Channel.new<channels.CallSender>(2)
+    defer replies.close_drain(|move port: channels.CallSender| { port.close() })
+    provide { std.tasks.PoolTasks, Public, channels.Guard.Allow, channels.Inbox.Ignore, Delayed(replies) } {
+        let p = Publisher.new()?
+        defer p.release()
+        let hub = channels.Hub.new(channels.Limits {})
+        let id = room(mut hub)
+        assert start(p, Owner { first: 1 }, false, .None)
+        let .Some(to) = p.target(id, call_target()) else { assert false; return }
+        scope {
+            let a = fork { p.call(to, event("first"), 5000) }
+            wait_for(p, 1)
+            let read = fork { p.presence("room", .None, 5000) }
+            wait_for(p, 2)
+            let b = fork { p.call(to, event("second"), 5000) }
+            wait_for(p, 3)
+            let full = fork { p.call(to, event("full"), 5000) }
+            wait_for(p, 4)
+            drain(p, mut hub)
+            assert p.answers.len() == 0 && replies.len() == 2
+            assert std.tasks.Task.join_ok<PresenceResult>(move read) is .State("{}")
+            assert std.tasks.Task.join_ok<CallResult>(move full) is .Failed(.Busy)
+            p.close()
+            answer_in_reverse(replies)
+            assert std.tasks.Task.join_ok<CallResult>(move b) is .Failed(.Unhandled)
+            assert std.tasks.Task.join_ok<CallResult>(move a) is .Timeout
+        }
+        let stats = p.stats()
+        assert stats.answered == 1 && stats.deferred_calls == 2 && stats.applied == 3
+        assert stats.timeouts == 1 && stats.failed == 1 && stats.pending == 0 && stats.bytes == 0
+        assert hub.pop(id).is_none()
+    }
+}

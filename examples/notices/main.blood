@@ -1,0 +1,87 @@
+namespace notices
+
+priv fn receipt(size: u64) -> mailer.Message fails { html.Error } {
+    let name = "Zoë <Sam & friends>"
+    let page = html.strict"""
+        <p>Merci, <b>$name</b>!</p>
+        """?
+    let data: Vec<u8> = Vec.with_capacity(size)
+    for i in 0..size { data.push((i % 256).to_u8()) }
+    mailer.Message {
+        sender: mailer.Mailbox { address: "shelf@EXAMPLE.test", name: "La bibliothèque" },
+        to: [mailer.Mailbox { address: "reader+42@example.test", name },
+            mailer.Mailbox { address: "other@example.test" }],
+        cc: [mailer.Mailbox { address: "office@example.test" }],
+        bcc: [mailer.Mailbox { address: "archive@example.test", name: "Private copy" }],
+        reply_to: .Some(mailer.Mailbox { address: "help@example.test" }),
+        subject: "Commande 42 · Les dernières nouvelles de la bibliothèque 📚",
+        body: .Both { text: "Merci, Zoë!\n.\n..", html: page.into_str() },
+        attachments: [mailer.Attachment { filename: "Reçu 42.bin", data }],
+    }
+}
+
+priv fn send(move message: mailer.Prepared) -> u8 needs { mailer.Adapter, std.sys.Stdio } {
+    let _ = try { mailer.Adapter.deliver(move message)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("Delivery failed ($e)")
+            return match e {
+                .Unavailable | .Full => 3,
+                .Rejected | .Conflict => 4,
+                .Unconfirmed => 5,
+            }
+        },
+    }
+    0
+}
+
+priv fn preview(move message: mailer.Prepared) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let inbox = std.sync.Shared.new_mutex(mailer.Inbox.new())
+    defer std.sync.Shared.release_mutex(move inbox)
+    let id = message.id()
+    provide { mailer.Memory(inbox) } {
+        let status = send(move message)
+        if status != 0 { return status }
+    }
+    let .Some(copy) = inbox.with_mutex { mut db => db.take(id) } else { return 1 }
+    std.sys.Stdio.write_out(copy.wire())?
+    0
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, html.Error, mailer.Error } {
+    provide { std.sys.Host } {
+        let time = std.time.parse_rfc3339("2026-10-03T12:30:00Z") ?? return 1
+        let message = receipt(512)?.prepare("order-42", time)?
+        let args = std.os.args()
+        if args.is_empty() || args == ["preview"] { return preview(move message)? }
+        let start = args == ["starttls"] || args == ["starttls-auth"]
+        let auth = args == ["tls-auth"] || args == ["starttls-auth"]
+        if args == ["loopback"] || args == ["tls"] || start || auth {
+            let port = std.num.parse_u64(std.sys.Env.var("BLOOD_MAIL_PORT") ?? "") ?? 0
+            let wait = std.num.parse_u64(std.sys.Env.var("BLOOD_MAIL_TIMEOUT_MS") ?? "2000") ?? 0
+            if port == 0 || port > 65535 || wait == 0 || wait > 60000 { return 2 }
+            if args != ["loopback"] {
+                let name = std.sys.Env.var("BLOOD_MAIL_SERVER") ?? return 2
+                let address = std.sys.SocketAddr.localhost(port.to_u16())
+                let relay = smtp.Relay.new(address, name, "[127.0.0.1]", wait) ?? return 2
+                let path = std.sys.Env.var("BLOOD_MAIL_CA") ?? return 2
+                let pem = std.sys.Fs.read(path) ?? return 2
+                let roots = tls.TrustStore.from_pem(pem) ?? return 2
+                if roots.len() == 0 { return 2 }
+                let shared = std.sync.Shared.new<tls.TrustStore>(move roots)
+                defer std.sync.Shared.release<tls.TrustStore>(move shared)
+                if auth {
+                    // Synthetic data for the loopback relay test. This CLI never reads real credentials.
+                    let login = smtp.plain("books", b"fixture only") ?? return 2
+                    defer smtp.release(move login)
+                    let mode: smtp.Security = if start { .StartTls } else { .Implicit }
+                    provide { smtp.Authenticated(relay, shared, mode, login) } { return send(move message) }
+                }
+                if start { provide { smtp.StartTls(relay, shared) } { return send(move message) } }
+                provide { smtp.ImplicitTls(relay, shared) } { return send(move message) }
+            }
+            provide { smtp.Loopback(port.to_u16(), wait) } { return send(move message) }
+        }
+        std.sys.Stdio.eprintln("usage: notices [preview|loopback|tls|starttls|tls-auth|starttls-auth]")
+        2
+    }
+}

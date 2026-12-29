@@ -1,0 +1,143 @@
+namespace controller
+
+priv fn registered_cards() -> Rendering<Card, Frame> fails { RenderingError } {
+    let table = Rendering.new<Card, Frame>()
+    let show = Variants.new<Card, Frame>()
+    show.put(.Html, Template { view: .Highlight, layout: .Some(.Group), root: .Some(.Document) })
+    show.put(.Json, Template { view: .Default })
+    table.add("Library.Cards.show", move show)?
+    let highlight = Variants.new<Card, Frame>()
+    highlight.put(.Html, Template { view: .Default })
+    table.add("snippet", move highlight)?
+    move table
+}
+
+test "registration validates whole action names and leaves earlier plans intact" {
+    let table = registered_cards()?
+    for invalid in ["", "/other", ".show", "nested.", "a..b", "on page", "a?b", "a\nb"] {
+        let entry = Variants.new<Card, Frame>()
+        entry.put(.Html, Template { view: .Default })
+        assert (try table.add(invalid, move entry)) is .Err(.InvalidName)
+    }
+    assert (try table.add("empty", Variants.new<Card, Frame>())) is .Err(.EmptyAction)
+    let extra = Variants.new<Card, Frame>()
+    extra.put(.Text, Template { view: .Default })
+    assert (try table.add("Library.Cards.show", move extra)) is .Err(.DuplicateAction)
+    for missing in ["Library.Cards.show", "Library.Cards.show.", "library.Cards.show.html",
+                    "Library.Cards.show.HTML", "Library.Cards.show.txt", "snippet.json", "empty.html"] {
+        assert table.named(missing).is_none()
+    }
+    let page = table.named("Library.Cards.show.html") ?? fail std.NotFound {}
+    assert page.action == "Library.Cards.show" && page.format == .Html
+    let selected = table.lookup(page.action, page.format) ?? fail std.NotFound {}
+    assert selected.name == page.name && table.lookup(page.action, .Text).is_none()
+    assert page.plan.layout.is_some() && page.plan.root.is_some()
+    assert table.lookup("other", .Html).is_none()
+}
+
+test "borrowed named views keep typed identifiers and allow a local layout change" {
+    let table = Rendering.new<str, str>()
+    let view = Variants.new<str, str>()
+    view.put(.Text, Template { view: "summary", layout: .Some("message"), root: .Some("digest") })
+    table.add("mail-preview", move view)?
+    let local = table.named("mail-preview.txt") ?? fail std.NotFound {}
+    let single = local.plan.with_rules(local.format, [ViewRule { format: .Text, root: .Disable }])
+    assert single.view == "summary" && single.layout == .Some("message") && single.root.is_none()
+    let again = table.lookup("mail-preview", .Text) ?? fail std.NotFound {}
+    assert again.name == "mail-preview.txt" && again.plan.root == .Some("digest")
+    let second = Rendering.new<str, str>()
+    let different = Variants.new<str, str>()
+    different.put(.Text, Template { view: "private" })
+    second.add("mail-preview", move different)?
+    assert second.named("mail-preview.txt") is .Some(alt) && alt.plan.view == "private"
+    assert again.plan.view == "summary"
+}
+
+priv fn draw_card(selected: SelectedView<Card, Frame>) -> http.Response {
+    if selected.format == .Json {
+        assert selected.action == "Library.Cards.show" && selected.name == "Library.Cards.show.json"
+        assert selected.plan.root.is_none() && selected.plan.layout.is_none()
+        return http.Response.json(201, "selected").with_content_type("application/vnd.library+json")
+            .with_header("Vary", "Accept-Language")
+    }
+    let page = render<Card, Frame, str>(selected.plan, "A < B", card, frame) ?? return problem(.Text, 500)
+    http.Response.html(202, move page).with_header("X-Template", selected.name.to_owned())
+}
+
+priv fn never_draw(_selected: SelectedView<Card, Frame>) -> http.Response {
+    assert false
+    http.Response.empty(500)
+}
+
+priv layer NamedCards(table: Rendering<Card, Frame>): http.App {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        builder.add(.Get, "/show", 1)?
+        builder.add(.Get, "/feed", 2)?
+        builder.add(.Get, "/snippet", 3)?
+        builder.add(.Get, "/preview", 4)?
+        builder.add(.Post, "/merged", 5)?
+        builder.add(.Get, "/unavailable", 6)?
+        builder.add(.Get, "/undeclared", 7)?
+        builder.add(.Get, "/bad-name", 8)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let action = "Library.Cards.show"
+        match req.route_id {
+            1 => table.respond(req, .Action(action), draw_card),
+            2 => table.respond(req, .Named("Library.Cards.show.json"), draw_card),
+            3 => table.respond(req, .Action("snippet"), draw_card),
+            4 => {
+                let query = Params { pairs: [("_format", "json")] }
+                table.respond(req, .Query(action, query), draw_card)
+            },
+            5 => {
+                let inputs = ActionParams.new(req, Params {}) ?? return http.Response.empty(400)
+                table.respond(req, .Merged(action, inputs), draw_card)
+            },
+            6 => table.respond(req, .Action("snippet"), never_draw),
+            7 => table.respond(req, .Action("internal_action"), never_draw),
+            _ => table.respond(req, .Named("private.template"), never_draw),
+        }
+    }
+}
+
+test "an action negotiates its own variants and a fixed template ignores request format choices" {
+    let pages = registered_cards()?
+    provide { NamedCards(pages) } {
+        let page = http.call(.Get, "/show")
+        let text = std.bytes.to_str(page.body.as_bytes())?
+        assert page.status == 202 && page.header("X-Template") == .Some("Library.Cards.show.html")
+        assert text.contains("<article><strong>A &lt; B</strong></article>") && text.contains("<html")
+        let card = http.call(.Get, "/snippet")
+        assert card.header("X-Template") == .Some("snippet.html")
+        assert std.bytes.to_str(card.body.as_bytes())? == "<span>A &lt; B</span>"
+        let json = http.call(.Get, "/show", "Accept: text/html;q=0\r\nAccept: */*")
+        assert json.status == 201 && json.content_type == "application/vnd.library+json"
+        assert json.headers.contains("Vary: Accept-Language\r\n") && json.headers.contains("Vary: Accept\r\n")
+        let exact = http.call(.Get, "/feed?_format=html&_format=csv", "Accept: text/html")
+        assert exact.status == 201 && exact.content_type == json.content_type
+        assert exact.header("Vary") == .Some("Accept-Language") && !exact.headers.contains("Vary: Accept\r\n")
+        assert std.bytes.to_str(exact.body.as_bytes())? == "\"selected\""
+        let query = http.call(.Get, "/preview?_format=html", "Accept: text/html")
+        assert query.status == 201 && query.content_type == json.content_type
+        let merged = http.call(.Post, "/merged?_format=html", "Content-Type: application/json", r#"{"_format":"json"}"#)
+        assert merged.status == 201 && merged.content_type == json.content_type
+        assert http.call(.Get, "/show?_format=json", "Accept: image/png").status == 201
+        assert http.call(.Get, "/show?_format=json&_format=html").status == 400
+        assert http.call(.Get, "/snippet?_format=Library.Cards.show.json").status == 406
+        assert http.call(.Get, "/show").status == 202
+    }
+}
+
+test "missing wiring and unsupported client formats are different failures and never run a view" {
+    let pages = registered_cards()?
+    provide { NamedCards(pages) } {
+        let bad = http.call(.Get, "/unavailable", "Accept: application/json")
+        assert bad.status == 406 && bad.header("Vary") == .Some("Accept")
+        let absent = http.call(.Get, "/undeclared?_format=unknown")
+        assert absent.status == 500 && !std.bytes.to_str(absent.body.as_bytes())?.contains("internal_action")
+        let wrong = http.call(.Get, "/bad-name")
+        assert wrong.status == 500 && wrong.header("Vary").is_none()
+        assert !std.bytes.to_str(wrong.body.as_bytes())?.contains("private.template")
+    }
+}

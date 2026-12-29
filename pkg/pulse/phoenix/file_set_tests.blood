@@ -1,0 +1,152 @@
+namespace phxview
+
+priv fn multi(p: Projection, target: str = "") -> FileSet fails { Error, pulse.UploadError } {
+    FileSet.new(p, "list", pulse.UploadLimits {
+        files: 2, total_bytes: 5, file_bytes: 4, chunk_bytes: 2, idle_ms: 30, accepted: ["text/plain"],
+    }, target)?
+}
+
+priv fn two_files(target: Option<str> = .None) -> Event fails { std.json.Bad } {
+    let event = selected()?
+    event.target = target.clone()
+    event.uploads = std.json.Value.parse(r#"{"list":[{"ref":"0","name":"list.txt","size":3,"type":"text/plain"},{"ref":"1","name":"next.txt","size":2,"type":"text/plain"}]}"#)?
+    event
+}
+
+priv fn selection_attrs(input: FileSet) -> str fails { html.Error } {
+    let attrs = input.state().attrs(true)
+    let field = html.strict"<input type=\"file\" $attrs>"?
+    field.as_str().to_owned()
+}
+
+test "component upload preflight, outstanding channels and completion bind to active IDs" {
+    let session = mounted()?
+    let p = Projection.mount("shelf", session)?
+    let input = multi(p, "first")?
+    let wrong = try { input.select(p, 7, selected()?, 0)?; false }
+        catch { Error.InvalidMessage => true, _ => ? }
+    assert wrong && input.len() == 0
+    input.select(p, 7, two_files(.Some("first"))?, 1)?
+    let root = try { let _ = input.allow(p, 7, preflight()?, ["hello"], 2)?; false }
+        catch { Error.InvalidMessage => true, _ => ? }
+    assert root
+    let allow = packet("allow_upload", r#"{"ref":"list","cid":1,"entries":[{"name":"next.txt","ref":"1","size":2,"type":"text/plain"},{"name":"list.txt","ref":"0","size":3,"type":"text/plain"}]}"#)?
+    let duplicate = try { let _ = input.allow(p, 7, allow, ["same", "same"], 2)?; false }
+        catch { Error.InvalidTicket => true, _ => ? }
+    assert duplicate && !input.state().entries[0].preflighted && !input.state().entries[1].preflighted
+    let approved = input.allow(p, 7, allow, ["other", "ticket"], 3)?
+    let response = approved.reply(std.json.Value.parse(r#"{"diff":{}}"#)?)?
+    assert response.get("entries")?.get("0")?.as_str() == .Some("ticket")
+    assert response.get("entries")?.get("1")?.as_str() == .Some("other")
+    let attrs = selection_attrs(input)?
+    assert attrs.contains("multiple") && attrs.contains("data-phx-auto-upload=\"true\"")
+    assert attrs.contains("data-phx-active-refs=\"0,1\"")
+    assert attrs.contains("data-phx-preflighted-refs=\"0,1\"") && !attrs.contains("ticket")
+    let second = file_join()?
+    second.topic = "lvu:1"
+    let swapped = try { input.join(p, 7, second, 4)?; false }
+        catch { Error.InvalidTicket => true, _ => ? }
+    assert swapped && input.reserved() == 5
+    second.payload = std.json.Value.parse(r#"{"token":"other"}"#)?
+    input.join(p, 7, second, 5)?
+    let replay = try { input.join(p, 7, second, 5)?; false }
+        catch { Error.InvalidTicket => true, _ => ? }
+    assert replay
+    input.join(p, 7, file_join()?, 5)?
+    assert input.interrupted(7, "lvu:0") && !input.interrupted(8, "lvu:0")
+    let chunk = bytes_message(b"de")
+    chunk.topic = "lvu:1"
+    assert input.chunk(p, 7, chunk, 6)?.complete
+    assert !input.interrupted(7, "lvu:1")
+    input.progress(p, 7, packet("progress", r#"{"ref":"list","cid":1,"entry_ref":"1","progress":100}"#)?, 7)?
+    assert selection_attrs(input)?.contains("data-phx-done-refs=\"1\"")
+    let done = packet("progress", r#"{"ref":"list","cid":1,"entry_ref":"0","progress":100}"#)?
+    let early = try { input.progress(p, 7, done, 7)?; false }
+        catch { pulse.UploadError.Incomplete => true, _ => ? }
+    assert early
+    let incomplete = try { let _ = input.consume(p, 7, 7, { files => files.len() })?; false }
+        catch { pulse.UploadError.Incomplete => true, _ => ? }
+    assert incomplete
+    assert !input.chunk(p, 7, bytes_message(b"ab"), 8)?.complete
+    assert input.chunk(p, 7, bytes_message(b"c"), 9)?.complete
+    input.progress(p, 7, done, 10)?
+    assert selection_attrs(input)?.contains("data-phx-done-refs=\"0,1\"")
+    let combined = input.consume(p, 7, 11, { files =>
+        let text = ""
+        files.for_each { _, _, bytes =>
+            let content = std.bytes.to_str(bytes)?
+            text = "$text$content"
+        }?
+        text
+    })?
+    assert combined == "abcde" && input.reserved() == 0 && input.len() == 0
+}
+
+test "selection changes add only new files and reject conflicting or excessive metadata atomically" {
+    let session = mounted()?
+    let p = Projection.mount("shelf", session)?
+    let input = multi(p)?
+    input.select(p, 7, selected()?, 0)?
+    let _ = input.allow(p, 7, preflight()?, ["ticket"], 1)?
+    input.join(p, 7, file_join()?, 2)?
+    let _ = input.chunk(p, 7, bytes_message(b"ab"), 3)?
+    let wrong = selected()?
+    wrong.uploads = std.json.Value.parse(r#"{"list":[{"ref":"0","name":"changed","size":3,"type":"text/plain"}]}"#)?
+    let mismatch = try { input.select(p, 7, wrong, 4)?; false }
+        catch { Error.InvalidMessage => true, _ => ? }
+    assert mismatch && input.state().entries[0].received == 2
+    wrong.uploads = std.json.Value.parse(r#"{"list":[{"ref":"1","name":"more","size":3,"type":"text/plain"}]}"#)?
+    let excessive = try { input.select(p, 7, wrong, 4)?; false }
+        catch { pulse.UploadError.Full => true, _ => ? }
+    assert excessive && input.len() == 1 && input.reserved() == 3
+    let different = try { input.select(p, 8, two_files()?, 4)?; false }
+        catch { Error.InvalidMessage => true, _ => ? }
+    assert different && !input.cancel(8)
+    input.select(p, 7, two_files()?, 4)?
+    assert input.len() == 2 && input.reserved() == 5 && input.state().entries[0].received == 2
+    assert input.cancel(7, "1") && !input.cancel(7, "1")
+    assert input.len() == 1 && input.reserved() == 3
+    input.select(p, 7, two_files()?, 5)?
+    assert !input.prune(32) && input.prune(33)
+    assert input.len() == 0 && input.reserved() == 0
+}
+
+test "a removed and reinserted component cannot inherit its prior transfer" {
+    let session = mounted()?
+    let p = Projection.mount("shelf", session)?
+    let input = multi(p, "first")?
+    input.select(p, 7, two_files(.Some("first"))?, 0)?
+    let allow = packet("allow_upload", r#"{"ref":"list","cid":1,"entries":[{"name":"list.txt","ref":"0","size":3,"type":"text/plain"}]}"#)?
+    let _ = input.allow(p, 7, allow, ["ticket"], 1)?
+    for _ in 0..3 {
+        let edit = step_forward(mut session)?
+        let _ = p.reply(session, edit)?
+    }
+    assert p.id("first") == .Some(4)
+    let stale = try { input.join(p, 7, file_join()?, 3)?; false }
+        catch { Error.UnknownTarget => true, _ => ? }
+    assert stale && input.reset() && input.reserved() == 0
+}
+
+test "a later selection cannot silently omit expired members of an unfinished group" {
+    let session = mounted()?
+    let p = Projection.mount("shelf", session)?
+    let input = multi(p)?
+    input.select(p, 7, selected()?, 0)?
+    let expired = try { input.select(p, 7, two_files()?, 30)?; false }
+        catch { pulse.UploadError.Expired => true, _ => ? }
+    assert expired && input.len() == 0 && input.reserved() == 0
+    input.select(p, 7, two_files()?, 31)?
+    assert input.len() == 2 && input.reserved() == 5
+}
+
+test "canceling a leading selection retains active references in browser order" {
+    let session = mounted()?
+    let p = Projection.mount("shelf", session)?
+    let input = FileSet.new(p, "list", pulse.UploadLimits { files: 3 })?
+    let event = selected()?
+    event.uploads = std.json.Value.parse(r#"{"list":[{"ref":"0","name":"first","size":3,"type":"text/plain"},{"ref":"1","name":"second","size":2,"type":"text/plain"},{"ref":"2","name":"third","size":4,"type":"text/plain"}]}"#)?
+    input.select(p, 7, event, 0)?
+    assert input.cancel(7, "0") && input.reserved() == 6
+    assert selection_attrs(input)?.contains("data-phx-active-refs=\"1,2\"")
+}

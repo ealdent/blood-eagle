@@ -1,0 +1,226 @@
+/// One multi-file LiveView control bound to a root or a component. Public
+/// snapshots include file information and counts. Channel tickets, owner
+/// identities and received file bytes never belong in render state.
+namespace phxview
+
+@derive(Eq, Show)
+pub struct FileSetState {
+    pub reference: str
+    pub entries: Vec<FileState> = []
+}
+
+priv fn list_ref(mut output: Vec<u8>, entry: str) {
+    if !output.is_empty() { output.push(',') }
+    output.push_bytes(entry)
+}
+
+/// References must appear in selection order even when the last file
+/// completes first. LiveSocket compares the preflight and done strings.
+pub fn FileSetState.attrs(state: FileSetState, automatic: bool = false) -> html.Attrs {
+    let active: Vec<u8> = []
+    let allowed: Vec<u8> = []
+    let done: Vec<u8> = []
+    for item in state.entries {
+        list_ref(mut active, item.entry)
+        if item.preflighted { list_ref(mut allowed, item.entry) }
+        if item.done { list_ref(mut done, item.entry) }
+    }
+    let refs = FileRefs {
+        active: std.bytes.to_str(active.view_of()) ?? "",
+        allowed: std.bytes.to_str(allowed.view_of()) ?? "",
+        done: std.bytes.to_str(done.view_of()) ?? "",
+    }
+    file_attrs(state.reference, refs, automatic).flag("multiple")
+}
+
+priv struct PendingFile {
+    state: FileState
+    ticket: str = ""
+    joined: bool = false
+}
+
+pub struct FileSet {
+    priv root: str
+    priv reference: str
+    priv target: Option<str>
+    priv cid: Option<u64>
+    priv data: pulse.Uploads
+    priv external: bool
+    priv limit: u64
+    priv chunk_bytes: u64
+    priv timeout_ms: u64
+    priv peer: Option<u64> = .None
+    priv files: Map<str, PendingFile> = Map.new()
+}
+
+/// Bind an optional component by both its region key and its current
+/// numeric ID. Recreate the control if that component is removed.
+pub fn FileSet.new(
+    p: Projection, reference: str, move limits: pulse.UploadLimits, target: str = "",
+) -> FileSet fails { Error, pulse.UploadError } {
+    if !valid_root(reference) || p.root == reference { fail pulse.UploadError.InvalidKey }
+    if limits.chunk_bytes > 2147483647 || limits.idle_ms > 2147483647 { fail pulse.UploadError.InvalidLimits }
+    let key: Option<str> = .None
+    let cid: Option<u64> = .None
+    if !target.is_empty() {
+        cid = .Some(p.id(target) ?? fail Error.UnknownTarget)
+        key = .Some(target.clone())
+    }
+    let external = limits.storage == .External
+    let count = limits.files
+    let chunk = limits.chunk_bytes
+    let timeout = limits.idle_ms
+    FileSet {
+        root: p.root.clone(), reference: reference.clone(), target: key, cid, external,
+        data: pulse.Uploads.new(move limits)?, limit: count, chunk_bytes: chunk, timeout_ms: timeout,
+    }
+}
+
+pub fn FileSet.reserved(input: FileSet) -> u64 { input.data.reserved() }
+pub fn FileSet.len(input: FileSet) -> u64 { input.files.len() }
+
+pub fn FileSet.state(input: FileSet) -> FileSetState {
+    let entries = Vec.with_capacity<FileState>(input.files.len())
+    for item in input.files.values_view() { entries.push(item.state.clone()) }
+    FileSetState { reference: input.reference.clone(), entries }
+}
+
+/// Release one entry, or all entries for the departing peer.
+pub fn FileSet.cancel(mut input: FileSet, id: u64, entry: str = "") -> bool {
+    if input.peer != .Some(id) { return false }
+    if entry.is_empty() {
+        input.data.clear()
+        input.files.clear()
+    } else {
+        if input.files.shift_remove(entry).is_none() { return false }
+        let _ = input.data.cancel(entry)
+    }
+    if input.files.is_empty() { input.peer = .None }
+    true
+}
+
+/// Release every entry when an authorized connection takes sole ownership.
+pub fn FileSet.reset(mut input: FileSet) -> bool {
+    let peer = input.peer ?? return false
+    input.cancel(peer)
+}
+
+/// A completed upload channel may leave before its parent acknowledges
+/// progress. An incomplete channel leaves the group unusable for submit.
+pub fn FileSet.interrupted(input: FileSet, id: u64, topic: str) -> bool {
+    if input.external || input.peer != .Some(id) || !topic.starts_with("lvu:") { return false }
+    let file = input.files.get_view(topic[4..topic.len()]) ?? return false
+    let .Some(meta) = file.state.file else { return false }
+    file.state.received != meta.size
+}
+
+/// Expiration invalidates the entire selection. A partial import caused
+/// by one silently dropped entry would change the meaning of a submit.
+pub fn FileSet.prune(mut input: FileSet, now_ms: u64) -> bool {
+    if input.data.prune(now_ms) == 0 && input.files.len() == input.data.len() { return false }
+    input.reset()
+}
+
+priv fn check_target(input: FileSet, p: Projection) fails { Error } {
+    if p.root != input.root { fail .InvalidRoot }
+    if input.target is .Some(key) {
+        if p.id(key) != input.cid { fail .UnknownTarget }
+    }
+}
+
+priv fn check_member(
+    mut input: FileSet, p: Projection, id: u64, now_ms: u64,
+) fails { Error, pulse.UploadError } {
+    check_target(input, p)?
+    if input.peer != .Some(id) { fail Error.InvalidMessage }
+    if input.prune(now_ms) { fail pulse.UploadError.Expired }
+}
+
+priv fn check_offer(input: FileSet, p: Projection, id: u64, event: Event) fails { Error } {
+    check_target(input, p)?
+    if event.kind != "form" || event.target != input.target || event.uploads.len() != 1 {
+        fail Error.InvalidMessage
+    }
+    if input.peer.is_some() && input.peer != .Some(id) { fail Error.InvalidMessage }
+}
+
+priv fn offer_entries(input: FileSet, event: Event) -> view std.json.Value from { event } fails { Error } {
+    let entries = event.uploads.get_view(input.reference) ?? fail Error.InvalidMessage
+    if !entries.is_array() || entries.len() == 0 { fail Error.InvalidMessage }
+    entries
+}
+
+// A repeated active entry is a skip. A different file under the same
+// reference or a duplicate reference in this event is a protocol error.
+// Keep file metadata in the caller. The duplicate table already
+// returns the insertion position needed to index the original event.
+@inline
+priv fn active_offer(
+    input: FileSet, key: str, file: pulse.File, mut seen: Map<str, ()>,
+) -> bool fails { Error } {
+    let next = seen.len()
+    if seen.ensure_str(key, ()) != next { fail .InvalidMessage }
+    let .Some(existing) = input.files.get_view_str(key) else { return false }
+    let .Some(meta) = existing.state.file else { fail .InvalidMessage }
+    if meta != file { fail .InvalidMessage }
+    true
+}
+
+/// LiveSocket retains earlier files on a multiple input. It may omit
+/// completed automatic transfers from subsequent change events. Preserve
+/// those files until explicit cancellation or successful consumption.
+pub fn FileSet.select(
+    mut input: FileSet, p: Projection, id: u64, event: Event, now_ms: u64,
+) fails { Error, pulse.UploadError } {
+    offer_files(mut input, p, id, event, now_ms, false, { _ => () })?
+}
+
+/// Validate only new entries after all built-in limits pass. A failure
+/// rejects the entire addition and leaves unexpired active entries intact.
+pub fn FileSet.select_with(
+    mut input: FileSet, p: Projection, id: u64, event: Event, now_ms: u64,
+    validate: UploadEntry -> () from {} fails E,
+) fails { Error, pulse.UploadError, E } {
+    offer_files(mut input, p, id, event, now_ms, true, validate)?
+}
+
+// The common path without an application policy needs no second lookup
+// of each browser entry. Keep parsing, duplicate detection and commit shared.
+priv fn offer_files(
+    mut input: FileSet, p: Projection, id: u64, event: Event, now_ms: u64, inspect: bool,
+    validate: UploadEntry -> () from {} fails E,
+) fails { Error, pulse.UploadError, E } {
+    check_offer(input, p, id, event)?
+    if input.prune(now_ms) { fail pulse.UploadError.Expired }
+    let entries = offer_entries(input, event)?
+    if entries.len() > input.limit { fail pulse.UploadError.Full }
+    // Every offer is inserted once in wire order, including known
+    // files. No removal can change its index before validation.
+    let seen = Map.with_capacity<str, ()>(entries.len())
+    let additions: Vec<(str, pulse.File)> = []
+    let states: Vec<FileState> = []
+    for i in 0..entries.len() {
+        let entry = entries.at_view(i) ?? fail Error.InvalidMessage
+        let (key, file) = entry_metadata(entry)?
+        if active_offer(input, key, file, mut seen)? { continue }
+        additions.push((key.clone(), file.clone()))
+        states.push(FileState { reference: input.reference.clone(), entry: key, file: .Some(move file) })
+    }
+    if !additions.is_empty() {
+        if inspect {
+            let reference: view str = input.reference
+            input.data.begin_many_with(move additions, now_ms, { key, file =>
+                let i = seen.index_of_str_opt(key) ?? fail Error.InvalidMessage
+                let raw = entries.at_view(i) ?? fail Error.InvalidMessage
+                validate(UploadEntry { reference, entry: key, file, raw })?
+            })?
+        } else {
+            input.data.begin_many(move additions, now_ms)?
+        }
+    }
+    for state in move states {
+        let key = state.entry.clone()
+        input.files.insert(key, PendingFile { state })
+    }
+    input.peer = .Some(id)
+}

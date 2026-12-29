@@ -1,0 +1,103 @@
+/// Encode a single stream-page change against the exact candidate a
+/// client would see. Exchange only the affected assign and sealed body.
+namespace pulse
+
+priv fn stage_stream<S, V>(
+    mut session: Session<S>, position: u64, key: str,
+    move next: Component<V>, move commands: Vec<Command>,
+) -> (Patch, V, html.Html, Split) fails { Error } {
+    let base = session.version
+    check_region_bytes(session.frame, position, next.markup)?
+    let changes = region_changes(session.frame, position, key, next.markup)
+    let patch = Patch { base, version: base + 1, changes, commands }
+    let Component { state, markup, slots } = move next
+    let (previous, offsets) = exchange_body(mut session.frame, position, key, move markup, move slots)
+    session.version = patch.version
+    (move patch, move state, move previous, move offsets)
+}
+
+/// The key must identify a visible stream item. A failed reply restores
+/// the item and its region without copying the other rows or the model.
+pub fn Session.dispatch_item_with<M, T: std.Storable, R>(
+    mut session: Session<StreamPage<M, T>>, expected: u64, key: str,
+    update: (M, T) -> Component<T> from {} fails E,
+    encode: (Session<StreamPage<M, T>>, Patch) -> R from {} fails E,
+    move commands: Vec<Command> = [],
+) -> R fails { Error, E } {
+    let (position, index) = stream_item_position(session, expected, key)?
+    let items = session.state.items.values.values_view()
+    let next = update(session.state.model, items[index])?
+    let (patch, state, previous, offsets) = stage_stream(mut session, position, key, move next, move commands)?
+    let entries = session.state.items.values.values_view_mut()
+    let prior = std.mem.replace(mut entries[index], move state)
+    errdefer {
+        let restore = session.state.items.values.values_view_mut()
+        restore[index] = move prior
+        let _ = exchange_body(mut session.frame, position, key, move previous, move offsets)
+        session.version = expected
+    }
+    encode(session, patch)?
+}
+
+/// Update a page-owned region after checking the target is not a stream
+/// item. Keep the stream intact through rendering, encoding and rollback.
+pub fn Session.dispatch_model_with<M: std.Storable, T, R>(
+    mut session: Session<StreamPage<M, T>>, expected: u64, key: str,
+    update: (M, Stream<T>) -> Component<M> from {} fails E,
+    encode: (Session<StreamPage<M, T>>, Patch) -> R from {} fails E,
+    move commands: Vec<Command> = [],
+) -> R fails { Error, E } {
+    let position = stream_model_position(session, expected, key)?
+    let next = update(session.state.model, session.state.items)?
+    let (patch, state, previous, offsets) = stage_stream(mut session, position, key, move next, move commands)?
+    let prior = std.mem.replace(mut session.state.model, move state)
+    errdefer {
+        session.state.model = move prior
+        let _ = exchange_body(mut session.frame, position, key, move previous, move offsets)
+        session.version = expected
+    }
+    encode(session, patch)?
+}
+
+priv fn stage_page<M, T>(
+    session: Session<StreamPage<M, T>>, expected: u64,
+    update: (M, Stream<T>, Frame) -> Transition<M> from {} fails E,
+) -> (Session<M>, Patch) fails { Error, E } {
+    check_version(session.version, expected)?
+    let next = update(session.state.model, session.state.items, session.frame)?
+    frame_transition(expected, session.frame, move next)
+}
+
+/// Change the page model and any visible regions while borrowing the
+/// unchanged stream. The callback supplies a complete frame, including
+/// the rows it wants to keep visible. No item needs to implement Clone.
+pub fn Session.dispatch_page<M, T>(
+    mut session: Session<StreamPage<M, T>>, expected: u64,
+    update: (M, Stream<T>, Frame) -> Transition<M> from {} fails E,
+) -> Patch fails { Error, E } {
+    let (next, patch) = stage_page(session, expected, update)?
+    let Session { state, frame, version } = move next
+    session.state.model = move state
+    session.frame = move frame
+    session.version = version
+    move patch
+}
+
+priv fn exchange_page<M: std.Storable, T>(mut session: Session<StreamPage<M, T>>, mut next: Session<M>) {
+    std.mem.swap(mut session.state.model, mut next.state)
+    std.mem.swap(mut session.frame, mut next.frame)
+    std.mem.swap(mut session.version, mut next.version)
+}
+
+/// Use this for filters, paging or sorting a view of the same collection.
+/// The encoder can reject the new frame without losing the old one.
+pub fn Session.dispatch_page_with<M: std.Storable, T, R>(
+    mut session: Session<StreamPage<M, T>>, expected: u64,
+    update: (M, Stream<T>, Frame) -> Transition<M> from {} fails E,
+    encode: (Session<StreamPage<M, T>>, Patch) -> R from {} fails E,
+) -> R fails { Error, E } {
+    let (next, patch) = stage_page(session, expected, update)?
+    exchange_page(mut session, mut next)
+    errdefer { exchange_page(mut session, mut next) }
+    encode(session, patch)?
+}

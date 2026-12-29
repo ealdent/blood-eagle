@@ -1,0 +1,202 @@
+/// The field conditions and survey details share one child channel. Each
+/// form checks its own saved revision, so validating a draft cannot make
+/// another tab's weather report stale.
+namespace phxboard
+
+priv struct SurveyNotes {
+    revision: u64 = 0
+    draft: views.FormState = views.FormState.new()
+    // A committed value is distinct from the current draft. Keeping the
+    // original fields avoids parsing a label containing user text.
+    saved: Option<(str, str)> = .None
+    restored: bool = false
+}
+
+priv fn saved_details(notes: SurveyNotes) -> str {
+    let .Some((site, recorder)) = notes.saved else { return "" }
+    "Saved ${site.trim()} · ${recorder.trim()}"
+}
+
+priv fn notes_status(notes: SurveyNotes) -> str {
+    if !notes.restored { return saved_details(notes) }
+    if notes.saved.is_some() { "Discarded changes. Restored saved details." }
+    else { "Cleared the unsaved details." }
+}
+
+/// At most one explicit handoff, bounded by the two validated fields.
+/// Do not treat a submitter named "sheet" as proof that the connected
+/// page requested this write.
+priv struct PendingPrint {
+    revision: u64
+    site: str
+    recorder: str
+}
+
+priv fn prepared_print(board: Board, form: controller.Params) -> bool {
+    if !form.all("tally_base").is_empty() || !form.all("find").is_empty() ||
+        !form.all("discard_notes").is_empty() { return false }
+    if (form.require("sheet") ?? "") != "print" { return false }
+    let .Some(station) = board.station else { return false }
+    let .Some(pending) = station.printing else { return false }
+    let revision = std.num.parse_u64(form.require("notes_revision") ?? "") ?? return false
+    revision == station.session.state().notes.revision && revision == pending.revision &&
+        (form.require("survey[site]") ?? "") == pending.site &&
+        (form.require("survey[recorder]") ?? "") == pending.recorder
+}
+
+@derive(Copy, Eq)
+priv enum NoteAction { Check, Recover, Submit, Save, Discard }
+
+priv fn valid_detail(value: str) -> bool {
+    if value.trim().is_empty() || value.len() > 192 { return false }
+    for i in 0..value.len() {
+        if value.byte(i) < 32 || value.byte(i) == 127 { return false }
+    }
+    true
+}
+
+priv fn detail_input(
+    draft: views.FormState, path: views.Path, label: str, missing: str,
+) -> html.Html fails { views.Error, html.Error } {
+    let value = draft.value(path) ?? ""
+    let errors: Vec<str> = []
+    if value.trim().is_empty() {
+        errors.push(missing.clone())
+    } else if !valid_detail(value) {
+        errors.push("Use a single line up to 192 bytes.")
+    }
+    let timing = phxview.timing_pair(.Debounce(180)) ?? fail views.Error.InvalidField
+    let field = draft.bind(views.Field {
+        path: path.clone(), label: label.clone(), errors, required: true,
+        rest: views.Globals {
+            prefixes: ["phx"],
+            attrs: [timing, ("maxlength", "96"), ("autocomplete", "off")],
+        },
+    })
+    field.input(.Text)?
+}
+
+priv fn survey_events() -> phxview.FormEvents {
+    phxview.FormEvents {
+        submit: "save-notes", change: "check-notes", recovery: .Event("restore-notes"),
+    }
+}
+
+priv fn survey_form(state: Weather) -> html.Html fails { views.Error, html.Error } {
+    let binding = survey_events().bind() ?? fail views.Error.InvalidField
+    survey_controls(state, binding)?
+}
+
+priv fn survey_controls(
+    state: Weather, binding: phxview.FormBinding,
+) -> html.Html fails { views.Error, html.Error } {
+    let path = views.Path.root("survey")?
+    let notes = state.notes
+    let site = detail_input(notes.draft, path.child("site")?, "Site", "Enter a survey site.")?
+    let recorder = detail_input(notes.draft, path.child("recorder")?, "Recorder", "Enter the recorder’s name.")?
+    let controls = html.strict"""
+        <input type="hidden" name="notes_revision" value="${notes.revision}">
+        <fieldset>
+          <legend>Survey details</legend>
+          <div class="details">
+            $site$recorder
+            <div class="survey-actions">
+              <button type="submit" phx-disable-with="Saving…">Save details</button>
+              <button type="submit" name="sheet" value="print">Save and print</button>
+              <button type="submit" class="native-restore" name="discard_notes" value="yes">Discard changes</button>
+              <button type="reset" class="pulse-restore" name="discard_notes" value="yes">Discard changes</button>
+            </div>
+          </div>
+        </fieldset>
+        <p id="survey-status" role="status">${notes_status(notes)}</p>
+        """?
+    views.form(views.Form {
+        id: "survey-notes", action: "/log/${state.root}/weather", method: .Post, csrf: state.csrf.clone(),
+        rest: views.Globals {
+            prefixes: ["phx"], flags: ["novalidate"], attrs: binding.pairs(),
+        },
+    }, controls)?
+}
+
+// A reset payload contains the browser's current defaults. They can
+// already contain edits, so restore the server's last committed fields.
+// Advance the revision to fence delayed checks and recovery requests.
+priv fn discard_notes(
+    mut station: Station, site_path: views.Path, name_path: views.Path,
+) -> std.json.Value fails { pulse.Error } {
+    let result = update_station(mut station.session, mut station.projection, "details", { prior =>
+        let next = prior.clone()
+        next.notes.draft.reset()
+        if prior.notes.saved is .Some((site, recorder)) {
+            next.notes.draft.read([site_path.clone(), name_path.clone()], [
+                (site_path.name().to_owned(), site.clone()),
+                (name_path.name().to_owned(), recorder.clone()),
+            ])
+        }
+        next.notes.revision += 1
+        next.notes.restored = true
+        pulse.Component.render<Weather>(move next, { state => survey_form(state)? })?
+    }) ?? fail pulse.Error.InvalidPatch
+    station.printing = .None
+    result
+}
+
+priv fn notes_event(
+    mut station: Station, form: controller.Params, action: NoteAction,
+) -> std.json.Value fails { pulse.Error } {
+    let current = station.session.state()
+    if !equal_token(current.csrf, form.require("_csrf_token") ?? "") { fail .InvalidToken }
+    let expected = std.num.parse_u64(form.require("notes_revision") ?? "") ?? fail .InvalidPatch
+    let version = station.session.version()
+    let saving = action == .Save || action == .Submit
+    let printing = !form.all("sheet").is_empty()
+    if printing && (!saving || (form.require("sheet") ?? "") != "print") { fail .InvalidPatch }
+    if expected != current.notes.revision {
+        if !saving && action != .Discard && expected < current.notes.revision {
+            // A rejoin already has the committed form after a lost reply.
+            let same = station.session.sync(version)
+            return station.projection.reply(station.session, same) ?? fail .InvalidPatch
+        }
+        fail .InvalidPatch
+    }
+    let root = views.Path.root("survey") ?? fail .InvalidPatch
+    let site_path = root.child("site") ?? fail .InvalidPatch
+    let name_path = root.child("recorder") ?? fail .InvalidPatch
+    if action == .Discard || !form.all("discard_notes").is_empty() {
+        if (action != .Discard && action != .Save) || printing ||
+            (form.require("discard_notes") ?? "") != "yes" { fail .InvalidPatch }
+        return discard_notes(mut station, site_path, name_path)?
+    }
+    let site = form.require(site_path.name()) ?? fail .InvalidPatch
+    let recorder = form.require(name_path.name()) ?? fail .InvalidPatch
+    if site.len() > 384 || recorder.len() > 384 { fail .InvalidPatch }
+    let valid = valid_detail(site) && valid_detail(recorder)
+    // Let the ordinary HTTP handler perform the only write. Render the
+    // submitted values even if a debounced validation is still in flight.
+    if action == .Submit && printing && valid {
+        let handoff = station.projection.trigger_action(station.session, "details", survey_events(), { binding =>
+            let preview = current.to_owned()
+            preview.notes.draft.read_change([site_path.clone(), name_path.clone()], form.pairs)
+            preview.notes.draft.submit()
+            preview.notes.restored = false
+            survey_controls(preview, binding)?
+        }) ?? fail .InvalidPatch
+        station.printing = .Some(PendingPrint { revision: expected, site: site.clone(), recorder: recorder.clone() })
+        return move handoff
+    }
+    let result = update_station(mut station.session, mut station.projection, "details", { prior =>
+        let next = prior.clone()
+        next.notes.draft.read_change([site_path.clone(), name_path.clone()], form.pairs)
+        next.notes.restored = false
+        if saving {
+            next.notes.draft.submit()
+            if valid {
+                next.notes.revision += 1
+                next.notes.saved = .Some((site.clone(), recorder.clone()))
+            }
+        }
+        pulse.Component.render<Weather>(move next, { state => survey_form(state)? })?
+    }) ?? fail pulse.Error.InvalidPatch
+    if saving && valid { station.printing = .None }
+    result
+}

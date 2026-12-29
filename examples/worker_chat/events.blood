@@ -1,0 +1,184 @@
+namespace worker_chat
+
+@derive(std.Json)
+priv struct ResultBody { reader: str, label: str }
+
+@derive(Copy, std.Json)
+priv struct Preferences { large_print: bool }
+
+/// Keep the worker lookup private. Project a display label only when an
+/// authorized event explicitly requests the current connection's edition.
+priv fn requested_label(message: channels.Message) -> str {
+    let value = message.payload.get("label") ?? std.json.Value.Null
+    if value.as_str() is .Some(label) { return label.clone() }
+    let requested = message.payload.get("use_preference") ?? std.json.Value.Null
+    if requested.as_bool() == .Some(true) {
+        let .Some(fields) = message.socket_assigns.read<Preferences>() else { return "Standard" }
+        return if fields.large_print { "Large print" } else { "Compact" }
+    }
+    ""
+}
+
+priv fn respond(reader: str, event: channels.Message) -> channels.Action {
+    if event.event == "recover_after" {
+        return channels.Action { reply: .Ok(channels.Payload.empty()), channel_error: true }
+    }
+    let label = requested_label(event)
+    if event.event == "store" || event.event == "overwrite" {
+        let state: Map<str, std.json.Value> = Map.new()
+        state.insert("label", .Str { value: label.clone() })
+        return channels.Action {
+            reply: .Ok(channels.Payload.json(event.state)), update_state: .Some(move state),
+        }
+    }
+    let body = channels.Payload.json(ResultBody { reader: reader.clone(), label })
+    if event.event == "announce" {
+        return channels.Action {
+            reply: .Ok(channels.Payload.empty()),
+            broadcasts: [channels.Push { event: "reviewed", payload: move body }],
+        }
+    }
+    channels.Action { reply: .Ok(move body) }
+}
+
+priv fn profile(message: channels.Message) -> Map<str, std.json.Value> {
+    let label = requested_label(message)
+    let state: Map<str, std.json.Value> = Map.new()
+    state.insert("label", .Str { value: label.clone() })
+    state
+}
+
+/// An opt-in test header selects a fixed refusal without exposing its
+/// actual value. The same policy runs directly or on a lookup worker.
+priv fn edition_error(request: channels.Connect) -> Option<u16> {
+    let .Some(edition) = request.headers.get_view("x-demo-edition") else { return .None }
+    match edition {
+        "standard" => .None,
+        "subscribers" => .Some(1),
+        "preview" => .Some(2),
+        "archived" => .Some(3),
+        _ => .Some(4),
+    }
+}
+
+/// The ordinary room policy and quick chat events stay on the owner.
+pub layer Rooms(lookup: bool): channels.SocketHandler needs { channels.SocketHandler, channels.Guard, Lifecycle } {
+    fn start_connect(request: channels.Connect, ticket: u64) -> channels.ConnectStart {
+        if edition_error(request) is .Some(code) { return .Refuse(code) }
+        channels.SocketHandler.start_connect(request, ticket)
+    }
+    fn connect(request: channels.Connect) -> Option<str> {
+        let .Some(reader) = channels.SocketHandler.connect(request) else { return .None }
+        if lookup {
+            let .Some(subject) = request.lookup.get_view("subject") else { return .None }
+            let name = subject.as_str() ?? return .None
+            if name != reader || reader == "restricted_connect" { return .None }
+        }
+        if channels.Guard.active(reader) { .Some(reader.clone()) } else { .None }
+    }
+    fn assign_socket(request: channels.Connect, identity: str, mut setup: channels.SocketSetup) {
+        if lookup && request.lookup.get_view("large_print") is .Some(flag) {
+            setup.assign<Preferences>(Preferences { large_print: flag.as_bool() ?? false })
+        } else {
+            channels.SocketHandler.assign_socket(request, identity, mut setup)
+        }
+    }
+    fn after_connect(socket: channels.Connection) {
+        channels.SocketHandler.after_connect(socket)
+        Lifecycle.accepted(socket.transport, !socket.socket_assigns.is_empty())
+    }
+    fn handle_control(id: u64, event: channels.WebSocketControl, payload: [u8]) -> channels.ControlDecision {
+        channels.SocketHandler.handle_control(id, event, payload)
+    }
+    fn disconnected(socket: channels.Connection, reason: channels.Disconnection) {
+        Lifecycle.ended(reason, !socket.socket_assigns.is_empty())
+        channels.SocketHandler.disconnected(socket, reason)
+    }
+    fn join(id: u64, identity: str, message: channels.Message) -> channels.Join {
+        let plan = channels.SocketHandler.join(id, identity, message)
+        if !plan.accept || (message.topic != "room:slow" && message.topic != "room:fast") { return move plan }
+        if message.topic == "room:slow" && identity == "restricted" {
+            return channels.Join { accept: false, response: channels.Payload.json(Problem { reason: "owner denied" }) }
+        }
+        // Both rooms return the same profile. Only the slow room requires
+        // a completed worker lookup before the owner can grant access.
+        let values = if message.topic == "room:fast" { profile(message) } else { message.state.clone() }
+        let .Some(value) = values.get_view("label") else { return channels.Join { accept: false } }
+        let label = value.as_str() ?? ""
+        plan.state = move values
+        plan.response = channels.Payload.json(ResultBody { reader: identity.clone(), label })
+        move plan
+    }
+    fn after_join(id: u64, identity: str, message: channels.Message) {
+        channels.SocketHandler.after_join(id, identity, message)
+    }
+    fn terminate(id: u64, identity: str, topic: str, last: channels.Departure) {
+        channels.SocketHandler.terminate(id, identity, topic, last)
+    }
+    fn handle(id: u64, identity: str, message: channels.Message) -> channels.Action {
+        if message.event == "direct" || message.event == "overwrite" { return respond(identity, message) }
+        channels.SocketHandler.handle(id, identity, message)
+    }
+    fn leave(id: u64, identity: str, topic: str) {
+        channels.SocketHandler.leave(id, identity, topic)
+    }
+}
+
+priv fn wait_for_lookup(ctx: channelwork.Context, message: channels.Message) -> bool
+    needs { std.tasks.Tasks, std.sys.Clock } {
+    let value = message.payload.get("delay") ?? std.json.Value.Null
+    let delay = std.num.min(60000u64, value.as_u64() ?? 0)
+    if delay != 0 {
+        std.tasks.sleep(std.time.millis(delay.to_i64())) ?? return false
+    }
+    !ctx.cancelled()
+}
+
+@derive(std.Json)
+priv struct Problem { reason: str }
+
+/// Simulate an interruptible resource lookup. Real jobs should recheck
+/// authorization before committing work with external effects.
+pub layer Lookup(required: str): channelwork.Handler needs { std.tasks.Tasks, std.sys.Clock } {
+    fn connect(ctx: channelwork.Context, request: channels.Connect) -> channels.ConnectDecision {
+        if edition_error(request) is .Some(code) { return .Refuse(code) }
+        if !required.is_empty() {
+            let .Some(token) = request.auth_token else { return .Reject }
+            if !std.crypto.ct_eq(required, token) { return .Reject }
+        }
+        let start = request.target.find("?") ?? request.target.len()
+        let fields: Vec<(str, str)> = if start < request.target.len() {
+            http.Form.parse(request.target[start + 1..request.target.len()])
+        } else { [] }
+        let delay = std.num.parse_u64(http.Form.get_view(fields, "connect_delay") ?? "0") ?? 0
+        if delay > 60000 { return .Reject }
+        if delay != 0 { std.tasks.sleep(std.time.millis(delay.to_i64())) ?? return .Unavailable }
+        if ctx.cancelled() { return .Unavailable }
+        // A worker proposes a subject. The result budget applies before
+        // the owner validates the display name, headers and path agreement.
+        let candidate = if request.mount == "reader" { request.path_params.lookup("reader") }
+            else { http.Form.get_cloned(fields, "name") }
+        let .Some(name) = move candidate else { return .Reject }
+        if name == "blocked_connect" { return .Reject }
+        let values: Map<str, std.json.Value> = Map.new()
+        values.insert("subject", .Str { value: move name })
+        if http.Form.get_view(fields, "edition") is .Some(edition) {
+            if edition != "large" && edition != "compact" { return .Reject }
+            values.insert("large_print", .Bool { value: edition == "large" })
+        }
+        .Continue(move values)
+    }
+    fn join(ctx: channelwork.Context, identity: str, message: channels.Message) -> channels.JoinDecision {
+        if message.topic != "room:slow" || !wait_for_lookup(ctx, message) {
+            return .Reject(channels.Payload.empty())
+        }
+        if identity == "blocked" {
+            return .Reject(channels.Payload.json(Problem { reason: "denied" }))
+        }
+        .Continue(profile(message))
+    }
+    fn perform(ctx: channelwork.Context, identity: str, message: channels.Message) -> channels.Action {
+        if !wait_for_lookup(ctx, message) { return channels.Action {} }
+        respond(identity, message)
+    }
+}

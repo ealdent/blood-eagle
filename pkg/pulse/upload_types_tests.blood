@@ -1,0 +1,88 @@
+namespace pulse
+
+priv fn typed_uploads(storage: UploadStorage = .Memory) -> UploadLimits {
+    UploadLimits {
+        storage, files: 3, total_bytes: 12, file_bytes: 10,
+        file_types: [
+            UploadType { media: "application/json", extensions: [".json", ".JSON", ".json-api"] },
+            UploadType { media: "image/*" }, UploadType { media: "audio/*" }, UploadType { media: "video/*" },
+        ],
+    }
+}
+
+priv fn declared(name: str, media: str) -> File {
+    File { name: name.clone(), media: media.clone(), size: 4 }
+}
+
+test "upload picker tokens and admission share case-insensitive exact, extension and media-family rules" {
+    let limits = typed_uploads()
+    assert limits.accept_hint()? == "application/json,.json,.json-api,image/*,audio/*,video/*"
+    let uploads = Uploads.new(move limits)?
+    for (name, media) in [
+        ("data", "Application/JSON"), ("board.JSON", ""), ("board.v2.Json-API", "application/octet-stream"),
+        ("image", "IMAGE/JPEG"), ("photo", "image/svg+xml"), ("clip", "video/webm"), ("song", "audio/ogg"),
+    ] {
+        let _ = uploads.begin("file", declared(name, media), 0)?
+        assert uploads.cancel("file")
+    }
+    let _ = uploads.begin("saved", declared("é.JSON", ""), 1)?
+    let _ = uploads.chunk("saved", 0, "1234", 2)?
+    let observed = uploads.consume("saved", 3, { file, _ => file.clone() })?
+    assert observed == declared("é.JSON", "")
+}
+
+test "extension fallback requires the final suffix of a safe name and rejects malformed metadata" {
+    let uploads = Uploads.new(typed_uploads())?
+    for (name, media) in [
+        ("board.json.bak", "text/plain"), (".json", ""), ("board", ""), ("note.", "text/plain"),
+        ("photo", "imagex/jpeg"), ("photo", "image/"), ("photo", "image/*"), ("photo", "x/image/png"),
+        ("board.json", "text/plain; charset=utf-8"), ("board.json", "text/plain\n"),
+        ("board.json", "plain"), ("board.json", "text//plain"),
+    ] {
+        assert (try uploads.begin("file", declared(name, media), 0)) == .Err(.InvalidType)
+    }
+    assert (try uploads.begin("file", declared("folder/report.json", ""), 0)) == .Err(.InvalidName)
+    assert uploads.len() == 0 && uploads.reserved() == 0
+}
+
+test "invalid upload policies fail before reservation and legacy exact type checks keep their meaning" {
+    for media in ["", "plain", "text/", "text/csv,video/mp4", "application/*", "text/*", "*/*", "image/*;q=1"] {
+        let limits = UploadLimits { file_types: [UploadType { media: media.clone() }] }
+        assert (try limits.accept_hint()) == .Err(.InvalidLimits)
+        assert (try Uploads.new(move limits)) is .Err(.InvalidLimits)
+    }
+    for suffix in ["", "txt", ".", ".a.b", ".txt,.csv", ".t/xt", ".t xt"] {
+        let kind = UploadType { media: "text/plain", extensions: [suffix.clone()] }
+        assert (try Uploads.new(UploadLimits { file_types: [kind] })) is .Err(.InvalidLimits)
+    }
+    let family = UploadType { media: "image/*", extensions: [".jpg"] }
+    assert (try Uploads.new(UploadLimits { file_types: [family] })) is .Err(.InvalidLimits)
+    let mixed = typed_uploads()
+    mixed.accepted.push("text/plain")
+    assert (try Uploads.new(move mixed)) is .Err(.InvalidLimits)
+    let legacy = UploadLimits { accepted: ["text/plain"] }
+    assert legacy.accept_hint()? == "text/plain"
+    let exact = Uploads.new(move legacy)?
+    assert (try exact.begin("a", declared("a.txt", ""), 0)) == .Err(.InvalidType)
+    assert (try exact.begin("b", declared("b.txt", "TEXT/PLAIN"), 0)) == .Err(.InvalidType)
+    let literal = UploadLimits { accepted: ["image/*"] }
+    assert (try literal.accept_hint()) == .Err(.InvalidLimits)
+    let unchanged = Uploads.new(move literal)?
+    assert (try unchanged.begin("c", declared("c.jpg", "image/jpeg"), 0)) == .Err(.InvalidType)
+}
+
+test "a bad member cannot reserve siblings or displace earlier uploads in any storage mode" {
+    for storage in [UploadStorage.Memory, UploadStorage.Writer, UploadStorage.External] {
+        let queue = Uploads.new(typed_uploads(storage))?
+        let _ = queue.begin("first", declared("one.JSON", ""), 1)?
+        let mixed: Vec<(str, File)> = [
+            ("second", declared("photo", "image/png")), ("third", declared("three.json.bak", "")),
+        ]
+        assert (try queue.begin_many(move mixed, 2)) is .Err(.InvalidType)
+        assert queue.len() == 1 && queue.reserved() == 4 && queue.keys()[0] == "first"
+        queue.begin_many([
+            ("second", declared("photo", "image/png")), ("third", declared("three.json", "")),
+        ], 3)?
+        assert queue.len() == 3 && queue.reserved() == 12
+    }
+}

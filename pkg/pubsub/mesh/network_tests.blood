@@ -1,0 +1,113 @@
+namespace mesh
+
+priv fn fake_link(token: u64) -> Link {
+    Link { fd: -1, token, expected: 0, connecting: false, last_rx: 0, last_tx: 0 }
+}
+
+test "the receive side coalesces duplicates and stops before applying an out-of-order event" {
+    let config = Config { node: 2, port: 4000, peers: [Peer { node: 1, port: 4001 }] }
+    let origin = Origin { node: 1, incarnation: 30 }
+    let targets: Map<u64, Target> = Map.new()
+    targets.insert(1, Target {})
+    let link = fake_link(90)
+    let notices: Vec<Notice> = []
+    let stats = Stats {}
+    hello(mut link.rx, origin)
+    let message = pubsub.Publication { topic: "books", event: "created", body: [42u8] }
+    for seq in [1u64, 1u64, 2u64] { encode(mut link.rx, origin, seq, message, 255)? }
+    assert consume(mut link, config, 44, mut targets, mut stats, mut notices)
+    assert notices.len() == 3 && notices[0] is .Up(_)
+    assert stats.received == 2 && stats.duplicates == 1
+    encode(mut link.rx, origin, 4, message, 255)?
+    assert !consume(mut link, config, 45, mut targets, mut stats, mut notices)
+    assert stats.gaps == 1 && notices.len() == 3
+    let impostor = fake_link(91)
+    hello(mut impostor.rx, origin)
+    assert !consume(mut impostor, config, 45, mut targets, mut stats, mut notices)
+    assert targets.get(1)?.token == 90
+}
+
+test "only admitted owners may send, and no peer may monopolize a read turn" {
+    let config = Config { node: 2, port: 4000, peers: [Peer { node: 1, port: 4001 }] }
+    let remote = Origin { node: 1, incarnation: 40 }
+    let targets: Map<u64, Target> = Map.new()
+    targets.insert(1, Target {})
+    let notices: Vec<Notice> = []
+    let stats = Stats {}
+    let stranger = fake_link(1)
+    hello(mut stranger.rx, Origin { node: 8, incarnation: 33 })
+    assert !consume(mut stranger, config, 1, mut targets, mut stats, mut notices)
+    let link = fake_link(2)
+    hello(mut link.rx, remote)
+    for i in 1..130 { heartbeat(mut link.rx, remote, i) }
+    assert consume(mut link, config, 1, mut targets, mut stats, mut notices)
+    assert link.rx_start == 64 * HEADER_BYTES && link.rx.len() - link.rx_start == 66 * HEADER_BYTES
+    assert consume(mut link, config, 2, mut targets, mut stats, mut notices)
+    assert link.rx_start == 128 * HEADER_BYTES && link.rx.len() - link.rx_start == 2 * HEADER_BYTES
+    assert consume(mut link, config, 3, mut targets, mut stats, mut notices)
+    assert link.rx_start == 0 && link.rx.is_empty()
+    assert stats.connected == 1 && stats.rejected == 1 && notices.len() == 1
+}
+
+test "a stalled sender cannot consume another link's byte budget" {
+    let source = Origin { node: 2, incarnation: 56 }
+    let config = Config {
+        node: 2, port: 4000, peers: [], max_publication_bytes: 16,
+        queue: pubsub.BufferLimits { messages: 4, bytes: 50 },
+    }
+    config.validate()?
+    let a = fake_link(1)
+    let b = fake_link(2)
+    a.order = .Some(Order.new(Origin { node: 1, incarnation: 1 }))
+    b.order = .Some(Order.new(Origin { node: 3, incarnation: 2 }))
+    let stats = Stats {}
+    let message = pubsub.Publication { topic: "room", event: "say", body: [1u8] }
+    assert enqueue(mut a, source, config, message, mut stats)
+    assert !enqueue(mut a, source, config, message, mut stats)
+    assert enqueue(mut b, source, config, message, mut stats)
+    assert a.failed && !b.failed && stats.overflow == 1
+}
+
+test "a reconnect prefix can exceed normal capacity once and leaves live admission intact" {
+    let source = Origin { node: 2, incarnation: 56 }
+    let config = Config {
+        node: 2, port: 4000, peers: [], max_publication_bytes: 16,
+        queue: pubsub.BufferLimits { messages: 1, bytes: 50 },
+        snapshot: pubsub.BufferLimits { messages: 3, bytes: 24 },
+    }
+    config.validate()?
+    let link = fake_link(1)
+    link.order = .Some(Order.new(Origin { node: 1, incarnation: 1 }))
+    let stats = Stats {}
+    let packet = pubsub.Publication { topic: "room", event: "say", body: [1u8] }
+    let batch = Vec.filled<pubsub.Publication>(3, packet.clone())
+    assert prefix(mut link, source, config, batch, mut stats)
+    assert !prefix(mut link, source, config, batch, mut stats)
+    assert link.snapshot_end == 3 * (HEADER_BYTES + 8) && link.queued == 0
+    assert enqueue(mut link, source, config, packet, mut stats)
+    assert link.queued == 1 && stats.queued == 4
+    let at = 0u64
+    for i in 1..5 {
+        let .Some(frame) = decode(link.tx.view_range(at, link.tx.len()), 16)? else { assert false; return }
+        assert frame.sequence == i && frame.origin == source
+        at += frame.length
+    }
+    assert at == link.tx.len()
+    assert !enqueue(mut link, source, config, packet, mut stats)
+    assert link.failed && stats.overflow == 1
+}
+
+test "a refused initial batch cannot expose a partial snapshot" {
+    let source = Origin { node: 2, incarnation: 56 }
+    let config = Config {
+        node: 2, port: 4000, peers: [],
+        snapshot: pubsub.BufferLimits { messages: 3, bytes: 23 },
+    }
+    let link = fake_link(1)
+    link.order = .Some(Order.new(Origin { node: 1, incarnation: 1 }))
+    let stats = Stats {}
+    let packet = pubsub.Publication { topic: "room", event: "say", body: [1u8] }
+    let batch = Vec.filled<pubsub.Publication>(3, packet)
+    assert !prefix(mut link, source, config, batch, mut stats)
+    assert link.tx.is_empty() && link.failed && link.sent_sequence == 0 && stats.overflow == 1
+}

@@ -1,0 +1,238 @@
+namespace generator
+
+priv fn web_feature(kind: str) -> bool { kind == "json" || kind == "html" }
+
+priv fn web_enabled(p: Project) -> bool {
+    for f in p.features { if web_feature(f.kind) || f.kind == "auth" { return true } }
+    false
+}
+
+/// Leave space for method override and related actions. Derive the block
+/// from declaration order so extending a project preserves all prior IDs.
+priv fn first_id(position: u64) -> u64 { 100 + 16 * position }
+
+priv fn route_source(p: Project, f: Feature, first: u64, uploads: str = "") -> str {
+    let json = f.kind == "json"
+    let source = r#"priv fn @key@_@format@_routes() -> Vec<routes.Route> fails { routes.DeclarationError } {
+    let scope = routes.Scope {
+        prefix: "@prefix@", presentation: "@format@", max_body: .Some(@body_limit@),
+        through: [routes.Pipeline { name: "@pipeline@", steps: ["headers"], services: [@services@] }],
+    }
+    let resource = routes.Resource {
+        path: "/@table@", first_id: @first@, controller: "@table@", @selection@,
+        source: "@file@", focused_test: "blood test -k @table@",
+        sources: [
+@authorization@            routes.Source { stage: "dispatch", file: "@file@", symbol: "@key@_@format@" },
+@validation@            routes.Source { stage: "storage", file: "@storage_file@", symbol: "@model@Repository" },
+            routes.Source { stage: "links", file: "@links_file@", symbol: "@link_type@.to_path" },
+        ],
+    }
+    let rows = scope.resources(resource)?
+@override@    let result: Vec<routes.Route> = []
+    for route in move rows {
+        let item = move route
+@wait@        let status: u16 = @status@
+        let operation = routes.Operation {
+            summary: item.handler.clone(), status: .Some(status), response_type: @response@,
+        }
+        if item.pattern.ends_with("/{id}") || item.pattern.ends_with("/{id}/edit") {
+            operation.params.push(http.ParamContract {
+                name: "id", wire_name: "id", location: .Path, type_name: "@key_type@", required: true,
+            })
+        }
+        if item.handler == "@table@.index" {
+@preload@            operation.params.push(http.ParamContract {
+                name: "after", wire_name: "after", location: .Query, type_name: "@key_type@", required: false,
+            })
+        }
+@authentication@@payload@        item.operation = move operation
+        result.push(move item)
+    }
+    result
+}
+"#
+    let override = if !override_enabled(f) { "" } else {
+        r#"    rows.push(scope.route(routes.Route {
+        id: @mutate@, method: .Post, pattern: "/@table@/{id}", handler: "@table@.mutate",
+        source: resource.source.clone(), sources: resource.sources.clone(), focused_test: resource.focused_test.clone(),
+    })?)
+"#
+    }
+    let validation = if !writes_body(f) { "" } else {
+        r#"            routes.Source { stage: "validation", file: "@schema_file@", symbol: "validate_@key@" },
+"#
+    }
+    let payload = if !uploads.is_empty() { uploads.clone() } else if json && !writes_body(f) { "@condition_params@" } else if json {
+        r#"        if item.method == .Post || item.method == .Put || item.method == .Patch {
+            operation.params.push(http.ParamContract {
+                name: "input", wire_name: "input", location: .Body, type_name: @input_type@, required: true,
+            })
+        }
+@condition_params@"#
+    } else {
+        r#"        if item.method != .Get {
+            operation.params.push(http.ParamContract {
+                name: "fields", wire_name: "fields", location: .Form, type_name: "controller.Params", required: true,
+            })
+        }
+"#
+    }
+    let status = if json {
+        "if item.method == .Post { 201 } else if item.method == .Delete { 204 } else { 200 }"
+    } else { "if item.method == .Get { 200 } else { 303 }" }
+    let response = if json {
+        r#"if status == 204 { "" } else if item.handler == "@table@.index" { "@model@Page" } else { "@model@" }"#
+    } else { r#"if status == 303 { "" } else { "html.Html" }"# }
+    let file = p.file("${f.plural}_${f.kind}.blood")
+    let links_file = p.file("${link_stem(p, f)}.blood")
+    let schema_file = domain_file(p, "${snake(f.model)}_schema.blood")
+    let storage_file = domain_file(p, "${snake(f.context)}_${f.plural}.blood")
+    let services = if json { "\"@store@\"" } else { "\"@store@\", \"session\"" }
+    let authorization = ""
+    if owned(p, f) {
+        if json { services.push(", \"session\"") }
+        services.push(", \"auth.Accounts\"")
+        let file = p.file("registry.blood")
+        authorization.push("            routes.Source { stage: \"authorization\", file: \"$file\", symbol: \"request_account\" },\n")
+    }
+    let input_type = if typed_docs(p) && exposes(f, "update") {
+        r#"if item.method == .Patch { "@model@Input.Patch" } else { "@model@Input" }"#
+    } else { r#""@model@Input""# }
+    let preload = list_sources(p, f, false)
+    let wait = if p.linked_reads == .Some(true) {
+        r#"        if item.method == .Get && item.handler != "@table@.new" {
+            item.sources.push(@trace@)
+        }
+"#.replace("@trace@", linked_trace(p))
+    } else { "" }
+    let text = source.replace("@wait@", wait).replace("@authorization@", authorization).replace("@override@", override).replace("@preload@", preload)
+        .replace("@validation@", validation).replace("@payload@", payload)
+        .replace("@key_type@", key_type(p)).replace("@condition_params@", condition_params(f))
+        .replace("@authentication@", scoped_parameters(p, f)).replace("@input_type@", input_type)
+        .replace("@first@", "$first").replace("@mutate@", "${first + 8}").replace("@format@", f.kind)
+        .replace("@file@", file).replace("@schema_file@", schema_file).replace("@storage_file@", storage_file)
+        .replace("@links_file@", links_file).replace("@link_type@", link_type(p, f))
+        .replace("@prefix@", route_prefix(p, f))
+        .replace("@pipeline@", if json { "api" } else { "browser" })
+        .replace("@services@", services)
+        .replace("@selection@", resource_selection(f))
+        .replace("@body_limit@", if !writes_body(f) && !override_enabled(f) { "0" } else { "65536" })
+        .replace("@status@", status).replace("@response@", response)
+    template(text, p, f)
+}
+
+priv fn web_routes(p: Project) -> str {
+    if !web_enabled(p) && !contains_kind(p, "assets") { return "    []" }
+    let source = "    let table: Vec<routes.Route> = []\n"
+    for i in 0..p.features.len() {
+        let f = p.features[i]
+        if f.kind == "auth" && account_entry(p) { source.push(scope_route(p, f, first_id(i))) }
+        if f.kind == "assets" { source.push("    table.append_move(public_routes()?)\n") }
+        if f.kind == "socket_vitals" { source.push("    table.append_move(socket_vitals_routes())\n") }
+        if f.kind == "vitals" { source.push("    table.append_move(request_vitals_routes())\n") }
+        if !web_feature(f.kind) && f.kind != "auth" && f.kind != "pulse" { continue }
+        source.push("    table.append_move(${snake(f.model)}_${handler_stem(p, f)}_routes()?)\n")
+    }
+    source.push("    table")
+    source
+}
+
+priv fn installed(p: Project) -> str {
+    if !web_enabled(p) && !contains_kind(p, "assets") {
+        let source = r#"priv layer Installed: Features {
+    fn respond(_route: routes.Route, _req: http.Request) -> http.Response {
+        http.Response.status(404)
+    }
+}
+"#
+        return linked_interface(p, move source, false)
+    }
+    let linked = linked_web(p)
+    let providers: Vec<str> = []
+    let services: Set<str> = Set.new()
+    let private_models = scoped_models(p)
+    let calls = ""
+    for i in 0..p.features.len() {
+        let f = p.features[i]
+        if f.kind == "socket_vitals" {
+            let first = first_id(i)
+            calls.push("        if route.id >= $first && route.id < ${first + 16} { return serve_socket_vitals(route, req, config, keys, socket_meter, operator_email) }\n")
+            continue
+        }
+        if f.kind == "vitals" {
+            let first = first_id(i)
+            let extra = if contains_kind(p, "socket_vitals") { ", .Some(\"/vitals/sockets\")" } else { "" }
+            calls.push("        if route.id >= $first && route.id < ${first + 16} { return request_vitals(route, req, config, keys, meter, operator_email$extra) }\n")
+            continue
+        }
+        if f.kind == "assets" {
+            providers.push("std.sys.Fs")
+            let start = first_id(i)
+            calls.push("        if route.id >= $start && route.id < ${start + 16} { return public_response(public_site, route, req) }\n")
+            continue
+        }
+        if f.kind == "auth" {
+            providers.push("auth.Accounts")
+            providers.push("${f.context}${f.model}Notifier")
+        } else if web_feature(f.kind) || f.kind == "pulse" {
+            let service = "${domain_prefix(p)}${f.context}${f.model}Store"
+            if !linked && !private_models.contains(f.model) && services.insert(service.clone()) { providers.push(service) }
+        } else { continue }
+        let first = first_id(i)
+        let name = "${snake(f.model)}_${handler_stem(p, f)}"
+        let arguments = if f.kind == "pulse" { "route.handler, req, config, keys, ${ui_stem(p)}_${snake(f.model)}" }
+            else if f.kind == "html" || f.kind == "auth" { "route.handler, req, links, config, keys" }
+            else { "route.handler, req, links" }
+        if f.kind == "auth" && account_deadline(p) { arguments.push(", response_ms") }
+        if f.kind == "auth" && account_entry(p) {
+            calls.push("        if route.id == ${first + 15} { return account_response(req, config, keys) }\n")
+        }
+        if linked && f.kind != "auth" {
+            calls.push(linked_call(p, f, name, arguments, first, private_models.contains(f.model)))
+            continue
+        }
+        if f.kind != "auth" && private_models.contains(f.model) {
+            calls.push(scoped_call(p, f, name, arguments, first))
+            continue
+        }
+        calls.push("        if route.id >= $first && route.id < ${first + 16} { return $name($arguments) }\n")
+    }
+    let params = if web_enabled(p) { "move links: routes.Links" } else { "" }
+    if browser_enabled(p) {
+        params.push(", move config: session.Config, move keys: session.Keys")
+        if account_deadline(p) { params.push(", response_ms: Option<u64>") }
+        providers.push("std.sys.Random")
+        providers.push("std.sys.Clock")
+    }
+    for f in p.features {
+        if f.kind == "pulse" {
+            let owner = if f.options.contains("concurrent") { "Registry" } else { "Store" }
+            let state = if phoenix_page(f) { "phxview.Pages<PulseCursor>" }
+                else { "${ui_package(p)}.${owner}<${pulse_cursor_type(p)}>" }
+            params.push(", ${ui_stem(p)}_${snake(f.model)}: std.sync.Shared<std.sync.Mutex<$state>>")
+        }
+    }
+    if linked || scoped_web(p) {
+        let sender = if split_layout(p) { "${domain_prefix(p)}Sender" } else { "repo.Sender<Command, Result<Reply, Failure>>" }
+        params.push(", sender: $sender")
+    }
+    if linked {
+        params.push(", clients: endpoint.Links")
+        if !browser_enabled(p) { providers.push("std.sys.Clock") }
+    }
+    if contains_kind(p, "assets") {
+        if !params.is_empty() { params.push(", ") }
+        params.push("move public_site: staticfiles.Site")
+    }
+    if contains_kind(p, "vitals") { params.push(", meter: vitals.Meter, move operator_email: str") }
+    if contains_kind(p, "socket_vitals") { params.push(", socket_meter: diagnostics.Meter") }
+    let body = r#"priv layer Installed(@params@): Features needs { @providers@ } {
+    fn respond(route: routes.Route, req: http.Request) -> http.Response {
+@calls@        http.Response.status(404)
+    }
+}
+"#
+    let source = scoped_helpers(p)
+    source.push(linked_interface(p, move body, linked))
+    source.replace("@params@", params).replace("@providers@", std.text.join(providers, ", ")).replace("@calls@", calls)
+}

@@ -1,0 +1,59 @@
+namespace devserver
+
+test "watching tracks replacements, renames and deletions without reporting build outputs" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/watch/css")?
+        std.sys.Fs.write("/watch/index.html", std.bytes.of_str("a"))?
+        let watcher = Watcher.new("/watch")?
+        assert watcher.poll()? is .None
+        let _ = assets.digest("/watch")?
+        assert watcher.poll()? is .None
+        std.sys.Fs.write_atomic("/watch/index.html", "edited")?
+        std.sys.Fs.write_atomic("/watch/css/a.css", "body{}")?
+        let first = watcher.poll()? ?? Batch { revision: 0 }
+        assert first.revision == 1 && first.modified == 1 && first.created == 1
+        assert first.paths.len() == 2 && first.paths[0] == "css/a.css"
+        std.sys.Fs.rename("/watch/css/a.css", "/watch/css/b.css")?
+        let next = watcher.poll()? ?? Batch { revision: 0 }
+        assert next.revision == 2 && next.removed == 1 && next.created == 1
+        std.sys.Fs.remove("/watch/css/b.css")?
+        let last = watcher.poll()? ?? Batch { revision: 0 }
+        assert last.revision == 3 && last.removed == 1
+        assert watcher.poll()? is .None
+    }
+}
+
+test "failed scans keep the last good snapshot and long batches cap path samples" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/watch")?
+        let watcher = Watcher.new("/watch", assets.Limits { max_entries: 20 })?
+        for i in 0..21 { std.sys.Fs.write_atomic("/watch/$i.css", "")? }
+        let overflow: Option<Option<Batch>> = try watcher.poll()
+        assert overflow is .None
+        std.sys.Fs.remove("/watch/20.css")?
+        let batch = watcher.poll()? ?? Batch { revision: 0 }
+        assert batch.created == 20 && batch.truncated
+        assert batch.paths.len() == 16 && batch.revision == 1
+    }
+}
+
+test "subscribers resume current cursors and reload after missed changes or a restart" {
+    provide { std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}), Feed(17) } {
+        let meta = http.RequestMeta { conn_id: http.ConnId { slot: 1, gen: 1 } }
+        assert subscribe(meta, "") is .Sse { .. }
+        let first = http.SseHub.drain_pending()
+        assert first.len() == 1 && first[0].frame.event == "ready"
+        assert first[0].frame.id == "17-0"
+        assert Reload.announce("reload", "{}") == 1
+        let live = http.SseHub.drain_pending()
+        assert live.len() == 1 && live[0].frame.id == "17-1"
+        for cursor in ["17-1", "17-0", "16-1"] {
+            http.SseHub.unsubscribe_all(meta.conn_id)
+            assert subscribe(meta, cursor) is .Sse { .. }
+            let next = http.SseHub.drain_pending()
+            assert next.len() == 1 && next[0].frame.id == "17-1"
+            let expected = if cursor == "17-1" { "ready" } else { "reload" }
+            assert next[0].frame.event == expected
+        }
+    }
+}

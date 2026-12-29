@@ -1,0 +1,214 @@
+/// Reconcile each complete level before visiting its children. At most one
+/// loader runs per level, including across branches from different parents.
+namespace pulse
+
+pub struct TreeChange<P, S> {
+    pub next: ComponentTree<P, S>
+    pub lifecycle: Lifecycle
+}
+
+/// A retained parent already owns the assigns for all its children. Keep
+/// their old indices until committing the level. Only freshly declared
+/// children need input slots, even if several parents share a loader.
+priv struct TreeLevel<P> {
+    order: Vec<PendingChild> = []
+    inputs: Vec<Assign<P>> = []
+}
+
+priv fn inherit_level<P>(mut tier: TreeLevel<P>, first: u64, end: u64) {
+    tier.order.reserve(end - first)
+    for i in first..end {
+        tier.order.push(PendingChild { input: std.u64.MAX, previous: i })
+    }
+}
+
+priv fn declare_child<P: std.Storable>(mut tier: TreeLevel<P>, move input: Assign<P>) {
+    tier.order.push(PendingChild { input: tier.inputs.len() })
+    tier.inputs.push(move input)
+}
+
+priv fn visit_tree_key(mut seen: Map<str, ()>, key: str) fails { Error } {
+    if seen.contains_str(key) { fail .DuplicateKey { key: key.clone() } }
+    seen.insert_str_view(key, ())
+}
+
+/// Validate a whole level before invoking application code for it. Cycles
+/// repeat an ancestor's key. Mark equal assigns for direct reuse.
+priv fn request_level<P: std.Eq, S>(
+    tree: ComponentTree<P, S>, mut tier: TreeLevel<P>, target: u64, mut seen: Map<str, ()>,
+    mut report: Lifecycle,
+) -> Vec<PendingChild> fails { Error } {
+    let requests: Vec<PendingChild> = []
+    let old = tree.group.children.values_view()
+    let keys = tree.group.keys()
+    for i in 0..tier.order.len() {
+        let source = tier.order[i]
+        if source.input == std.u64.MAX {
+            let key = keys[source.previous]
+            visit_tree_key(mut seen, key)?
+            if target == source.previous { report.updated.push(key.clone()) }
+            else { report.retained.push(key.clone()) }
+            continue
+        }
+        let item = tier.inputs[source.input]
+        if !valid_key(item.key) { fail .InvalidKey }
+        visit_tree_key(mut seen, item.key)?
+        if tree.group.children.index_of_str_opt(item.key) is .Some(previous) {
+            if item.value == old[previous].assign {
+                report.retained.push(item.key.clone())
+                tier.order[i].previous = previous
+                continue
+            }
+            report.updated.push(item.key.clone())
+            requests.push(PendingChild { input: source.input, previous })
+        } else {
+            report.mounted.push(item.key.clone())
+            requests.push(source)
+        }
+    }
+    requests
+}
+
+priv fn attach_descendants<P, S>(mut next: ComponentTree<P, S>, count: u64) fails { Error } {
+    if count == 0 { return }
+    let parent = next.group.len() - 1
+    let level = next.links[parent].level
+    let first = next.links.len()
+    if level >= next.levels || count > next.group.capacity - first { fail .Full }
+    next.links[parent].first = first
+    next.links[parent].end = first + count
+    next.links.reserve(count)
+    for _ in 0..count { next.links.push(Branch { parent, level: level + 1 }) }
+}
+
+priv fn plan_levels<P: std.Eq + std.Clone + std.Storable, S: std.Clone + std.Storable>(
+    tree: ComponentTree<P, S>, move tier: TreeLevel<P>, target: u64, move event: Option<Instance<P, S>>,
+    load: (u64, Batch<P, S>) -> Vec<Replacement<S>> from {} fails E,
+    expand: (str, P, S) -> Vec<Assign<P>> from {} fails E,
+) -> TreeChange<P, S> fails { Error, E } {
+    let next = ComponentTree.new<P, S>(tree.group.capacity, tree.levels)?
+    next.roots = tier.order.len()
+    next.links.reserve(next.roots)
+    for _ in 0..next.roots { next.links.push(Branch { parent: std.u64.MAX, level: 1 }) }
+    let old_keys = tree.group.keys()
+    let seen: Map<str, ()> = Map.new()
+    let report = Lifecycle {}
+    while !tier.order.is_empty() {
+        let level = next.links[next.group.len()].level
+        seen.reserve(tier.order.len())
+        let requests = request_level(tree, mut tier, target, mut seen, mut report)?
+        let edits = prepare_batch(tree.group, requests, tier.inputs, { batch => load(level, batch)? })?
+        // Explicit assigns appear once in declaration order, including
+        // equal ones that reuse the old component. Consume each input
+        // after the loader releases its borrow. Inherited rows have none.
+        edits.reverse()
+        let declared = move tier.inputs
+        declared.reverse()
+        next.group.children.reserve(tier.order.len())
+        let following = TreeLevel<P> {}
+        for source in tier.order {
+            let input: Option<Assign<P>> = if source.input == std.u64.MAX { .None }
+                else { .Some(declared.pop() ?? fail Error.InvalidPatch) }
+            let previous = source.previous
+            if previous != std.u64.MAX && previous != target {
+                let key = old_keys[previous]
+                let prior = tree.group.children.get_cloned_str(key) ?? fail Error.MissingKey
+                next.group.children.insert_str_view(key, move prior)
+                let branch = tree.links[previous]
+                attach_descendants(mut next, branch.end - branch.first)?
+                inherit_level(mut following, branch.first, branch.end)
+                continue
+            }
+            let node = if previous != std.u64.MAX {
+                let key = old_keys[previous]
+                let updated = event.take() ?? fail Error.InvalidPatch
+                (key.clone(), move updated)
+            } else {
+                let edit = edits.pop() ?? fail Error.InvalidPatch
+                let assign = input ?? fail Error.InvalidPatch
+                (move edit.key, Instance<P, S> { assign: move assign.value, component: move edit.component })
+            }
+            let (key, instance) = move node
+            let children = expand(key, instance.assign, instance.component.state)?
+            next.group.children.insert(move key, move instance)
+            attach_descendants(mut next, children.len())?
+            following.order.reserve(children.len())
+            following.inputs.reserve(children.len())
+            for child in move children { declare_child(mut following, move child) }
+        }
+        tier = move following
+    }
+    for key in old_keys {
+        if !seen.contains_str(key) { report.removed.push(key.clone()) }
+    }
+    TreeChange<P, S> { next, lifecycle: move report }
+}
+
+/// Prepare a complete candidate. Call the loader once per changed level.
+/// Only mounted and changed nodes declare their children. Include every
+/// rendering and expansion input in the assign or retained local state.
+pub fn ComponentTree.plan<P: std.Eq + std.Clone + std.Storable, S: std.Clone + std.Storable>(
+    tree: ComponentTree<P, S>, roots: [Assign<P>],
+    load: (u64, Batch<P, S>) -> Vec<Replacement<S>> from {} fails E,
+    expand: (str, P, S) -> Vec<Assign<P>> from {} fails E,
+) -> TreeChange<P, S> fails { Error, E } {
+    if roots.len() > tree.group.capacity { fail .Full }
+    let tier = TreeLevel<P> {}
+    for root in roots { declare_child(mut tier, root.clone()) }
+    plan_levels(tree, move tier, std.u64.MAX, .None, load, expand)?
+}
+
+/// Target an existing node, then re-evaluate its descendants. The event
+/// callback replaces that node's ordinary loader. Unrelated branches stay
+/// unchanged. Commit the result only after the proposed frame succeeds.
+pub fn ComponentTree.plan_event<P: std.Eq + std.Clone + std.Storable, S: std.Clone + std.Storable>(
+    tree: ComponentTree<P, S>, key: str,
+    event: (P, S) -> Component<S> from {} fails E,
+    load: (u64, Batch<P, S>) -> Vec<Replacement<S>> from {} fails E,
+    expand: (str, P, S) -> Vec<Assign<P>> from {} fails E,
+) -> TreeChange<P, S> fails { Error, E } {
+    let target = tree.group.children.index_of_str_opt(key) ?? fail Error.MissingKey
+    let old = tree.group.children.values_view()
+    let node = event(old[target].assign, old[target].component.state)?
+    plan_target(tree, target, move node, load, expand)?
+}
+
+priv fn plan_target<P: std.Eq + std.Clone + std.Storable, S: std.Clone + std.Storable>(
+    tree: ComponentTree<P, S>, target: u64, move node: Component<S>,
+    load: (u64, Batch<P, S>) -> Vec<Replacement<S>> from {} fails E,
+    expand: (str, P, S) -> Vec<Assign<P>> from {} fails E,
+) -> TreeChange<P, S> fails { Error, E } {
+    let key = tree.group.keys()[target]
+    let prior = tree.group.children.get_cloned_str(key) ?? fail Error.MissingKey
+    let replacement = Instance<P, S> { assign: move prior.assign, component: move node }
+    plan_instance(tree, target, move replacement, load, expand)?
+}
+
+/// Reassign one mounted node and use the same level loader for any new
+/// or changed descendants. The target always receives the explicit update,
+/// even if its new input compares equal. Unaffected branches stay intact.
+pub fn ComponentTree.plan_assign<P: std.Eq + std.Clone + std.Storable, S: std.Clone + std.Storable>(
+    tree: ComponentTree<P, S>, move input: Assign<P>,
+    load: (u64, Batch<P, S>) -> Vec<Replacement<S>> from {} fails E,
+    expand: (str, P, S) -> Vec<Assign<P>> from {} fails E,
+) -> TreeChange<P, S> fails { Error, E } {
+    let target = tree.group.children.index_of_str_opt(input.key) ?? fail Error.MissingKey
+    let level = tree.links[target].level
+    let requests = [PendingChild { input: 0, previous: target }]
+    let fresh: Vec<Assign<P>> = [move input]
+    let edits = prepare_batch(tree.group, requests, fresh, { batch => load(level, batch)? })?
+    let edit = edits.pop() ?? fail Error.InvalidPatch
+    let new_input = fresh.pop() ?? fail Error.InvalidPatch
+    let replacement = Instance<P, S> { assign: move new_input.value, component: move edit.component }
+    plan_instance(tree, target, move replacement, load, expand)?
+}
+
+priv fn plan_instance<P: std.Eq + std.Clone + std.Storable, S: std.Clone + std.Storable>(
+    tree: ComponentTree<P, S>, target: u64, move node: Instance<P, S>,
+    load: (u64, Batch<P, S>) -> Vec<Replacement<S>> from {} fails E,
+    expand: (str, P, S) -> Vec<Assign<P>> from {} fails E,
+) -> TreeChange<P, S> fails { Error, E } {
+    let tier = TreeLevel<P> {}
+    inherit_level(mut tier, 0, tree.roots)
+    plan_levels(tree, move tier, target, .Some(move node), load, expand)?
+}

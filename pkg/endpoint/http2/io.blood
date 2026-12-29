@@ -1,0 +1,257 @@
+namespace http2
+
+priv fn watch(mut p: Peer, mut poll: std.sys.Poller, read: bool, write: bool)
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    if p.readable == read && p.writable == write { return }
+    let token = std.sys.Token { raw: p.token }
+    let interest = std.sys.Interest.empty()
+    if read { interest = interest.with(.Readable) }
+    if write { interest = interest.with(.Writable) }
+    if !read && !write { std.sys.Poll.deregister(mut poll, p.fd)? }
+    else if !p.readable && !p.writable { std.sys.Poll.register(mut poll, p.fd, token, interest)? }
+    else { std.sys.Poll.modify(mut poll, p.fd, token, interest)? }
+    p.readable = read
+    p.writable = write
+}
+
+priv fn accept(mut loop_state: Loop, listener: std.os.Fd, options: Options, now: http.Now)
+    needs { socket.Wire, std.sys.Net, std.sys.Poll, std.sys.Random } {
+    for _ in 0..32 {
+        let stream = std.sys.Net.accept_nonblocking(listener) ?? break
+        if loop_state.clients.len() >= options.connections.to_u64() || loop_state.serial >= 0x7fffffffffffffff {
+            std.sys.Net.close_quiet(move stream)
+            continue
+        }
+        let key = std.crypto.SipKey.random() ?? { std.sys.Net.close_quiet(move stream); continue }
+        let fd = stream.borrow().raw_fd()
+        loop_state.serial += 1
+        let token = loop_state.serial
+        let slot = loop_state.free.pop() ?? loop_state.slots.len()
+        if slot == loop_state.slots.len() { loop_state.slots.push(token) }
+        else { loop_state.slots[slot] = token }
+        let stage = socket.Wire.open(slot, move stream)
+        if stage == .Closed { loop_state.free.push(slot); continue }
+        let tx = std.bytes.Bytes.new()
+        let conn = http.H2Conn.open_with_key(.Server, config(options), key, mut tx)
+        let p = Peer { token, slot, fd, stage, conn, tx, idle: now.ms + options.handshake_ms }
+        watch(mut p, mut loop_state.poll, stage != .Write, stage == .Write) ?? {
+            socket.Wire.close(slot, fd)
+            loop_state.free.push(slot)
+            continue
+        }
+        loop_state.timers.set(slot, .Some(p.idle))
+        loop_state.clients.insert(token, move p)
+        if stage == .Open { let _ = loop_state.awake.insert(token) }
+    }
+}
+
+priv fn release(mut state: Loop, token: u64) needs { endpoint.Application, socket.Ingress, socket.Wire, std.sys.Poll, http.Exchange, http.SseHub } {
+    let .Some(p) = state.clients.remove(token) else { return }
+    let reason: http.StreamCloseReason = if state.stop_at.is_some() { .Shutdown } else { .PeerClosed }
+    abandon_all(p)
+    cancel_all_inputs(p.inputs, mut state.tasks)
+    close_streams(mut p.sources, mut state.tasks, reason)
+    if p.readable || p.writable { std.sys.Poll.deregister(mut state.poll, p.fd) ?? () }
+    if p.fd >= 0 { socket.Wire.close(p.slot, p.fd) }
+    state.timers.set(p.slot, .None)
+    state.free.push(p.slot)
+}
+
+priv fn ready(mut state: Loop, ev: std.sys.PollEvent) needs { socket.Wire, std.sys.Poll } {
+    let token = ev.token.raw
+    let .Some(i) = state.clients.index_of_opt(token) else { return }
+    let _ = state.awake.insert(token)
+    let peers = state.clients.values_view_mut()
+    if ev.error { peers[i].dead = true; return }
+    if peers[i].stage != .Open {
+        watch(mut peers[i], mut state.poll, false, false) ?? { peers[i].dead = true; return }
+        let stage = socket.Wire.negotiate(peers[i].slot)
+        peers[i].stage = stage
+        if stage == .Closed { peers[i].dead = true; peers[i].fd = -1 }
+        peers[i].read = stage == .Open
+    } else if ev.readable || ev.hangup { peers[i].read = true }
+}
+
+priv fn output(mut p: Peer) needs { socket.Wire } {
+    if p.pending_write {
+        match socket.Wire.flush(p.slot) {
+            .Waiting => return,
+            .Failed => { p.dead = true; return },
+            .Sent => p.pending_write = false,
+        }
+    }
+    if p.finishing { p.dead = true; return }
+    if p.tx.len() == p.offset { return }
+    let result = socket.Wire.write(p.slot, p.fd, p.tx, p.offset)
+    p.pending_write = result.pending
+    match result.flow {
+        .Blocked => return,
+        .Moved { n } => p.offset += n,
+        _ => { p.dead = true; return },
+    }
+    if p.offset == p.tx.len() {
+        p.tx.clear()
+        p.offset = 0
+    } else if p.offset >= 65536 && p.offset >= p.tx.len() / 2 {
+        p.tx.consume(p.offset)
+        p.offset = 0
+    }
+}
+
+// A single nonblocking receive per turn. Increase its budget only after
+// sustained input and admission of a body. Keep the decode budget intact.
+priv fn read_budget(p: Peer, options: Options) -> u64 {
+    if p.http1 || !p.full_read || p.inputs.open.is_empty() { return 0 }
+    let available = std.num.min(options.batch_bytes, options.buffered_bytes).saturating_sub(p.rx.len())
+    if available > 4096 { available } else { 0 }
+}
+
+priv fn input(mut p: Peer, now: http.Now, options: Options) needs { socket.Wire } {
+    p.read = false
+    let limit = read_budget(p, options)
+    let batch: Option<socket.Transfer> = if limit == 0 { .None }
+        else { socket.Wire.read_batch(p.slot, p.fd, mut p.rx, limit) }
+    let result = batch ?? socket.Wire.read(p.slot, p.fd, mut p.rx)
+    p.buffered = result.buffered
+    p.pending_write = result.pending
+    match result.flow {
+        .Blocked => (),
+        .Moved { n } => {
+            p.full_read = n >= 4096
+            p.idle = now.ms + options.idle_ms
+            p.again = !p.http1 || !p.next.busy
+        },
+        .Ended => p.closing = true,
+        .Failed => p.dead = true,
+    }
+}
+
+// Keep a burst allocation while the next DATA frame can reuse it.
+// An empty receive buffer is also required after a reset or timeout,
+// since a sibling's incomplete frame can be waiting behind the upload.
+@inline
+priv fn trim_input(mut p: Peer) {
+    if p.rx.cap() > 16384 && !p.http1 && p.rx.is_empty() && p.inputs.open.is_empty() {
+        p.rx = std.bytes.Bytes.new()
+    }
+}
+
+priv fn turn(mut p: Peer, mut poll: std.sys.Poller, mut tickets: Tickets, router: http.Router,
+    now: http.Now, options: Options, stopping: bool, secure: bool, paths: socket.Paths = socket.Paths.empty())
+    needs { socket.Ingress, socket.Wire, endpoint.Application, http.WorkerLane, http.Exchange, http.SseHub, std.sys.Poll } {
+    if options.pending_body_bytes != 0 { begin_input_turn(mut p.inputs, mut tickets, options.pending_body_bytes) }
+    service_peer(mut p, mut poll, mut tickets, router, now, options, stopping, secure, paths)
+    if options.pending_body_bytes != 0 { end_input_turn(p.inputs, mut tickets) }
+}
+
+priv fn service_peer(mut p: Peer, mut poll: std.sys.Poller, mut tickets: Tickets, router: http.Router,
+    now: http.Now, options: Options, stopping: bool, secure: bool, paths: socket.Paths)
+    needs { socket.Ingress, socket.Wire, endpoint.Application, http.WorkerLane, http.Exchange, http.SseHub, std.sys.Poll } {
+    if p.dead || p.stalled <= now.ms || (p.idle <= now.ms && idle_timer_active(p)) {
+        p.dead = true
+        return
+    }
+    if p.stage != .Open {
+        if stopping { p.dead = true; return }
+        watch(mut p, mut poll, p.stage == .Read, p.stage == .Write) ?? { p.dead = true }
+        return
+    }
+    if !p.selected {
+        select_protocol(mut p, options, now)
+        if p.dead { return }
+    }
+    if p.next.until <= now.ms && !p.closing {
+        p.next.keep = false
+        reply_http1(mut p, http.Response.status(408), false, now, options)
+    }
+    if stopping && !p.draining && !p.closing {
+        p.draining = true
+        if p.http1 {
+            if p.pending.is_empty() && p.sources.open.is_empty() { p.closing = true }
+        } else {
+            p.conn.drain(mut p.tx)
+        }
+    }
+    if !p.closing {
+        if !p.again && wants_input(p) && (p.read || p.buffered) { input(mut p, now, options) }
+        if p.dead { return }
+        if p.again && !p.closing {
+            if p.http1 { decode_http1(mut p, mut tickets, router, now, options) }
+            else { decode_frames(mut p, mut tickets, router, secure, now, options, paths) }
+        }
+        if !p.closing && needs_pump(p.inputs, now.ms, p.draining) { pump_inputs(mut p, now, options) }
+        trim_input(mut p)
+        if !p.closing { expire(mut p, now, options) }
+        if !p.closing && !p.sources.open.is_empty() && (p.sources.ready || p.sources.due <= now.ms || p.draining) {
+            if p.http1 {
+                let blocked = p.pending_write || p.offset > 0
+                match pull_chunks(mut p.sources, mut tickets, mut p.tx, now.ms, options, p.draining, blocked) {
+                    .Abort => { p.dead = true; return },
+                    .End => { if !p.next.keep { p.closing = true } },
+                    .Pending { .. } => (),
+                }
+            } else { pump(mut p, mut tickets, now, options) }
+        }
+        if p.draining && p.pending.is_empty() && p.sources.open.is_empty() && p.conn.active() == 0 { p.closing = true }
+    }
+    if p.dead || p.tx.len() - p.offset > options.buffered_bytes { p.dead = true; return }
+    let previous = p.tx.len() - p.offset
+    let flushing = p.pending_write
+    output(mut p)
+    if p.dead { return }
+    if p.tx.len() - p.offset < previous || (flushing && !p.pending_write) {
+        p.stalled = std.u64.MAX
+        p.idle = now.ms + options.idle_ms
+    }
+    let queued = p.pending_write || p.tx.len() > p.offset
+    if p.closing && !queued {
+        match socket.Wire.shutdown(p.slot, p.fd) {
+            .Waiting => { p.finishing = true; p.pending_write = true; queued = true },
+            _ => { p.dead = true; return },
+        }
+    }
+    if !queued { p.stalled = std.u64.MAX }
+    else if p.stalled == std.u64.MAX { p.stalled = now.ms + options.write_ms }
+    if p.http1 && p.next.busy && p.pending.is_empty() && p.sources.open.is_empty() && !queued && !p.closing {
+        p.next.busy = false
+        p.next.keep = false
+        p.again = !p.rx.is_empty()
+        if p.tx.cap() > 65536 { p.tx = std.bytes.Bytes.new() }
+    }
+    let read = wants_input(p)
+    watch(mut p, mut poll, read, queued) ?? { p.dead = true }
+}
+
+priv fn sweep(mut state: Loop, router: http.Router, now: http.Now, options: Options, secure: bool)
+    -> u64 needs { socket.Ingress, socket.Wire, endpoint.Application, http.WorkerLane, http.Exchange, http.SseHub, std.sys.Poll } {
+    for token in state.deferred { let _ = state.awake.insert(token) }
+    state.deferred.clear()
+    while state.timers.pop_due(now.ms) is .Some(slot) {
+        let _ = state.awake.insert(state.slots[slot])
+    }
+    let stopping = state.stop_at.is_some()
+    while !state.awake.is_empty() {
+        let token = state.awake.items_view()[state.awake.len() - 1]
+        let _ = state.awake.remove(token)
+        let .Some(i) = state.clients.index_of_opt(token) else { continue }
+        let peers = state.clients.values_view_mut()
+        turn(mut peers[i], mut state.poll, mut state.tasks, router, now, options, stopping, secure)
+        if peers[i].dead {
+            release(mut state, token)
+        } else {
+            let slot = peers[i].slot
+            let due = deadline(peers[i])
+            state.timers.set(slot, .Some(due))
+            let produce = peers[i].sources.ready && !peers[i].pending_write && peers[i].offset == peers[i].tx.len()
+            let read = wants_input(peers[i]) && (peers[i].buffered || peers[i].read)
+            if !peers[i].closing && (peers[i].again || produce || read) {
+                state.deferred.push(token)
+            }
+        }
+    }
+    if !state.deferred.is_empty() { return 0 }
+    let wake = now.ms + 1000
+    if state.stop_at is .Some(end) { wake = std.num.min(wake, end) }
+    if state.timers.next() is .Some(due) { wake = std.num.min(wake, due) }
+    wake.saturating_sub(now.ms) * 1000000
+}

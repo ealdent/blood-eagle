@@ -1,0 +1,44 @@
+namespace generator
+
+/// Scoped workers use one shared database pool. A command and all of
+/// its transaction state remain on one worker until it replies.
+priv fn pooled_database(p: Project) -> bool {
+    p.database_workers.is_some() && contains_kind(p, "context")
+}
+
+priv fn pooled_settings(source: str, limit: u64) -> str {
+    let body = r#"    let database_workers = setting("BLOOD_DB_WORKERS", @limit@) ?? return .None
+    if database_workers == 0 || database_workers > @limit@ { return .None }
+    let workers = setting("#
+    source.replace("    workers: u64,", "    workers: u64,\n    database_workers: u64,")
+        .replace("    let workers = setting(", body.replace("@limit@", "$limit"))
+        .replace("max_in_flight: capacity", "max_in_flight: capacity, database_workers")
+        .replace("BLOOD_PORT, BLOOD_WORKERS", "BLOOD_PORT, BLOOD_WORKERS, BLOOD_DB_WORKERS")
+}
+
+priv fn pooled_startup(p: Project, source: str) -> str {
+    if !postgres(p) {
+        return source.replace("sql.sqlite.Open(path, busy_ms: 2000)",
+            "sql.sqlite.Open(path, readers: cfg.database_workers - 1, busy_ms: 2000)")
+    }
+    let begin = r#"        database.max_size = cfg.database_workers
+        provide { sql.pg.Open(database) } {"#
+    source.replace("        provide { sql.pg.Open(database) } {", begin)
+}
+
+priv fn pooled_owners(body: str) -> str {
+    let single = r#"                let owner = fork { database_owner(queue) }
+                defer { queue.close(); std.tasks.Task.join_ok<()>(move owner) }"#
+    let multiple = r#"                // Each command stays on one database worker. A shared, bounded
+                // queue caps waiting work independently of the HTTP worker count.
+                let owners = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                for _ in 0..cfg.database_workers {
+                    let task: std.tasks.Task<(), std.tasks.NoError> = fork { database_owner(queue) }
+                    owners.push_linear(move task)
+                }
+                defer {
+                    queue.close()
+                    for task in move owners { std.tasks.Task.join_ok<()>(move task) }
+                }"#
+    body.replace(single, multiple)
+}

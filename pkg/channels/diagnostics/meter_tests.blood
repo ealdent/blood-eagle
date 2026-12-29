@@ -1,0 +1,204 @@
+namespace diagnostics
+
+priv layer Recorder(meter: Meter, calls: std.sync.Atomic<u64>): Hooks {
+    fn draining(status: socket.DrainProgress) {
+        if meter.drain_progress() == .Some(status) {
+            let _ = calls.fetch_add(1, .AcqRel)
+        }
+    }
+    fn events(at_ms: u64, batch: channels.Batch) {
+        // Reentrant reads verify that callbacks run outside the lock.
+        let snapshot = meter.snapshot()
+        if snapshot.counts.failures == batch.counts.failures && at_ms > 0 {
+            let _ = calls.fetch_add(1, .AcqRel)
+        }
+    }
+}
+
+test "sampled inventory and cumulative counts stay independent of the bounded history" {
+    let meter = Meter.new(Config { batch: 2, recent: 3 })?
+    defer meter.release()
+    let calls = std.sync.Atomic.new<u64>(0)
+    exercise(meter, calls)
+}
+
+priv fn exercise(meter: Meter, calls: std.sync.Atomic<u64>) {
+    provide { Recorder(meter, calls) } {
+        let hub = channels.Hub.new(channels.Limits {})
+        assert hub.instrument(2)
+        hub.refusal(.WebSocket, .Invalid, 1)
+        hub.refusal(.LongPoll, .Denied, 2)
+        hub.refusal(.LongPoll, .Capacity, 3, true)
+        collect(meter, mut hub, 1, true)
+        hub.refusal(.LongPoll, .Origin, 4)
+        hub.refusal(.LongPoll, .Session, 5)
+        collect(meter, mut hub, 2, false)
+        let sample = meter.snapshot()
+        assert sample.counts.failures == 4 && sample.counts.overloads == 1
+        assert sample.counts.dropped == 1 && sample.recent.len() == 3
+        assert sample.sampled_ms == 1 && sample.inventory.enabled
+        assert sample.recent[0].event.peer == 2 && sample.recent[0].at_ms == 1
+        assert sample.recent[1].event.peer == 4 && sample.recent[2].event.peer == 5
+        assert sample.recent[1].at_ms == 2
+        assert std.json.encode(sample).contains("Origin")
+        let text = prometheus(sample)
+        assert text.contains("blood_eagle_channel_events_total{operation=\"failure\"} 4\n")
+        assert text.contains("blood_eagle_channel_events_dropped_total 1\n")
+        collect(meter, mut hub, 3, true)
+        assert calls.load(.Acquire) == 2 && meter.snapshot().sampled_ms == 3
+    }
+}
+
+test "shutdown hooks can reenter the meter and retain only the last report" {
+    let meter = Meter.new(Config { recent: 0 })?
+    defer meter.release()
+    let calls = std.sync.Atomic.new<u64>(0)
+    exercise_draining(meter, calls)
+}
+
+priv fn exercise_draining(meter: Meter, calls: std.sync.Atomic<u64>) {
+    assert meter.drain_progress().is_none()
+    provide { Recorder(meter, calls), socket.Attachment.None, Observe(meter) } {
+        let total = 4u64
+        socket.Attachment.draining(socket.DrainProgress { total })
+        socket.Attachment.draining(socket.DrainProgress { total, phase: .Progress, released: 2 })
+        let last = socket.DrainProgress { total, phase: .Interrupted, released: 2, forced: 2 }
+        socket.Attachment.draining(last)
+        assert meter.drain_progress() == .Some(last)
+    }
+    assert calls.load(.Acquire) == 3 && meter.snapshot().recent.is_empty()
+}
+
+test "reject unbounded sampling and allow aggregate-only telemetry" {
+    assert (try Config.validate(Config { batch: 0 })).is_err()
+    assert (try Config.validate(Config { batch: 4097 })).is_err()
+    assert (try Config.validate(Config { recent: 1025 })).is_err()
+    assert (try Config.validate(Config { sample_ms: 0 })).is_err()
+    assert (try Config.validate(Config { inventory: channels.InventoryLimits { sockets: 4097 } })).is_err()
+    let meter = Meter.new(Config { recent: 0 })?
+    defer meter.release()
+    provide { Hooks.Silent } {
+        let hub = channels.Hub.new(channels.Limits {})
+        assert hub.instrument()
+        hub.refusal(.WebSocket, .Denied)
+        collect(meter, mut hub, 3, true)
+        assert meter.snapshot().recent.is_empty() && meter.snapshot().counts.failures == 1
+    }
+}
+
+priv layer InspectRooms: channels.SocketHandler {
+    fn connect(request: channels.Connect) -> Option<str> { .Some(request.target.clone()) }
+    fn join(_peer: u64, _name: str, _m: channels.Message) -> channels.Join {
+        channels.Join { accept: true }
+    }
+    fn handle(_peer: u64, _name: str, _m: channels.Message) -> channels.Action { channels.Action {} }
+    fn leave(_peer: u64, _name: str, _topic: str) {}
+}
+
+test "peer requests share a bounded slot until publication and consumption" {
+    assert (try Config.validate(Config { peer_queries: 17 })).err() == .Some(.Inventory)
+    let off = Meter.new()?
+    defer off.release()
+    assert off.inspect_peer(1) is .Disabled
+    assert off.inspect_membership(1) is .Disabled
+    let meter = Meter.new(Config {
+        peer_queries: 1, inventory: channels.InventoryLimits { sockets: 1, memberships: 1 },
+    })?
+    defer meter.release()
+    provide { Hooks.Silent, InspectRooms } {
+        let hub = channels.Hub.new(channels.Limits {})
+        assert hub.instrument(256, true)
+        let first = hub.connect(channels.Connect { target: "one" })?
+        let other = hub.connect(channels.Connect { target: "sensitive-user", transport: .LongPoll })?
+        assert hub.receive(other, r#"["1","1","sensitive-room","phx_join",{}]"#, false) == .Accepted
+        assert hub.receive(other, r#"["2","2","sensitive-other","phx_join",{}]"#, false) == .Accepted
+        assert meter.inspect_peer(other) is .Pending
+        assert meter.inspect_peer(first) is .Busy
+        collect(meter, mut hub, 10, false)
+        assert meter.inspect_peer(other) is .Pending
+        collect(meter, mut hub, 20, true)
+        assert meter.inspect_peer(first) is .Busy
+        let .Ready(answer) = meter.inspect_peer(other) else { assert false; return }
+        let .Some(row) = answer.result.socket else { assert false; return }
+        assert answer.sampled_ms == 20 && answer.result.status == .Connected
+        assert row.id == other && row.memberships == 2 && answer.result.joins.len() == 1
+        assert answer.result.truncated && !std.json.encode(answer).contains("sensitive")
+        let report = meter.snapshot()
+        assert report.inventory.truncated && report.inventory.sockets[0].id == first
+        assert report.counts.joins == 2 && report.inventory.joins.is_empty()
+        assert meter.inspect_peer(other) is .Pending
+        assert hub.disconnect(other)
+        collect(meter, mut hub, 30, true)
+        let .Ready(gone) = meter.inspect_peer(other) else { assert false; return }
+        assert gone.sampled_ms == 30 && gone.result.status == .Absent && !gone.result.truncated
+    }
+}
+
+test "a membership is independent of an equal socket id and resolves beyond the join prefix" {
+    let meter = Meter.new(Config {
+        peer_queries: 2, inventory: channels.InventoryLimits { sockets: 0, memberships: 1 },
+    })?
+    defer meter.release()
+    provide { Hooks.Silent, InspectRooms } {
+        let hub = channels.Hub.new(channels.Limits {})
+        assert hub.instrument(1, true)
+        let first = hub.connect(channels.Connect { target: "private-first" })?
+        let second = hub.connect(channels.Connect { target: "private-second" })?
+        assert hub.receive(first, r#"["1","1","private-room","phx_join",{}]"#, false) == .Accepted
+        assert hub.receive(first, r#"["2","2","private-second","phx_join",{}]"#, false) == .Accepted
+        let number = hub.inspect_peer(first).joins[1].membership
+        assert number == second
+        assert meter.inspect_membership(number) is .Pending
+        assert meter.inspect_peer(second) is .Pending
+        assert meter.inspect_membership(number) is .Pending
+        assert meter.inspect_membership(1) is .Busy && meter.inspect_peer(first) is .Busy
+        collect(meter, mut hub, 10, true)
+        assert meter.snapshot().inventory.sockets.is_empty()
+        let .Ready(answer) = meter.inspect_membership(number) else { assert false; return }
+        assert answer.result.socket is .Some(row) && row.id == first && row.memberships == 2
+        assert answer.result.truncated && !std.json.encode(answer).contains("private")
+        assert answer.result.joins.len() == 1 && answer.result.joins[0].membership == number
+        assert hub.inspect_membership(number, 0).joins.is_empty()
+        assert meter.inspect_membership(number) is .Pending
+        assert hub.receive(first, r#"["2","3","private-second","phx_leave",{}]"#, false) == .Accepted
+        collect(meter, mut hub, 20, true)
+        let .Ready(other) = meter.inspect_peer(second) else { assert false; return }
+        assert other.sampled_ms == 10 && other.result.socket is .Some(socket) && socket.id == second
+        let .Ready(gone) = meter.inspect_membership(number) else { assert false; return }
+        assert gone.sampled_ms == 20 && gone.result.status == .Absent
+        assert hub.inspect_membership(1).status == .Connected
+    }
+}
+
+test "unclaimed peer samples expire even when there are no channel events" {
+    let meter = Meter.new(Config { peer_queries: 2, sample_ms: 100 })?
+    defer meter.release()
+    provide { Hooks.Silent } {
+        let hub = channels.Hub.new(channels.Limits {})
+        assert hub.instrument(256, true)
+        assert meter.inspect_peer(11) is .Pending && meter.inspect_membership(22) is .Pending
+        collect(meter, mut hub, 100, true)
+        collect(meter, mut hub, 1099, true)
+        assert meter.inspect_peer(33) is .Busy
+        collect(meter, mut hub, 1100, true)
+        assert meter.inspect_peer(33) is .Pending && meter.inspect_peer(44) is .Pending
+        assert meter.inspect_peer(11) is .Busy
+    }
+}
+
+test "an operator can allow time for a script-free retry while keeping a fixed query bound" {
+    assert (try Config.validate(Config { answer_ms: 0 })).err() == .Some(.Inventory)
+    assert (try Config.validate(Config { answer_ms: 60001 })).err() == .Some(.Inventory)
+    let meter = Meter.new(Config { peer_queries: 1, sample_ms: 100, answer_ms: 3000 })?
+    defer meter.release()
+    provide { Hooks.Silent } {
+        let hub = channels.Hub.new(channels.Limits {})
+        assert hub.instrument(256, true)
+        assert meter.inspect_membership(22) is .Pending
+        collect(meter, mut hub, 100, true)
+        collect(meter, mut hub, 3099, true)
+        assert meter.inspect_peer(22) is .Busy
+        collect(meter, mut hub, 3100, true)
+        assert meter.inspect_peer(22) is .Pending
+    }
+}

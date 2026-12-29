@@ -1,0 +1,121 @@
+namespace dispatch
+
+priv fn send_to(id: u64, host: str) -> bool needs { http.WorkerLane } {
+    let conn = http.ConnId { slot: 7, gen: 2 }
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("GET / HTTP/1.1\r\nHost: $host\r\n\r\n")
+    let scan: u64 = 0
+    let .Whole { req } = http.next_request(rx.view_of(), mut scan, 512) else { assert false; return false }
+    let request = http.Request.from_wire(req, move rx)
+    http.WorkerLane.try_submit(id, conn, http.RequestMeta { conn_id: conn }, move request, .Empty) is .Ok(_)
+}
+
+priv fn expect_result(id: u64, host: str) needs { http.WorkerLane } {
+    let out: Vec<http.OffloadResult<http.Outcome>> = []
+    assert http.WorkerLane.drain_into(id, mut out) == 1 && out.len() == 1
+    assert out[0].conn.slot == 7 && out[0].conn.gen == 2
+    let .Reply(answer) = out[0].value else { assert false; return }
+    assert std.bytes.eq(answer.body.as_bytes(), host)
+    assert http.WorkerLane.in_flight() == 0
+}
+
+priv fn exercise_shared(group: Group, first: std.sync.Shared<std.sync.Mutex<ReturnPath>>,
+    second: std.sync.Shared<std.sync.Mutex<ReturnPath>>) needs { endpoint.Application, std.sys.Clock } {
+    provide { SharedLane(group, first) } {
+        assert !send_to(1, "early")
+        assert http.WorkerLane.claim_reactor(1, http.OffloadWake.none())
+        assert !http.WorkerLane.claim_reactor(2, http.OffloadWake.none())
+        assert !send_to(2, "wrong")
+        assert send_to(1, "first")
+    }
+    provide { SharedLane(group, second) } {
+        assert http.WorkerLane.claim_reactor(2, http.OffloadWake.none())
+        assert send_to(2, "second")
+        assert !send_to(2, "overload")
+        assert http.WorkerLane.in_flight() == 1
+    }
+    let a = group.jobs.recv() ?? { assert false; return }
+    let b = group.jobs.recv() ?? {
+        finish(group, move a)
+        assert false
+        return
+    }
+    finish(group, move b)
+    finish(group, move a)
+    provide { SharedLane(group, first) } {
+        assert !send_to(1, "waiting")
+        expect_result(1, "first")
+        assert send_to(1, "cancel_me")
+        http.WorkerLane.release_reactor(2)
+        assert !http.WorkerLane.is_closed()
+        http.WorkerLane.release_reactor(1)
+        assert http.WorkerLane.is_closed()
+        assert !http.WorkerLane.claim_reactor(1, http.OffloadWake.none())
+    }
+    assert group.used.load(.Relaxed) == 2
+    let late = group.jobs.recv() ?? { assert false; return }
+    finish(group, move late)
+    assert group.used.load(.Relaxed) == 1
+    provide { SharedLane(group, second) } {
+        expect_result(2, "second")
+        assert group.used.load(.Relaxed) == 0
+        assert send_to(2, "completed")
+        let job = group.jobs.recv() ?? { assert false; return }
+        finish(group, move job)
+        http.WorkerLane.release_reactor(2)
+        assert group.used.load(.Relaxed) == 0
+    }
+}
+
+test "two reactors share admission and preserve independent replies, release and late cancellation" {
+    provide { std.sys.Clock.Fixed, Reply } {
+        let group = new_group(endpoint.Limits { workers: 1, max_in_flight: 2 })
+        defer release_group(move group)
+        let first = std.sync.Shared.new_mutex<ReturnPath>(ReturnPath {})
+        defer drop_target(move first)
+        let second = std.sync.Shared.new_mutex<ReturnPath>(ReturnPath {})
+        defer drop_target(move second)
+        exercise_shared(group, first, second)
+    }
+}
+
+priv fn invalid_group(limits: endpoint.Limits, listeners: u64) -> bool needs { std.tasks.Tasks } {
+    try {
+        validate(limits, listeners)?
+        false
+    } catch {
+        endpoint.InvalidLimits { .. } => true,
+        http.WorkerLimitExceeded { .. } => false,
+    }
+}
+
+test "reject invalid listener groups before binding sockets" {
+    provide { std.tasks.PoolTasks } {
+        assert invalid_group(endpoint.Limits {}, 0)
+        assert invalid_group(endpoint.Limits {}, 33)
+        assert invalid_group(endpoint.Limits { workers: 0 }, 2)
+        assert invalid_group(endpoint.Limits { workers: 2, max_in_flight: 1 }, 2)
+    }
+}
+
+test "real wake handles survive refusal and release of the shared listener" {
+    provide { std.sys.Host } {
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let group = new_group(endpoint.Limits { workers: 1, max_in_flight: 1 })
+        defer release_group(move group)
+        let port = std.sync.Shared.new_mutex<ReturnPath>(ReturnPath {})
+        defer drop_target(move port)
+        exercise_wake(group, port, mut poll)?
+    }
+}
+
+priv fn exercise_wake(group: Group, port: std.sync.Shared<std.sync.Mutex<ReturnPath>>, mut poll: std.sys.Poller)
+    fails { std.sys.IoError } {
+    provide { SharedLane(group, port) } {
+        let wake = http.OffloadWake.from_waker(poll.waker(std.sys.WAKE_TOKEN)?)
+        assert http.WorkerLane.claim_reactor(1, wake.share())
+        assert !http.WorkerLane.claim_reactor(2, move wake)
+        http.WorkerLane.release_reactor(1)
+    }
+}

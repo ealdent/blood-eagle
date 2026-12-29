@@ -1,0 +1,264 @@
+/// Match a bounded form snapshot against a server-owned list of stable
+/// row IDs and explicitly permitted fields. Editing order comes from the
+/// hidden row markers, never by parsing an array index as an object ID.
+namespace views
+
+@derive(Eq, Show)
+pub enum FieldValues {
+    Single,
+    Optional,
+    Many,
+    Checkbox { on: str, off: str },
+}
+
+pub struct FieldRule {
+    pub name: str
+    pub values: FieldValues = .Single
+    /// On a Many control, consume one initial empty marker when present.
+    /// Missing means keep the saved list. A marker alone requests a clear.
+    pub marked: bool = false
+}
+
+pub fn FieldRule.selection(name: str) -> FieldRule {
+    FieldRule { name: name.clone(), values: .Many, marked: true }
+}
+
+@derive(Eq, Show)
+pub enum NestedError {
+    InvalidRule { name: str },
+    InvalidOrder,
+    UnexpectedField,
+    Missing { key: u64, name: str },
+    Duplicate { key: u64, name: str },
+    InvalidCheckbox { key: u64, name: str },
+}
+
+// A checkbox has at most two values. Keep a pair inline, and allocate a
+// separate vector only when a repeated field submits more than two values.
+priv enum Answers {
+    Missing,
+    Cleared,
+    One(str),
+    Pair { first: str, last: str },
+    Many(Vec<str>),
+}
+
+priv struct Posted {
+    name: str
+    answers: Answers = .Missing
+}
+
+pub struct NestedRow {
+    pub key: u64
+    pub path: Path
+    priv fields: Vec<Posted>
+}
+
+/// Includes an explicit clear. Freshly inserted rows have no submissions.
+@budget(max_heap_allocs: 0)
+pub fn NestedRow.submitted(row: NestedRow, name: str) -> bool {
+    let i = row.fields.view_of().binary_search_by({ field => field.name.cmp(name) }) ?? return false
+    !(row.fields[i].answers is .Missing)
+}
+
+pub fn NestedRow.optional(row: NestedRow, name: str) -> Option<str> {
+    let i = row.fields.view_of().binary_search_by({ field => field.name.cmp(name) }) ?? return .None
+    match row.fields[i].answers {
+        .Missing | .Cleared => .None,
+        .One(value) => .Some(value.clone()),
+        .Pair { last, .. } => .Some(last.clone()),
+        .Many(values) => .Some(values[values.len() - 1].clone()),
+    }
+}
+
+pub fn NestedRow.require(row: NestedRow, name: str) -> str fails { NestedError } {
+    row.optional(name) ?? fail .Missing { key: row.key, name: name.clone() }
+}
+
+pub fn NestedRow.all(row: NestedRow, name: str) -> Vec<str> {
+    let i = row.fields.view_of().binary_search_by({ field => field.name.cmp(name) }) ?? return []
+    match row.fields[i].answers {
+        .Missing | .Cleared => [],
+        .One(value) => [value.clone()],
+        .Pair { first, last } => [first.clone(), last.clone()],
+        .Many(values) => values.clone(),
+    }
+}
+
+/// Include once per displayed row. Move the marker with the row.
+pub fn Path.row_marker(path: Path, key: u64) -> html.Html fails { html.Error } {
+    if path.form_id() is .Some(owner) {
+        return html.strict"<input type=\"hidden\" form=\"$owner\" name=\"${path.name}[_order][]\" value=\"$key\">"?
+    }
+    html.strict"<input type=\"hidden\" name=\"${path.name}[_order][]\" value=\"$key\">"?
+}
+
+/// Like fields_for, including a hidden marker for each row. Use row_marker
+/// directly when the parent must place it inside a table cell.
+pub fn Path.inputs_for<T>(
+    path: Path, rows: [(u64, T)], draw: (Path, T, u64) -> html.Html fails E,
+) -> html.Html fails { Error, html.Error, E } {
+    path.fields_for<T>(rows, { current, item, index =>
+        let marker = path.row_marker(rows[index].0)?
+        let body = draw(current, item, index)?
+        html.strict"$marker$body"?
+    })?
+}
+
+// Sort only positions. Each row gets one searchable list of field
+// names without copying the schema or the checkbox values into a draft.
+priv fn ordered_rules(rules: [FieldRule]) -> Vec<u64> fails { NestedError } {
+    let order: Vec<u64> = Vec.with_capacity(rules.len())
+    for i in 0..rules.len() { order.push(i) }
+    order.sort_by { a, b => rules[a].name.cmp(rules[b].name) }
+    for i in 0..order.len() {
+        let rule: view FieldRule = rules[order[i]]
+        if (try validate(rule.name)).is_err() || (i > 0 && rules[order[i - 1]].name == rule.name) {
+            fail .InvalidRule { name: rule.name.clone() }
+        }
+        if rule.marked && rule.values != .Many { fail .InvalidRule { name: rule.name.clone() } }
+        if rule.values is .Checkbox { on, off } && on == off {
+            fail .InvalidRule { name: rule.name.clone() }
+        }
+    }
+    order
+}
+
+priv fn record_value(
+    mut field: Posted, key: u64, rule: FieldRule, value: str,
+) fails { NestedError } {
+    match rule.values {
+        .Single | .Optional => {
+            if !(field.answers is .Missing) { fail .Duplicate { key, name: rule.name.clone() } }
+        },
+        .Checkbox { on, off } => {
+            // A matching checkbox submits its hidden fallback first.
+            let expected: view str = if field.answers is .Missing { off } else { on }
+            if field.answers is .Pair || value != expected {
+                fail .InvalidCheckbox { key, name: rule.name.clone() }
+            }
+        },
+        .Many => {
+            if rule.marked {
+                if value.is_empty() {
+                    if !(field.answers is .Missing) { fail .Duplicate { key, name: rule.name.clone() } }
+                    field.answers = .Cleared
+                    return
+                }
+                if field.answers is .Missing { fail .Missing { key, name: rule.name.clone() } }
+            }
+        },
+    }
+    let prior = std.mem.replace<Answers>(mut field.answers, .Missing)
+    field.answers = match move prior {
+        .Missing | .Cleared => .One(value.clone()),
+        .One(first) => .Pair { first, last: value.clone() },
+        .Pair { first, last } => .Many([first, last, value.clone()]),
+        .Many(values) => {
+            values.push(value.clone())
+            .Many(move values)
+        },
+    }
+}
+
+priv fn check_missing(row: NestedRow, rules: [FieldRule], order: [u64]) fails { NestedError } {
+    for i in 0..order.len() {
+        if !(row.fields[i].answers is .Missing) { continue }
+        let rule: view FieldRule = rules[order[i]]
+        match rule.values {
+            .Single => fail .Missing { key: row.key, name: rule.name.clone() },
+            .Checkbox => fail .InvalidCheckbox { key: row.key, name: rule.name.clone() },
+            .Optional | .Many => (),
+        }
+    }
+}
+
+// Match a suffix against the same sorted rules used for subsequent reads.
+// A terminal [] is valid only for a declared collection.
+priv fn control_index(rules: [FieldRule], order: [u64], suffix: str) -> Option<u64> {
+    if suffix.len() < 3 || !suffix.starts_with("[") || !suffix.ends_with("]") { return .None }
+    let many = suffix.ends_with("][]")
+    let end = if many { suffix.len() - 3 } else { suffix.len() - 1 }
+    if end <= 1 { return .None }
+    let key: view str = suffix[1..end]
+    let lo = 0u64
+    let hi = rules.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let rule: view FieldRule = rules[order[mid]]
+        match rule.name.cmp(key) {
+            .Less => { lo = mid + 1 },
+            .Greater => { hi = mid },
+            .Equal => {
+                if many != (rule.values == .Many) { return .None }
+                return .Some(mid)
+            },
+        }
+    }
+    .None
+}
+
+/// Require a complete permutation of the supplied keys. Reject unexpected
+/// fields in this namespace. The parent handles unrelated fields, request
+/// limits, authorization, revision checks, validation and persistence.
+pub fn Path.read_for(
+    path: Path, allowed: [u64], rules: [FieldRule], pairs: [(str, str)],
+) -> Vec<NestedRow> fails { NestedError } {
+    nested_rows(path, allowed, rules, pairs, "", allowed.len())?
+}
+
+// A named submitter is accepted only through read_edit, after checking
+// cardinality and decoding the requested operation. read_for still rejects
+// every unexpected key in its namespace.
+priv fn nested_rows(
+    path: Path, allowed: [u64], rules: [FieldRule], pairs: [(str, str)], button: str, capacity: u64,
+) -> Vec<NestedRow> fails { NestedError } {
+    let order = ordered_rules(rules)?
+    let order_name = "${path.name}[_order][]"
+    let prefix = "${path.name}["
+    let names: Map<str, u64> = Map.with_capacity(allowed.len())
+    // Only the exact decimal spelling of a server key selects a row.
+    let rows: Vec<NestedRow> = Vec.with_capacity(capacity)
+    // An out-of-range destination means that the marker is still missing.
+    let targets = Vec.filled<u64>(allowed.len(), allowed.len())
+    for key in allowed {
+        let id = "$key"
+        if names.index_of_str_opt(id).is_some() { fail .InvalidOrder }
+        names.insert(move id, rows.len())
+        let fields: Vec<Posted> = Vec.with_capacity(order.len())
+        for j in order { fields.push(Posted { name: rules[j].name.clone() }) }
+        rows.push(NestedRow { key, path: path.at(key), fields })
+    }
+    let count = 0u64
+    for (name, value) in pairs {
+        if name == order_name {
+            let i = names.get_cloned_str(value) ?? fail .InvalidOrder
+            if targets[i] != allowed.len() { fail .InvalidOrder }
+            targets[i] = count
+            count += 1
+        } else if name == path.name {
+            fail .UnexpectedField
+        } else if name.starts_with(prefix) {
+            let rest: view str = name[prefix.len()..name.len()]
+            let end = rest.find("]") ?? fail .UnexpectedField
+            let .Some(i) = names.get_cloned_str(rest[0..end]) else {
+                if name == button { continue }
+                fail .UnexpectedField
+            }
+            let j = control_index(rules, order, rest[end + 1..rest.len()]) ?? fail .UnexpectedField
+            record_value(mut rows[i].fields[j], allowed[i], rules[order[j]], value)?
+        }
+    }
+    if count != allowed.len() { fail .InvalidOrder }
+    // Every source now has a different destination. Each swap places one
+    // row permanently, so reordering takes at most count - 1 swaps.
+    for i in 0..count {
+        while targets[i] != i {
+            let target = targets[i]
+            rows.swap(i, target)
+            targets.swap(i, target)
+        }
+        check_missing(rows[i], rules, order)?
+    }
+    rows
+}

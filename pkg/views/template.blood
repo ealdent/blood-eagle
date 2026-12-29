@@ -1,0 +1,231 @@
+/// Named holes in trusted application templates. Escaping and contextual
+/// validation belong to the same strict interpolator as inline Blood HTML.
+/// No filesystem access, expression evaluator or raw-markup conversion.
+namespace views
+
+@derive(Copy, Eq, Show)
+pub enum Hole { Text, Html, Url, Attrs }
+
+pub enum Binding { Text(str), Html(html.Html), Url(html.Url), Attrs(html.Attrs) }
+
+@derive(Copy, Eq, Show)
+pub struct TemplateLimits {
+    pub bytes: u64 = 262144
+    pub holes: u64 = 1024
+}
+
+@derive(Eq, Show)
+pub enum TemplateError {
+    SourceTooLarge, TooManyHoles, InvalidHole { offset: u64 },
+    Conflict { name: str }, Missing { name: str }, Duplicate { name: str }, Unknown { name: str },
+    WrongType { name: str, expected: Hole, actual: Hole },
+    Markup(html.Error),
+}
+
+pub struct Template {
+    priv fields: Map<str, Hole>
+    priv literals: str
+    priv cuts: Vec<u64>
+    priv slots: Vec<u64>
+}
+
+pub fn Template.names(template: Template) -> [str] { template.fields.keys_view() }
+pub fn Template.kind(template: Template, name: str) -> Option<Hole> { template.fields.get_cloned_str(name) }
+pub fn Template.holes(template: Template) -> u64 { template.cuts.len() }
+
+/// Static fragments in source order after expanding escaped opening braces.
+/// This text by itself is neither a page nor a sealed HTML fragment.
+pub fn Template.literals(template: Template) -> view str { template.literals }
+
+/// Every occurrence has a byte position in literals(), including adjacent
+/// and repeated fields. Consumers can reuse these offsets across renders.
+pub fn Template.cuts(template: Template) -> [u64] { template.cuts.view_of() }
+
+priv fn hole_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '_' || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') { continue }
+        if i == 0 || (b != '-' && !(b >= '0' && b <= '9')) { return false }
+    }
+    true
+}
+
+priv fn declaration(raw: str, offset: u64) -> (str, Hole) fails { TemplateError } {
+    let name = raw.trim().clone()
+    let kind = Hole.Text
+    if (try raw.find(":")) is .Ok(at) {
+        let label = raw[0..at].trim()
+        kind = match label {
+            "text" => .Text, "html" => .Html, "url" => .Url, "attrs" => .Attrs,
+            _ => fail .InvalidHole { offset },
+        }
+        name = raw[at + 1..raw.len()].trim().clone()
+    }
+    if !hole_name(name) { fail .InvalidHole { offset } }
+    (name, kind)
+}
+
+/// Parse only an application-owned source, such as a file shipped with
+/// the server. Static HTML is trusted. Bind request values at render time.
+pub fn Template.compile_trusted(
+    source: str, limits: TemplateLimits = TemplateLimits {},
+) -> Template fails { TemplateError } {
+    let template = parse_template(source, limits)?
+    validate_template(template)?
+    move template
+}
+
+priv fn parse_template(source: str, limits: TemplateLimits) -> Template fails { TemplateError } {
+    if source.len() > limits.bytes { fail .SourceTooLarge }
+    let fields = Map.new<str, Hole>()
+    let cuts: Vec<u64> = []
+    let slots: Vec<u64> = []
+    let cursor = 0u64
+    let offset = 0u64
+    let literals = std.text.with_capacity(source.len())
+    while offset + 1 < source.len() {
+        if source.byte(offset) != '{' || source.byte(offset + 1) != '{' {
+            offset += 1
+            continue
+        }
+        literals.push(source[cursor..offset])
+        if offset + 3 < source.len() && source.byte(offset + 2) == '{' && source.byte(offset + 3) == '{' {
+            literals.push("{{")
+            offset += 4
+            cursor = offset
+            continue
+        }
+        if cuts.len() >= limits.holes { fail .TooManyHoles }
+        let end = offset + 2
+        while end + 1 < source.len() && (source.byte(end) != '}' || source.byte(end + 1) != '}') {
+            end += 1
+        }
+        if end + 1 >= source.len() { fail .InvalidHole { offset } }
+        let (name, kind) = declaration(source[offset + 2..end], offset)?
+        let slot = if fields.index_of_str_opt(name) is .Some(i) {
+            if fields.values_view()[i] != kind { fail .Conflict { name: name.clone() } }
+            i
+        } else {
+            let i = fields.len()
+            fields.insert(move name, kind)
+            i
+        }
+        cuts.push(literals.len())
+        slots.push(slot)
+        offset = end + 2
+        cursor = offset
+    }
+    literals.push(source[cursor..source.len()])
+    Template { fields, literals, cuts, slots }
+}
+
+priv fn finish_template(move output: html.strict.Interpolator) -> html.Html fails { TemplateError } {
+    match (try output.finish()) {
+        .Ok(body) => move body,
+        .Err(reason) => fail .Markup(reason.clone()),
+    }
+}
+
+/// Exercise every static fragment and hole context at startup. Each
+/// actual value is still checked when the template is rendered.
+priv fn validate_template(template: Template) fails { TemplateError } {
+    let output = html.strict.begin(template.cuts.len(), template.literals.len())
+    let cursor = 0u64
+    for i in 0..template.cuts.len() {
+        let cut = template.cuts[i]
+        output.lit(template.literals[cursor..cut])
+        cursor = cut
+        match template.fields.values_view()[template.slots[i]] {
+            .Text => output.val("example"),
+            .Html => output.val(html.Html.empty()),
+            .Url => output.val(html.Url.parse_local("/") ?? fail TemplateError.InvalidHole(0)),
+            .Attrs => output.val(html.Attrs.new()),
+        }
+    }
+    output.lit(template.literals[cursor..template.literals.len()])
+    let _ = finish_template(move output)?
+}
+
+priv fn binding_kind(value: Binding) -> Hole {
+    match value {
+        .Text(_) => .Text, .Html(_) => .Html, .Url(_) => .Url, .Attrs(_) => .Attrs,
+    }
+}
+
+priv fn positions_for(template: Template) -> Vec<u64> {
+    let positions: Vec<u64> = Vec.with_capacity(template.fields.len())
+    for _ in 0..template.fields.len() { positions.push(std.u64.MAX) }
+    positions
+}
+
+priv fn bind_name(
+    template: Template, mut positions: [u64], i: u64, name: str, actual: Hole,
+) fails { TemplateError } {
+    let slot = template.fields.index_of_str_opt(name) ?? fail .Unknown { name: name.clone() }
+    if positions[slot] != std.u64.MAX { fail .Duplicate { name: name.clone() } }
+    let expected = template.fields.values_view()[slot]
+    if expected != actual { fail .WrongType { name: name.clone(), expected, actual } }
+    positions[slot] = i
+}
+
+priv fn complete(template: Template, positions: [u64]) fails { TemplateError } {
+    for i in 0..positions.len() {
+        if positions[i] == std.u64.MAX { fail .Missing { name: template.fields.keys_view()[i].clone() } }
+    }
+}
+
+/// Verify the application's complete set of bindings before accepting work.
+/// Dynamic render checks the names again on each call. Use prepare to
+/// keep a typed record's field order for all subsequent calls.
+pub fn Template.check(template: Template, fields: [(str, Hole)]) fails { TemplateError } {
+    let _ = field_order(template, fields)?
+}
+
+priv fn field_order(template: Template, fields: [(str, Hole)]) -> Vec<u64> fails { TemplateError } {
+    let positions = positions_for(template)
+    for i in 0..fields.len() {
+        let (name, kind) = fields[i]
+        bind_name(template, mut positions.view_of_mut(), i, name, kind)?
+    }
+    complete(template, positions.view_of())?
+    move positions
+}
+
+pub fn Template.render(
+    template: Template, bindings: [(str, Binding)],
+) -> html.Html fails { TemplateError } {
+    let count = template.fields.len()
+    // Keep the common layout's field lookup on the stack. The public
+    // limit and errors are identical for larger application templates.
+    if count <= 32 {
+        let positions: [u64; 32] = [std.u64.MAX; 32]
+        return render_named(template, bindings, mut positions[0..count])?
+    }
+    let positions = positions_for(template)
+    render_named(template, bindings, mut positions.view_of_mut())?
+}
+
+priv fn render_named(
+    template: Template, bindings: [(str, Binding)], mut positions: [u64],
+) -> html.Html fails { TemplateError } {
+    for i in 0..bindings.len() {
+        let (name, value) = bindings[i]
+        bind_name(template, mut positions, i, name, binding_kind(value))?
+    }
+    complete(template, positions)?
+    let output = html.strict.begin(template.cuts.len(), template.literals.len())
+    let cursor = 0u64
+    for i in 0..template.cuts.len() {
+        let cut = template.cuts[i]
+        output.lit(template.literals[cursor..cut])
+        cursor = cut
+        let (_, value) = bindings[positions[template.slots[i]]]
+        match value {
+            .Text(text) => output.val(text), .Html(body) => output.val(body),
+            .Url(url) => output.val(url), .Attrs(attrs) => output.val(attrs),
+        }
+    }
+    output.lit(template.literals[cursor..template.literals.len()])
+    finish_template(move output)?
+}

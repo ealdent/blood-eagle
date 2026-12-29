@@ -1,0 +1,185 @@
+namespace phxview
+
+// The second file finishes first. Its bytes or independent provider
+// receipt have arrived, but the browser has not sent its final message.
+priv fn finished_second(
+    wire: Projection, storage: pulse.UploadStorage,
+) -> FileSet fails { Error, pulse.UploadError, std.json.Bad } {
+    let input = FileSet.new(wire, "list", pulse.UploadLimits {
+        storage, files: 2, total_bytes: 5, file_bytes: 4, chunk_bytes: 2, idle_ms: 30, accepted: ["text/plain"],
+    }, "first")?
+    input.select(wire, 7, two_files(.Some("first"))?, 1)?
+    let request = external_request()?
+    if storage == .External {
+        let dest = Destination { uploader: "FieldLog" }
+        let _ = input.allow_external(wire, 7, request, ["second", "ticket"], 2, dest, { key, _, _ =>
+            public_target(key)
+        })?
+        let _ = input.confirm_external(wire, "1", "second", 4, { _, _ => 2u64 })?
+    } else {
+        let _ = input.allow(wire, 7, request, ["second", "ticket"], 2)?
+        let join = packet("phx_join", r#"{"token":"second"}"#)?
+        join.topic = "lvu:1"
+        input.join(wire, 7, join, 3)?
+        let chunk = bytes_message(b"de")
+        chunk.topic = join.topic.clone()
+        if storage == .Writer {
+            let _ = input.write_chunk(wire, 7, chunk, 4, { key, _, offset, data =>
+                assert key == "1" && offset == 0 && data.len() == 2
+            })?
+        } else { let _ = input.chunk(wire, 7, chunk, 4)? }
+    }
+    move input
+}
+
+priv fn second_done() -> channels.Message fails { std.json.Bad } {
+    packet("progress", r#"{"ref":"list","cid":1,"entry_ref":"1","progress":100}"#)?
+}
+
+test "individual consumption waits for progress and preserves the outstanding sibling in every mode" {
+    let session = mounted()?
+    let wire = Projection.mount("shelf", session)?
+    for storage in [pulse.UploadStorage.Memory, .Writer, .External] {
+        let input = finished_second(wire, storage)?
+        let both = input.uploaded_entries()
+        assert both.completed.is_empty() && both.pending == ["0", "1"]
+        let calls = 0u64
+        let early = try {
+            let _ = input.consume_entry(wire, 7, "1", 4, { _, _ =>
+                calls += 1
+                pulse.UploadDecision<u64>.Consume(0)
+            })?
+            false
+        } catch { pulse.UploadError.Incomplete => true, _ => ? }
+        assert early && calls == 0
+        input.progress(wire, 7, second_done()?, 5)?
+        let ready = input.uploaded_entries()
+        assert ready.completed == ["1"] && ready.pending == ["0"]
+        let saved = input.state()
+        let refused = try {
+            let _ = input.consume_entry(wire, 7, "1", 6, { file, _ =>
+                if file.size == 2 { fail Error.Unsupported }
+                pulse.UploadDecision<u64>.Consume(0)
+            })?
+            false
+        } catch { Error.Unsupported => true, _ => ? }
+        assert refused && input.state() == saved
+        let defer_result = input.consume_entry(wire, 7, "1", 7, { file, content =>
+            calls += 1
+            match content {
+                .Memory(bytes) => { assert storage == .Memory && bytes.len() == 2 && bytes[0] == 'd' },
+                .Writer => { assert storage == .Writer },
+                .External => { assert storage == .External },
+            }
+            pulse.UploadDecision<u64>.Postpone(file.size)
+        })?
+        assert defer_result is .Postpone(2) && calls == 1 && input.reserved() == 5 && input.state() == saved
+        for key in ready.completed {
+            let result = input.consume_entry(wire, 7, key, 8, { file, _ =>
+                calls += 1
+                pulse.UploadDecision<str>.Consume(file.name.clone())
+            })?
+            assert result is .Consume("next.txt")
+        }
+        assert calls == 2 && input.len() == 1 && input.reserved() == 3
+        let attrs = selection_attrs(input)?
+        assert attrs.contains("data-phx-active-refs=\"0\"") && attrs.contains("data-phx-done-refs=\"\"")
+        assert input.uploaded_entries().pending == ["0"] && input.uploaded_entries().completed.is_empty()
+        let replay = try {
+            let _ = input.consume_entry(wire, 7, "1", 9, { _, _ =>
+                calls += 1
+                pulse.UploadDecision<u64>.Consume(0)
+            })?
+            false
+        } catch { pulse.UploadError.Missing => true, _ => ? }
+        assert replay && calls == 2
+        if storage == .Memory {
+            input.join(wire, 7, file_join()?, 10)?
+            let _ = input.chunk(wire, 7, bytes_message(b"ab"), 11)?
+            let _ = input.chunk(wire, 7, bytes_message(b"c"), 12)?
+            let done = packet("progress", r#"{"ref":"list","cid":1,"entry_ref":"0","progress":100}"#)?
+            input.progress(wire, 7, done, 13)?
+            let count = input.consume(wire, 7, 14, { files => files.len() })?
+            assert count == 1 && !input.reset()
+        } else { assert input.cancel(7, "0") && !input.reset() }
+    }
+}
+
+test "the two completion lists follow selection order and final consumption releases the owner" {
+    let session = mounted()?
+    let wire = Projection.mount("shelf", session)?
+    let input = finished_second(wire, .Memory)?
+    input.progress(wire, 7, second_done()?, 5)?
+    input.join(wire, 7, file_join()?, 6)?
+    let _ = input.chunk(wire, 7, bytes_message(b"ab"), 7)?
+    let _ = input.chunk(wire, 7, bytes_message(b"c"), 8)?
+    let done = packet("progress", r#"{"ref":"list","cid":1,"entry_ref":"0","progress":100}"#)?
+    input.progress(wire, 7, done, 9)?
+    let ready = input.uploaded_entries()
+    assert ready.completed == ["0", "1"] && ready.pending.is_empty()
+    for entry in ready.completed {
+        let _ = input.consume_entry(wire, 7, entry, 10, { _, _ => pulse.UploadDecision<bool>.Consume(true) })?
+    }
+    assert !input.reset() && input.len() == 0 && input.reserved() == 0
+    input.select(wire, 8, two_files(.Some("first"))?, 11)?
+    assert !input.cancel(7) && input.cancel(8)
+}
+
+test "single consumption checks current owner and expires the whole pending selection" {
+    let session = mounted()?
+    let wire = Projection.mount("shelf", session)?
+    let input = finished_second(wire, .Memory)?
+    input.progress(wire, 7, second_done()?, 5)?
+    let seen = false
+    let wrong = try {
+        let _ = input.consume_entry(wire, 8, "1", 31, { _, _ =>
+            seen = true
+            pulse.UploadDecision<u64>.Consume(0)
+        })?
+        false
+    } catch { Error.InvalidMessage => true, _ => ? }
+    assert wrong && !seen && input.reserved() == 5
+    let changed = Projection.mount("shelf", session)?
+    for _ in 0..3 {
+        let patch = step_forward(mut session)?
+        let _ = changed.reply(session, patch)?
+    }
+    let stale = try {
+        let _ = input.consume_entry(changed, 7, "1", 31, { _, _ =>
+            seen = true
+            pulse.UploadDecision<u64>.Consume(0)
+        })?
+        false
+    } catch { Error.UnknownTarget => true, _ => ? }
+    assert stale && !seen && input.reserved() == 5
+    let expired = try {
+        let _ = input.consume_entry(wire, 7, "1", 31, { _, _ =>
+            seen = true
+            pulse.UploadDecision<u64>.Consume(0)
+        })?
+        false
+    } catch { pulse.UploadError.Expired => true, _ => ? }
+    assert expired && !seen && input.len() == 0 && input.reserved() == 0
+}
+
+test "single-file handoff verifies the browser ref and releases a postponed entry on request" {
+    let input = slot()?
+    input.select(7, selected()?, 0)?
+    let _ = input.allow(7, preflight()?, "ticket", 1)?
+    input.join(7, file_join()?, 2)?
+    let _ = input.chunk(7, bytes_message(b"ab"), 3)?
+    let _ = input.chunk(7, bytes_message(b"c"), 4)?
+    input.progress(7, packet("progress", r#"{"ref":"list","entry_ref":"0","progress":100}"#)?, 5)?
+    let wrong = try {
+        let _ = input.consume_entry(7, "list", 6, { _, _ => pulse.UploadDecision<u64>.Consume(0) })?
+        false
+    } catch { pulse.UploadError.Missing => true, _ => ? }
+    assert wrong && input.state().done
+    let delayed = input.consume_entry(7, "0", 7, { file, _ => pulse.UploadDecision<u64>.Postpone(file.size) })?
+    assert delayed is .Postpone(3) && input.reserved() == 3
+    let result = input.consume_entry(7, "0", 8, { _, content =>
+        let .Memory(bytes) = content else { fail Error.Unsupported }
+        pulse.UploadDecision<str>.Consume(std.bytes.to_str(bytes)?)
+    })?
+    assert result is .Consume("abc") && input.reserved() == 0 && !input.reset()
+}

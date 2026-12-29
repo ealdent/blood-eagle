@@ -1,0 +1,97 @@
+namespace phxview
+
+priv fn stream_slot_frame(feed: Stream, tracked: bool, first: bool) -> pulse.Frame fails { pulse.Error, html.Error } {
+    let frame = pulse.Frame.new()
+    if first { frame.add("report", html.strict"<h1>Report</h1>"?)? }
+    if tracked {
+        let layout = pulse.Rendered.split(feed.placeholder(), "", [0u64])
+        frame.add_rendered("observations", move layout)?
+    } else {
+        frame.add("observations", feed.placeholder())?
+    }
+    if !first { frame.add("report", html.strict"<h1>Report</h1>"?)? }
+    frame
+}
+
+test "a stream layout replaces a field wrapper when seeding a changed component" {
+    let feed = Stream.new("weather", "observations", "records")?
+    let page = pulse.Session.mount<u64>(0, { n =>
+        let frame = pulse.Frame.new()
+        frame.add_rendered("observations", counter_fields(n)?)?
+        frame
+    })?
+    let wire = Projection.mount("weather", page)?
+    let client = TestClient.new("weather")?
+    let _ = client.accept(channels.Join { accept: true, response: wire.join_payload(page)? })?
+    let cid = client.id("observations") ?? fail Error.UnknownTarget
+    let change = page.dispatch(0, { state =>
+        pulse.Transition.render<u64>(state + 1, { _ =>
+            let frame = pulse.Frame.new()
+            frame.add("observations", feed.placeholder())?
+            frame
+        })?
+    })?
+    let seed = feed.batch()
+    seed.insert("gull", html.strict"<p>Gull</p>"?)?
+    let payload = wire.reply_stream_payload(page, change, [seed])?
+    let _ = client.reply(payload)?
+    assert client.id("observations") == .Some(cid) && wire.layout_slots() == 0
+    let items = client.stream("observations") ?? fail Error.InvalidStream
+    assert items.len() == 1 && items.keys()[0] == "gull"
+    let clear = feed.batch(true)
+    let _ = client.push(wire.stream_push(page, [clear])?)?
+    assert (client.stream("observations") ?? fail Error.InvalidStream).len() == 0
+}
+
+test "a stream layout cannot target an unchanged field wrapper even when the latest shell is plain" {
+    let feed = Stream.new("weather", "observations", "records")?
+    let seed = feed.batch()
+    seed.insert("gull", html.strict"<p>Gull</p>"?)?
+    for reorder in [false, true] {
+        let page = pulse.Session.mount<u64>(0, { _ => stream_slot_frame(feed, true, false)? })?
+        let wire = Projection.mount("weather", page)?
+        assert wire.layout_slots() == 1
+        let change = page.dispatch(0, { current =>
+            pulse.Transition.render<u64>(current + 1, { _ => stream_slot_frame(feed, false, reorder)? })?
+        })?
+        assert change.changes.write.is_empty() && page.frame().slots("observations").is_none()
+        let invalid = try wire.reply_stream_payload(page, change, [seed.clone()])
+        assert invalid is .Err(.InvalidStream) && wire.version() == 0
+        let _ = wire.reply(page, change)?
+        assert wire.layout_slots() == 1 && wire.version() == 1
+        assert (try wire.stream_reply(page, [seed.clone()])) is .Err(.InvalidStream)
+        assert (try wire.stream_payload(page, [seed.clone()])) is .Err(.InvalidStream)
+        assert (try wire.join_stream_payload(page, [seed.clone()])) is .Err(.InvalidStream)
+        let fresh = Projection.mount("weather", page)?
+        let client = TestClient.new("weather")?
+        let response = fresh.join_stream_payload(page, [seed.clone()])?
+        let _ = client.accept(channels.Join { accept: true, response })?
+        assert (client.stream("observations") ?? fail Error.InvalidStream).len() == 1
+    }
+}
+
+test "one-shot stream rows keep escaped fields and discard inner keyed identities" {
+    let feed = Stream.new("weather", "observations", "records")?
+    let page = stream_fixture(feed)?
+    let wire = Projection.mount("weather", page)?
+    let row = sightings([("private", "Héron & kite", 1)])?
+    let expected = row.html().as_str().to_owned()
+    let seed = feed.batch()
+    seed.insert_rendered("garden", move row)?
+    seed.insert_rendered("park", sightings([("other", "Gulls", 8)])?)?
+    let plain = wire.document_with_streams(page, [seed.clone()])?
+    assert plain.as_str().contains(expected)
+    let editable = wire.join_with_streams(page, [seed.clone()])?
+    let reply = wire.join_stream_payload(page, [seed])?
+    assert editable.encode() == reply.json_body() && !reply.json_body().contains("private")
+    let client = TestClient.new("weather")?
+    let _ = client.accept(channels.Join { accept: true, response: move reply })?
+    let rows = client.stream("observations") ?? fail Error.InvalidStream
+    assert rows.get("garden") == .Some(expected) && wire.layout_slots() == 0
+    let update = feed.batch()
+    update.update_rendered("garden", sightings([("private", "Héron & kite", 2)])?)?
+    let _ = client.reply(wire.stream_payload(page, [update])?)?
+    let changed = client.stream("observations") ?? fail Error.InvalidStream
+    let garden = changed.get("garden") ?? fail Error.InvalidStream
+    assert garden.contains("Héron &amp; kite") && garden.contains("data-n=\"2\"")
+}

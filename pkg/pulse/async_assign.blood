@@ -1,0 +1,144 @@
+/// One server-side assignment and its work share one lifetime. The caller
+/// holds the view lease and installs a prepared response only after success.
+namespace pulse
+
+/// A disconnected render can display the same loading state without
+/// reserving a worker. A connected attempt belongs to one Jobs queue.
+@derive(Copy, Eq, Show)
+pub enum AsyncLoad { Deferred, Job(Ticket) }
+
+pub fn AsyncResult.deferred<T, F>() -> AsyncResult<T, AsyncLoad, F> {
+    AsyncResult<T, AsyncLoad, F> { active: .Some(.Deferred) }
+}
+
+/// Keep this handle on the server. It is unique within its queue.
+pub fn AsyncResult.ticket<T, F>(state: AsyncResult<T, AsyncLoad, F>) -> Option<Ticket> {
+    if state.active is .Some(.Job(ticket)) { return .Some(ticket) }
+    .None
+}
+
+priv fn retained_value<T: std.Clone + std.Storable, F>(
+    state: AsyncResult<T, AsyncLoad, F>, refresh: Refresh,
+) -> Option<T> {
+    if refresh == .Keep && state.current is .Some(value) { return .Some(value.clone()) }
+    .None
+}
+
+/// A presentation candidate for refused admission, expiry or business
+/// failure. Only install this after accounting for any previous job.
+pub fn AsyncResult.rejected<T: std.Clone + std.Storable, F: std.Storable>(
+    state: AsyncResult<T, AsyncLoad, F>, move reason: F, refresh: Refresh = .Keep,
+) -> AsyncResult<T, AsyncLoad, F> {
+    AsyncResult<T, AsyncLoad, F> { current: retained_value(state, refresh), issue: .Some(move reason) }
+}
+
+/// Start or replace immediately, without copying the retained value.
+/// Admission failure preserves the current state.
+pub fn Jobs.assign_async<I: std.Portable + std.Storable, O: std.Portable + std.Storable, T, F>(
+    jobs: Jobs<I, O>, mut state: AsyncResult<T, AsyncLoad, F>,
+    move input: I, now_ms: u64, refresh: Refresh = .Keep,
+) -> Ticket fails { TaskError } {
+    let ticket = submit(jobs, state.ticket(), .None, move input, now_ms)?
+    let _ = state.start(.Job(ticket), refresh)
+    ticket
+}
+
+/// Prepare a loading render before admission. A full queue can replace
+/// this assign's own ticket. Never install the draft inside prepare.
+pub fn Jobs.assign_async_with<I: std.Portable + std.Storable, O: std.Portable + std.Storable,
+    T: std.Clone + std.Storable, F: std.Storable, R: std.Storable>(
+    jobs: Jobs<I, O>, state: AsyncResult<T, AsyncLoad, F>, move input: I, now_ms: u64,
+    prepare: |move AsyncResult<T, AsyncLoad, F>| -> R from {} fails E, refresh: Refresh = .Keep,
+) -> Result<R, TaskError> fails E {
+    jobs.start_with(state.ticket(), move input, now_ms, { ticket =>
+        let next = AsyncResult<T, AsyncLoad, F> {
+            current: retained_value(state, refresh), active: .Some(.Job(ticket)),
+        }
+        prepare(move next)?
+    })?
+}
+
+/// A stale notice belongs to a different attempt. Gone means the owner
+/// still expects this ticket, but the queue can no longer deliver it.
+@derive(Copy)
+pub enum AsyncDelivery<T> { Stale, Pending, Gone, Ready(T) }
+
+/// Move a worker's typed result into the owner without cloning it.
+/// Ready means the worker's success or business failure was installed.
+pub fn Jobs.consume_async<I: std.Portable + std.Storable, T: std.Portable + std.Storable,
+    F: std.Portable + std.Storable>(
+    jobs: Jobs<I, Result<T, F>>, mut state: AsyncResult<T, AsyncLoad, F>, expected: Ticket, now_ms: u64,
+) -> AsyncDelivery<()> {
+    if state.ticket() != .Some(expected) { return .Stale }
+    let pending = jobs.take(expected, now_ms) ?? return .Gone
+    let answer = move pending ?? return .Pending
+    let _ = state.resolve(.Job(expected), move answer)
+    .Ready(())
+}
+
+/// A late notice cannot consume this assign's replacement. A business
+/// error becomes a candidate with the last good value. A failure raised
+/// by either callback leaves a ready result available for another try.
+pub fn Jobs.consume_async_with<I: std.Portable + std.Storable, O: std.Portable + std.Storable,
+    T: std.Clone + std.Storable, F: std.Storable, R: std.Storable>(
+    jobs: Jobs<I, O>, state: AsyncResult<T, AsyncLoad, F>, expected: Ticket, now_ms: u64,
+    decode: O -> Result<T, F> from {} fails E, prepare: |move AsyncResult<T, AsyncLoad, F>| -> R from {} fails E,
+) -> AsyncDelivery<R> fails E {
+    if state.ticket() != .Some(expected) { return .Stale }
+    let delivery = jobs.consume(expected, now_ms, { output =>
+        let answer = decode(output)?
+        let next = match move answer {
+            .Ok(value) => AsyncResult.success<T, AsyncLoad, F>(move value),
+            .Err(reason) => state.rejected(move reason),
+        }
+        prepare(move next)?
+    })?
+    match move delivery {
+        .Ready(value) => .Ready(move value),
+        .Pending => .Pending,
+        .Gone => .Gone,
+    }
+}
+
+/// Record cancellation as an application failure on the current attempt.
+pub fn Jobs.cancel_async<I: std.Portable, O: std.Portable, T: std.Storable, F: std.Storable>(
+    jobs: Jobs<I, O>, mut state: AsyncResult<T, AsyncLoad, F>, expected: Ticket, move reason: F,
+) -> bool {
+    if !state.resolve(.Job(expected), .Err(move reason)) { return false }
+    let _ = jobs.cancel(expected)
+    true
+}
+
+/// Prepare the cancelled state before discarding any queued, running or
+/// ready work. Cancel only the attempt the caller originally observed.
+pub fn Jobs.cancel_async_with<I: std.Portable, O: std.Portable,
+    T: std.Clone + std.Storable, F: std.Storable, R: std.Storable>(
+    jobs: Jobs<I, O>, state: AsyncResult<T, AsyncLoad, F>, expected: Ticket, move reason: F,
+    prepare: |move AsyncResult<T, AsyncLoad, F>| -> R from {} fails E,
+) -> Option<R> fails E {
+    if state.ticket() != .Some(expected) { return .None }
+    let answer = prepare(state.rejected(move reason))?
+    let _ = jobs.cancel(expected)
+    .Some(move answer)
+}
+
+/// Tear down a live owner silently, retaining its last successful value.
+/// The return value indicates whether this call removed a queue entry.
+pub fn Jobs.retire_async<I: std.Portable, O: std.Portable, T, F>(
+    jobs: Jobs<I, O>, mut state: AsyncResult<T, AsyncLoad, F>,
+) -> bool {
+    let ticket = state.ticket()
+    state.active = .None
+    if ticket is .Some(current) { return jobs.cancel(current) }
+    false
+}
+
+/// An owner being dropped by another handler only needs a JobControl.
+pub fn JobControl.retire_async<I: std.Portable, O: std.Portable, T, F>(
+    control: JobControl<I, O>, mut state: AsyncResult<T, AsyncLoad, F>,
+) -> bool {
+    let ticket = state.ticket()
+    state.active = .None
+    if ticket is .Some(current) { return control.cancel(current) }
+    false
+}

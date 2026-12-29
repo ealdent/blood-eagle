@@ -1,0 +1,162 @@
+namespace assets
+
+@derive(Copy)
+pub struct Options {
+    pub limits: Limits = Limits {}
+    pub gzip: bool = true
+    pub zstd: bool = false
+    pub deflate: bool = false
+    pub rewrite: bool = true
+    pub version: bool = true
+}
+
+priv struct Prepared {
+    path: str
+    output: Vec<u8>
+    original: Option<Vec<u8>>
+    hash: str
+    integrity: str
+}
+
+priv struct Build {
+    source: str
+    target: str
+    options: Options
+    files: Map<str, Stamp>
+    retain_source: bool
+    pending: Set<str> = Set.new()
+    ready: Map<str, Prepared> = Map.new()
+    output_bytes: u64 = 0
+}
+
+pub fn compressible(path: str) -> bool {
+    match path[extension_at(path)..path.len()] {
+        ".js" | ".mjs" | ".cjs" | ".map" | ".json" | ".css" | ".txt" | ".svg" | ".xml" |
+        ".html" | ".htm" | ".wasm" | ".webmanifest" | ".csv" | ".ico" => true,
+        _ => false,
+    }
+}
+
+priv fn integrity(bytes: [u8]) -> str {
+    std.enc.base64_str(std.crypto.sha512(bytes), .Standard)
+}
+
+/// Build dependencies first. Hash the exact bytes we serve, so changing a
+/// referenced image also invalidates every stylesheet that points at it.
+priv fn prepare(mut build: Build, name: str) -> str
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if build.ready.get_view(name) is .Some(found) { return found.path.clone() }
+    if build.pending.contains(name) { fail .ReferenceCycle }
+    if build.pending.len() >= 64 { fail .Limit }
+    let _ = build.pending.insert(name.clone())
+    let limit = build.options.limits
+    let path = "${build.source}/$name"
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path, limit.max_file_bytes)?
+    let .Some(stamp) = build.files.get_view(name) else { fail .Changed }
+    if data.len() != stamp.bytes { fail .Changed }
+    let bytes = data.into_vec()
+    let original: Option<Vec<u8>> = .None
+    if build.options.rewrite && (name.ends_with(".css") || name.ends_with(".js") || name.ends_with(".mjs")) {
+        let text = std.bytes.to_str(bytes) ?? fail .InvalidText
+        if rewrite(mut build, name, text)? is .Some(output) {
+            if build.retain_source { original = .Some(move bytes) }
+            bytes = std.bytes.of_str(output)
+        }
+    }
+    if bytes.len() > limit.max_file_bytes || bytes.len() > limit.max_total_bytes - build.output_bytes { fail .Limit }
+    build.output_bytes += bytes.len()
+    // MD5 is solely the Phoenix cache filename convention. Integrity uses SHA-512.
+    let hash = std.enc.hex_str(std.crypto.md5(bytes))
+    let dest = fingerprint(name, hash)
+    if !logical(dest) { fail .InvalidPath }
+    let row = Prepared {
+        path: dest.clone(), integrity: integrity(bytes), hash, original, output: bytes,
+    }
+    build.ready.insert(name.clone(), move row)
+    let _ = build.pending.remove(name)
+    dest
+}
+
+priv fn plan(root: str, target: str, options: Options, retain_source: bool) -> Build
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let files = snapshot(root, options.limits)?
+    let budget = options.limits.max_total_bytes
+    for stamp in files.values_view() {
+        if stamp.bytes > options.limits.max_file_bytes || stamp.bytes > budget { fail .Limit }
+        budget -= stamp.bytes
+    }
+    let names: Vec<str> = []
+    for name in files.keys_view() { names.push(name.clone()) }
+    names.sort()
+    let build = Build { source: root.clone(), target: target.clone(), options, files, retain_source }
+    for name in names { let _ = prepare(mut build, name)? }
+    build
+}
+
+priv fn needs_write(root: str, row: Prepared, m: Manifest, options: Options) -> bool
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let path = "$root/${row.path}"
+    if std.sys.Fs.exists(path)? {
+        let .Some(old) = m.digests.get_view(row.path) else { fail .Occupied }
+        if old.sha512 != row.integrity { fail .Occupied }
+        let existing = std.sys.Fs.read_regular_bounded_nofollow(path, options.limits.max_file_bytes)?
+        if integrity(existing.view_of()) != old.sha512 { fail .Changed }
+        return false
+    }
+    true
+}
+
+priv fn record(name: str, row: Prepared, mut m: Manifest, now: u64) {
+    m.digests.insert(row.path.clone(), Artifact {
+        logical_path: name.clone(), mtime: now, size: row.output.len(),
+        digest: row.hash.clone(), sha512: row.integrity.clone(),
+    })
+    m.latest.insert(name.clone(), row.path.clone())
+}
+
+/// Build in place. Inputs are read and references resolved before any output
+/// is published. Publish immutable files first and replace the manifest last.
+pub fn digest(root: str, options: Options = Options {}) -> Manifest
+    needs { std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+    provide { Standard } { digest_with(root, options)? }
+}
+
+/// Run with the application's Compressor. Its codings replace the defaults.
+pub fn digest_with(root: str, options: Options = Options {}) -> Manifest
+    needs { std.sys.Fs, std.sys.Clock, Compressor } fails { Error, std.sys.IoError } {
+    compile(root, root, options)?
+}
+
+priv fn compile(source: str, root: str, options: Options) -> Manifest
+    needs { std.sys.Fs, std.sys.Clock, Compressor } fails { Error, std.sys.IoError } {
+    let codings = Compressor.codings(options)
+    check_codings(codings)?
+    let separate = source != root
+    let m = if separate && !std.sys.Fs.exists(root)? { Manifest.empty() } else { load(root)? }
+    let build = plan(source, root, options, separate || !codings.is_empty())?
+    let now = timestamp()
+    let copies: Vec<u64> = []
+    if separate { prepare_copies(build, mut m, mut copies)? }
+    else { m.copies = Map.new() }
+    m.latest = Map.new()
+    let names = build.ready.keys_view()
+    let prepared = build.ready.values_view()
+    let targets: Vec<u64> = []
+    for i in 0..names.len() {
+        if needs_write(root, prepared[i], m, options)? { targets.push(i) }
+        record(names[i], prepared[i], mut m, now)
+    }
+    let batch = prepare_sidecars(build, codings, mut m)?
+    let text = serialize(m)?
+    if separate {
+        if snapshot(source, options.limits)? != build.files { fail .Changed }
+        publish_copies(build, copies)?
+    }
+    for i in targets {
+        let row = prepared[i]
+        std.sys.Fs.write_atomic("$root/${row.path}", row.output)?
+    }
+    publish_sidecars(batch)?
+    std.sys.Fs.write_atomic("$root/$MANIFEST_NAME", text)?
+    m
+}

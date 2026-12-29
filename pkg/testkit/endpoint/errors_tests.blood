@@ -1,0 +1,115 @@
+namespace endpointtest
+
+priv fn fault_routes() -> Vec<routes.Route> {
+    [routes.Route { id: 1, method: .Get, pattern: "/orders/{id}", handler: "show", middleware: ["verify"] }]
+}
+
+priv fn fallback(_reason: str) -> http.Response {
+    http.Response.text(404, "order unavailable")
+}
+
+priv layer Orders: endpoint.Site {
+    fn enter(_step: str, req: http.Request, mut tx: endpoint.Exchange) -> bool {
+        if req.param(0) != .Some("private") { return true }
+        tx.reject(http.Response.empty(403))
+        false
+    }
+
+    fn handle(_route: routes.Route, req: http.Request, mut tx: endpoint.Exchange) {
+        if req.param(0) == .Some("recovered") {
+            tx.resolve<str>(.Err("temporary outage"), fallback)
+            tx.resolve<str>(.Ok(http.Response.empty(404)), fallback)
+        } else if req.param(0) == .Some("normal") {
+            tx.resolve<str>(.Ok(http.Response.text(404, "order unavailable")), fallback)
+        } else if req.param(0) == .Some("redirect") {
+            tx.resolve<str>(.Err("signed out"), { _reason => http.Response.empty(303).with_header("Location", "/") })
+        } else {
+            tx.resolve<str>(.Err("private order information"), fallback)
+        }
+    }
+
+    fn leave(_step: str, mut tx: endpoint.Exchange) {
+        tx.response = tx.response.with_header("X-Left", "yes")
+    }
+
+    fn before_send(req: http.Request, mut tx: endpoint.Exchange) {
+        if req.param(0) == .Some("changed") { tx.response = http.Response.empty(410) }
+    }
+}
+
+/// Compare dispatch telemetry with the final hook before the test reads it.
+priv layer CompletionLog(log: Errors): endpoint.Observer {
+    fn finish(event: endpoint.Event) {
+        log.last.with_mutex { mut entry =>
+            assert entry is .Some(_)
+            if entry is .Some(saved) {
+                assert saved.request_id == event.request_id && saved.status == event.status
+                assert saved.failure == event.failure
+            }
+        }
+        let encoded = std.json.encode(event)
+        assert encoded.contains("\"failure\"") == event.failure.is_some()
+        assert !encoded.contains("private order information") && !encoded.contains("/orders/changed")
+        assert !encoded.contains("temporary outage") && !encoded.contains("signed out")
+    }
+}
+
+test "capture ties the selected failure to the response after unwinding" {
+    let errors = Errors.new()
+    defer errors.release()
+    provide { Orders, Record(errors), endpoint.Silent, endpoint.Adapter(fault_routes()), http.Exchange.FromApp } {
+        let client = testkit.Client.new()?
+        let missing = client.get("/orders/7")?
+        assert std.bytes.eq(errors.error_sent(missing, .Fallback(404))?, b"order unavailable")
+        assert missing.header("X-Left") == .Some("yes")
+        assert (try errors.error_sent(missing, .Fallback(404))) is .Err(Mismatch.NoEvent)
+        let blocked = client.get("/orders/private")?
+        assert errors.error_sent(blocked, .Rejected(403))?.is_empty()
+        assert blocked.header("X-Left") == .Some("yes")
+        let miss = client.get("/outside")?
+        let _ = errors.error_sent(miss, .Routing(404))?
+        let wrong = client.delete("/orders/7")?
+        let _ = errors.error_sent(wrong, .Routing(405))?
+        assert wrong.header("Allow").is_some()
+    }
+}
+
+test "the recorded selection distinguishes application replies from rejections and rewritten errors" {
+    let log = Errors.new()
+    defer log.release()
+    provide { Orders, Record(log), CompletionLog(log), endpoint.Adapter(fault_routes()), http.Exchange.FromApp } {
+        let client = testkit.Client.new()?
+        let direct = log.completion(client.get("/orders/normal")?)?
+        assert direct.status == 404 && direct.route_id == .Some(1) && direct.failure.is_none()
+        let blocked = log.completion(client.get("/orders/private")?)?
+        assert blocked.status == 403 && blocked.route_id == .Some(1) && blocked.failure == .Some(.Rejected(403))
+        let changed = log.completion(client.get("/orders/changed")?)?
+        assert changed.status == 410 && changed.failure == .Some(.Fallback(404))
+        let redirect = client.get("/orders/redirect")?
+        let moved = log.completion(redirect)?
+        assert moved.failure == .Some(.Fallback(303)) && testkit.redirected_to(redirect, 303)? == "/"
+        assert (try log.error_sent(redirect, .Fallback(404))) is .Err(.NoEvent)
+    }
+}
+
+test "an explicit status, fallback redirect, rewritten reply or other request cannot satisfy the assertion" {
+    let errors = Errors.new()
+    defer errors.release()
+    provide { Orders, Record(errors), CompletionLog(errors), endpoint.Adapter(fault_routes()), http.Exchange.FromApp } {
+        let client = testkit.Client.new()?
+        let direct = client.get("/orders/normal")?
+        assert testkit.text(direct, 404)? == "order unavailable"
+        assert (try errors.error_sent(direct, .Fallback(404))) is .Err(Mismatch.NoFailure)
+        let recovered = client.get("/orders/recovered")?
+        assert (try errors.error_sent(recovered, .Fallback(404))) is .Err(Mismatch.NoFailure)
+        let changed = client.get("/orders/changed")?
+        assert changed.status == 410
+        assert (try errors.error_sent(changed, .Fallback(404))) is .Err(Mismatch.WrongResponse)
+        let redirect = client.get("/orders/redirect")?
+        assert (try errors.error_sent(redirect, .Fallback(303))) is .Err(Mismatch.InvalidStatus)
+        let normal = client.get("/orders/5")?
+        assert (try errors.error_sent(normal, .Routing(404))) is .Err(Mismatch.WrongFailure)
+        let _ = client.get("/orders/6")?
+        assert (try errors.error_sent(normal, .Fallback(404))) is .Err(Mismatch.OtherRequest)
+    }
+}

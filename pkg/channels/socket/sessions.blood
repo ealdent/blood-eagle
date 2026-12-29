@@ -1,0 +1,96 @@
+namespace socket
+
+// Session tokens stay in one map. Use its dense positions as timer
+// slots and index them by the owner-issued peer ID for mailbox events.
+// Map.remove moves the last entry into the removed position.
+priv fn add_session(mut server: Server, move token: str, move session: Session) {
+    let slot = server.sessions.len()
+    server.poll_slots.insert(session.peer, slot)
+    server.poll_deadlines.set(slot, .Some(session.until_ms))
+    server.sessions.insert(move token, move session)
+}
+
+priv fn remove_session(mut server: Server, slot: u64) {
+    let id = server.sessions.values_view()[slot].peer
+    if !server.posts.is_empty() { cancel_post(mut server, id) }
+    let token = server.sessions.keys_view()[slot].clone()
+    let _ = server.poll_slots.remove(id)
+    let _ = server.sessions.remove(token)
+    let last = server.sessions.len()
+    server.poll_deadlines.set(last, .None)
+    if last != slot {
+        let moved = server.sessions.values_view()[slot]
+        server.poll_slots.insert(moved.peer, slot)
+        server.poll_deadlines.set(slot, .Some(moved.until_ms))
+    }
+}
+
+priv fn close_session(mut server: Server, slot: u64, mut awake: Set<u64>, stop: bool)
+    needs { channels.SocketHandler } {
+    let s = server.sessions.values_view()[slot]
+    if s.waiting is .Some(token) { let _ = awake.insert(token) }
+    let id = s.peer
+    let reason: channels.Disconnection = if s.revoked { .Revoked } else if server.hub.full(id) { .Overload }
+        else if stop { .Shutdown } else { .Expired }
+    remove_session(mut server, slot)
+    if stop { let _ = server.hub.retire(id, reason) }
+    else { let _ = server.hub.disconnect(id, reason) }
+}
+
+priv fn session_deadline(server: Server) -> u64 {
+    server.poll_deadlines.next() ?? std.u64.MAX
+}
+
+priv fn expire_due(mut server: Server, mut awake: Set<u64>, now: http.Now, stop: bool)
+    needs { channels.SocketHandler } {
+    if stop {
+        while !server.sessions.is_empty() {
+            let last = server.sessions.len() - 1
+            close_session(mut server, last, mut awake, true)
+        }
+        return
+    }
+    while server.poll_deadlines.pop_due(now.ms) is .Some(slot) {
+        // A valid renewal can only extend the deadline. Keep its old
+        // timer until it fires, then re-arm once at the current deadline.
+        // Revocation moves the timer to zero immediately.
+        let session = server.sessions.values_view()[slot]
+        if session.until_ms > now.ms && server.hub.connected(session.peer) && !server.hub.full(session.peer) {
+            server.poll_deadlines.set(slot, .Some(session.until_ms))
+        } else { close_session(mut server, slot, mut awake, false) }
+    }
+}
+
+/// Schedule every notification before acknowledging that batch. A
+/// departure can overflow a different mailbox through a Presence diff.
+/// Retire failed polls only after acknowledgment, so their side effects
+/// remain visible for the next batch. Each repeat removes at least one
+/// session. Healthy sockets only enter the wake set once per turn.
+priv fn schedule_changes(mut server: Server, mut awake: Set<u64>) needs { channels.SocketHandler } {
+    let failed: Vec<u64> = []
+    loop {
+        for peer in server.hub.changed() {
+            if !server.sessions.is_empty() && server.poll_slots.lookup(peer) is .Some(slot) {
+                // The session owns at most one GET. Reuse its binding
+                // until delivery, cancellation, revocation or expiry.
+                if server.hub.full(peer) || !server.hub.connected(peer) { failed.push(peer) }
+                else if server.sessions.values_view()[slot].waiting is .Some(token) {
+                    let _ = awake.insert(token)
+                }
+            } else if server.destinations.lookup(peer) is .Some(token) {
+                let _ = awake.insert(token)
+            }
+        }
+        for ticket in server.hub.completed_connections() {
+            if server.handshakes.get_view(ticket) is .Some(wait) { let _ = awake.insert(wait.token) }
+        }
+        server.hub.acknowledge()
+        if failed.is_empty() { return }
+        for peer in failed {
+            if server.poll_slots.lookup(peer) is .Some(slot) {
+                close_session(mut server, slot, mut awake, false)
+            }
+        }
+        failed.clear()
+    }
+}

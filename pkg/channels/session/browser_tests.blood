@@ -1,0 +1,164 @@
+namespace socket_session
+
+priv const ORIGIN: str = "https://app.example.test"
+
+priv fn cookie(line: str) -> str {
+    let end = line.find(";") ?? line.len()
+    line[0..end].clone()
+}
+
+priv fn request(line: str, proof: str) -> channels.Connect {
+    let req = channels.Connect {
+        target: "/socket/websocket?vsn=2.0.0", transport: .WebSocket,
+        origin: ORIGIN.clone(), auth_token: .Some(proof.clone()),
+    }
+    req.headers.insert("host", "app.example.test")
+    req.headers.insert("cookie", line.clone())
+    move req
+}
+
+priv fn identity(config: session.Config, keys: session.Keys, label: str) -> (str, str)
+    needs { std.sys.Random } fails { session.Error } {
+    let state = session.open(config, keys, "", 100)?
+    state.put("name", label.clone())
+    let value = state.header(config, keys, 100)? ?? fail session.Error.Unavailable
+    (cookie(value), state.csrf())
+}
+
+test "a socket needs the session cookie, exact browser origin and a single valid proof" {
+    provide { std.sys.Random.Live } {
+        let config = session.Config { origin: .Some(ORIGIN.clone()), max_age_secs: 120 }
+        let keys = session.Keys.fresh()?
+        let (line, token) = identity(config, keys, "sample")?
+        let req = request("a=b; $line; theme=dark", token)
+        assert open(req, config, keys, 101)?.get("name") == .Some("sample")
+        assert (try resume(req, token, config, keys, 101)).err() == .Some(.Forbidden)
+        assert (try open(req, config, keys, 221)).err() == .Some(.Forbidden)
+        assert (try open(req, session.Config {}, keys, 101)).err() == .Some(.Configuration)
+        assert (try open(req, config, session.Keys.fresh()?, 101)).err() == .Some(.Forbidden)
+        for input in ["", "theme=dark", "$line; $line", "$line; _eagle =other", std.text.repeat("x", 8193)] {
+            req.headers.insert("cookie", input.clone())
+            assert (try open(req, config, keys, 101)).err() == .Some(.Forbidden)
+        }
+        req.headers.insert("cookie", line.clone())
+        for origin in ["", "null", "https://other.test", "https://app.example.test:4000"] {
+            req.origin = origin.clone()
+            assert (try open(req, config, keys, 101)).err() == .Some(.Forbidden)
+        }
+        req.origin = ORIGIN.clone()
+        req.headers.insert("host", "other.test")
+        assert (try open(req, config, keys, 101)).err() == .Some(.Forbidden)
+        req.headers.insert("host", "APP.example.test")
+        assert open(req, config, keys, 101)?.get("name") == .Some("sample")
+        req.auth_token = .Some("wrong")
+        assert (try open(req, config, keys, 101)).err() == .Some(.Forbidden)
+        req.auth_token = .None
+        assert (try open(req, config, keys, 101)).err() == .Some(.Forbidden)
+        req.transport = .Application
+        req.auth_token = .Some(token.clone())
+        assert (try open(req, config, keys, 101)).err() == .Some(.Forbidden)
+    }
+}
+
+test "poll POST may omit authToken only when its live cookie proves the server's original binding" {
+    provide { std.sys.Random.Live } {
+        let config = session.Config { origin: .Some(ORIGIN.clone()) }
+        let keys = session.Keys.fresh()?
+        let (line, token) = identity(config, keys, "same")?
+        let (other_line, other_token) = identity(config, keys, "same")?
+        let req = request(line, token)
+        req.transport = .LongPoll
+        req.target = "/socket/longpoll?vsn=2.0.0"
+        req.origin = ""
+        assert (try open(req, config, keys, 101)).is_err()
+        req.headers.insert("sec-fetch-site", "same-origin")
+        let state = open(req, config, keys, 101)?
+        assert state.csrf() == token
+        req.target = "/socket/longpoll?vsn=2.0.0&token=current"
+        assert resume(req, token, config, keys, 102)?.get("name") == .Some("same")
+        req.auth_token = .None
+        req.origin = ORIGIN.clone()
+        assert (try open(req, config, keys, 102)).is_err()
+        assert resume(req, token, config, keys, 102)?.get("name") == .Some("same")
+        assert (try resume(req, "", config, keys, 102)).is_err()
+        assert (try resume(req, other_token, config, keys, 102)).is_err()
+        req.auth_token = .Some(other_token.clone())
+        assert (try resume(req, token, config, keys, 102)).is_err()
+        req.headers.insert("cookie", other_line.clone())
+        assert (try resume(req, token, config, keys, 102)).is_err()
+        assert resume(req, other_token, config, keys, 102)?.get("name") == .Some("same")
+        req.origin = "https://other.test"
+        assert (try resume(req, other_token, config, keys, 102)).is_err()
+    }
+}
+
+test "query proofs are explicit, unambiguous, decoded once and bounded on initial and resumed requests" {
+    provide { std.sys.Random.Live } {
+        let config = session.Config { origin: .Some(ORIGIN.clone()) }
+        let keys = session.Keys.fresh()?
+        let (line, token) = identity(config, keys, "sample")?
+        let req = request(line, token)
+        req.target = "/socket?vsn=2.0.0&%5Fcsrf_token=$token"
+        assert (try open(req, config, keys, 101)).is_err()
+        assert (try open(req, config, keys, 101, .Query)).is_err()
+        req.auth_token = .None
+        assert (try open(req, config, keys, 101)).is_err()
+        assert open(req, config, keys, 101, .Query)?.get("name") == .Some("sample")
+        req.transport = .LongPoll
+        assert resume(req, token, config, keys, 101, .Query)?.get("name") == .Some("sample")
+        let extra = std.text.repeat("x=1&", 64)
+        let oversized = std.text.repeat("z", 8192)
+        for query in ["", "bad=%zz&_csrf_token=$token", "_csrf_token=$token&%5fcsrf_token=$token",
+            "_csrf_token=wrong", "_csrf_token=", "_csrf_token=$token#$token",
+            "${extra}_csrf_token=$token", "more=$oversized&_csrf_token=$token"] {
+            req.target = "/socket?$query"
+            assert (try open(req, config, keys, 101, .Query)).is_err()
+            assert (try resume(req, token, config, keys, 101, .Query)).is_err()
+        }
+    }
+}
+
+test "stored browser sessions read a current record on every poll and stop after revocation" {
+    provide { std.sys.Random.Live } {
+        let store = std.sync.Shared.new_mutex(session.Table.new()?)
+        defer std.sync.Shared.release_mutex(move store)
+        provide { session.Memory(store) } {
+            let config = session.Config { origin: .Some(ORIGIN.clone()) }
+            let keys = session.Keys.fresh()?
+            let state = session.open_stored(config, keys, "", 100)?
+            state.put("name", "stored")
+            let bound = state.csrf()
+            let line = state.stored_header(config, keys, 100)? ?? fail session.Error.Unavailable
+            let req = request(cookie(line), bound)
+            assert (try open(req, config, keys, 101)).is_err()
+            assert open_stored(req, config, keys, 101)?.get("name") == .Some("stored")
+            req.transport = .LongPoll
+            req.auth_token = .None
+            let active = resume_stored(req, bound, config, keys, 102)?
+            active.discard()
+            let _ = active.stored_header(config, keys, 103)?
+            let revoked = try {
+                let _ = resume_stored(req, bound, config, keys, 104)?
+                false
+            } catch {
+                session.Error.Forbidden => true,
+                session.Error.Configuration => false,
+                session.Error.Unavailable => false,
+                session.Error.TooLarge => false,
+                session.StoreError.Capacity => false,
+                session.StoreError.Conflict => false,
+                session.StoreError.Unavailable => false,
+            }
+            assert revoked
+        }
+    }
+}
+
+test "a dense Cookie header still requires one exact trimmed session name" {
+    let separators = std.text.repeat(";", 8000)
+    assert !unique_cookie(separators, "_eagle")
+    assert unique_cookie("$separators\t_eagle =abc==;name=other;", "_eagle")
+    assert !unique_cookie("_eagle=x;${separators}_eagle=y", "_eagle")
+    assert unique_cookie("雪;_eagles=y;value=_eagle=x; _eagle  =z", "_eagle")
+    assert !unique_cookie("snow=雪;_eagles=y;_Eagle=other;_eagle", "_eagle")
+}

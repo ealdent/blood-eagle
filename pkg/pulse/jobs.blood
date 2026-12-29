@@ -1,0 +1,292 @@
+/// A bounded mailbox for asynchronous assigns. The application owns the
+/// worker scopes and chooses the number of consumers. Producers never wait
+/// for channel space. Queued, running and unread results all count toward
+/// the same admission limit.
+namespace pulse
+
+@derive(Copy, Eq, Show)
+pub struct Ticket { priv id: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum TaskState { Queued, Running, Ready, Delivering, Gone }
+
+@derive(Copy, Eq, Show)
+pub enum TaskError { InvalidLimits, Full, Closed, Exhausted, Gone }
+
+@derive(Copy)
+priv struct Work<I> {
+    ticket: Ticket
+    input: I
+}
+
+@derive(Copy)
+priv struct Pending<I, O> {
+    started: u64
+    slot: u64
+    state: TaskState = .Queued
+    input: Option<I> = .None
+    result: Option<O> = .None
+}
+
+/// The channel carries only wake-ups. The inbox owns each queued input
+/// so a cancelled job relinquishes its bytes before the next worker runs.
+/// Each outstanding wake-up has one current item or one vacant slot.
+priv struct Waiting {
+    signals: u64 = 0
+    redirected: Map<u64, u64> = Map.new()
+    vacant: Map<u64, bool> = Map.new()
+}
+
+priv struct Inbox<I, O> {
+    capacity: u64
+    lifetime: u64
+    next: u64 = 0
+    closed: bool = false
+    tasks: Map<u64, Pending<I, O>>
+    queue: Waiting
+    expiry: Expiry = Expiry {}
+}
+
+pub linear struct Jobs<I, O> {
+    priv channel: std.sync.Channel<u64>
+    priv inbox: std.sync.Shared<std.sync.Mutex<Inbox<I, O>>>
+}
+
+/// Share only cancellation and status with a request handler that can
+/// retire an owner. The handler cannot enqueue work or read its contents.
+pub linear struct JobControl<I, O> {
+    priv inbox: std.sync.Shared<std.sync.Mutex<Inbox<I, O>>>
+}
+
+pub fn Jobs.control<I: std.Portable, O: std.Portable>(jobs: Jobs<I, O>) -> JobControl<I, O> {
+    JobControl<I, O> { inbox: jobs.inbox.share() }
+}
+
+pub fn JobControl.share<I: std.Portable, O: std.Portable>(control: JobControl<I, O>) -> JobControl<I, O> {
+    JobControl<I, O> { inbox: control.inbox.share() }
+}
+
+pub fn JobControl.release<I: std.Portable, O: std.Portable>(move control: JobControl<I, O>) {
+    let JobControl { inbox } = move control
+    std.sync.Shared.release_mutex(move inbox)
+}
+
+pub fn JobControl.state<I: std.Portable, O: std.Portable>(control: JobControl<I, O>, ticket: Ticket) -> TaskState {
+    task_state(control.inbox, ticket)
+}
+
+pub fn JobControl.cancel<I: std.Portable, O: std.Portable>(control: JobControl<I, O>, ticket: Ticket) -> bool {
+    control.inbox.with_mutex { d => discard_task(mut d, ticket.id) }
+}
+
+pub fn Jobs.new<I: std.Portable, O: std.Portable>(capacity: u64, lifetime_ms: u64) -> Jobs<I, O> fails { TaskError } {
+    if capacity == 0 || capacity > 65536 || lifetime_ms == 0 { fail .InvalidLimits }
+    let queue = Waiting {}
+    let data = Inbox<I, O> { capacity, lifetime: lifetime_ms, tasks: Map.new(), queue }
+    Jobs<I, O> {
+        channel: std.sync.Channel.new<u64>(capacity),
+        inbox: std.sync.Shared.new_mutex(move data),
+    }
+}
+
+pub fn Jobs.len<I: std.Portable, O: std.Portable>(jobs: Jobs<I, O>) -> u64 {
+    jobs.inbox.with_mutex { d => d.tasks.len() }
+}
+
+pub fn Jobs.state<I: std.Portable, O: std.Portable>(jobs: Jobs<I, O>, ticket: Ticket) -> TaskState {
+    task_state(jobs.inbox, ticket)
+}
+
+priv fn task_state<I: std.Portable, O: std.Portable>(
+    inbox: std.sync.Shared<std.sync.Mutex<Inbox<I, O>>>, ticket: Ticket,
+) -> TaskState {
+    inbox.with_mutex { d =>
+        let .Some(i) = d.tasks.index_of_opt(ticket.id) else { return TaskState.Gone }
+        d.tasks.values_view()[i].state
+    }
+}
+
+priv fn vacate<I, O>(mut queue: Waiting, item: Pending<I, O>) {
+    if item.state != .Queued { return }
+    if !queue.redirected.is_empty() { let _ = queue.redirected.remove(item.slot) }
+    queue.vacant.insert(item.slot, true)
+}
+
+priv fn discard_task<I, O>(mut d: Inbox<I, O>, id: u64) -> bool {
+    let .Some(task) = d.tasks.remove(id) else { return false }
+    vacate(mut d.queue, task)
+    true
+}
+
+pub fn Jobs.cancel<I: std.Portable, O: std.Portable>(jobs: Jobs<I, O>, ticket: Ticket) -> bool {
+    jobs.inbox.with_mutex { d => discard_task(mut d, ticket.id) }
+}
+
+priv fn expire_tasks<I, O>(mut d: Inbox<I, O>, now_ms: u64) -> u64 {
+    let limit = d.lifetime
+    if !expiry_due(d.expiry, now_ms, limit) { return 0 }
+    let before = d.tasks.len()
+    let next = Expiry {}
+    d.tasks.retain { _, item =>
+        let keep = expiry_keep(mut next, item.started, now_ms, limit)
+        if !keep { vacate(mut d.queue, item) }
+        keep
+    }
+    d.expiry = next
+    before - d.tasks.len()
+}
+
+pub fn Jobs.prune<I: std.Portable, O: std.Portable>(jobs: Jobs<I, O>, now_ms: u64) -> u64 {
+    jobs.inbox.with_mutex { d => expire_tasks(mut d, now_ms) }
+}
+
+priv fn take_result<I: std.Storable, O: std.Storable>(
+    mut d: Inbox<I, O>, id: u64, now_ms: u64,
+) -> Option<O> from {} fails { TaskError } {
+    let i = d.tasks.index_of_opt(id) ?? fail .Gone
+    if expired(d.tasks.values_view()[i].started, now_ms, d.lifetime) {
+        let _ = discard_task(mut d, id)
+        fail .Gone
+    }
+    if d.tasks.values_view()[i].state != .Ready { return .None }
+    let task = d.tasks.remove(id) ?? fail .Gone
+    let Pending { result, .. } = move task
+    result
+}
+
+/// Returning None means work is still pending. Unknown, expired, cancelled
+/// and already consumed tickets fail identically. Read a result only once.
+pub fn Jobs.take<I: std.Portable + std.Storable, O: std.Portable + std.Storable>(
+    jobs: Jobs<I, O>, ticket: Ticket, now_ms: u64,
+) -> Option<O> fails { TaskError } {
+    let id = ticket.id
+    let result = jobs.inbox.with_mutex { d => try take_result(mut d, id, now_ms) }
+    match move result { .Ok(value) => move value, .Err(e) => fail e }
+}
+
+priv fn perform<I: std.Portable + std.Storable, O: std.Portable + std.Storable>(
+    inbox: std.sync.Shared<std.sync.Mutex<Inbox<I, O>>>, slot: u64, run: (Ticket, I) -> O from {},
+    notify: (Ticket, I) -> () from {},
+) {
+    let selected: Option<Work<I>> = inbox.with_mutex { d =>
+        d.queue.signals -= 1
+        let id = if d.queue.redirected.is_empty() { slot } else { d.queue.redirected.remove(slot) ?? slot }
+        let .Some(i) = d.tasks.index_of_opt(id) else {
+            let _ = d.queue.vacant.remove(slot)
+            return .None
+        }
+        let tasks = d.tasks.values_view_mut()
+        let input = tasks[i].input.take() ?? return .None
+        tasks[i].state = .Running
+        .Some(Work<I> { ticket: Ticket { id }, input })
+    }
+    let .Some(item) = move selected else { return }
+    let id = item.ticket.id
+    let answer = Option.Some(run(item.ticket, item.input))
+    let completed = inbox.with_mutex { d =>
+        let .Some(i) = d.tasks.index_of_opt(id) else { return false }
+        let entries = d.tasks.values_view_mut()
+        entries[i].state = .Ready
+        entries[i].result = answer.take()
+        true
+    }
+    if completed { notify(item.ticket, item.input) }
+}
+
+/// Process one queued message without waiting. Useful for deterministic
+/// tests. An unclaimed cancellation still counts as one wake-up.
+pub fn Jobs.step<I: std.Portable + std.Storable, O: std.Portable + std.Storable>(
+    jobs: Jobs<I, O>, run: (Ticket, I) -> O from {},
+) -> bool {
+    let .Ok(slot) = jobs.channel.try_recv() else { return false }
+    perform(jobs.inbox, slot, run, { _, _ => () })
+    true
+}
+
+/// Run on the calling thread. Closing wakes waiting workers
+/// and drains queued work. Use Result as O for recoverable business errors.
+pub fn Jobs.run<I: std.Portable + std.Storable, O: std.Portable + std.Storable>(
+    jobs: Jobs<I, O>, run: (Ticket, I) -> O from {},
+) {
+    loop {
+        let slot = jobs.channel.recv() ?? return
+        perform(jobs.inbox, slot, run, { _, _ => () })
+    }
+}
+
+pub fn Jobs.close<I: std.Portable, O: std.Portable>(jobs: Jobs<I, O>) {
+    jobs.inbox.with_mutex { d => d.closed = true }
+    jobs.channel.close()
+}
+
+/// Stop accepting work, then release all remaining inputs and results.
+/// A worker borrowing the queue must have exited before release.
+pub fn Jobs.release<I: std.Portable, O: std.Portable>(move jobs: Jobs<I, O>) {
+    jobs.close()
+    let Jobs { channel, inbox } = move jobs
+    // A cancellation handle may outlive the queue. Keep the inbox
+    // address valid while relinquishing inputs and unread answers.
+    if inbox.strong_count() > 1 {
+        inbox.with_mutex { d =>
+            let signals = d.queue.signals
+            d.queue = Waiting { signals }
+            d.tasks = Map.new()
+        }
+    }
+    std.sync.Channel.release(move channel)
+    std.sync.Shared.release_mutex(move inbox)
+}
+
+/// The linear queue itself has one owner. The mutex only protects the
+/// worker handles long enough to copy references for each scoped task.
+pub linear struct Workers<I, O> {
+    priv receiver: std.sync.Receiver<u64>
+    priv inbox: std.sync.Shared<std.sync.Mutex<Inbox<I, O>>>
+}
+
+pub fn Jobs.workers<I: std.Portable, O: std.Portable>(jobs: Jobs<I, O>) -> std.sync.Mutex<Workers<I, O>> {
+    let receiver = jobs.channel.with_receiver { r => r.share() }
+    std.sync.Mutex.new(Workers<I, O> { receiver, inbox: jobs.inbox.share() })
+}
+
+/// Start this inside one or more application-owned forks. The worker only
+/// takes input and records its result. It has no access to the view owner.
+pub fn run_worker<I: std.Portable + std.Storable, O: std.Portable + std.Storable>(
+    handles: std.sync.Mutex<Workers<I, O>>, run: (Ticket, I) -> O from {},
+) {
+    run_worker_ready(handles, run, { _, _ => () })
+}
+
+/// Publish a wake-up after a result becomes available. The callback runs
+/// outside the inbox lock. Cancelled jobs do not notify if cancellation
+/// won the race with publication. Consumers still check the active ticket
+/// and take its result because a notification can arrive late.
+pub fn run_worker_ready<I: std.Portable + std.Storable, O: std.Portable + std.Storable>(
+    handles: std.sync.Mutex<Workers<I, O>>, run: (Ticket, I) -> O from {},
+    notify: (Ticket, I) -> () from {},
+) {
+    let receiver = handles.with { pool => pool.receiver.share() }
+    defer receiver.release()
+    let inbox = handles.with { pool => pool.inbox.share() }
+    defer std.sync.Shared.release_mutex(move inbox)
+    loop {
+        let slot = receiver.recv() ?? return
+        perform(inbox, slot, run, notify)
+    }
+}
+
+/// Check for cancellation between expensive steps in a scoped worker.
+pub fn worker_state<I: std.Portable, O: std.Portable>(
+    handles: std.sync.Mutex<Workers<I, O>>, ticket: Ticket,
+) -> TaskState {
+    let inbox = handles.with { pool => pool.inbox.share() }
+    defer std.sync.Shared.release_mutex(move inbox)
+    task_state(inbox, ticket)
+}
+
+pub fn release_workers<I: std.Portable, O: std.Portable>(move handles: std.sync.Mutex<Workers<I, O>>) {
+    let pool = std.sync.Mutex.into_inner(move handles)
+    let Workers { receiver, inbox } = move pool
+    receiver.release()
+    std.sync.Shared.release_mutex(move inbox)
+}

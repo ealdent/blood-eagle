@@ -1,0 +1,94 @@
+namespace phxboard
+
+priv fn offered_png() -> controller.Upload {
+    controller.Upload {
+        field: "photos", content_type: "image/png", filename: "pair.png",
+        data: b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x02\x00\x00\x00\x01\x08\x02\x00\x00\x00\x7b\x40\xe8\xdd".to_vec(),
+    }
+}
+
+test "header inspection reads big endian dimensions, declines malformed batches and retains no files" {
+    let picture = offered_png()
+    let report = native_photos([picture.clone()])
+    assert report.state.entries.is_empty() && report.state.reference == "photos"
+    assert report.notice == "PNG dimensions · 2 × 1 px" && report.issue.is_empty()
+    let wrong = offered_png()
+    wrong.data[19] = 0
+    let declined = native_photos([picture.clone(), wrong.clone()])
+    assert declined.notice.is_empty() && !declined.issue.is_empty()
+    wrong.data[18] = 2
+    assert native_photos([wrong.clone()]).notice == "PNG dimensions · 512 × 1 px"
+    wrong.data[12] = 'D'
+    assert !native_photos([wrong]).issue.is_empty()
+    let other = offered_png()
+    other.content_type = "text/plain"
+    assert !native_photos([other.clone()]).issue.is_empty()
+    other.content_type = ""
+    assert native_photos([other.clone()]).notice == report.notice
+    other.field = "sightings"
+    assert !native_photos([other]).issue.is_empty()
+    assert !native_photos([picture.clone(), picture.clone(), picture.clone(), picture]).issue.is_empty()
+}
+
+test "a selected photo uses the real picker binding and releases its preview on disconnection" {
+    let board = mount("private", "csrf", "ticket", false, true, false, true)?
+    let initial = page(board, .Native)?
+    assert initial.as_str().contains("accept=\"image/png,.png\"")
+    assert !initial.as_str().contains("LiveImgPreview") && !initial.as_str().contains("Example file")
+    let client = phxview.TestClient.new("private")?
+    client.mount(board.wire.join(board.log)?.get("rendered")?)?
+    let file = pulse.File { name: "pair & gull.png", media: "image/png", size: 70 }
+    let (_, selected) = client.select_files("import", "photos", [(3u64, file)])?
+    let .Event(event) = board.wire.read(selected, "", true)? else { fail pulse.Error.InvalidPatch }
+    let accepted = file_event(mut board, 8, event, 10)?
+    client.apply(accepted.get("diff")?)?
+    let preview = phxview.ElementQuery { tag: "img", attrs: [("id", "phx-preview-3"), ("alt", "Preview of pair & gull.png")], component: "upload" }
+    assert client.has_element(preview)?
+    assert board.transfer.reserved() == 70 && verified(board)?
+    disconnect(mut board, 8, "lv:private")
+    assert board.transfer.reserved() == 0 && board.log.state().items.len() == 3
+    let after = page(board, .Socket)?
+    assert !after.as_str().contains("LiveImgPreview") && after.as_str().contains("Upload interrupted")
+    assert verified(board)?
+}
+
+test "an invalid addition reports only rejected files and leaves selected photos live" {
+    let board = mount("private", "csrf", "ticket", false, true, false, true)?
+    let offer = phxview.Event {
+        name: "select", kind: "form", target: .Some("upload"), meta: .Null,
+        value: .Str { value: "_csrf_token=csrf&next=4" },
+        uploads: std.json.Value.parse(r#"{"photos":[{"ref":"7","name":"ok.png","size":70,"type":"image/png"}]}"#)?,
+    }
+    let _ = file_event(mut board, 8, offer, 0)?
+    let saved = board.transfer.state()
+    offer.uploads = std.json.Value.parse(r#"{"photos":[
+        {"ref":"7","name":"ok.png","size":70,"type":"image/png"},
+        {"ref":"8","name":"oversize.png","size":8193,"type":"image/png"},
+        {"ref":"9","name":"other&raw.txt","size":12,"type":"text/plain"}
+    ]}"#)?
+    let _ = file_event(mut board, 8, offer, 1)?
+    let box = board.log.state().model.import_box
+    assert box.issue == "oversize.png exceeds 8 KiB. Choose a PNG instead of other&raw.txt. Your earlier selection is unchanged."
+    assert board.transfer.state() == saved && board.transfer.reserved() == 70
+    assert box.state == saved && verified(board)?
+    let html = page(board, .Socket)?
+    assert html.as_str().contains("other&amp;raw.txt") && html.as_str().contains("Preview of ok.png")
+    assert !html.as_str().contains("Preview of oversize.png")
+}
+
+test "native photo errors report count, aggregate size and individual metadata separately" {
+    let picture = offered_png()
+    let full = native_photos([picture.clone(), picture.clone(), picture.clone(), picture.clone()])
+    assert full.issue == "Choose up to three PNG files."
+    let invalid = offered_png()
+    invalid.filename = "archive.bin"
+    invalid.content_type = "application/octet-stream"
+    let large = offered_png()
+    for _ in 0..4064 { large.data.push(0) }
+    let over = native_photos([large.clone(), large.clone()])
+    assert over.issue == "The selected files exceed 8 KiB combined."
+    for _ in 0..4096 { large.data.push(0) }
+    let errors = native_photos([picture, invalid, large])
+    assert errors.issue == "Choose a PNG instead of archive.bin. pair.png exceeds 8 KiB."
+    assert errors.notice.is_empty() && errors.state.entries.is_empty()
+}

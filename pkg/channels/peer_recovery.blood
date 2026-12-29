@@ -1,0 +1,75 @@
+namespace channels
+
+// One backend turn. A detached membership cannot appear twice, even
+// across several peers or several external subscriptions.
+priv struct ChannelEndings {
+    handler: bool = false
+    topics: Map<str, Vec<ChannelEnd>> = Map.new()
+}
+
+priv fn detach_direct(mut h: Hub, topic: str, move peers: Vec<ChannelEnd>, mut pending: ChannelEndings) {
+    let count = detach_endings(mut h, topic, mut peers)
+    if count == 0 { return }
+    if !h.sources.destinations.is_empty() {
+        for item in peers[0..count] {
+            let .Some(peer) = h.mail.peers.get_view(item.peer) else { continue }
+            let .Some(binding) = peer.joins.get_view(topic) else { continue }
+            drop_sources(mut h.sources, binding.generation)
+        }
+    }
+    let index = pending.topics.ensure_str(topic, [])
+    pending.topics.with_value_mut(index, { mut ids =>
+        for item in peers[0..count] { ids.push(item) }
+    })
+}
+
+// Only the destination ends. Its generation selects both the exact peer
+// and its own topic, which can differ from the source of the publication.
+priv fn detach_subscribed(mut h: Hub, item: SourceEnd, mut pending: ChannelEndings) {
+    let .Some(target) = h.sources.destinations.get_view(item.generation) else { return }
+    let peer = target.recipient.peer
+    if h.full(peer) || !h.bus.unsubscribe(target.topic, peer) { return }
+    let index = pending.topics.ensure_str(target.topic, [])
+    pending.topics.with_value_mut(index, { mut ids =>
+        ids.push(ChannelEnd { peer, close: item.close })
+    })
+    drop_sources(mut h.sources, item.generation)
+}
+
+// Stop delivery promptly, including through external subscriptions.
+// End the memberships and publish Presence leaves after all new links in
+// this turn received the pre-turn snapshot. Their first live publication
+// can then safely refer to the same local devices.
+priv fn collect_endings(mut h: Hub, topic: str, move effects: BroadcastEffects, mut pending: ChannelEndings) {
+    if !effects.peers.is_empty() { detach_direct(mut h, topic, move effects.peers, mut pending) }
+    for item in effects.sources { detach_subscribed(mut h, item, mut pending) }
+}
+
+priv fn finish_turn(mut h: Hub, pending: ChannelEndings) needs { SocketHandler } {
+    let topics = pending.topics.keys_view()
+    let peers = pending.topics.values_view()
+    for i in 0..topics.len() { finish_endings(mut h, topics[i], peers[i]) }
+}
+
+priv fn deliver_peer(mut h: Hub, topic: str, message: Push, mut pending: ChannelEndings) -> bool {
+    let effects = BroadcastEffects { handler: pending.handler }
+    if pending.handler { recovery_options(h, message, mut effects) }
+    let result = try deliver_all(mut h, topic, .None, message, mut effects)
+    if !effects.peers.is_empty() || !effects.sources.is_empty() {
+        collect_endings(mut h, topic, move effects, mut pending)
+    }
+    result.is_ok()
+}
+
+/// Apply one ordered turn with outgoing decisions and local broadcast
+/// recovery policies. Finish callbacks before the next application turn.
+/// Flush local Presence departures before polling the backend again.
+pub fn Hub.apply_channel_changes<B: pubsub.Backend + ?Discard, N: pubsub.Report + std.Storable>(
+    mut h: Hub, mut backend: B, move changes: Vec<N>,
+) -> bool needs { SocketHandler } {
+    if changes.is_empty() { return true }
+    let pending = ChannelEndings { handler: true }
+    let applied = apply_turn<B, N>(mut h, mut backend, move changes, mut pending)
+    finish_turn(mut h, pending)
+    applied
+}

@@ -1,0 +1,126 @@
+namespace pubsub
+
+priv fn take_sample(b: Broker, id: u64, index: u8) {
+    let .Message(post) = b.receive(id) else { assert false; return }
+    assert post.publication.binary && post.publication.body == [index]
+}
+
+test "partial collection returns byte credit and holds each gap behind the admitted prefix" {
+    let selection = Selection { topics: ["a", "b"], queue: BufferLimits { messages: 6, bytes: 12 }, batch: 2 }
+    let b = Broker.new(selection, 2)?
+    defer b.release()
+    assert b.subscribe(0, "a") == .Added && b.subscribe(0, "b") == .Added
+    assert b.subscribe(1, "a") == .Added
+    let f = Feed.empty()
+    assert f.configure(b.selection())
+    for i in 0..4 {
+        let topic = if i % 2 == 0 { "a" } else { "b" }
+        assert f.binary(topic, "e", [i.to_u8()])
+    }
+    assert f.bytes == 12
+    b.collect(mut f)
+    assert f.pending() && f.bytes == 6
+    take_sample(b, 0, 0)
+    take_sample(b, 0, 1)
+    take_sample(b, 1, 0)
+    assert b.receive(0) is .Empty && b.receive(1) is .Empty
+    // Both released slots can be filled before the older suffix is read.
+    assert f.binary("a", "e", [4]) && f.binary("b", "e", [5])
+    assert !f.binary("a", "e", [6]) && !f.binary("b", "e", [7])
+    b.collect(mut f)
+    assert f.pending() && f.bytes == 6
+    take_sample(b, 0, 2)
+    take_sample(b, 0, 3)
+    take_sample(b, 1, 2)
+    assert b.receive(0) is .Empty && b.receive(1) is .Empty
+    // Space is free now. A fresh message must still stay behind the gap.
+    assert !f.binary("a", "e", [8])
+    b.collect(mut f)
+    assert !f.pending() && f.bytes == 0
+    assert f.binary("b", "e", [9])
+    take_sample(b, 0, 4)
+    take_sample(b, 0, 5)
+    assert b.receive(0) is .Gap(3)
+    take_sample(b, 1, 4)
+    assert b.receive(1) is .Gap(2)
+    assert b.receive(0) is .Empty && b.receive(1) is .Empty
+    b.collect(mut f)
+    take_sample(b, 0, 9)
+    assert b.receive(1) is .Empty
+}
+
+test "a full feed replenished every turn keeps its order across wraparounds" {
+    let selection = Selection { topics: ["a"], queue: BufferLimits { messages: 17, bytes: 51 }, batch: 3 }
+    let b = Broker.new(selection)?
+    defer b.release()
+    let f = Feed.empty()
+    assert f.configure(selection) && b.subscribe(0, "a") == .Added
+    let origin = Origin { node: 8, incarnation: 4 }
+    for index in 0..17 { assert f.binary("a", "e", [index.to_u8()], .Some(origin)) }
+    for turn in 0..40 {
+        b.collect(mut f)
+        assert f.pending() && f.bytes == 42
+        for offset in 0..3 {
+            let index = turn * 3 + offset
+            let .Message(post) = b.receive(0) else { assert false; return }
+            assert post.publication.body == [index.to_u8()] && post.remote == .Some(origin)
+            assert f.binary("a", "e", [(index + 17).to_u8()], .Some(origin))
+        }
+        assert f.bytes == 51 && b.receive(0) is .Empty
+    }
+    f.clear_batch_limit()
+    b.collect(mut f)
+    assert !f.pending() && f.bytes == 0
+    for index in 120..137 { take_sample(b, 0, index.to_u8()) }
+    assert b.receive(0) is .Empty
+}
+
+test "a reader retiring between turns keeps its earlier post and a successor gets only the suffix" {
+    let selection = Selection { topics: ["a"], batch: 1 }
+    let b = Broker.new(selection, 2)?
+    defer b.release()
+    let f = Feed.empty()
+    assert f.configure(selection)
+    assert b.subscribe(0, "a") == .Added
+    for i in 0..4 { assert f.binary("a", "e", [i.to_u8()]) }
+    b.collect(mut f)
+    assert b.retire(0) && b.subscribe(1, "a") == .Added
+    b.collect(mut f)
+    take_sample(b, 0, 0)
+    assert b.receive(0) is .Closed
+    take_sample(b, 1, 1)
+    assert b.handoff(0, ["a"])? is .Ready(_)
+    f.clear_batch_limit()
+    b.collect(mut f)
+    assert !f.pending()
+    for id in [0u64, 1u64] {
+        take_sample(b, id, 2)
+        take_sample(b, id, 3)
+        assert b.receive(id) is .Empty
+    }
+}
+
+test "a bounded feed never lets a fresh body cross an unread mailbox loss" {
+    let selection = Selection { topics: ["a"], batch: 1 }
+    let b = Broker.new(selection, 1, BufferLimits { messages: 1, bytes: 3 })?
+    defer b.release()
+    let f = Feed.empty()
+    assert f.configure(selection) && b.subscribe(0, "a") == .Added
+    for i in 0..4 { assert f.binary("a", "e", [i.to_u8()]) }
+    b.collect(mut f)
+    b.collect(mut f)
+    take_sample(b, 0, 0)
+    b.collect(mut f)
+    assert b.receive(0) is .Gap(2)
+    b.collect(mut f)
+    take_sample(b, 0, 3)
+    assert !f.pending() && b.receive(0) is .Empty
+}
+
+test "a batch is independent of the capture capacity and validated before configuration" {
+    let bad = Selection { topics: ["a"], batch: 1025 }
+    let f = Feed.empty()
+    assert !f.configure(bad)
+    assert invalid_broker(bad, 1, BufferLimits {})
+    assert f.configure(Selection { topics: ["a"], batch: 1024 })
+}

@@ -1,0 +1,128 @@
+namespace views
+
+test "nested row markers survive sorting and preserve field identity independently of positions" {
+    let path = Path.root("book")?.child("authors")?
+    let authors: Vec<(u64, str)> = [(37, "Theo"), (9, "Ada")]
+    let form = path.inputs_for<str>(authors, { current, name, n =>
+        let field = Field { path: current.child("name")?, label: "Author ${n+1}", value: name.clone() }
+        field.input(.Text)?
+    })?
+    assert form.as_str().contains("name=\"book[authors][_order][]\" value=\"37\"")
+    assert form.as_str().contains("name=\"book[authors][9][name]\"")
+    assert form.as_str().contains("id=\"f-book-authors-9-name\"")
+    // Physical field order need not match the submitted order markers.
+    let posted: Vec<(str, str)> = [
+        ("version", "7"), ("book[authors][_order][]", "9"),
+        ("book[authors][37][name]", "Teo"), ("book[authors][_order][]", "37"),
+        ("book[authors][9][name]", "Ada & Co"), ("book[title]", "Ignored"),
+    ]
+    let rows = path.read_for([37, 9], [FieldRule { name: "name" }], posted)?
+    assert rows.len() == 2 && rows[0].key == 9 && rows[1].key == 37
+    assert rows[0].require("name")? == "Ada & Co" && rows[1].require("name")? == "Teo"
+    assert rows[0].path == path.at(9)
+}
+
+test "a nested snapshot rejects fabricated, duplicate or missing rows, controls and markers" {
+    let path = Path.root("books")?
+    let rules = [FieldRule { name: "title" }]
+    let pairs: Vec<(str, str)> = [("books[_order][]", "1"), ("books[1][title]", "")]
+    let edits = path.read_for([1], rules, pairs)?
+    assert edits[0].require("title")? == ""
+    assert (try path.read_for([1], rules, [])) is .Err(.InvalidOrder)
+    assert (try path.read_for([1, 1], rules, pairs)) is .Err(.InvalidOrder)
+    assert (try path.read_for([1], rules, [("books[_order][]", "1")])) is .Err(.Missing)
+    for id in ["1", "2", "01", ""] {
+        let extra = pairs.clone()
+        extra.push(("books[_order][]", id.clone()))
+        assert (try path.read_for([1], rules, extra)) is .Err(.InvalidOrder)
+    }
+    for name in [
+        "books", "books[", "books[]", "books[01][title]", "books[1", "books[1]", "books[1]title",
+        "books[2][title]", "books[1][title][]", "books[1][admin]", "books[1][title][admin]",
+    ] {
+        let extra = pairs.clone()
+        extra.push((name.clone(), "extra"))
+        assert (try path.read_for([1], rules, extra)) is .Err(.UnexpectedField)
+    }
+    let duplicate = pairs.clone()
+    duplicate.push(("books[1][title]", "second"))
+    assert (try path.read_for([1], rules, duplicate)) is .Err(.Duplicate)
+    let conflict = [FieldRule { name: "title" }, FieldRule { name: "title" }]
+    assert (try path.read_for([1], conflict, pairs)) is .Err(.InvalidRule)
+    assert (try path.read_for([1], [FieldRule { name: "x[]" }], pairs)) is .Err(.InvalidRule)
+}
+
+test "nested fields distinguish optional, repeated and checkbox submissions" {
+    let path = Path.root("books")?
+    let rules = [
+        FieldRule { name: "read", values: .Checkbox { on: "yes", off: "no" } },
+        FieldRule { name: "tags", values: .Many },
+        FieldRule { name: "title", values: .Optional },
+    ]
+    let posted: Vec<(str, str)> = [
+        ("books[_order][]", "37"), ("books[37][read]", "no"), ("books[37][read]", "yes"),
+        ("books[37][tags][]", "novel"), ("books[37][tags][]", "classic"),
+        ("books[_order][]", "9"), ("books[9][read]", "no"), ("books[9][title]", ""),
+    ]
+    let rows = path.read_for([9, 37], rules, posted)?
+    assert rows[0].require("read")? == "yes" && rows[1].require("read")? == "no"
+    assert rows[0].all("tags") == ["novel", "classic"] && rows[1].all("tags").is_empty()
+    assert rows[0].all("read") == ["no", "yes"] && rows[1].all("read") == ["no"]
+    assert rows[0].all("title").is_empty() && rows[1].all("title") == [""]
+    assert rows[0].optional("tags") == .Some("classic")
+    assert rows[0].optional("title").is_none() && rows[1].optional("title") == .Some("")
+    posted.push(("books[9][read]", "unexpected"))
+    assert (try path.read_for([9, 37], rules, posted)) is .Err(.InvalidCheckbox)
+}
+
+test "permutations move complete rows and keep checkbox and multi-select replies in input order" {
+    let path = Path.root("books")?
+    let rules = [
+        FieldRule { name: "title" }, FieldRule { name: "tags", values: .Many },
+        FieldRule { name: "listed", values: .Checkbox { on: "yes", off: "no" } },
+    ]
+    let keys = [0u64, 9, 27, 14, std.u64.MAX, 31, 48]
+    // A three-cycle, a transposition and two fixed rows. All controls
+    // precede their markers and differ across the source and target rows.
+    let order = [27u64, 0, 9, std.u64.MAX, 14, 31, 48]
+    let pairs: Vec<(str, str)> = []
+    for i in 0..keys.len() {
+        let id = keys[i]
+        pairs.push(("books[$id][title]", "The annotated collection number $id"))
+        pairs.push(("books[$id][listed]", "no"))
+        if i % 2 == 1 { pairs.push(("books[$id][listed]", "yes")) }
+    }
+    for n in 0..6 {
+        for i in 0..keys.len() {
+            let id = keys[i]
+            if i > n { pairs.push(("books[$id][tags][]", "Long submitted tag value $id $n")) }
+        }
+    }
+    for id in order { pairs.push(("books[_order][]", "$id")) }
+    let rows = path.read_for(keys, rules, pairs)?
+    for index in 0..rows.len() {
+        let row: view NestedRow = rows[index]
+        let key = order[index]
+        assert row.key == key && row.path == path.at(key)
+        let count = 0u64
+        while keys[count] != key { count += 1 }
+        assert row.require("title")? == "The annotated collection number $key"
+        let listed = if count % 2 == 1 { "yes" } else { "no" }
+        assert row.require("listed")? == listed
+        assert row.all("listed").len() == 1 + count % 2
+        let tags = row.all("tags")
+        assert tags.len() == count
+        for i in 0..count { assert tags[i] == "Long submitted tag value $key $i" }
+        if count == 0 { assert row.optional("tags").is_none() }
+        else { assert row.require("tags")? == tags[count - 1] }
+    }
+    assert path.read_for([], rules, [])?.is_empty()
+}
+
+test "the earliest missing field is reported in submitted order" {
+    let root = Path.root("books")?
+    let rules = [FieldRule { name: "title" }]
+    let posts = [("books[_order][]", "8"), ("books[_order][]", "4"), ("books[_order][]", "5")]
+    let error = (try root.read_for([4, 5, 8], rules, posts)).err()
+    assert error == .Some(.Missing { key: 8, name: "title" })
+}

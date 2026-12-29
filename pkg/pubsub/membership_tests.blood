@@ -1,0 +1,133 @@
+namespace pubsub
+
+test "empty, single and shared memberships respect every limit in order" {
+    for bound in [Limits { per_topic: 0, topics: 0 }, Limits { per_topic: 0, per_subscriber: 0 }] {
+        let bus = Bus.new(bound)
+        assert bus.check("a", 0) == .PerTopic
+        assert bus.subscribe("a", 0) == .PerTopic
+        assert bus.subscriber_count() == 0 && bus.topic_count() == 0
+    }
+    let none = Bus.new(Limits { per_subscriber: 0, subscribers: 0 })
+    assert none.subscribe("a", 0) == .PerSubscriber
+    let bus = Bus.new(Limits { topics: 2, subscribers: 2, per_subscriber: 2, per_topic: 2 })
+    assert bus.subscribe("a", 0) == .Added
+    assert bus.subscribe("b", 1) == .Added
+    assert bus.subscribe("a", 1) == .Added
+    assert bus.subscribe("a", 1) == .AlreadyJoined
+    assert bus.subscribe("a", 2) == .PerTopic
+    assert bus.subscribe("c", 2) == .TopicLimit
+    assert bus.subscribe("b", 2) == .SubscriberLimit
+    assert bus.members("a")[0] == 0 && bus.members("a")[1] == 1
+    assert bus.topics(1)[0] == "b" && bus.topics(1)[1] == "a"
+    assert bus.unsubscribe("a", 0)
+    assert bus.unsubscribe("b", 1)
+    assert bus.members("a").len() == 1 && bus.members("a")[0] == 1
+    assert bus.topics(1).len() == 1 && bus.topics(1)[0] == "a"
+    for id in 2..128 {
+        assert bus.subscribe("a", id) == .Added
+        assert bus.subscribe("b", 1) == .Added
+        assert bus.disconnect(id) == 1
+        assert bus.unsubscribe("b", 1)
+        assert bus.members("a").len() == 1 && bus.members("a")[0] == 1
+        assert bus.topics(1).len() == 1 && bus.topics(1)[0] == "a"
+    }
+    assert bus.disconnect(1) == 1
+    assert bus.subscriber_count() == 0 && bus.topic_count() == 0
+}
+
+test "unrelated tail moves, wide names and disconnects preserve both indexes" {
+    let bus = Bus.new(Limits {})
+    let names: Vec<str> = []
+    let shared = std.text.repeat("n", 253)
+    for i in 0..13 { names.push("$shared$i") }
+    let expected: [u64; 16] = [0u64; 16]
+    for turn in 0..1024 {
+        let id = (turn * 7 + turn / 13) % 16
+        let slot = (turn * 5 + turn / 7) % names.len()
+        let mask = 1u64 << slot
+        let before = expected[id] & mask != 0
+        if turn % 17 == 0 {
+            let count = 0u64
+            for k in 0..names.len() {
+                if expected[id] & (1u64 << k) != 0 { count += 1 }
+            }
+            assert bus.disconnect(id) == count
+            expected[id] = 0
+        } else if turn % 3 == 0 {
+            assert bus.unsubscribe(names[slot], id) == before
+            if before { expected[id] = expected[id] ^ mask }
+        } else {
+            let status = if before { Subscribe.AlreadyJoined } else { Subscribe.Added }
+            assert bus.check(names[slot], id) == status
+            assert bus.subscribe(names[slot], id) == status
+            expected[id] = expected[id] | mask
+        }
+        if turn % 16 == 15 {
+            for i in 0..16 {
+                let count = 0u64
+                for k in 0..names.len() {
+                    let active = expected[i] & (1u64 << k) != 0
+                    assert bus.joined(names[k], i) == active
+                    if active { count += 1 }
+                }
+                assert bus.topics(i).len() == count
+                for name in bus.topics(i) { assert bus.joined(name, i) }
+            }
+            for k in 0..names.len() {
+                let n = 0u64
+                for i in 0..16 {
+                    if expected[i] & (1u64 << k) != 0 { n += 1 }
+                }
+                assert bus.members(names[k]).len() == n
+                for member in bus.members(names[k]) { assert bus.joined(names[k], member) }
+            }
+        }
+    }
+}
+
+test "a warm singleton can install, switch and clear topics without allocating another set" {
+    let bus = Bus.new(Limits { per_subscriber: 1 })
+    let books: [str; 1] = ["books"]
+    let notes: [str; 1] = ["notes"]
+    bus.replace_topics(1, books)?
+    bus.replace_topics(1, notes)?
+    assert bus.disconnect(1) == 1
+    let before = std.perf.heap_allocs()
+    for _ in 0..16 {
+        bus.replace_topics(1, books)?
+        assert bus.topics(1)[0] == "books" && bus.members("books")[0] == 1
+        bus.replace_topics(1, notes)?
+        assert bus.members("books").is_empty() && bus.members("notes")[0] == 1
+        assert bus.unsubscribe("notes", 1)
+    }
+    let after = std.perf.heap_allocs()
+    if std.perf.steps() == 0 { assert after == before }
+    assert bus.subscriber_count() == 0 && bus.topic_count() == 0
+}
+
+test "a quiet topic gives up its peak table without altering delivery order or losing subscriptions" {
+    let bus = Bus.new(Limits {})
+    for id in 0..4096 { assert bus.subscribe("room", id) == .Added }
+    for i in 0..4063 {
+        let id = (i * 17) % 4096
+        if i % 2 == 0 { assert bus.disconnect(id) == 1 }
+        else { assert bus.unsubscribe("room", id) }
+    }
+    let expected = bus.members("room").to_vec()
+    assert expected.len() == 33 && bus.by_topic.values_view()[0].many[0].capacity() > 4096
+    let removed = expected.swap_remove(12)?
+    assert bus.unsubscribe("room", removed)
+    assert bus.by_topic.values_view()[0].many[0].capacity() <= 128
+    for i in 0..expected.len() {
+        assert bus.members("room")[i] == expected[i] && bus.joined("room", expected[i])
+        assert bus.topics(expected[i])[0] == "room"
+    }
+    for round in 0..48 {
+        let id = 5000 + round
+        assert bus.subscribe("room", id) == .Added
+        assert bus.disconnect(id) == 1
+        assert bus.by_topic.values_view()[0].many[0].capacity() <= 128
+    }
+    for id in expected { assert bus.disconnect(id) == 1 }
+    assert bus.topic_count() == 0 && bus.subscriber_count() == 0
+}

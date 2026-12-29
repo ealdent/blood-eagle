@@ -1,0 +1,101 @@
+namespace vitals
+
+priv fn sample_event(route: str, status: u16, elapsed_ns: u64) -> endpoint.Event {
+    endpoint.Event { request_id: 3, route: route.clone(), stage: "handler", status, elapsed_ns,
+        method: "GET", request_bytes: 4, response_bytes: 5 }
+}
+
+test "custom observers share distinct method and route labels up to a fixed limit" {
+    let meter = Meter.new(3)
+    defer meter.release()
+    let events = [sample_event("/items/{id}", 200, 10), sample_event("/items/{id}", 204, 20),
+        sample_event("/library", 200, 30), sample_event("/missing", 404, 40),
+        sample_event("/items/{id}", 403, 50), sample_event("/items/{id}", 404, 60)]
+    events[1].method = "PATCH"
+    events[4].method = "PATCH"
+    events[5].method = "DELETE"
+    for e in events {
+        meter.start()
+        meter.finish(e)
+    }
+    let counted = meter.snapshot()
+    assert counted.routes.len() == 3 && counted.unlabelled == 2
+    assert counted.routes[0].method == "GET" && counted.routes[0].counts.elapsed_ns == 10
+    assert counted.routes[1].method == "PATCH" && counted.routes[1].counts.elapsed_ns == 70
+    assert counted.routes[1].counts.client_errors == 1 && counted.routes[1].counts.requests == 2
+    assert counted.routes[2].route == "/library" && counted.routes[2].counts.requests == 1
+    assert counted.active == 0 && counted.peak == 1 && counted.total.requests == 6
+    assert counted.total.elapsed_ns == 210 && counted.total.client_errors == 3
+}
+
+test "bounded label cardinality, transport overflows and exact histogram boundaries" {
+    let meter = Meter.new(1)
+    defer meter.release()
+    provide { std.sys.Clock.Live, endpoint.Silent, Observe(meter) } {
+        endpoint.Observer.start(1, "GET", "/items/{id}")
+        endpoint.Observer.start(2, "GET", "/items/{id}")
+        assert meter.snapshot().active == 2
+        endpoint.Observer.finish(sample_event("/items/{id}", 200, 1000000))
+        endpoint.Observer.finish(sample_event("/items/{id}", 418, 1000001))
+        endpoint.Observer.start(3, "GET", "/other")
+        endpoint.Observer.finish(sample_event("/other", 503, 1000000001))
+        endpoint.Observer.closed(.Overflow)
+        endpoint.Observer.closed(.Closed)
+    }
+    let s = meter.snapshot()
+    assert s.active == 0 && s.peak == 2
+    assert s.routes.len() == 1 && s.unlabelled == 1
+    assert s.routes[0].counts.requests == 2
+    assert s.total.requests == 3 && s.total.response_bytes == 15 && s.total.request_bytes == 12
+    assert s.total.client_errors == 1 && s.total.server_errors == 1 && s.transport.overflow == 1
+    assert s.duration == [1u64,1,0,0,0,0,0,1]
+    let text = prometheus(s)
+    assert text.contains("bucket{le=\"0.001000000\"} 1\n")
+    assert text.contains("bucket{le=\"+Inf\"} 3\n")
+    assert text.contains("duration_seconds_sum 1.002000002\n")
+    assert text.contains("requests_total{method=\"GET\",route=\"/items/{id}\"} 2\n")
+}
+
+test "missing routes use aggregate totals without generating labels" {
+    let meter = Meter.new()
+    defer meter.release()
+    provide { std.sys.Clock.Live, endpoint.Silent, Observe(meter) } {
+        endpoint.Observer.start(1, "GET", "")
+        endpoint.Observer.finish(sample_event("", 404, 0))
+    }
+    let sample = meter.snapshot()
+    assert sample.routes.is_empty() && sample.unlabelled == 1
+    assert sample.total.client_errors == 1
+    assert escaped("a\"b\nc\\d") == "a\\\"b\\nc\\\\d"
+}
+
+test "worker delay records zero and queued samples independently of handler timing and label limits" {
+    let meter = Meter.new(1)
+    defer meter.release()
+    provide { std.sys.Clock.Live, endpoint.Silent, Observe(meter) } {
+        let immediate = sample_event("/lookup", 200, 500)
+        immediate.worker_delay_ms = .Some(0)
+        endpoint.Observer.start(3, "GET", "/lookup")
+        endpoint.Observer.finish(immediate)
+        let late = sample_event("/lookup", 200, 500)
+        late.worker_delay_ms = .Some(150)
+        endpoint.Observer.start(3, "GET", "/lookup")
+        endpoint.Observer.finish(late)
+        let other = sample_event("/other", 200, 500)
+        other.worker_delay_ms = .Some(5)
+        endpoint.Observer.start(3, "GET", "/other")
+        endpoint.Observer.finish(other)
+        endpoint.Observer.start(3, "GET", "/lookup")
+        endpoint.Observer.finish(sample_event("/lookup", 200, 500))
+    }
+    let s = meter.snapshot()
+    assert s.total.requests == 4 && s.total.worker_samples == 3 && s.unlabelled == 1
+    assert s.routes[0].counts.worker_samples == 2 && s.routes[0].counts.worker_delay_ms == 150
+    assert s.total.worker_delay_ms == 155 && s.total.max_worker_delay_ms == 150
+    assert s.worker_delay == [1u64,1,0,0,0,1,0,0]
+    assert s.duration == [4u64,0,0,0,0,0,0,0]
+    let text = prometheus(s)
+    assert text.contains("blood_eagle_worker_delay_seconds_bucket{le=\"0.005000000\"} 2\n")
+    assert text.contains("blood_eagle_worker_delay_seconds_count 3\n")
+    assert text.contains("blood_eagle_worker_delay_seconds_sum 0.155000000\n")
+}

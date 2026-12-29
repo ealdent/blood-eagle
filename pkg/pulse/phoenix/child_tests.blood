@@ -1,0 +1,82 @@
+namespace phxview
+
+priv fn nested_join() -> channels.Message fails { std.json.Bad } {
+    packet("phx_join", r#"{"params":{"_csrf_token":"token"},"session":"child-ticket","sticky":false}"#)?
+}
+
+test "a child uses its own ticket and its parent membership, with an ordinary native alternative" {
+    let child = Child.new("library", "shelf", "child-ticket")?
+    let session = mounted()?
+    let wire = Projection.mount("shelf", session)?
+    let document = child.document(wire, session, true)?
+    assert document.as_str().contains("data-phx-parent-id=\"library\"")
+    assert document.as_str().contains("data-phx-session=\"child-ticket\"")
+    assert !document.as_str().contains("data-phx-main")
+    let native = child.document(wire, session, false)?
+    assert !native.as_str().contains("data-phx") && !native.as_str().contains("child-ticket")
+
+    let join = nested_join()?
+    let wrong = try child.join(1, "unrelated", join, wire, session, { _ => true })
+    assert wrong is .Err(.InvalidRoot)
+    let denied = try child.join(1, "library", join, wire, session, { _ => false })
+    assert denied is .Err(.InvalidTicket) && !child.bound(1)
+    let swapped = packet("phx_join", r#"{"params":{},"session":"other-ticket"}"#)?
+    assert (try child.join(1, "library", swapped, wire, session, { _ => true })) is .Err(.InvalidTicket)
+    let external = packet("phx_join", r#"{"params":{},"session":"child-ticket","url":"https://example.org/"}"#)?
+    assert (try child.join(1, "library", external, wire, session, { _ => true })) is .Err(.InvalidRoute)
+    let reply = child.join(1, "library", join, wire, session, { params =>
+        let csrf = params.get_view("_csrf_token") ?? return false
+        csrf.as_str() == .Some("token")
+    })?
+    assert reply.get_view("rendered").is_some() && child.bound(1)
+    assert (try child.join(2, "library", join, wire, session, { _ => true })) is .Err(.Occupied)
+}
+
+test "nested event routing ends on parent leave and late leaves cannot unbind the replacement" {
+    let child = Child.new("library", "shelf", "child-ticket")?
+    let session = mounted()?
+    let wire = Projection.mount("shelf", session)?
+    let join = nested_join()?
+    let event = packet("event", r#"{"type":"click","event":"select","value":{}}"#)?
+    assert (try child.read(3, "library", event, wire)) is .Err(.NotJoined)
+    let _ = child.join(3, "library", join, wire, session, { _ => true })?
+    assert (try child.read(4, "library", event, wire)) is .Err(.NotJoined)
+    assert (try child.read(3, "unrelated", event, wire)) is .Err(.NotJoined)
+    assert child.read(3, "library", event, wire)? is .Event(_)
+    let patch = packet("live_patch", r#"{"url":"https://example.org/"}"#)?
+    assert (try child.read(3, "library", patch, wire)) is .Err(.InvalidRoute)
+    assert !child.leave(3, "lv:other") && child.leave(3, "lv:library")
+    assert (try child.read(3, "library", event, wire)) is .Err(.NotJoined)
+    let _ = child.join(4, "library", join, wire, session, { _ => true })?
+    assert !child.leave(3, "lv:shelf") && child.bound(4)
+    assert child.leave(4, "lv:shelf") && !child.bound(4)
+}
+
+test "a child checks its credentials and mount events before binding a stream" {
+    let child = Child.new("library", "shelf", "child-ticket")?
+    let gallery = Stream.new("shelf", "observations", "records")?
+    let page = stream_fixture(gallery)?
+    let p = Projection.mount("shelf", page)?
+    let data = pulse.Stream.new<str>(3)?
+    let _ = data.put("one", "First")?
+    let seed = gallery.seed(data, { _, text => html.strict"<p>$text</p>"? })?
+    let streams = [seed]
+    let request = nested_join()?
+    let invalid = [pulse.Command.title("Wrong root")]
+    let denied = try child.join_stream_payload(3, "library", request, p, page, streams, { _ => false }, invalid)
+    assert denied is .Err(.InvalidTicket) && !child.bound(3)
+    let bad = try child.join_stream_payload(3, "library", request, p, page, streams, { _ => true }, invalid)
+    assert bad is .Err(.InvalidCommand) && !child.bound(3)
+    let events = [pulse.Command.event("loaded", "shelf")]
+    let encoded = p.encode_stream_join(page, streams, "", "", events)?
+    assert encoded == p.join_with_streams(page, streams, "", "", events)?.encode()
+    let reply = child.join_stream_payload(3, "library", request, p, page, streams, { _ => true }, events)?
+    let client = TestClient.new("shelf")?
+    let notice = client.joined(channels.Join { accept: true, response: move reply })?
+    let body = notice.event("loaded") ?? fail Error.InvalidMessage
+    assert body.as_str() == .Some("shelf") && child.bound(3)
+    let state = client.stream("observations") ?? fail Error.InvalidStream
+    assert state.keys()[0] == "one"
+    let reconnect = child.join_with_streams(3, "library", request, p, page, streams, { _ => true })?
+    assert reconnect.get("rendered")?.get_view("e").is_none()
+}

@@ -1,0 +1,66 @@
+namespace postage
+
+test "multipart previews count named empty files, retain submission order and bound the whole form" {
+    let (declarations, tariffs) = rates(table()?)?
+    let site = provide { std.sys.Host } { catalog(declarations)? }
+    defer site.keys.wipe()
+    provide { std.sys.Host, Postage(site), Pricing(tariffs, site.share), endpoint.Silent, endpoint.SharedSite(move declarations),
+              endpoint.Inline, Version, QuoteWorker(site), Processing, endpointtest.Dispatch } {
+        let client = testkit.Client.with_config(framing(), "127.0.0.1:4086", false)?
+        let path = "/quote/proofs"
+        let key = "parcel[proofs][]"
+        let page = testkit.html(client.get(path)?, 200)?
+        let token = csrf_field(page)?
+        assert page.contains("enctype=\"multipart/form-data\"") && page.contains("name=\"parcel[label]\"")
+        assert page.contains("form=\"envelope\"") && page.contains("name=\"$key\"") && page.contains("multiple")
+        assert !page.contains("<script") && !page.contains("<output>")
+        let selection = testkit.Multipart.new(PROOFS_MAX_BODY)?
+        selection.field("_csrf_token", token)?
+        selection.file(key, "same.bin", b"\x80\x00\xff")?
+        selection.file("parcel[label]", "cover.txt", b"cover")?
+        selection.file(key, "same.bin", b"")?
+        selection.file(key, "other.pdf", b"xx")?
+        let answer = client.post_multipart("/quote/proofs?parcel[proofs][]=ignored", move selection)?
+        assert answer.header("Cache-Control") == .Some("no-store") && !answer.has_header("Set-Cookie")
+        let preview = testkit.html(answer, 200)?
+        assert preview.contains("<p>Label of 5 bytes</p>") && preview.contains("Total of 10 bytes")
+        assert preview.contains("<ol><li>3 bytes</li><li>0 bytes</li><li>2 bytes</li></ol>")
+        assert !preview.contains("same.bin") && !preview.contains("other.pdf") && !preview.contains("cover.txt")
+        let empty = testkit.Multipart.new(PROOFS_MAX_BODY)?
+        empty.field("_csrf_token", token)?
+        empty.file("parcel[label]", "", b"")?
+        empty.file(key, "", b"")?
+        let retry = testkit.html(client.post_multipart(path, move empty)?, 422)?
+        assert retry.contains("aria-invalid=\"true\"") && !retry.contains("<output>")
+        let note = testkit.Multipart.new(PROOFS_MAX_BODY)?
+        note.field("_csrf_token", token)?
+        note.file("parcel[label]", "", b"")?
+        note.file(key, "note", b"")?
+        let small = testkit.html(client.post_multipart(path, move note)?, 200)?
+        assert small.contains("<p>No label</p>") && small.contains("Total of 0 bytes")
+        let bad = testkit.Multipart.new(PROOFS_MAX_BODY)?
+        bad.file(key, "name", b"bytes")?
+        bad.field("_csrf_token", "different")?
+        assert client.post_multipart(path, move bad)?.status == 403
+        for name in ["parcel[label]", "parcel[proofs]", "parcel", key.clone(), "extra"] {
+            let form = testkit.Multipart.new(PROOFS_MAX_BODY)?
+            form.file(key, "proof", b"xx")?
+            form.field("_csrf_token", token)?
+            form.field(name, "unexpected")?
+            assert client.post_multipart(path, move form)?.status == 400
+        }
+        let over = testkit.Multipart.new(PROOFS_MAX_BODY)?
+        over.field("_csrf_token", token)?
+        over.file(key, "large", Vec.filled<u8>(193, 0))?
+        let limited = client.post_multipart(path, move over)?
+        assert limited.status == 413 && limited.header("Cache-Control") == .Some("no-store")
+        let too_many = testkit.Multipart.new(PROOFS_MAX_BODY)?
+        too_many.field("_csrf_token", token)?
+        for _ in 0..5 { too_many.file(key, "name", b"a")? }
+        assert client.post_multipart(path, move too_many)?.status == 413
+        let huge = testkit.Multipart.new(4096)?
+        huge.file(key, "large", Vec.filled<u8>(PROOFS_MAX_BODY, 5))?
+        let early = client.post_multipart(path, move huge)?
+        assert early.status == 413 && !early.has_header("X-Request-Id")
+    }
+}

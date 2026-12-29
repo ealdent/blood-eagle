@@ -1,0 +1,73 @@
+namespace generator
+
+test "dedicate one worker only to generated diagnostics and preserve the existing operator files" {
+    let base = Project { name: "gate", max_worker_delay_ms: .Some(550) }
+    let reserve = Feature { kind: "vitals", options: ["admission", "reserve_worker"] }
+    assert (try extend(base, reserve)).is_err()
+    let signed = saved(extend(base, feature("auth", ["Accounts", "User", "users"])?)?)?
+    let plan = extend(signed, reserve)?
+    let app = saved(plan)?
+    assert reserves_vitals(app) && route_activity(app) && admission_report(app)
+    assert read(metadata(app))? == app
+    assert (try extend(app, reserve)).is_err()
+    let entry = find_text(plan, "main.blood")?
+    assert entry.contains("vitals_workers: u64 = 1") && entry.contains("vitals_max_in_flight: u64 = 1")
+    assert entry.contains("workers < 2") && entry.contains("capacity < workers")
+    let source = find_text(plan, "registry.blood")?
+    let first = first_id(app.features.len() - 1)
+    assert source.contains("match id { $first | ${first + 1} | ${first + 2} => false, _ => true }")
+    assert source.contains("endpoint.CheckedWorker(limits),") && !source.contains("endpoint.CheckAge(")
+    assert source.contains("VitalsWorkers, endpoint.Split(vitals_pool, http_pool), vitals.ObserveAdmission(meter)")
+    assert source.contains("endpoint.run_pools(move config, vitals_pool, http_pool, signals)?")
+    assert source.contains("endpoint.reserved_pools(limits, regular)?") && !source.contains("keyed.")
+    assert !source.contains("move http_group")
+    let measured = saved(extend(signed, Feature { kind: "vitals", options: ["admission"] })?)?
+    let add = extend(measured, reserve)?
+    assert saved(add)? == app
+    for edit in add.edits { assert !edit.path.contains("request_vitals") }
+    let normal = registry(measured)
+    assert !normal.contains("vitals_pool") && !normal.contains("vitals_workers") && !normal.contains("VitalsWorkers")
+    assert !entry_text(measured).contains("workers < 2")
+    assert normal.contains("endpoint.run_application_pool(") && !normal.contains("endpoint.Worker,")
+    let older = measured.clone()
+    older.runtime = 2
+    older.features[older.features.len() - 1].options = ["admission"]
+    assert read(metadata(older))? == older
+    let previous = registry(older)
+    assert previous.contains("endpoint.run_pool(") && previous.contains("endpoint.Worker,")
+    assert !previous.contains("endpoint.run_application_pool(")
+    let keyed = measured.clone()
+    keyed.route_workers = .Some(1)
+    assert registry(keyed).contains("keyed.CheckPromotion(limits), keyed.Lane(")
+    assert registry(saved(extend(keyed, reserve)?)?).contains("keyed.CheckPromotion(limits), VitalsWorkers, keyed.Reserved(")
+}
+
+test "keyed and linked work applies within the ordinary budget on every transport" {
+    let base = Project { name: "gate", route_workers: .Some(2), database_wait_ms: .Some(1000),
+        linked_reads: .Some(true), max_worker_delay_ms: .Some(0) }
+    let library = saved(extend(base, feature("json", ["Library", "Book", "books", "title"])?)?)?
+    let signed = saved(extend(library, feature("auth", ["Accounts", "User", "users"])?)?)?
+    let request = Feature { kind: "vitals", options: ["admission", "reserve_worker"] }
+    let app = saved(extend(signed, request)?)?
+    let entry = entry_text(app)
+    assert entry.contains("std.num.min(workers - 1, 2)") && entry.contains("route_workers >= workers")
+    assert entry.contains("route_max_in_flight >= capacity")
+    let first = first_id(app.features.len() - 1)
+    let source = registry(app)
+    let lane = "RouteKeys, keyed.Watching(clients), keyed.CheckPromotion(limits), VitalsWorkers, keyed.Reserved(vitals_pool, http_pool, ordinary, route_policy)"
+    assert source.contains(lane) && source.contains("route_policy.validate(ordinary)?")
+    assert source.contains("endpoint.run_linked(move config, move table, limits, clients, signals, move http_group)?")
+    assert source.contains("http_group.push_linear(http_pool.share())")
+    let secure = saved(extend(app, feature("https", [])?)?)?
+    assert registry(secure).contains("http2.serve_linked_pools_on(") && registry(secure).contains(lane)
+    let channel = saved(extend(app, deferred("channel", ["Room"])?)?)?
+    let channels = registry(channel)
+    assert channels.contains("channelhttp.serve_linked_pools_on(") && channels.contains(lane)
+    let reports = saved(extend(channel, Feature { kind: "vitals", options: ["sockets"] })?)?
+    let last = first_id(reports.features.len() - 1)
+    let combined = registry(saved(extend(reports, feature("https", [])?)?)?)
+    assert combined.contains("match id { $first | ${first + 1} | ${first + 2} | $last | ${last + 1} | ${last + 2} => false")
+    assert combined.contains("endpoint.reserved_pools(http2.channel_limits(protocols, limits), regular)")
+    assert combined.contains("http2.serve_channels_linked_pools_on(") && combined.contains(lane)
+    assert !combined.contains("endpoint.share_pool(http_pool)") && combined.contains("move http_group")
+}

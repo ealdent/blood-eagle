@@ -1,0 +1,189 @@
+namespace phxview
+
+priv fn transfer_input(
+    client: TestClient, wire: Projection, size: u64, width: u64,
+) -> (FileInput, TestUpload) from {} fails { Error, pulse.UploadError, std.json.Bad } {
+    let input = FileInput.new("shelf", "list", pulse.UploadLimits {
+        chunk_bytes: width, file_bytes: size, total_bytes: size, idle_ms: 50, accepted: ["text/plain"],
+    })?
+    let upload = client.files("list", [(4, test_file("list.txt", size))])?
+    let request = upload.change(client, "select", [])?
+    let .Event(event) = wire.read(request, "", true)? else { fail Error.InvalidMessage }
+    input.select(7, event, 1)?
+    let grant = input.allow(7, upload.preflight(client)?, "ticket", 2)?
+    let reply = grant.reply(std.json.Value.parse(r#"{"diff":{}}"#)?)?
+    upload.accept(client, reply)?
+    input.join(7, upload.join(client, 4)?, 3)?
+    (move input, move upload)
+}
+
+test "upload boundaries round upwards without overflowing large sizes" {
+    for size in 1..514 {
+        for step in 0..101 {
+            assert upload_boundary(size, step) == (size * step + 99) / 100
+        }
+    }
+    let largest = std.u64.MAX
+    assert upload_boundary(largest, 1) == largest / 100 + 1
+    assert upload_boundary(largest, 99) == largest - largest / 100
+    assert upload_boundary(largest, 100) == largest
+}
+
+priv fn check_transfer(upload: TestUpload, number: u64, bytes: [u8]) fails { Error } {
+    let _ = upload.transfer(number, bytes)?
+}
+
+test "incremental file channel delivery requires a valid local grant" {
+    let session = mounted()?
+    let wire = Projection.mount("shelf", session)?
+    let client = TestClient.new("shelf")?
+    client.mount(wire.join(session)?.get("rendered")?)?
+    let upload = client.files("list", [(4, test_file("list.txt", 3))])?
+    assert (try check_transfer(upload, 4, b"abc")) is .Err(.InvalidTicket)
+    let other = std.json.Value.parse(r#"{"ref":"list","config":{"chunk_size":2},"entries":{"4":{"uploader":"Store","data":{}}}}"#)?
+    upload.accept(client, other)?
+    assert (try check_transfer(upload, 4, b"abc")) is .Err(.Unsupported)
+}
+
+test "the LiveView 49 and 51 percent example also obeys the negotiated chunk bound" {
+    let session = mounted()?
+    let wire = Projection.mount("shelf", session)?
+    let client = TestClient.new("shelf")?
+    client.mount(wire.join(session)?.get("rendered")?)?
+    let (input, upload) = transfer_input(client, wire, 100, 13)?
+    let data = Vec.filled<u8>(100, 'x')
+    let part = upload.transfer(4, data.view_of())?
+    let chunks: Vec<u64> = []
+    for delta in [49u64, 51u64] {
+        let update = part.advance(client, delta, { packet =>
+            let .Some(bytes) = packet.binary else { fail Error.InvalidMessage }
+            chunks.push(bytes.len())
+            let _ = input.chunk(7, packet, 4)?
+        })?
+        let expected = if delta == 49 { 49u64 } else { 100u64 }
+        assert part.sent() == expected && part.percent() == expected
+        assert update.event == "progress" && update.topic == "lv:shelf"
+        assert update.payload.get("progress")?.as_u64() == .Some(expected)
+        assert update.payload.get("entry_ref")?.as_str() == .Some("4")
+        input.progress(7, update, 5)?
+        assert input.state().received == expected && input.state().done == (expected == 100)
+        if expected == 49 {
+            let early = try { let _ = input.consume(7, 5, { _, bytes => bytes.len() })?; false }
+                catch { pulse.UploadError.Incomplete => true, _ => ? }
+            assert early && input.reserved() == 100
+        }
+    }
+    assert chunks == [13, 13, 13, 10, 13, 13, 13, 12]
+    assert input.consume(7, 6, { _, bytes => bytes.len() })? == 100
+    assert (try part.finish(client, { _ => chunks.push(0) })) is .Err(.InvalidMessage)
+    assert chunks.len() == 8
+}
+
+test "tiny files report actual progress and a fresh mount invalidates partial delivery" {
+    let session = mounted()?
+    let wire = Projection.mount("shelf", session)?
+    let client = TestClient.new("shelf")?
+    client.mount(wire.join(session)?.get("rendered")?)?
+    let (input, upload) = transfer_input(client, wire, 3, 2)?
+    assert (try check_transfer(upload, 4, b"ab")) is .Err(.InvalidMessage)
+    assert (try check_transfer(upload, 1, b"abc")) is .Err(.InvalidTicket)
+    let part = upload.transfer(4, b"abc")?
+    let calls = 0u64
+    assert (try part.advance(client, 0, { _ => calls += 1 })) is .Err(.InvalidMessage)
+    for goal in [33u64, 66u64] {
+        let update = part.advance(client, 1, { packet =>
+            calls += 1
+            let _ = input.chunk(7, packet, 4)?
+        })?
+        input.progress(7, update, 5)?
+        assert part.percent() == goal && part.sent() == calls
+        assert update.payload.get("progress")?.as_u64() == .Some(goal)
+    }
+    assert (try part.advance(client, 35, { _ => calls += 1 })) is .Err(.InvalidMessage)
+    client.mount(wire.join(session)?.get("rendered")?)?
+    assert (try part.finish(client, { _ => calls += 1 })) is .Err(.OutOfSync)
+    assert calls == 2 && part.sent() == 2 && part.percent() == 66
+}
+
+test "retry after a rejected chunk resumes at the first unaccepted byte" {
+    let session = mounted()?
+    let wire = Projection.mount("shelf", session)?
+    let client = TestClient.new("shelf")?
+    client.mount(wire.join(session)?.get("rendered")?)?
+    let (input, upload) = transfer_input(client, wire, 8, 2)?
+    let part = upload.transfer(4, b"abcdefgh")?
+    let calls = 0u64
+    let refused = try {
+        let _ = part.advance(client, 75, { packet =>
+            calls += 1
+            assert (try part.finish(client, { _ => fail Error.InvalidMessage })) is .Err(.Occupied)
+            let peer = if calls == 2 { 8u64 } else { 7u64 }
+            let _ = input.chunk(peer, packet, 4)?
+        })?
+        false
+    } catch { Error.InvalidMessage => true, _ => ? }
+    assert refused && calls == 2 && part.sent() == 2 && input.state().received == 2
+    assert part.percent() == 0 && !input.state().done
+    assert (try part.advance(client, 25, { _ => calls += 1 })) is .Err(.InvalidMessage)
+    let retry = part.advance(client, 75, { packet =>
+        calls += 1
+        let _ = input.chunk(7, packet, 5)?
+    })?
+    input.progress(7, retry, 6)?
+    assert calls == 4 && part.sent() == 6 && part.percent() == 75
+    let done = part.finish(client, { packet =>
+        calls += 1
+        let _ = input.chunk(7, packet, 7)?
+    })?
+    input.progress(7, done, 8)?
+    assert calls == 5 && part.sent() == 8 && part.percent() == 100
+    assert input.consume(7, 9, { _, bytes => std.bytes.to_str(bytes)? })? == "abcdefgh"
+}
+
+test "a picker cancelling entry 1 leaves 11 available without granting it to a stale cursor" {
+    let initial = FileSetState { reference: "list" }
+    let session = pulse.Session.mount<FileSetState>(initial, { state => picker_frame(state)? })?
+    let wire = Projection.mount("shelf", session)?
+    let input = multi(wire, "pick")?
+    let client = TestClient.new("shelf")?
+    client.mount(wire.join(session)?.get("rendered")?)?
+    let files = [(1u64, test_file("front.txt", 3)), (11u64, test_file("back.txt", 2))]
+    let (upload, selection) = client.select_files("upload", "list", files)?
+    let .Event(event) = wire.read(selection, "", true)? else { fail Error.InvalidMessage }
+    input.select(wire, 9, event, 1)?
+    let pending = picker_update(mut session, input)?
+    let _ = client.reply(wire.reply_payload(session, pending)?)?
+    let grant = input.allow(wire, 9, upload.preflight(client)?, ["first", "second"], 2)?
+    let allowed = picker_update(mut session, input)?
+    let response = grant.reply(wire.reply(session, allowed)?)?
+    upload.accept(client, response)?
+    let first = upload.transfer(1, b"abc")?
+    let second = upload.transfer(11, b"de")?
+    let calls = 0u64
+    assert (try first.finish(client, { _ => calls += 1 })) is .Err(.OutOfSync)
+    let _ = client.reply(channels.Payload.json(response))?
+    input.join(wire, 9, upload.join(client, 1)?, 3)?
+    let partial = first.advance(client, 25, { packet =>
+        calls += 1
+        let _ = input.chunk(wire, 9, packet, 4)?
+    })?
+    assert partial.payload.get("cid")?.as_u64() == client.id("pick")
+    input.progress(wire, 9, partial, 5)?
+    assert first.sent() == 1 && first.percent() == 33
+    assert input.cancel(9, "1")
+    let cancelled = picker_update(mut session, input)?
+    let _ = client.reply(wire.reply_payload(session, cancelled)?)?
+    assert (try first.finish(client, { _ => calls += 1 })) is .Err(.OutOfSync)
+    assert first.sent() == 1 && calls == 1 && input.reserved() == 2
+    input.join(wire, 9, upload.join(client, 11)?, 6)?
+    let last = second.finish(client, { packet =>
+        calls += 1
+        let _ = input.chunk(wire, 9, packet, 7)?
+    })?
+    input.progress(wire, 9, last, 8)?
+    let completed = picker_update(mut session, input)?
+    let _ = client.reply(wire.reply_payload(session, completed)?)?
+    let replay = upload.transfer(11, b"de")?
+    assert (try replay.finish(client, { _ => calls += 1 })) is .Err(.OutOfSync)
+    assert calls == 2 && input.consume(wire, 9, 9, { files => files.len() })? == 1
+}

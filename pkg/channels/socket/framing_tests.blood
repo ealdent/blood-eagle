@@ -1,0 +1,143 @@
+namespace socket
+
+test "incremental chunked parsing preserves every split, trailer and following request" {
+    let wire = "POST /echo HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n"
+    wire.push("3;ext=x\r\nabc\r\n2\r\nde\r\n0;end=yes\r\nX-Test: ok\r\n\r\n")
+    let next = "GET /next HTTP/1.1\r\nHost: local\r\n\r\n"
+    for i in 0..wire.len() {
+        let c = Client { fd: 0, token: 2, timer: 0, until_ms: 5 }
+        c.rx.push_str(wire[0..i])
+        assert framed(mut c.reader, mut c.rx, Options {}) is .More
+        c.rx.push_str(wire[i..wire.len()])
+        c.rx.push_str(next)
+        let .Whole { req } = framed(mut c.reader, mut c.rx, Options {}) else { assert false; return }
+        assert req.wire_len() == wire.len()
+        let first = take_request(mut c, req)
+        assert first.rx.len() == wire.len()
+        assert std.bytes.eq(first.body_bytes(), "abcde")
+        assert std.bytes.eq(first.rx.view_span(first.trailers), "X-Test: ok\r\n")
+        assert c.rx.to_str()? == next
+        assert framed(mut c.reader, mut c.rx, Options {}) is .Whole { .. }
+    }
+}
+
+test "body and framing limits are independent and known lengths fail before body reads" {
+    let fixed = std.bytes.Bytes.new()
+    fixed.push_str("POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 8\r\n\r\n")
+    let parser = Reader {}
+    assert framed(mut parser, mut fixed, Options { http_body_bytes: 7 }) is .Refused { status: 413, .. }
+    let chunked = std.bytes.Bytes.new()
+    chunked.push_str("POST / HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n8\r\n")
+    let reader = Reader {}
+    assert framed(mut reader, mut chunked, Options { http_body_bytes: 7 }) is .Refused { status: 413, .. }
+    let empty = Reader {}
+    assert framed(mut empty, mut chunked, Options { http_chunk_overhead: 1 }) is .Refused { status: 413, .. }
+}
+
+test "an idle persistent connection keeps no session or request state" {
+    let c = Client {
+        fd: 1, token: 2, timer: 0, until_ms: 100, session: "once", poll_peer: 123, origin: "https://example.org",
+        keep: true, body_mode: .HeadOnly, mode: .Writing, requests: 2,
+    }
+    next_http(mut c, Options { http_keepalive_ms: 10 }, tick(25))
+    assert c.mode == .Http && c.requests == 2 && c.until_ms == 35 && c.idle
+    assert c.session.is_empty() && c.poll_peer == 0 && c.origin.is_empty() && !c.keep && c.body_mode is .Full
+    c.rx.push_str("GET")
+    c.mode = .Working
+    assert !wants_read(c)
+    next_http(mut c, Options { handshake_ms: 15 }, tick(45))
+    assert wants_read(c) && c.again && !c.idle && c.until_ms == 60
+}
+
+test "a second HTTP listener can consume bytewise framing with one continue notification" {
+    let wire = "POST /upload HTTP/1.1\r\nHost: local\r\nExpect: 100-continue\r\nContent-Length: 3\r\n\r\nabc"
+    let parser = RequestDecoder.new()
+    let rx = std.bytes.Bytes.new()
+    let heads = 0u64
+    for i in 0..wire.len() - 1 {
+        rx.push_str(wire[i..i + 1])
+        match parser.next(mut rx, 3) {
+            .Body { expect_continue } => { heads += 1; assert expect_continue },
+            .More => (),
+            _ => { assert false; return },
+        }
+    }
+    assert heads == 1
+    rx.push_str("cGET /next HTTP/1.1\r\nHost: local\r\n\r\n")
+    let .Ready(first) = parser.next(mut rx, 3) else { assert false; return }
+    assert std.bytes.eq(first.body_bytes(), "abc") && first.rx.len() == wire.len()
+    let .Ready(next) = parser.next(mut rx, 3) else { assert false; return }
+    assert std.bytes.eq(next.path(), "/next") && rx.is_empty()
+}
+
+test "a truncated decoder input fails closed without consuming another request" {
+    let parser = RequestDecoder.new()
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("POST / HTTP/1.1\r\nHost: local\r\nContent-Length: 5\r\n\r\n")
+    assert parser.next(mut rx, 5) is .Body { expect_continue: false }
+    rx.clear()
+    assert parser.next(mut rx, 5) is .Refused { status: 400 }
+}
+
+priv fn budget_routes() -> http.Router fails { http.RouteConflict } {
+    let b = http.RouterBuilder.new()
+    b.add_with_plan(.Post, "/write/{id}", 7, .Worker { max_bytes: .Some(3) })?
+    b.add_with_plan(.Put, "/write/{id}", 8, .Buffer { max_bytes: .Some(6) })?
+    b.add_with_plan(.Post, "/empty", 9, .Buffer { max_bytes: .Some(0) })?
+    b.compile()?
+}
+
+test "route body policy refuses fixed lengths before Continue and keeps ordinary decoders independent" {
+    let routes = budget_routes()?
+    let wire = "POST /write/42?q=a HTTP/1.1\r\nHost: local\r\nContent-Length: 4\r\nExpect: 100-continue\r\n\r\n"
+    for i in 0..wire.len() {
+        let parser = RequestDecoder.new()
+        let rx = std.bytes.Bytes.new()
+        rx.push_str(wire[0..i])
+        assert parser.next_routed(mut rx, 12, routes) is .More
+        rx.push_str(wire[i..wire.len()])
+        assert parser.next_routed(mut rx, 12, routes) is .Refused { status: 413 }
+        assert rx.len() == wire.len()
+    }
+    let plain = RequestDecoder.new()
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(wire)
+    assert plain.next(mut rx, 12) is .Body { expect_continue: true }
+    let smaller = RequestDecoder.new()
+    rx.clear()
+    rx.push_str("PUT /write/42 HTTP/1.1\r\nHost: local\r\nContent-Length: 5\r\n\r\n")
+    assert smaller.next_routed(mut rx, 4, routes) is .Refused { status: 413 }
+}
+
+test "chunked policy persists across partial reads and resets on a pipeline boundary" {
+    let router = budget_routes()?
+    let line = "POST /write/1 HTTP/1.1\r\nHost: local\r\nTransfer-Encoding: chunked\r\n\r\n"
+    let wire = line.clone()
+    wire.push("1\r\na\r\n3\r\n")
+    for i in 0..wire.len() {
+        let parser = RequestDecoder.new()
+        let rx = std.bytes.Bytes.new()
+        rx.push_str(wire[0..i])
+        let step = parser.next_routed(mut rx, 12, router)
+        // The size is known at CR, even if LF arrives separately.
+        if i + 1 == wire.len() {
+            assert step is .Refused { status: 413 }
+            continue
+        }
+        assert step is .More || step is .Body { .. }
+        rx.push_str(wire[i..wire.len()])
+        assert parser.next_routed(mut rx, 12, router) is .Refused { status: 413 }
+    }
+    let valid = RequestDecoder.new()
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(line)
+    rx.push_str("3\r\nabc\r\n0\r\nX-OK: yes\r\n\r\n")
+    rx.push_str("PUT /write/1 HTTP/1.1\r\nHost: local\r\nContent-Length: 6\r\n\r\nabcdef")
+    rx.push_str("POST /empty HTTP/1.1\r\nHost: local\r\nContent-Length: 1\r\n\r\n")
+    let .Ready(first) = valid.next_routed(mut rx, 12, router) else { assert false; return }
+    assert std.bytes.eq(first.body_bytes(), "abc")
+    assert std.bytes.eq(first.rx.view_span(first.trailers), "X-OK: yes\r\n")
+    let .Ready(second) = valid.next_routed(mut rx, 12, router) else { assert false; return }
+    assert std.bytes.eq(second.body_bytes(), "abcdef")
+    assert valid.next_routed(mut rx, 12, router) is .Refused { status: 413 }
+}

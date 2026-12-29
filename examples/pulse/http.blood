@@ -1,0 +1,223 @@
+namespace reading
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+priv fn session_token(cookie: str) -> Option<str> {
+    let token = http.Cookie.get(cookie, "reading")?
+    if token.len() == 64 && std.enc.is_lower_hex(token) { .Some(token) } else { .None }
+}
+
+priv fn random_token() -> str needs { std.sys.Random } fails { Problem } {
+    let id = std.sys.Random.bytes(32) ?? fail .Unavailable
+    std.enc.hex_str(id)
+}
+
+priv fn token_matches(shelf: Shelf, token: str) -> bool {
+    token.len() == shelf.csrf.len() && std.crypto.ct_eq(token, shelf.csrf)
+}
+
+priv fn bad_request() -> http.Response { http.Response.text(400, "Invalid request") }
+priv fn unavailable() -> http.Response { http.Response.text(503, "Shelf unavailable").with_header("Retry-After", "1") }
+priv fn expired() -> http.Response { http.Response.text(410, "Session expired. Open the reading list again.") }
+
+priv fn registry_error(reason: pulse.Error) -> http.Response {
+    match reason {
+        .InvalidToken => http.Response.text(403, "Invalid token"),
+        .Gone => expired(),
+        _ => unavailable(),
+    }
+}
+
+priv fn response(
+    user: Reader, status: u16, progress: bool = false, memo_stale: bool = false,
+) -> http.Response {
+    let doc = page(user, progress, status == 409 && !memo_stale, memo_stale) ?? return unavailable()
+    http.Response.html(status, move doc)
+}
+
+@derive(Copy, Eq)
+priv enum PageKind { Shelf, Editor, Progress, Search }
+
+priv struct PageRequest {
+    kind: PageKind
+    filter: Filter = .All
+    query: str = ""
+    stream: str = ""
+}
+
+priv fn show_page(mut user: Reader, request: PageRequest, now: u64) -> http.Response {
+    match request.kind {
+        .Editor => edit_current(user.shelf),
+        .Search => new_search(mut user, request.stream, request.query, now),
+        .Progress => response(user, 200, true),
+        .Shelf => {
+            select_filter(mut user.shelf, request.filter) ?? return unavailable()
+            response(user, 200)
+        },
+    }
+}
+
+priv fn load_page(
+    store: view pulse.Owners<Reader>, req: http.Request, kind: PageKind = .Shelf,
+) -> http.Response needs { std.sys.Clock, std.sys.Random } {
+    let raw = std.bytes.to_str(req.query()) ?? return bad_request()
+    let request = PageRequest { kind }
+    match kind {
+        .Shelf => request.filter = query_filter(raw) ?? return bad_request(),
+        .Search => {
+            let params = controller.parse(raw, controller.Limits { bytes: 4096, fields: 1 }) ?? return bad_request()
+            if !params.pairs.is_empty() {
+                request.query = params.require("q") ?? return bad_request()
+                if !allowed_query(request.query) { return bad_request() }
+            }
+            request.stream = random_token() ?? return unavailable()
+        },
+        _ => if !raw.is_empty() { return bad_request() },
+    }
+    let now = now_ms()
+    if session_token(req.header("cookie") ?? "") is .Some(token) {
+        try {
+            return store.with(token, now, { mut user => show_page(mut user, request, now) })?
+        } catch {
+            // Only an expired or missing token starts a fresh shelf.
+            reason => if reason != pulse.Error.Gone { return registry_error(reason) },
+        }
+    }
+    let token = random_token() ?? return unavailable()
+    let csrf = random_token() ?? return unavailable()
+    let cookie = http.Cookie.format("reading", token, http.CookieOptions {
+        same_site: .Strict, secure: false,
+    }) ?? return unavailable()
+    let session = mount(initial(move csrf, request.filter) ?? return unavailable()) ?? return unavailable()
+    let user = reader(move session) ?? return unavailable()
+    let page_response = show_page(mut user, request, now)
+    if page_response.status != 200 { return page_response }
+    store.open(token, now, move user) ?? return unavailable()
+    page_response.with_header("Set-Cookie", cookie)
+}
+
+priv struct Submission {
+    csrf: str
+    event: Event
+}
+
+priv fn submission(body: str) -> Submission fails { Problem } {
+    let fields = http.parse_query_pairs(body) ?? fail .Invalid
+    let csrf = ""
+    let intent = ""
+    let title = ""
+    let revision = ""
+    let seen: Vec<str> = []
+    for (key, value) in fields {
+        if seen.contains(key) { fail .Invalid }
+        seen.push(key.clone())
+        match key {
+            "_csrf_token" => csrf = value.clone(),
+            "intent" => intent = value.clone(),
+            "title" => title = value.clone(),
+            "version" => revision = value.clone(),
+            _ => fail .Invalid,
+        }
+    }
+    let version = std.num.parse_u64(revision) ?? fail .Invalid
+    if intent == "add" {
+        return Submission { csrf, event: Event { version, name: "add", value: title } }
+    }
+    let parts = intent.split(":")
+    if parts.len() != 2 || !(parts[0] == "toggle" || parts[0] == "pin" || parts[0] == "remove") {
+        fail .Invalid
+    }
+    Submission { csrf, event: Event { version, name: parts[0].clone(), value: parts[1].clone() } }
+}
+
+priv fn save(mut user: Reader, post: Submission) -> http.Response fails { Problem } {
+    if post.event.version != user.shelf.version() { return response(user, 409) }
+    try {
+        let _ = dispatch(mut user.shelf, post.event)?
+        http.Response.empty(303).with_header("Location", filter_path(user.shelf.state().filter))
+    } catch {
+        Problem.Invalid | Problem.Missing => bad_request(),
+        _ => fail .Unavailable,
+    }
+}
+
+priv fn post_form(
+    store: view pulse.Owners<Reader>, req: http.Request,
+) -> http.Response needs { std.sys.Clock } {
+    if req.body_bytes().len() > 4096 { return http.Response.text(413, "Form too large") }
+    let content_type = req.header("content-type") ?? ""
+    let media = content_type.split(";")
+    if media.is_empty() || !media[0].trim().eq_ignore_ascii_case("application/x-www-form-urlencoded") {
+        return http.Response.text(415, "Expected a form")
+    }
+    let token = session_token(req.header("cookie") ?? "") ?? return expired()
+    let body = std.bytes.to_str(req.body_bytes()) ?? return bad_request()
+    let post = submission(body) ?? return bad_request()
+    let now = now_ms()
+    try {
+        store.with(token, now, { mut user =>
+            if !token_matches(user.shelf.state(), post.csrf) { fail pulse.Error.InvalidToken }
+            save(mut user, post) ?? unavailable()
+        })?
+    } catch {
+        reason => registry_error(reason),
+    }
+}
+
+priv struct Scripts {
+    folio: str = ""
+    client: str = ""
+    search: str = ""
+}
+
+priv layer Pages(
+    owner: std.sync.Shared<std.sync.Mutex<pulse.Owners<Reader>>>, css: str, scripts: Scripts,
+): socket.Requests needs { std.sys.Clock, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 1)?
+        b.add(.Post, "/event", 2)?
+        b.add(.Get, "/reading.css", 3)?
+        b.add(.Get, "/reading.js", 4)?
+        b.add(.Get, "/favicon.ico", 5)?
+        b.add(.Post, "/import", 6)?
+        b.add(.Get, "/edit", 7)?
+        b.add(.Post, "/edit", 8)?
+        b.add(.Get, "/progress", 9)?
+        b.add(.Post, "/note", 10)?
+        b.add(.Get, "/pulse-client.js", 11)?
+        b.add(.Get, "/search", 12)?
+        b.add(.Post, "/search", 13)?
+        b.add(.Get, "/search.js", 14)?
+    }
+
+    fn reply(req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let answer = match req.route_id {
+            1 | 2 | 6 | 7 | 8 | 9 | 10 | 12 | 13 => {
+                // Copy the handle under the layer lock, then release it
+                // before looking up or rendering a shelf on this worker.
+                let store = owner.with_mutex { registry => registry.share() }
+                defer store.release()
+                match req.route_id {
+                    1 => load_page(store, req),
+                    2 => post_form(store, req),
+                    6 => import_form(store, req),
+                    7 => load_page(store, req, .Editor),
+                    8 => edit_form(store, req),
+                    9 => load_page(store, req, .Progress),
+                    10 => post_memo(store, req),
+                    12 => load_page(store, req, .Search),
+                    _ => post_search(store, req),
+                }
+            },
+            3 => http.Response.ok(css.clone()).with_content_type("text/css; charset=utf-8"),
+            4 => http.Response.ok(scripts.folio.clone()).with_content_type("text/javascript; charset=utf-8"),
+            11 => http.Response.ok(scripts.client.clone()).with_content_type("text/javascript; charset=utf-8"),
+            14 => http.Response.ok(scripts.search.clone()).with_content_type("text/javascript; charset=utf-8"),
+            _ => http.Response.empty(204),
+        }
+        answer.with_header("Cache-Control", "no-store")
+            .with_header("X-Content-Type-Options", "nosniff")
+            .with_header("Content-Security-Policy", "default-src 'self'; connect-src 'self' ws://127.0.0.1:* ws://localhost:*; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+    }
+}

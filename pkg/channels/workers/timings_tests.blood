@@ -1,0 +1,149 @@
+namespace channelwork
+
+// Clock.Test advances on sleep without involving an actual scheduler.
+// The cancellation checks would deadlock if a callback held the registry.
+priv layer SlowHandlers: Handler needs { std.sys.Clock } {
+    fn connect(ctx: Context, request: channels.Connect) -> channels.ConnectDecision {
+        assert !ctx.cancelled() && request.target == "sensitive-connection"
+        std.sys.Clock.sleep(std.time.millis(3))
+        .Reject
+    }
+    fn join(ctx: Context, _identity: str, message: channels.Message) -> channels.JoinDecision {
+        assert !ctx.cancelled() && message.topic == "room:slow"
+        std.sys.Clock.sleep(std.time.millis(5))
+        .Reject(channels.Payload.empty())
+    }
+    fn perform(ctx: Context, _identity: str, message: channels.Message) -> channels.Action {
+        assert !ctx.cancelled() && message.event == "lookup"
+        std.sys.Clock.sleep(std.time.millis(7))
+        channels.Action { reply: .Ok(channels.Payload.empty()) }
+    }
+}
+
+// Run exactly one invocation on the calling thread and leave completion
+// delivery to the test. The job and deadline came through normal dispatch.
+priv fn timed_step(pool: Pool) needs { Handler, std.sys.Clock } {
+    let .Ok(work) = pool.ready.try_recv() else { assert false; return }
+    let (peer, generation, deadline_ms) = match work {
+        .Channel(job) => (job.peer, job_key(job), job.deadline_ms),
+        .Connect(job) => (0u64, job.ticket, job.deadline_ms),
+    }
+    let ctx = Context { peer, generation, deadline_ms, state: pool.state.share() }
+    defer { release_registry(move ctx.state) }
+    provide { Timed(pool.config.timeout_ms) } {
+        let item = Finished { generation, connecting: peer == 0, result: invoke_work(ctx, work, pool.config) }
+        assert pool.done.try_send(move item).is_ok()
+    }
+}
+
+priv fn assert_phase(row: Timing, ms: u64, ns: u64) {
+    assert row.callbacks == 1 && row.callback_ns == ns && row.max_callback_ns == ns
+    assert row.worker_samples == 1 && row.worker_delay_ms == ms && row.max_worker_delay_ms == ms
+}
+
+test "each worker callback has a separate delay and duration independent of owner delivery" {
+    let plain = Pool.new()?
+    defer plain.release()
+    assert plain.timings().is_none()
+    let pool = Pool.new(Config {
+        timings: true, timeout_ms: 100, max_connects: 1,
+        join_topics: ["room:slow"], events: ["lookup"], max_input_bytes: 8192,
+    })?
+    defer pool.release()
+    let hub = opened()?
+    provide { std.sys.Clock.Test, Reader, channels.Guard.Allow, SlowHandlers } {
+        assert start_client(pool, mut hub, "sensitive-connection")? == .Pending(2)
+        std.sys.Clock.Test.advance(std.time.millis(1))
+        assert dispatch_frame(pool, mut hub, JOIN_SLOW) == .Accepted
+        std.sys.Clock.Test.advance(std.time.millis(2))
+        let event = r#"["1","sensitive-ref","room:local","lookup",{"sensitive":"value"}]"#
+        assert dispatch_frame(pool, mut hub, event) == .Accepted
+        let .Some(before) = pool.timings() else { assert false; return }
+        assert before.connect.callbacks == 0 && before.join.callbacks == 0 && before.event.callbacks == 0
+        // Offers at 0, 1 and 3 ms. The callbacks start at 3, 6 and 11 ms.
+        for _ in 0..3 { timed_step(pool) }
+        let .Some(sample) = pool.timings() else { assert false; return }
+        assert_phase(sample.connect, 3, 3_000_000)
+        assert_phase(sample.join, 5, 5_000_000)
+        assert_phase(sample.event, 8, 7_000_000)
+        assert pool.stats().pending == 3 && pool.stats().completed == 0
+        let encoded = std.json.encode(sample)
+        assert !encoded.contains("sensitive") && !encoded.contains("room:") && !encoded.contains("lookup")
+        std.sys.Clock.Test.advance(std.time.millis(45))
+        let _ = harvest(pool, mut hub, std.sys.Clock.now() / 1_000_000)
+        assert pool.stats().pending == 0 && pool.stats().completed == 3
+        assert (try hub.take_connect(2)).err() == .Some(.Denied)
+        assert !hub.joined(1, "room:slow")
+        let .Some(after) = pool.timings() else { assert false; return }
+        assert std.json.encode(after) == encoded
+    }
+}
+
+test "a late callback is measured once while refused and unstarted jobs add no sample" {
+    let pool = Pool.new(Config {
+        timings: true, timeout_ms: 10, workers: 1, max_in_flight: 2, per_channel: 2,
+    })?
+    defer pool.release()
+    let hub = opened()?
+    provide { std.sys.Clock.Test, Reader, channels.Guard.Allow, SlowHandlers } {
+        for id in 1u64..4 {
+            let event = "[\"1\",\"$id\",\"room:local\",\"lookup\",{}]"
+            assert dispatch_frame(pool, mut hub, event) == .Accepted
+        }
+        assert pool.stats().pending == 2 && pool.stats().rejected == 1
+        timed_step(pool)
+        std.sys.Clock.Test.advance(std.time.millis(3))
+        let _ = harvest(pool, mut hub, std.sys.Clock.now() / 1_000_000)
+        let stats = pool.stats()
+        assert stats.pending == 0 && stats.timed_out == 2 && stats.completed == 0
+        let .Some(sample) = pool.timings() else { assert false; return }
+        assert_phase(sample.event, 0, 7_000_000)
+        assert sample.connect.callbacks == 0 && sample.join.callbacks == 0
+    }
+}
+
+test "a waiting event retains its first submission time through state refresh and promotion" {
+    let pool = Pool.new(Config { timings: true, timeout_ms: 100, workers: 1 })?
+    defer pool.release()
+    let hub = opened()?
+    provide { std.sys.Clock.Test, Reader, channels.Guard.Allow, SlowHandlers } {
+        let first = r#"["1","first","room:local","lookup",{}]"#
+        let next = r#"["1","second","room:local","lookup",{}]"#
+        assert dispatch_frame(pool, mut hub, first) == .Accepted
+        assert dispatch_frame(pool, mut hub, next) == .Accepted
+        timed_step(pool)
+        assert pool.ready.try_recv().is_err()
+        std.sys.Clock.Test.advance(std.time.millis(10))
+        let _ = harvest(pool, mut hub, std.sys.Clock.now() / 1_000_000)
+        assert packet_text(mut hub, 1).contains("first")
+        timed_step(pool)
+        let _ = harvest(pool, mut hub, std.sys.Clock.now() / 1_000_000)
+        assert packet_text(mut hub, 1).contains("second")
+        let .Some(sample) = pool.timings() else { assert false; return }
+        assert sample.event.callbacks == 2 && sample.event.worker_samples == 2
+        assert sample.event.worker_delay_ms == 17 && sample.event.max_worker_delay_ms == 17
+        assert sample.event.callback_ns == 14_000_000 && sample.event.max_callback_ns == 7_000_000
+    }
+}
+
+test "delay handles millisecond boundaries and ambiguous deadlines and sums saturate" {
+    assert worker_delay(99, 100, 0).is_none()
+    assert worker_delay(std.u64.MAX, 100, std.u64.MAX).is_none()
+    assert worker_delay(std.u64.MAX, std.u64.MAX, std.u64.MAX).is_none()
+    assert worker_delay(100, 100, 0) == .Some(0)
+    assert worker_delay(104, 100, 3_999_999).is_none()
+    assert worker_delay(104, 100, 4_999_999) == .Some(0)
+    assert worker_delay(104, 100, 5_000_000) == .Some(1)
+    let row = Timing {}
+    add_timing(mut row, 0, .None)
+    assert row.callbacks == 1 && row.worker_samples == 0
+    add_timing(mut row, 10, .Some(4))
+    add_timing(mut row, 20, .Some(3))
+    assert row.callback_ns == 30 && row.max_callback_ns == 20
+    assert row.worker_samples == 2 && row.worker_delay_ms == 7 && row.max_worker_delay_ms == 4
+    row.callbacks = std.u64.MAX
+    row.worker_samples = std.u64.MAX
+    add_timing(mut row, std.u64.MAX, .Some(std.u64.MAX))
+    assert row.callback_ns == std.u64.MAX && row.worker_delay_ms == std.u64.MAX
+    assert row.callbacks == std.u64.MAX && row.worker_samples == std.u64.MAX
+}

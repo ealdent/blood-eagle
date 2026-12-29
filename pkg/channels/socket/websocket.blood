@@ -1,0 +1,181 @@
+namespace socket
+
+priv fn upgrade(mut server: Server, mut c: Client, req: http.Request, now: http.Now,
+    route: PathMatch, serializer: channels.Serializer)
+    needs { channels.SocketHandler }
+{
+    if req.method() != .Get || !req.head.is_upgrade() || req.head.content_length != 0 {
+        server.hub.refusal(.WebSocket, .Invalid)
+        reject(mut c, 400, now)
+        return
+    }
+    let protocol = req.head.upgrade_protocol(req.rx.view_of()) ?? ""
+    if !std.text.eq_ignore_ascii_case(protocol, "websocket") {
+        server.hub.refusal(.WebSocket, .Invalid)
+        reject(mut c, 400, now)
+        return
+    }
+    if req.header("sec-websocket-version") != .Some("13") {
+        server.hub.refusal(.WebSocket, .Invalid)
+        answer(mut c, http.Response.empty(426).with_header("Sec-WebSocket-Version", "13"), now, .Full)
+        return
+    }
+    let key = req.header("sec-websocket-key") ?? ""
+    let selected = server.options.select_protocol(req.header("sec-websocket-protocol")) ?? {
+        server.hub.refusal(.WebSocket, .Invalid)
+        reject(mut c, 400, now)
+        return
+    }
+    let extra = ""
+    if selected is .Some(name) { extra = "Sec-WebSocket-Protocol: $name\r\n" }
+    if server.options.deflate is .Some(config) && !route.disable_deflate && single_header(req, "sec-websocket-extensions") {
+        let offers = req.header("sec-websocket-extensions") ?? ""
+        if config.accept(offers) is .Some(extension) {
+            extra = "$extra$extension"
+            c.fragments.deflate = true
+        }
+    }
+    // Construct the handshake first. Keep it private until the application
+    // has accepted the connection, so invalid requests consume no peer ID.
+    if !http.write_websocket_upgrade(mut c.tx, key, extra, now.date) {
+        server.hub.refusal(.WebSocket, .Invalid)
+        reject(mut c, 400, now)
+        return
+    }
+    let .Some(info) = connect_info(req, route, server.options, serializer, server.routes) else {
+        c.tx.clear()
+        server.hub.refusal(.WebSocket, .Invalid)
+        reject(mut c, 400, now)
+        return
+    }
+    info.subprotocol = move selected
+    let result = try { server.hub.begin_handshake(move info)? } catch {
+        channels.ConnectRefusal { code } => {
+            c.tx.clear()
+            refuse_upgrade(mut c, now, server.options, code)
+            return
+        },
+        channels.Access.Denied => { c.tx.clear(); reject(mut c, 403, now); return },
+        channels.Access.Capacity => { c.tx.clear(); reject(mut c, 503, now); return },
+    }
+    match result {
+        .Ready(peer) => accept_socket(mut server, mut c, now, peer),
+        .Pending(ticket) => {
+            let greeting = std.mem.replace<std.bytes.Bytes>(mut c.tx, std.bytes.Bytes.new())
+            hold_handshake(mut server, mut c, now, ticket, .WebSocket(move greeting))
+        },
+    }
+}
+
+priv fn accept_socket(mut server: Server, mut c: Client, now: http.Now, peer: u64) {
+    c.peer = peer
+    server.destinations.insert(c.peer, c.token)
+    if server.guarded { c.guard_peer = c.peer }
+    c.mode = .WebSocket
+    c.until_ms = now.ms + server.options.idle_ms
+}
+
+priv fn websocket_frames(mut server: Server, mut c: Client, now: http.Now)
+    needs { channels.SocketHandler, channels.Guard }
+{
+    let at: u64 = 0
+    let budget: u64 = 32
+    c.again = false
+    while c.mode == .WebSocket && at < c.rx.len() {
+        if budget == 0 { c.again = true; break }
+        budget -= 1
+        let limit = server.options.channels.message_bytes
+        let frame_bytes = server.options.websocket_frame_bytes
+        let pong: Option<Vec<u8>> = .None
+        // A complete Pong header never carries an extension bit. Use the
+        // plain decoder for that one opcode even during a fragmented inflate.
+        let step = if c.fragments.deflate && c.rx.byte(at) != (128 | http.WS_OPCODE_PONG) {
+            let packed = c.fragments.inflating.is_some() || c.rx.byte(at) & 64 != 0
+            let config = server.options.deflate ?? { close_ws(mut c, 1002, now); return }
+            let item = config.decode(mut c.fragments, mut c.rx, at, limit, server.options.fragments, frame_bytes)
+            if packed && item.event is .Data(_) { budget = budget.saturating_sub(7) }
+            move item
+        } else {
+            frame_step(mut c.fragments, c.rx.view_range(at, c.rx.len()), limit, server.options.fragments,
+                frame_bytes, mut pong)
+        }
+        at += step.consumed
+        if step.event is .More { break }
+        if !c.probe.waiting { c.until_ms = now.ms + server.options.idle_ms }
+        if c.fragments.count == 0 { c.fragment_until = std.u64.MAX }
+        else if c.fragment_until == std.u64.MAX { c.fragment_until = now.ms + server.options.fragment_ms }
+        match move step.event {
+            .More => break,
+            .Continue => {
+                if pong is .Some(payload) { control(mut server, mut c, now, .Pong, payload) }
+            },
+            .Ping(payload) => control(mut server, mut c, now, .Ping, payload),
+            .Close(payload) => {
+                http.ws_encode_frame_into(mut c.tx, true, http.WS_OPCODE_CLOSE, payload, .None)
+                c.mode = .Closing
+                c.until_ms = now.ms + server.options.drain_ms
+            },
+            .Reject(code) => {
+                let cause: channels.Cause = match code {
+                    1008 => .Fragment,
+                    1009 => .MessageBytes,
+                    _ => .Invalid,
+                }
+                server.hub.refusal(.WebSocket, cause, c.peer)
+                close_ws(mut c, code, now)
+            },
+            .Data(packet) => {
+                if server.guarded && !server.hub.active(c.peer) {
+                    revoke_output(mut server, mut c, now)
+                    break
+                }
+                match server.hub.receive_packet(c.peer, move packet) {
+                    .Accepted => (),
+                    .Ignored => (),
+                    .Malformed => close_ws(mut c, 1007, now),
+                    .TooLarge => close_ws(mut c, 1009, now),
+                    .Offline => close_ws(mut c, 1001, now),
+                    .Full => close_ws(mut c, 1013, now),
+                }
+            }
+        }
+    }
+    if at > 0 {
+        c.rx.consume(at)
+        recover_buffer(mut c.rx, mut server.spare_rx)
+    }
+}
+
+/// One bounded write per ready socket. Combine frames already in the
+/// mailbox, without waiting for another producer. A large first packet
+/// may occupy the whole write and never blocks indefinitely at the head.
+priv const WRITE_BATCH_BYTES: u64 = 16_384
+
+priv fn append_websocket(mut tx: std.bytes.Bytes, packet: channels.Packet) {
+    let opcode = if packet.binary { http.WS_OPCODE_BINARY } else { http.WS_OPCODE_TEXT }
+    http.ws_encode_frame_into(mut tx, true, opcode, packet.bytes, .None)
+}
+
+priv fn prepare_websocket(mut server: Server, mut c: Client, now: http.Now) {
+    if !server.hub.connected(c.peer) { close_ws(mut c, 1001, now); return }
+    if server.hub.full(c.peer) { close_ws(mut c, 1013, now); return }
+    if server.options.websocket_probe.is_some() { queue_probe(mut server, mut c, now) }
+    if !c.tx.is_empty() || c.pending { return }
+    if server.spare_tx.cap() > WRITE_BATCH_BYTES && server.hub.queued_bytes(c.peer) > WRITE_BATCH_BYTES - 4 {
+        reuse_buffer(mut c.tx, mut server.spare_tx)
+    }
+    if c.fragments.deflate && server.options.deflate is .Some(config) {
+        if config.outbound_bytes != 0 {
+            prepare_compressed(mut server.hub, mut server.compressed, mut c, config, server.options.websocket_batch)
+            return
+        }
+    }
+    for i in 0..server.options.websocket_batch {
+        // An unmasked frame below 16 KiB needs at most four header bytes.
+        if c.tx.len() >= WRITE_BATCH_BYTES - 4 { break }
+        let max = if i == 0 { std.u64.MAX } else { WRITE_BATCH_BYTES - 4 - c.tx.len() }
+        if !channels.Hub.write_next<std.bytes.Bytes>(mut server.hub, c.peer, mut c.tx, append_websocket, max) {
+            break
+        }
+    }
+}

@@ -1,0 +1,126 @@
+namespace channels
+
+priv fn assigns_for(view: str) -> Map<str, std.json.Value> {
+    let fields: Map<str, std.json.Value> = Map.new()
+    fields.insert("view", .Str { value: view.clone() })
+    fields
+}
+
+priv fn policy(viewer: Recipient, message: Message) -> Outgoing {
+    let .Some(value) = viewer.assigns.get_view("view") else { return .Suppress }
+    let mode = value.as_str() ?? ""
+    if mode == "plain" { return .Forward }
+    if mode == "muted" { return .Suppress }
+    if mode == "invalid" { return .Replace(Push { event: "phx_close" }) }
+    let payload = if message.binary is .Some(bytes) { Payload.binary(bytes.clone()) }
+        else { Payload.json(message.payload) }
+    .Replace(Push { event: "private", payload: move payload })
+}
+
+priv layer Subscribers: SocketHandler {
+    fn connect(req: Connect) -> Option<str> { .Some(req.target.clone()) }
+    fn join(_id: u64, identity: str, m: Message) -> Join {
+        if identity == "common" || m.join_ref == .Some("2") { return Join { accept: true } }
+        let events: Vec<str> = if identity == "reserved" { ["presence_diff"] } else { ["notice"] }
+        let plan = Intercept { events, assigns: assigns_for(identity), handle: policy }
+        Join { accept: true, intercept: .Some(move plan) }
+    }
+    fn handle(_id: u64, _identity: str, m: Message) -> Action {
+        Action {
+            reply: .Ok(Payload.empty()),
+            update_assigns: .Some(assigns_for(m.event)),
+            broadcasts: [Push { event: "notice" }],
+        }
+    }
+    fn leave(_id: u64, _identity: str, _topic: str) {}
+}
+
+priv fn subscribe(mut h: Hub, view: str) -> u64 needs { SocketHandler } fails { Access } {
+    let peer = h.connect(Connect { target: view.clone() })?
+    assert h.receive(peer, r#"["1","1","public","phx_join",{}]"#, false) == .Accepted
+    assert next_text(mut h, peer).contains("ok")
+    peer
+}
+
+test "selected events can pass, change for one reader or be suppressed without blocking others" {
+    provide { Subscribers } {
+        let h = Hub.new(Limits {})
+        assert h.instrument()
+        let common = subscribe(mut h, "common")?
+        let plain = subscribe(mut h, "plain")?
+        let muted = subscribe(mut h, "muted")?
+        let private = subscribe(mut h, "private")?
+        let bad = subscribe(mut h, "invalid")?
+        let notice = Push { event: "notice" }
+        let receipt = h.broadcast("public", .None, notice)?
+        assert receipt == pubsub.Receipt { delivered: 3, filtered: 1, refused: 1 }
+        let shared = next_text(mut h, common)
+        assert shared == r#"[null,null,"public","notice",{}]"# && next_text(mut h, plain) == shared
+        assert next_text(mut h, private) == r#"["1",null,"public","private",{}]"#
+        assert h.pop(muted).is_none() && h.pop(bad).is_none()
+        assert h.observations().counts.failures == 1
+        let statuses = h.broadcast("public", .Some(muted), Push { event: "ordinary" })?
+        assert statuses == pubsub.Receipt { delivered: 4 }
+        assert h.pop(muted).is_none() && next_text(mut h, bad).contains("ordinary")
+        assert h.push(muted, "public", notice)?
+        assert next_text(mut h, muted) == r#"["1",null,"public","notice",{}]"#
+    }
+}
+
+test "a private assignment change applies before publication and ends when the channel leaves" {
+    provide { Subscribers } {
+        let h = Hub.new(Limits { assign_bytes: 24 })
+        let id = subscribe(mut h, "muted")?
+        assert h.receive(id, r#"["1","3","public","private",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("ok")
+        assert next_text(mut h, id).contains("private")
+        assert h.receive(id, r#"["1","4","public","too big for the configured budget",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("error") && h.pop(id).is_none()
+        let binary = Push { event: "notice", payload: Payload.binary([0, 255]) }
+        assert h.broadcast("public", .None, binary)?.delivered == 1
+        let want = encode_push("public", .Some("1"), Push { event: "private", payload: Payload.binary([0, 255]) })?
+        let .Some(got) = h.pop(id) else { assert false; return }
+        assert got.binary && got.bytes == want.bytes
+        assert h.receive(id, r#"["2","2","public","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("phx_close") && next_text(mut h, id).contains("ok")
+        assert h.hooks.is_empty()
+        assert h.broadcast("public", .None, Push { event: "notice" })?.delivered == 1
+        assert next_text(mut h, id) == r#"[null,null,"public","notice",{}]"#
+    }
+}
+
+test "interception rejects reserved, duplicate and oversized rules before adding membership" {
+    provide { Subscribers } {
+        let h = Hub.new(Limits {})
+        let id = h.connect(Connect { target: "reserved" })?
+        assert h.receive(id, r#"["1","1","public","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("invalid interception policy")
+        assert !h.joined(id, "public") && h.hooks.is_empty()
+        assert !valid_hook(Intercept { events: ["a", "a"], handle: policy }, Limits {})
+        assert !valid_hook(Intercept { events: ["a", "b"], handle: policy }, Limits { intercept_events: 1 })
+        assert !valid_hook(Intercept { events: ["a"], handle: policy }, Limits { assign_bytes: 1 })
+        assert !Action { update_assigns: .Some(assigns_for("private")) }.fits(4, 0)
+    }
+}
+
+test "remote publication carries only the common event and receiving owners apply local rules" {
+    provide { Subscribers } {
+        let a = Hub.new(Limits {})
+        let b = Hub.new(Limits {})
+        assert a.replicate(1, 101) && b.replicate(2, 102)
+        assert a.attach(2, 102) && b.attach(1, 101)
+        let source = subscribe(mut a, "muted")?
+        let reader = subscribe(mut b, "private")?
+        let plain = subscribe(mut b, "common")?
+        let event = Push { event: "notice", payload: Payload.json(assigns_for("public")) }
+        assert a.broadcast("public", .None, event)?.filtered == 1 && a.pop(source).is_none()
+        let .Some(out) = a.publications() else { assert false; return }
+        assert out.len() == 1 && out[0].event == "notice"
+        assert std.bytes.to_str(out[0].body)? == r#"{"view":"public"}"#
+        assert b.relay(1, 101, out[0].clone())
+        assert next_text(mut b, reader) == r#"["1",null,"public","private",{"view":"public"}]"#
+        assert next_text(mut b, plain) == r#"[null,null,"public","notice",{"view":"public"}]"#
+        assert !b.has_publications()
+        assert b.disconnect(reader) && b.hooks.is_empty()
+    }
+}

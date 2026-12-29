@@ -1,0 +1,57 @@
+namespace channelwork
+
+priv fn attempt(pool: Pool, deny: bool) needs { Handler, std.sys.Clock, std.tasks.Tasks }
+    fails { channels.Access, std.sys.IoError } {
+    pool.with_workers(|| -> () {
+        assert pool.state.with_mutex { state => state.running && !state.closed }
+        if deny { fail channels.Access.Denied }
+    })?
+}
+
+test "application-owned worker lifetime always closes, joins and refuses reuse" {
+    provide { OnlyEvents, std.sys.Host, std.tasks.PoolTasks } {
+        for deny in [false, true] {
+            let pool = Pool.new(Config { workers: 1 })?
+            defer pool.release()
+            let done: Option<()> = try attempt(pool, deny)
+            assert done.is_none() == deny
+            assert pool.state.with_mutex { state => state.closed }
+            assert pool.stats().pending == 0 && pool.stats().active == 0
+            let again: Option<()> = try attempt(pool, false)
+            assert again.is_none()
+        }
+    }
+}
+
+priv fn bind_owner(pool: Pool, running: bool) needs {
+    channels.SocketHandler, channels.Guard, std.sys.Clock, std.sys.Poll,
+} fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll) ?? ()
+    let hub = channels.Hub.new(channels.Limits {})
+    provide { socket.Attachment.None, Dispatch(pool), Attached(pool) } {
+        if running {
+            socket.Attachment.register(mut hub, mut poll)?
+            socket.Attachment.deregister(mut poll)
+        }
+        // A second listener cannot inherit an active or previously used
+        // completion queue. Nor can an unstarted pool admit a listener.
+        assert (try socket.Attachment.register(mut hub, mut poll)).is_err()
+    }
+}
+
+priv fn bind_started(pool: Pool) needs {
+    Handler, channels.SocketHandler, channels.Guard, std.sys.Clock, std.sys.Poll, std.tasks.Tasks,
+} fails { std.sys.IoError } {
+    pool.with_workers(|| -> () { bind_owner(pool, true)? })?
+}
+
+test "a pool attaches to at most one listener during its worker scope" {
+    provide { Reader, channels.Guard.Allow, OnlyEvents, std.sys.Host, std.tasks.PoolTasks } {
+        let pool = Pool.new(Config { workers: 1 })?
+        defer pool.release()
+        bind_owner(pool, false)?
+        bind_started(pool)?
+        bind_owner(pool, false)?
+    }
+}

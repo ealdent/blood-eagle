@@ -1,0 +1,117 @@
+namespace generator
+
+priv fn mounted_socket(p: Project) -> bool {
+    for item in p.features {
+        if item.kind == "socket" { return item.options.contains("mounts") }
+    }
+    false
+}
+
+priv fn mount_request(f: Feature) -> bool {
+    f.kind == "socket" && f.options.contains("mounts")
+}
+
+/// Keep account defaults and worker upgrades on the ordinary socket path.
+priv fn plain_socket_request(f: Feature) -> Feature fails { Error } {
+    let plain = Feature { kind: "socket", model: f.model.clone() }
+    if requested_scope(f) { plain.options.push("scope") }
+    if f.options.contains("worker") { plain.options.push("worker") }
+    let expected = plain.clone()
+    expected.options.push("mounts")
+    if f != expected { fail reject("unexpected socket mount options") }
+    plain
+}
+
+/// Enabling mounts must not shift feature indices or recreate a handler.
+priv fn install_mounts(mut next: Project, f: Feature, policy: Reuse) fails { Error } {
+    let plain = plain_socket_request(f)?
+    if !contains_kind(next, "socket") || plain.options.contains("worker") {
+        append_for_scope(mut next, plain, policy)?
+    } else if default_scope(next) && !policy.no_scope && !scoped_socket(next) {
+        fail reject("the existing socket is public, use --no-scope to keep it public")
+    }
+    for i in 0..next.features.len() {
+        if next.features[i].kind != "socket" || next.features[i].model != f.model { continue }
+        if next.features[i].options.contains("mounts") { fail reject("the socket already declares mounts") }
+        let options: Vec<str> = ["mounts"]
+        for name in next.features[i].options { options.push(name.clone()) }
+        next.features[i].options = move options
+        return
+    }
+    fail reject("choose the existing socket name for --mounts")
+}
+
+priv fn add_mounts(mut plan: Plan, p: Project) {
+    let text = r#"namespace @app@
+
+/// Shared by the listener and offline diagnostics. Keep these declarations
+/// pure. Retain the default paths for clients that still connect to /socket.
+priv fn socket_mounts() -> Vec<socket.Mount> {
+    [socket.Mount.at("main", "/socket")]
+}
+"#
+    plan.create(p.file("socket_mounts.blood"), text.replace("@app@", p.name))
+}
+
+priv fn mount_diagnostics(p: Project, key: str) -> str {
+    let text = r##"priv fn mounted_options(response_ms: u64) -> socket.Options fails { socket.Configuration } {
+    let paths = socket.Paths.compile(socket_mounts())?
+    socket.Options { response_ms, mounts: .Some(move paths) }
+}
+
+@derive(std.Json)
+priv struct EagleSocketRoute {
+    result: str, method: str,
+    transport: str = "", mount: str = "", pattern: str = "",
+    methods: Vec<str> = [], source: str = "", handler: str = "", handler_source: str = "",
+}
+
+priv fn socket_row(mount: socket.Mount, transport: channels.Transport, verb: str) -> EagleSocketRoute {
+    let upgrade = transport == .WebSocket
+    let methods: Vec<str> = if upgrade { ["WS"] } else { ["GET", "POST"] }
+    let result = if methods.contains(verb) { "match" }
+        else if !upgrade && verb == "OPTIONS" { "preflight" }
+        else { "method_mismatch" }
+    EagleSocketRoute {
+        result, method: verb.clone(), methods, mount: mount.name.clone(),
+        transport: if upgrade { "websocket" } else { "longpoll" },
+        pattern: if upgrade { mount.websocket.clone() } else { mount.longpoll.clone() },
+        source: "@source@", handler: "@key@_socket_connect", handler_source: "@handler@",
+    }
+}
+
+priv fn socket_inspection(verb: str, target: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let mounts = socket_mounts()
+    let paths = socket.Paths.compile(mounts) ?? return startup_failed("invalid socket mounts")
+    if verb.is_empty() {
+        let rows: Vec<EagleSocketRoute> = []
+        for mount in mounts {
+            if !mount.websocket.is_empty() { rows.push(socket_row(mount, .WebSocket, "WS")) }
+            if !mount.longpoll.is_empty() {
+                rows.push(socket_row(mount, .LongPoll, "GET"))
+                rows.push(socket_row(mount, .LongPoll, "POST"))
+            }
+        }
+        std.sys.Stdio.write_out("${std.json.encode(rows)}\n")?
+        return 0
+    }
+    // Return only declaration fields. Neither the path nor resolved
+    // captures belong in inventory data, including on a method mismatch.
+    let end = std.num.min(target.find("?") ?? target.len(), target.find("#") ?? target.len())
+    let row = EagleSocketRoute { method: verb.clone(), result: "unmatched" }
+    let path = target[0..end].clone()
+    if paths.resolve(path) is .Some(found) {
+        for mount in mounts {
+            if mount.name != found.name { continue }
+            row = socket_row(mount, found.transport, verb)
+            break
+        }
+    }
+    std.sys.Stdio.write_out("${std.json.encode(row)}\n")?
+    0
+}
+
+"##
+    text.replace("@key@", key).replace("@source@", p.file("socket_mounts.blood"))
+        .replace("@handler@", p.file("${key}_socket.blood"))
+}

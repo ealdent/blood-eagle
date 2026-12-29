@@ -1,0 +1,121 @@
+namespace channels
+
+/// Two fixed peers and a bounded queue are enough to exercise a custom
+/// transport without network services, credentials or a socket listener.
+priv struct MemoryLink {
+    profile: pubsub.Profile
+    handshakes: u64 = 0
+    rejected: u64 = 0
+    resets: u64 = 0
+    blocked: bool = false
+    output: pubsub.Outbox = pubsub.Outbox.new(pubsub.BufferLimits { messages: 4 })
+}
+
+priv fn link(node: u64) -> MemoryLink {
+    MemoryLink { profile: pubsub.Profile {
+        source: pubsub.Origin { node, incarnation: node * 10 },
+        frame_bytes: 1024, snapshot: pubsub.BufferLimits { messages: 4, bytes: 2048 },
+    } }
+}
+
+impl pubsub.Backend for MemoryLink {
+    fn profile(b: Self) -> pubsub.Profile { b.profile }
+    fn publish(mut b: Self, move packet: pubsub.Publication) {
+        if !b.output.offer(move packet) { b.resets += 1 }
+    }
+    fn initialize(mut b: Self, _remote: pubsub.Origin, packets: [pubsub.Publication]) -> bool {
+        if b.blocked { return false }
+        b.handshakes += 1
+        for packet in packets { if !b.output.offer(packet.clone()) { return false } }
+        true
+    }
+    fn reject(mut b: Self, _remote: pubsub.Origin) { b.rejected += 1 }
+    fn reset(mut b: Self) { b.resets += 1 }
+}
+
+priv fn notices(mut backend: MemoryLink) -> Vec<pubsub.Change> {
+    let events: Vec<pubsub.Change> = []
+    let .Some(batch) = backend.output.drain() else { return events }
+    for packet in move batch {
+        events.push(.Message { origin: backend.profile.source, publication: move packet })
+    }
+    events
+}
+
+priv fn apply(mut h: Hub, mut backend: MemoryLink, move events: Vec<pubsub.Change>) -> bool {
+    Hub.apply_changes<MemoryLink, pubsub.Change>(mut h, mut backend, move events)
+}
+
+test "an in-memory backend synchronizes two live owners and never echoes a received packet" {
+    provide { Rooms } {
+        let first = link(1)
+        let second = link(2)
+        let a = Hub.new(Limits {})
+        let b = Hub.new(Limits {})
+        assert Hub.use_backend<MemoryLink>(mut a, first)
+        assert Hub.use_backend<MemoryLink>(mut b, second)
+        let alice = a.connect(Connect { target: "alice" })?
+        let bob = b.connect(Connect { target: "bob" })?
+        let join = r#"["1","1","room:club","phx_join",{}]"#
+        assert a.receive(alice, join, false) == .Accepted && b.receive(bob, join, false) == .Accepted
+        for _ in 0..2 { let _ = a.pop(alice); let _ = b.pop(bob) }
+        assert apply(mut a, mut first, [.Up(second.profile.source)])
+        assert apply(mut b, mut second, [.Up(first.profile.source)])
+        assert first.handshakes == 1 && second.handshakes == 1
+        assert apply(mut a, mut first, notices(mut second))
+        assert apply(mut b, mut second, notices(mut first))
+        assert next_text(mut a, alice).contains("bob") && next_text(mut b, bob).contains("alice")
+        assert a.presence_by_key("room:club", "bob").metas.len() == 1
+        assert b.broadcast("room:club", .None, Push { event: "message" })?.delivered == 1
+        assert !Hub.flush_backend<MemoryLink>(mut b, mut first) && b.has_publications()
+        assert Hub.flush_backend<MemoryLink>(mut b, mut second)
+        assert apply(mut a, mut first, notices(mut second))
+        assert next_text(mut a, alice) == next_text(mut b, bob)
+        assert !a.has_publications() && !b.has_publications()
+        let old = pubsub.Origin { node: 2, incarnation: 19 }
+        assert apply(mut a, mut first, [.Down(old)]) && a.remote_count() == 1
+        assert apply(mut a, mut first, [.Down(second.profile.source)]) && a.remote_count() == 0
+        let leave = next_text(mut a, alice)
+        assert leave.contains("leaves") && leave.contains("bob")
+        assert first.rejected == 0 && first.resets == 0
+    }
+}
+
+test "backend limits, link rejection and reset on a gap keep private local state independent" {
+    let writer = link(1)
+    let h = Hub.new(Limits {})
+    assert !Hub.use_backend<MemoryLink>(mut h, writer, Replication { allow_disconnect: true })
+    writer.profile.frame_bytes = 128
+    assert Hub.use_backend<MemoryLink>(mut h, writer, Replication { nodes: 2 })
+    let one = link(2).profile.source
+    let two = link(3).profile.source
+    let three = link(4).profile.source
+    writer.blocked = true
+    assert apply(mut h, mut writer, [.Up(one)]) && h.remote_count() == 0 && writer.rejected == 1
+    writer.blocked = false
+    assert apply(mut h, mut writer, [.Up(one), .Up(two), .Up(three)])
+    assert h.remote_count() == 2 && writer.handshakes == 2 && writer.rejected == 2
+    let invalid = pubsub.Publication { topic: "demo", event: "", body: [] }
+    assert apply(mut h, mut writer, [.Message { origin: one, publication: move invalid }])
+    assert h.remote_count() == 1 && writer.rejected == 3
+    let large = Push { event: "ok", payload: Payload.binary(Vec.filled<u8>(129, 0u8)) }
+    let _ = h.broadcast("demo", .None, large)?
+    assert h.has_publications()
+    assert !apply(mut h, mut writer, [.Up(one)]) && h.remote_count() == 1
+    assert !Hub.flush_backend<MemoryLink>(mut h, mut writer) && writer.resets == 1
+    assert !h.has_publications()
+    assert apply(mut h, mut writer, [.Down(two), .Up(one)]) && h.remote_count() == 1
+}
+
+test "a backend cannot take over a second listener or silently disable authenticated controls" {
+    let transport = link(1)
+    let h = Hub.new(Limits {})
+    transport.profile.authenticated = true
+    assert Hub.use_backend<MemoryLink>(mut h, transport, Replication { allow_disconnect: true })
+    let peer = link(2).profile.source
+    transport.profile.authenticated = false
+    assert !apply(mut h, mut transport, [.Up(peer)]) && h.remote_count() == 0
+    transport.profile.authenticated = true
+    transport.profile.source.incarnation += 1
+    assert !apply(mut h, mut transport, [.Up(peer)]) && h.remote_count() == 0
+}

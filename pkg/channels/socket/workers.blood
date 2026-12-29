@@ -1,0 +1,175 @@
+namespace socket
+
+/// Ordinary requests on a bounded socket server. These callbacks may run on
+/// worker threads. They use the same router and response types as http.App.
+pub shareable service Requests {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict }
+    fn reply(req: http.Request) -> http.Response
+    /// Runs after routing on a worker. Return None to call ordinary reply.
+    fn worker_reply(_req: http.Request, _received_ns: u64) -> Option<http.Response> { .None }
+}
+
+priv layer Pages(received_ns: Option<u64>): http.App needs { Requests } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { Requests.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        if received_ns is .Some(start) { return Requests.worker_reply(req, start) ?? Requests.reply(req) }
+        Requests.reply(req)
+    }
+}
+
+priv layer Worker(router: http.Router): http.WorkerHandler needs { Requests } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        provide { Pages(.Some(meta.start_ns)) } { .Reply(http.dispatch(router, mut req)) }
+    }
+}
+
+// Each invocation owns a fresh pool and claims its single completion queue.
+priv const OWNER: u64 = 1
+
+priv fn bind_workers(mut poll: std.sys.Poller) needs { http.WorkerLane } fails { std.sys.IoError } {
+    if !http.WorkerLane.is_active() { return }
+    let wake = poll.waker(std.sys.WAKE_TOKEN)?
+    if !http.WorkerLane.claim_reactor(OWNER, http.OffloadWake.from_waker(move wake)) {
+        fail std.sys.io(.Invalid, "cannot attach HTTP worker pool")
+    }
+}
+
+priv fn submit_http(mut c: Client, move req: http.Request, now: http.Now, options: Options) needs { http.WorkerLane, Multiplex } {
+    // Encode the monotone token, not a reusable descriptor or timer slot.
+    let conn = http.ConnId { slot: (c.token & 0xffffffff).to_u32(), gen: (c.token >> 32).to_u32() }
+    // A keep-alive connection can serve several jobs. Give each a
+    // distinct request identity even though the completion token is shared.
+    let watch = Multiplex.watches(req.method())
+    let meta = http.RequestMeta.from_request(req, conn, c.requests, now.ms * 1_000_000, .Worker {})
+    let body: http.CompletedBody = if req.body_bytes().len() == 0 { .Empty } else { .Buffered }
+    c.body_mode = if req.method() == .Head { .HeadOnly } else { .Full }
+    match http.WorkerLane.try_submit(OWNER, conn, meta, move req, move body) {
+        .Ok(_) => {
+            c.watching = watch
+            c.mode = .Working
+            c.until_ms = now.ms + options.response_ms
+        },
+        .Err((overload, _)) => answer(mut c, overload.to_response(), now, c.body_mode),
+    }
+}
+
+priv fn complete_http(mut state: Loop, now: http.Now) needs { http.WorkerLane, Multiplex } {
+    let outcomes: Vec<http.OffloadResult<http.Outcome>> = []
+    let _ = http.WorkerLane.drain_into(OWNER, mut outcomes)
+    let max = http.WorkerLane.max_response_bytes()
+    for outcome in move outcomes {
+        let token = outcome.conn.raw()
+        if token >= STREAM_TICKETS {
+            if Multiplex.completed(move outcome, now) is .Some(client) {
+                let _ = state.awake.insert(client)
+            }
+            continue
+        }
+        let .Some(index) = state.clients.index_of_opt(token) else { continue }
+        let clients = state.clients.values_view_mut()
+        if clients[index].mode != .Working { continue }
+        clients[index].watching = false
+        let _ = state.awake.insert(token)
+        if clients[index].until_ms <= now.ms {
+            reject(mut clients[index], 504, now)
+            continue
+        }
+        let .Reply(response) = move outcome.value else { reject(mut clients[index], 500, now); continue }
+        if state.stop_at.is_some() { clients[index].keep = false }
+        bounded_reply(mut clients[index], move response, now, max)
+    }
+}
+
+pub fn serve_bounded_on(
+    listener: std.os.Fd, signals: std.sys.SignalWatcher, options: Options, workers: http.WorkerConfig,
+) needs {
+    channels.SocketHandler, Requests, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { Configuration, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    provide { Attachment.None } { serve_bounded_linked_on(listener, signals, options, workers)? }
+}
+
+pub fn serve_bounded_linked_on(
+    listener: std.os.Fd, signals: std.sys.SignalWatcher, options: Options, workers: http.WorkerConfig,
+) needs {
+    Attachment, channels.SocketHandler, Requests, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { Configuration, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    let transport = http.SocketTransport { listener: listener.borrow().raw_fd() }
+    provide { Wire.Tcp(transport) } { serve_bounded_using_on(listener, signals, options, workers)? }
+}
+
+pub fn serve_bounded_using_on(
+    listener: std.os.Fd, signals: std.sys.SignalWatcher, options: Options, workers: http.WorkerConfig,
+) needs {
+    Wire, Attachment, channels.SocketHandler, Requests, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { Configuration, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    provide { channels.Guard.Allow, Ingress.Buffered } { serve_incoming_on(listener, signals, options, workers, false)? }
+}
+
+/// Check application sessions for every poll resumption, inbound packet
+/// and attempt to drain pending data.
+pub fn serve_bounded_guarded_on(
+    listener: std.os.Fd, signals: std.sys.SignalWatcher, options: Options, workers: http.WorkerConfig,
+) needs {
+    channels.Guard, channels.SocketHandler, Requests, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { Configuration, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    let transport = http.SocketTransport { listener: listener.borrow().raw_fd() }
+    provide { Attachment.None, Wire.Tcp(transport) } {
+        serve_bounded_guarded_using_on(listener, signals, options, workers)?
+    }
+}
+
+pub fn serve_bounded_guarded_using_on(
+    listener: std.os.Fd, signals: std.sys.SignalWatcher, options: Options, workers: http.WorkerConfig,
+) needs {
+    Wire, Attachment, channels.Guard, channels.SocketHandler, Requests, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { Configuration, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    provide { Ingress.Buffered } { serve_incoming_on(listener, signals, options, workers, true)? }
+}
+
+/// Installs the supplied Ingress for HTTP/1 Pipe and Spool routes. The
+/// ordinary worker pool and the channel owner stay independent of the sink.
+pub fn serve_incoming_on(
+    listener: std.os.Fd, signals: std.sys.SignalWatcher, options: Options, workers: http.WorkerConfig, guarded: bool,
+) needs {
+    Ingress, Wire, Attachment, channels.Guard, channels.SocketHandler, Requests, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { Configuration, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    options.validate()?
+    if workers.offload.max_in_flight == 0 || workers.offload.max_in_flight > 65536
+        || workers.workers > workers.offload.max_in_flight { fail .InvalidLimit }
+    provide { Pages(.None) } {
+        let router = http.compile_app()?
+        let pool = http.WorkerPool.new(workers)?
+        defer pool.release()
+        provide { Worker(router), Multiplex.None, http.SseHub.None, http.WorkerLane.FromPool(pool) } {
+            scope {
+                let group = fork { pool.run() }
+                defer {
+                    pool.close()
+                    std.tasks.Task.join_ok<()>(move group)
+                }
+                run_server(listener, signals, options, router, guarded)?
+            }
+        }
+    }
+}
+
+/// Keep slow ordinary HTTP operations off the real-time event loop. When the
+/// admission budget is exhausted, ordinary HTTP receives 503 and Retry-After.
+/// The response deadline ends the wire wait. Callbacks must bound their I/O.
+pub fn serve_bounded(port: u16, options: Options, workers: http.WorkerConfig = http.WorkerConfig {}) needs {
+    channels.SocketHandler, Requests, std.sys.Net, std.sys.Poll, std.sys.Clock,
+    std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { Configuration, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    options.validate()?
+    let listener = http.listen(port)?
+    defer { std.sys.Net.close(move listener) ?? () }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    serve_bounded_on(listener, signals, options, workers)?
+}

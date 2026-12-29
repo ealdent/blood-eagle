@@ -1,0 +1,166 @@
+namespace channels
+
+/// One owner holds the packet. Every eligible recipient still pays its
+/// full logical byte count against its own bounded queue.
+priv enum Queued {
+    Direct(Packet),
+    Shared { key: u64, bytes: u64 },
+}
+
+priv struct Buffer {
+    packet: Packet
+    readers: u64
+}
+
+/// Keep a single recipient on the ordinary move path. Short packets in
+/// small groups do not justify an extra entry in the owner's table.
+priv fn buffer_key(mut mail: Mailboxes, recipients: u64, bytes: u64) -> u64 {
+    if recipients < 2 || (recipients < 8 && bytes < 128) || mail.next_buffer == std.u64.MAX { return 0 }
+    mail.next_buffer += 1
+    mail.next_buffer
+}
+
+priv fn retain(mut mail: Mailboxes, key: u64, move packet: Packet, readers: u64) {
+    if readers != 0 { mail.buffers.insert(key, Buffer { packet, readers }) }
+}
+
+priv fn queued_size(entry: Queued) -> u64 {
+    match entry { .Direct(packet) => packet.bytes.len(), .Shared { bytes, .. } => bytes }
+}
+
+priv fn take_entry(mut mail: Mailboxes, id: u64, max_bytes: u64) -> Option<Queued> {
+    let .Some(i) = mail.peers.index_of_opt(id) else { return .None }
+    let peers = mail.peers.values_view_mut()
+    if max_bytes != std.u64.MAX {
+        let .Some(next) = peers[i].queue.front() else { return .None }
+        if queued_size(next) > max_bytes { return .None }
+    }
+    let .Some(entry) = peers[i].queue.pop_front() else { return .None }
+    peers[i].bytes -= queued_size(entry)
+    .Some(move entry)
+}
+
+/// Consume one reference. The last recipient takes the original packet.
+priv fn release_entry(mut mail: Mailboxes, key: u64) -> Option<Packet> {
+    let .Some(i) = mail.buffers.index_of_opt(key) else { return .None }
+    let buffers = mail.buffers.values_view_mut()
+    if buffers[i].readers > 1 {
+        buffers[i].readers -= 1
+        return .None
+    }
+    let .Some(buffer) = mail.buffers.remove(key) else { return .None }
+    .Some(move buffer.packet)
+}
+
+priv fn discard_mailbox(mut mail: Mailboxes, id: u64, move fields: SocketAssigns) -> Option<Connection> {
+    let .Some(peer) = mail.peers.remove(id) else { return .None }
+    let serializer = if mail.alternatives.is_empty() { Serializer.V2 } else { mail.alternatives.remove(id) ?? .V2 }
+    if serializer == .Custom { mail.custom_count -= 1 }
+    if !mail.buffers.is_empty() {
+        while peer.queue.pop_front() is .Some(item) {
+            if item is .Shared { key, .. } { let _ = release_entry(mut mail, key) }
+        }
+    }
+    .Some(Connection {
+        id, identity: move peer.identity, transport: peer.transport,
+        serializer, socket_assigns: move fields,
+    })
+}
+
+/// Preserve FIFO order when the next packet exceeds the remaining write
+/// budget. The caller can retry with a fresh budget on its next turn.
+pub fn Hub.pop(mut h: Hub, id: u64, max_bytes: u64 = std.u64.MAX) -> Option<Packet> {
+    let .Some(entry) = take_entry(mut h.mail, id, max_bytes) else { return .None }
+    match move entry {
+        .Direct(packet) => .Some(move packet),
+        .Shared { key, .. } => {
+            if release_entry(mut h.mail, key) is .Some(packet) { return .Some(move packet) }
+            let .Some(buffer) = h.mail.buffers.get_view(key) else { return .None }
+            .Some(buffer.packet.clone())
+        },
+    }
+}
+
+/// Return the owner-local identity of a shared packet at the front of
+/// this mailbox. It is unique for this hub's lifetime and covers both the
+/// serializer and the exact packet bytes. Unmodified public posts sent
+/// through subscriptions may also have a key. Private replacements and
+/// ordinary private pushes never do. Recheck after any mailbox change.
+/// This is a reuse hint, never a substitute for authorization or consuming a packet.
+pub fn Hub.shared_packet_key(h: Hub, id: u64) -> Option<u64> {
+    let .Some(peer) = h.mail.peers.get_view(id) else { return .None }
+    let .Some(entry) = peer.queue.front() else { return .None }
+    match entry {
+        .Shared { key, .. } => .Some(key),
+        .Direct(_) => .None,
+    }
+}
+
+/// Measure the next packet in a transport-specific representation
+/// without consuming the queue or taking another copy of a shared frame.
+/// The callback borrows the immutable packet only during this invocation.
+/// Check again after any intervening mailbox change.
+pub fn Hub.measure_next(h: Hub, id: u64, measure: (Packet) -> u64) -> Option<u64> {
+    h.inspect_queued<u64>(id, 0, measure)
+}
+
+/// Inspect one zero-based entry in FIFO order without copying or
+/// consuming its packet. A trusted owner callback may read private
+/// output here. No callback runs for an absent peer or position.
+pub fn Hub.inspect_queued<T: std.Storable>(h: Hub, id: u64, position: u64, inspect: (Packet) -> T) -> Option<T> {
+    let .Some(peer) = h.mail.peers.get_view(id) else { return .None }
+    let .Some(entry) = peer.queue.get(position) else { return .None }
+    match entry {
+        .Direct(packet) => .Some(inspect(packet)),
+        .Shared { key, .. } => {
+            let .Some(buffer) = h.mail.buffers.get_view(key) else { return .None }
+            .Some(inspect(buffer.packet))
+        },
+    }
+}
+
+/// Consume a single packet directly into an adapter's own output buffer.
+/// The callback borrows the packet for this invocation. It must not block
+/// or perform I/O. An over-budget packet stays at the front of the queue.
+pub fn Hub.write_next<T: std.Storable>(mut h: Hub, id: u64, mut dst: T,
+    emit: (mut T, Packet) -> (), max_bytes: u64 = std.u64.MAX) -> bool {
+    let .Some(entry) = take_entry(mut h.mail, id, max_bytes) else { return false }
+    match move entry {
+        .Direct(packet) => emit(mut dst, packet),
+        .Shared { key, .. } => {
+            let .Some(i) = h.mail.buffers.index_of_opt(key) else { return false }
+            let buffers = h.mail.buffers.values_view_mut()
+            emit(mut dst, buffers[i].packet)
+            buffers[i].readers -= 1
+            if buffers[i].readers == 0 { let _ = h.mail.buffers.remove(key) }
+        },
+    }
+    true
+}
+
+/// Encoded payloads currently retained by the owner. This excludes queue
+/// entries, map capacity, output already copied to an adapter and headers
+/// added by that adapter.
+@derive(Copy, Eq, std.Json)
+pub struct MailboxUsage {
+    pub packets: u64 = 0
+    pub logical_bytes: u64 = 0
+    pub retained_bytes: u64 = 0
+    pub shared_packets: u64 = 0
+}
+
+/// Read aggregate usage when needed. The cost is one pass over peers and
+/// the current table of shared packets. No identity or topic is exposed.
+pub fn Hub.mailbox_usage(h: Hub) -> MailboxUsage {
+    let stats = MailboxUsage { shared_packets: h.mail.buffers.len() }
+    for peer in h.mail.peers.values_view() {
+        stats.packets = stats.packets.saturating_add(peer.queue.len())
+        stats.logical_bytes = stats.logical_bytes.saturating_add(peer.bytes)
+    }
+    stats.retained_bytes = stats.logical_bytes
+    for buffer in h.mail.buffers.values_view() {
+        let saved = (buffer.readers - 1).saturating_mul(buffer.packet.bytes.len())
+        stats.retained_bytes = stats.retained_bytes.saturating_sub(saved)
+    }
+    stats
+}

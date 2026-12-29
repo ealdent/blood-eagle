@@ -1,0 +1,119 @@
+namespace endpoint
+
+priv layer BodyProbe: http.WorkerLane {
+    fn claim_reactor(id: u64, move wake: http.OffloadWake) -> bool {
+        wake.release()
+        id != 0
+    }
+    fn is_active() -> bool { true }
+    fn in_flight() -> u64 { 2 }
+    fn try_submit(_id: u64, conn: http.ConnId, _meta: http.RequestMeta, move req: http.Request,
+        move _body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        if conn.slot == 8 {
+            return .Err((http.Overloaded { in_flight: 1, max_in_flight: 1, retry_after_secs: .Some(42) }, move req))
+        }
+        .Ok(())
+    }
+    fn drain_into(id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        if id != 7 { return 0 }
+        out.push(http.OffloadResult<http.Outcome> { conn: http.ConnId { slot: 1, gen: 3 }, value: .Abort })
+        out.push(http.OffloadResult<http.Outcome> {
+            conn: http.ConnId { slot: 2, gen: 3 }, value: .Reply(http.Response.empty(503)),
+        })
+        2
+    }
+    fn is_closed() -> bool { false }
+    fn max_response_bytes() -> u64 { 2048 }
+    fn release_reactor(_id: u64) {}
+}
+
+priv fn offer_body(id: u64, slot: u32, payload: str) -> Option<http.Overloaded>
+    needs { http.WorkerLane } fails { std.NotFound } {
+    let conn = http.ConnId { slot, gen: 3 }
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("POST /items HTTP/1.1\r\nHost: local\r\nContent-Length: ${payload.len()}\r\n\r\n$payload")
+    let cursor: u64 = 0
+    let .Whole { req } = http.next_request(rx.view_of(), mut cursor, 4096) else { fail std.NotFound {} }
+    let request = http.Request.from_wire(req, move rx)
+    let meta = http.RequestMeta { conn_id: conn, start_ns: 99 }
+    let body: http.CompletedBody = if payload.is_empty() { .Empty } else { .Buffered }
+    match http.WorkerLane.try_submit(id, conn, meta, move request, move body) {
+        .Ok(()) => .None,
+        .Err((reason, original)) => {
+            assert (std.bytes.to_str(original.body_bytes()) ?? "") == payload
+            assert original.header("Host") == .Some("local")
+            .Some(reason)
+        },
+    }
+}
+
+test "a full byte budget still admits empty requests and returns each collected charge once" {
+    let b = BodyBudget.new(9)?
+    defer b.release()
+    let limits = Limits { retry_after_secs: 3 }
+    provide { BodyProbe, LimitBodies(b, limits) } {
+        assert !http.WorkerLane.claim_reactor(0, http.OffloadWake.none())
+        assert http.WorkerLane.claim_reactor(7, http.OffloadWake.none())
+        assert !http.WorkerLane.claim_reactor(8, http.OffloadWake.none())
+        assert offer_body(9, 1, "a")?.is_some()
+        let inner = offer_body(7, 8, "ignored")? ?? fail std.NotFound {}
+        assert inner.retry_after_secs == .Some(42)
+        assert b.snapshot().held_bytes == 0 && b.snapshot().refused == 0
+        assert offer_body(7, 1, "a")?.is_none()
+        assert offer_body(7, 1, "ab")?.is_some()
+        assert offer_body(7, 2, "bcd")?.is_none()
+        assert offer_body(7, 3, "efghi")?.is_none()
+        let full = offer_body(7, 4, "j")? ?? fail std.NotFound {}
+        assert full.in_flight == 2 && full.max_in_flight == limits.max_in_flight
+        assert full.retry_after_secs == .Some(3)
+        assert offer_body(7, 4, "")?.is_none()
+        assert b.snapshot().held_bytes == 9 && b.snapshot().refused == 1
+        let out: Vec<http.OffloadResult<http.Outcome>> = []
+        out.push(http.OffloadResult<http.Outcome> { conn: http.ConnId { slot: 3, gen: 3 }, value: .Abort })
+        http.WorkerLane.release_reactor(9)
+        assert http.WorkerLane.drain_into(9, mut out) == 0
+        assert b.snapshot().held_bytes == 9
+        assert http.WorkerLane.drain_into(7, mut out) == 2
+        assert b.snapshot().held_bytes == 5
+        assert http.WorkerLane.drain_into(7, mut out) == 2
+        assert b.snapshot().held_bytes == 5
+        assert offer_body(7, 1, "abcd")?.is_none()
+        http.WorkerLane.release_reactor(7)
+        assert b.snapshot().held_bytes == 0
+        assert http.WorkerLane.claim_reactor(8, http.OffloadWake.none())
+        assert offer_body(8, 3, "reused")?.is_none()
+    }
+    assert b.snapshot().held_bytes == 0
+}
+
+test "two listeners share byte capacity with independent connection identities" {
+    let b = BodyBudget.new(7)?
+    defer b.release()
+    let other = b.share()
+    defer other.release()
+    provide { BodyProbe, LimitBodies(b, Limits {}) } {
+        assert http.WorkerLane.claim_reactor(7, http.OffloadWake.none())
+        assert offer_body(7, 1, "abc")?.is_none()
+        provide { BodyProbe, LimitBodies(other, Limits {}) } {
+            assert http.WorkerLane.claim_reactor(7, http.OffloadWake.none())
+            assert offer_body(7, 1, "abcde")?.is_some()
+            assert offer_body(7, 1, "defg")?.is_none()
+            assert b.snapshot().held_bytes == 7
+        }
+        assert other.snapshot().held_bytes == 3 && b.snapshot().refused == 1
+    }
+    assert other.snapshot().held_bytes == 0
+}
+
+test "adding a payload never wraps the byte ceiling" {
+    let invalid = try { let zero = BodyBudget.new(0)?; zero.release(); false } catch { InvalidLimits {} => true }
+    assert invalid
+    let b = BodyBudget.new(std.u64.MAX)?
+    defer b.release()
+    assert reserve_payload(b, std.u64.MAX - 1)
+    assert !reserve_payload(b, 2)
+    assert reserve_payload(b, 1)
+    assert b.snapshot().held_bytes == std.u64.MAX
+    return_payload(b, std.u64.MAX)
+    assert b.snapshot().held_bytes == 0
+}

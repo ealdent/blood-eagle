@@ -1,0 +1,151 @@
+namespace eagle
+
+@derive(std.Json)
+priv struct WatchCommand {
+    program: str,
+    args: Option<Vec<str>>,
+    cwd: Option<str>,
+    restart_ms: Option<u64>,
+    max_restarts: Option<u64>,
+}
+
+priv fn watch_command(raw: str) -> reloader.Watcher fails { generator.Error } {
+    let option = std.json.decode<WatchCommand>(raw) ?? fail error("expected a JSON watcher with program and optional args, cwd, restart_ms and max_restarts")
+    reloader.Watcher {
+        program: option.program.clone(), args: option.args ?? [], cwd: option.cwd ?? "",
+        restart_ms: option.restart_ms ?? 2000, max_restarts: option.max_restarts ?? 3,
+    }
+}
+
+@derive(std.Json)
+priv struct ReadyCommand {
+    program: str,
+    args: Option<Vec<str>>,
+    cwd: Option<str>,
+    timeout_ms: Option<u64>,
+}
+
+priv fn ready_command(raw: str) -> reloader.Readiness fails { generator.Error } {
+    let option = std.json.decode<ReadyCommand>(raw) ?? fail error("expected a JSON readiness check with program and optional args, cwd and timeout_ms")
+    let check = reloader.Readiness {
+        program: option.program.clone(), args: option.args ?? [], cwd: option.cwd ?? "",
+        timeout_ms: option.timeout_ms ?? 5000,
+    }
+    check.validate() ?? fail error("invalid readiness command or timeout outside 1..120000 ms")
+    move check
+}
+
+priv fn watch_config(args: Vec<str>) -> (reloader.Config, Vec<reloader.Watcher>, Option<reloader.Readiness>, ReloadOptions) fails { generator.Error } {
+    let cfg = reloader.Config {}
+    let feed = ReloadOptions {}
+    let commands: Vec<reloader.Watcher> = []
+    let check: Option<reloader.Readiness> = .None
+    let seen: Set<str> = Set.new()
+    let i = 2u64
+    while i < args.len() {
+        let key = args[i]
+        if key == "--watcher" {
+            let text = args.get(i + 1) ?? fail error("expected a JSON command after --watcher")
+            if commands.len() >= 16 { fail error("expected at most 16 watcher commands") }
+            commands.push(watch_command(text)?)
+            i += 2
+            continue
+        }
+        if key == "--origin" {
+            let value = args.get(i + 1) ?? fail error("missing value for --origin")
+            feed.origins.push(http_origin(value)?)
+            i += 2
+            continue
+        }
+        if !seen.insert(key.clone()) { fail error("duplicate watch option $key") }
+        if key == "--build-report" {
+            feed.report = true
+            i += 1
+            continue
+        }
+        if key == "--reload-port" {
+            let port = asset_number(args.get(i + 1) ?? "", key)?
+            if port == 0 || port > 65535 { fail error("--reload-port must be 1 to 65535") }
+            feed.port = port.to_u16()
+            i += 2
+            continue
+        }
+        if key == "--ready-check" {
+            let text = args.get(i + 1) ?? fail error("expected a JSON command after --ready-check")
+            check = .Some(ready_command(text)?)
+            i += 2
+            continue
+        }
+        let text = args.get(i + 1) ?? fail error("expected milliseconds after $key")
+        let ms = std.num.parse_u64(text) ?? fail error("expected milliseconds after $key")
+        match key {
+            "--poll-ms" => cfg.poll_ms = ms,
+            "--settle-ms" => cfg.settle_ms = ms,
+            "--drain-ms" => cfg.drain_ms = ms,
+            _ => fail error("unexpected watch option $key"),
+        }
+        i += 2
+    }
+    reloader.validate_watchers(commands) ?? fail error("invalid watcher command, delay or restart limit")
+    if feed.port == 0 && !feed.origins.is_empty() { fail error("--origin requires --reload-port") }
+    if feed.port == 0 && feed.report { fail error("--build-report requires --reload-port") }
+    (cfg, commands, check, feed)
+}
+
+priv fn watch(args: Vec<str>) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks
+} fails { generator.Error, std.sys.IoError } {
+    let (cfg, commands, check, feed) = watch_config(args)?
+    let project = generator.read(read_file(generator.MANIFEST)?)?
+    if project.is_library() { fail error("this data library has no HTTP application") }
+    try {
+        if feed.port == 0 {
+            reloader.run(project.name, cfg, commands, check)?
+        } else {
+            watch_with_reload(project.name, cfg, commands, check, feed)?
+        }
+    } catch {
+        reloader.Error.Configuration => fail error("expected poll 20..60000, settle 0..60000 and drain 1..120000 ms"),
+        reloader.Error.TreeLimit => fail error("source tree exceeds 50000 entries or 64 levels"),
+        reloader.Error.Unsupported => fail error("watch mode requires a POSIX process host"),
+        _ => ?,
+    }
+}
+
+test "source watcher flags are unique and separate from app selection" {
+    let (cfg, watchers, check, feed) = watch_config(["server", "--watch", "--poll-ms", "50", "--settle-ms", "80", "--drain-ms", "200"])?
+    assert watchers.is_empty() && check.is_none() && feed.port == 0
+    assert cfg.poll_ms == 50 && cfg.settle_ms == 80 && cfg.drain_ms == 200
+    assert (try watch_config(["server", "--watch", "--app", "10"])).is_err()
+    assert (try watch_config(["server", "--watch", "--poll-ms", "200", "--poll-ms", "300"])).is_err()
+    assert (try watch_config(["server", "--watch", "--poll-ms"])).is_err()
+}
+
+test "explicit watcher commands preserve application arguments without shell expansion" {
+    let (_, watchers, _, _) = watch_config(["server", "--watch",
+        "--watcher", r#"{"program":"tool","args":["--input","app file","$HOME"],"cwd":"web"}"#,
+        "--watcher", r#"{"program":"second","restart_ms":150,"max_restarts":0}"#,
+    ])?
+    assert watchers.len() == 2 && watchers[0].args == ["--input", "app file", r#"$HOME"#]
+    assert watchers[0].cwd == "web" && watchers[0].max_restarts == 3
+    assert watchers[1].restart_ms == 150 && watchers[1].max_restarts == 0 && watchers[1].args.is_empty()
+    assert (try watch_config(["server", "--watch", "--watcher"])).is_err()
+    for invalid in ["{}", "tool", r#"{"program":""}"#, r#"{"program":"app","restart_ms":0}"#,
+        r#"{"program":"app","args":"run"}"#, r#"{"program":"app","max_restarts":101}"#] {
+        assert (try watch_config(["server", "--watch", "--watcher", invalid.clone()])).is_err()
+    }
+}
+
+test "one readiness check with a deadline and literal arguments" {
+    let literal = r#"{"program":"bin/probe","args":["a b","$HOME"],"cwd":"app","timeout_ms":241}"#
+    let (_, watchers, check, _) = watch_config(["server", "--watch", "--ready-check", literal.clone()])?
+    let .Some(probe) = check else { assert false; return }
+    assert probe.program == "bin/probe" && probe.args == ["a b", r#"$HOME"#]
+    assert probe.cwd == "app" && probe.timeout_ms == 241 && watchers.is_empty()
+    assert (try watch_config(["server", "--watch", "--ready-check"])).is_err()
+    assert (try watch_config(["server", "--watch", "--ready-check", literal.clone(), "--ready-check", literal.clone()])).is_err()
+    for bad in ["{}", "bad", r#"{"program":""}"#, r#"{"program":"x","timeout_ms":0}"#,
+        r#"{"program":"x","timeout_ms":120001}"#, r#"{"program":"x","args":false}"#] {
+        assert (try watch_config(["server", "--watch", "--ready-check", bad.clone()])).is_err()
+    }
+}

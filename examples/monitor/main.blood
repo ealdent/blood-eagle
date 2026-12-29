@@ -1,0 +1,149 @@
+namespace monitor
+
+priv fn table() -> Vec<routes.Route> {
+    [
+        routes.Route { id: 1, method: .Get, pattern: "/", handler: "dashboard" },
+        routes.Route { id: 2, method: .Get, pattern: "/metrics", handler: "prometheus" },
+        routes.Route { id: 3, method: .Get, pattern: "/metrics.json", handler: "snapshot" },
+        routes.Route { id: 4, method: .Get, pattern: "/health", handler: "health", inline_handler: true },
+        routes.Route { id: 5, method: .Get, pattern: "/wait/{ms}", handler: "wait" },
+        routes.Route { id: 6, method: .Get, pattern: "/favicon.ico", handler: "icon", inline_handler: true },
+    ]
+}
+
+priv fn wait_for_probe(req: http.Request) -> http.Response needs { std.tasks.Tasks } {
+    let ms = std.num.parse_u64(req.param(0) ?? "") ?? 0
+    if ms == 0 || ms > 500 { return http.Response.empty(400) }
+    std.tasks.sleep(std.time.millis(ms.to_i64())) ?? return http.Response.empty(503)
+    http.Response.status(303).with_header("Location", "/")
+}
+
+priv fn page(s: vitals.Sample, capacity: u64) -> http.Response {
+    let markup = vitalsview.page(s, vitalsview.Options {
+        detail: "Local server · 2 workers · $capacity admitted at once",
+        refresh: "/", json: "/metrics.json", metrics: "/metrics",
+        action: .Some(vitalsview.Action { label: "Run an 80 ms request", href: "/wait/80" }),
+    }) ?? return http.Response.empty(500)
+    http.Response.html(200, move markup)
+}
+
+priv layer Dashboard(meter: vitals.Meter, capacity: u64): endpoint.Site needs { std.tasks.Tasks } {
+    fn enter(_step: str, _req: http.Request, mut _tx: endpoint.Exchange) -> bool { true }
+    fn handle(route: routes.Route, req: http.Request, mut tx: endpoint.Exchange) {
+        tx.stage = route.handler.clone()
+        let res = match route.handler {
+            "dashboard" => page(meter.snapshot(), capacity),
+            "snapshot" => http.Response.json(200, meter.snapshot()),
+            "prometheus" => {
+                let response = http.Response.ok(vitals.prometheus(meter.snapshot()))
+                response.content_type = "text/plain; version=0.0.4; charset=utf-8"
+                response
+            },
+            "wait" => wait_for_probe(req),
+            "health" => http.Response.ok("ok"),
+            _ => http.Response.no_content(),
+        }
+        tx.response = res.with_header("Cache-Control", "no-store")
+    }
+    fn leave(_step: str, mut _tx: endpoint.Exchange) {}
+}
+
+priv fn listen(port: u16, meter: vitals.Meter, limits: endpoint.Limits, signals: std.sys.SignalWatcher) needs {
+    endpoint.Site, endpoint.Observer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, endpoint.InvalidLimits } {
+    let pool = endpoint.worker_pool(limits)?
+    defer pool.release()
+    provide { endpoint.SharedSite(table()), endpoint.Inline, http.Ticker.None,
+        http.SseHub.None, http.PipeLane.None, http.WorkerLane.FromPool(pool),
+        vitals.ObserveAdmission(meter), endpoint.ReportRefusals } {
+        endpoint.run_application_pool(http.ServerConfig { port, drain_ms: limits.drain_ms }, pool, limits, signals)?
+    }
+}
+
+priv fn logged(port: u16, meter: vitals.Meter, signals: std.sys.SignalWatcher, limits: endpoint.Limits,
+    queue: telemetry.Buffer) needs {
+    endpoint.Site, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals,
+    std.tasks.Tasks
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, endpoint.InvalidLimits } {
+    scope {
+        let consumer = fork { queue.run() }
+        defer {
+            queue.close()
+            std.tasks.Task.join_ok<()>(move consumer)
+        }
+        provide { logger.Policy.Normal, logger.Observe(queue), vitals.Observe(meter) } {
+            listen(port, meter, limits, signals)?
+        }
+    }
+}
+
+priv fn serve(port: u16, meter: vitals.Meter, limits: endpoint.Limits, logging: str) -> u8 needs {
+    endpoint.Site, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, endpoint.InvalidLimits } {
+    // Set up the process signal mask before the log consumer starts.
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    if logging == "on" {
+        let queue = telemetry.Buffer.new(32) ?? return 2
+        defer queue.release()
+        provide { std.Log.Null, log.Stderr(log.Stderr.Config { format: .Json }) } {
+            logged(port, meter, signals, limits, queue)?
+            std.sys.Stdio.write_out(std.json.encode(queue.stats()))?
+            std.sys.Stdio.write_out("\n")?
+            if log.Stderr.dropped() != 0 { return 1 }
+        }
+    } else {
+        provide { endpoint.Silent, vitals.Observe(meter) } {
+            listen(port, meter, limits, signals)?
+        }
+    }
+    0
+}
+
+pub fn main() -> u8 fails {
+    std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, endpoint.InvalidLimits,
+} {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let port = std.num.parse_u64(std.sys.Env.var("BLOOD_PORT") ?? "4120") ?? 0
+        if port == 0 || port > 65535 { return 2 }
+        let logging = std.sys.Env.var("BLOOD_LOG") ?? "off"
+        if logging != "on" && logging != "off" { return 2 }
+        let activity = std.sys.Env.var("BLOOD_ROUTE_ACTIVITY") ?? "on"
+        if activity != "on" && activity != "off" { return 2 }
+        let occupancy = std.sys.Env.var("BLOOD_OCCUPANCY") ?? "off"
+        if occupancy != "on" && occupancy != "off" { return 2 }
+        let failures = std.sys.Env.var("BLOOD_FAILURES") ?? "off"
+        if failures != "on" && failures != "off" { return 2 }
+        let meter = vitals.Meter.configure(vitals.Options {
+            failures: failures == "on",
+            activity: activity == "on", occupancy: occupancy == "on",
+        })
+        defer meter.release()
+        let total = std.num.parse_u64(std.sys.Env.var("BLOOD_MAX_IN_FLIGHT") ?? "2") ?? return 2
+        if total < 2 || total > 32 { return 2 }
+        let delay = std.num.parse_u64(std.sys.Env.var("BLOOD_MAX_WORKER_DELAY_MS") ?? "0") ?? return 2
+        if delay > 60000 { return 2 }
+        let limits = endpoint.Limits { workers: 2, max_in_flight: total, max_worker_delay_ms: delay }
+        let spans = std.sys.Env.var("BLOOD_SPANS") ?? "off"
+        provide { Dashboard(meter, total), errorview.Standard, errorview.Render(.Text) } {
+            if spans == "off" { return serve(port.to_u16(), meter, limits, logging)? }
+            let source: tracing.Parent = match spans {
+                "local" => .Fresh,
+                "upstream" => .Continue,
+                _ => return 2,
+            }
+            // Never perform diagnostic output on a listener thread. Spans
+            // stay in this bounded ring until the server finishes draining.
+            let ring = log.Ring.Buffer.new(256)
+            defer ring.close()
+            let code = provide { std.Log.Null, log.Ring(ring), tracing.Trace(source) } {
+                serve(port.to_u16(), meter, limits, logging)?
+            }
+            let dropped = ring.dropped()
+            let entries = ring.drain()
+            for entry in entries { std.sys.Stdio.write_out(log.format_jsonl(entry))? }
+            std.sys.Stdio.write_out("{\"span_records_dropped\":$dropped}\n")?
+            code
+        }
+    }
+}

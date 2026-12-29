@@ -1,0 +1,209 @@
+namespace channels
+
+priv fn cycle_rule(reader: Recipient, m: Message) -> Outgoing {
+    assert m.generation == 0 && m.state.is_empty() && m.socket_assigns.is_empty()
+    assert m.join_ref.is_none() && m.reply_ref.is_none()
+    if m.event == "wide" {
+        return .Update { assigns: assigns_for("longer_than_permitted"), delivery: .Forward }
+    }
+    if m.event == "invalid" {
+        return .Update { assigns: assigns_for("skip"), delivery: .Replace(Push { event: "phx_close" }) }
+    }
+    if m.event == "oversize" {
+        let replacement = Push { event: "big", payload: Payload.binary(Vec.filled<u8>(1024, 1)) }
+        return .Update { assigns: assigns_for("skip"), delivery: .Replace(move replacement) }
+    }
+    let .Some(mode) = reader.assigns.get_view("view") else { return .Suppress }
+    if mode.as_str() == .Some("send") {
+        return .Update { assigns: assigns_for("skip"), delivery: .Forward }
+    }
+    if mode.as_str() == .Some("skip") {
+        return .Update { assigns: assigns_for("rewrite"), delivery: .Suppress }
+    }
+    let notice = Push { event: "third", payload: Payload.json(color("blue")) }
+    .Update { assigns: assigns_for("send"), delivery: .Replace(move notice) }
+}
+
+priv layer Cycling: SocketHandler {
+    fn connect(req: Connect) -> Option<str> { .Some(req.target.clone()) }
+    fn join(_id: u64, name: str, _m: Message) -> Join {
+        if name == "plain" { return Join { accept: true } }
+        let direct = Intercept {
+            events: ["notice", "wide", "invalid", "oversize"], handle: cycle_rule, assigns: assigns_for("send"),
+        }
+        let followed = Subscriptions { topics: ["news", "more"], handle: cycle_rule, assigns: assigns_for("send") }
+        let initial = if name == "empty" { Map.new() } else { color("red") }
+        Join { accept: true, intercept: .Some(move direct), subscriptions: .Some(move followed), state: initial }
+    }
+    fn handle(_id: u64, _name: str, _m: Message) -> Action { Action {} }
+    fn leave(_id: u64, _name: str, _topic: str) {}
+}
+
+test "outgoing updates keep rules independent across siblings, senders and nested subscriptions" {
+    provide { Cycling, Guard.Allow } {
+        let h = Hub.new(Limits {})
+        let a = subscribe(mut h, "alice")?
+        let b = subscribe(mut h, "bob")?
+        assert h.receive(a, r#"["2","2","panel","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut h, a).contains("ok")
+        let notice = Push { event: "notice" }
+        let .Some(stale) = h.member_reference(a, "public") else { fail std.Malformed { at: 1 } }
+        assert h.broadcast("public", .None, notice)? == pubsub.Receipt { delivered: 2 }
+        for peer in [a, b] {
+            assert next_text(mut h, peer) == r#"[null,null,"public","notice",{}]"#
+        }
+        assert h.broadcast("news", .None, notice)? == pubsub.Receipt { delivered: 3 }
+        assert next_text(mut h, a) == r#"["1",null,"public","notice",{}]"#
+        assert next_text(mut h, a) == r#"["2",null,"panel","notice",{}]"#
+        assert next_text(mut h, b) == r#"["1",null,"public","notice",{}]"#
+        assert h.broadcast("more", .None, notice)? == pubsub.Receipt { filtered: 3 }
+        assert h.broadcast("news", .None, notice)? == pubsub.Receipt { delivered: 3 }
+        assert next_text(mut h, a) == r#"["1",null,"public","third",{"color":"blue"}]"#
+        assert next_text(mut h, a) == r#"["2",null,"panel","third",{"color":"blue"}]"#
+        assert next_text(mut h, b) == r#"["1",null,"public","third",{"color":"blue"}]"#
+        assert h.broadcast("public", .Some(a), notice)? == pubsub.Receipt { filtered: 1 }
+        assert h.broadcast("public", .None, notice)? == pubsub.Receipt { filtered: 1, delivered: 1 }
+        assert h.pop(a).is_none() && next_text(mut h, b).contains("third")
+        // A delayed completion cannot restore old policy or channel state.
+        stale.reply_ref = .Some("old")
+        let change = appearance("skip")
+        change.update_state = .Some(color("green"))
+        change.pushes = [Push { event: "late" }]
+        assert h.complete(a, stale, move change) == .Accepted
+        assert next_text(mut h, a).contains("error") && h.pop(a).is_none()
+        assert h.refresh_state(a, mut stale) && stale.revision == 6
+        assert std.json.encode(stale.state) == r#"{"color":"red"}"#
+        let .Some(panel) = h.member_reference(a, "panel") else { fail std.Malformed { at: 2 } }
+        assert panel.revision == 4
+        assert h.broadcast("public", .None, notice)?.delivered == 2
+        assert next_text(mut h, a).contains("third") && !next_text(mut h, b).contains("third")
+    }
+}
+
+test "outgoing updates validate the whole map and output before advancing the membership" {
+    provide { Cycling, Guard.Allow } {
+        let h = Hub.new(Limits { assign_bytes: 19 })
+        let peer = subscribe(mut h, "reader")?
+        let other = subscribe(mut h, "plain")?
+        let .Some(before) = h.member_reference(peer, "public") else { fail std.Malformed { at: 3 } }
+        for name in ["wide", "invalid"] {
+            let bad = Push { event: name.clone() }
+            assert h.broadcast("public", .None, bad)? == pubsub.Receipt { delivered: 1, refused: 1 }
+            assert h.broadcast("news", .None, bad)? == pubsub.Receipt { refused: 1 }
+            assert next_text(mut h, other).contains(name) && h.pop(peer).is_none()
+            assert h.refresh_state(peer, mut before) && before.revision == 1
+        }
+        let input = Push { event: "notice", payload: Payload.binary([0u8, 255u8]) }
+        let expected = encode_broadcast("public", input)?
+        assert h.broadcast("public", .None, input)?.delivered == 2
+        assert h.pop(peer) is .Some(packet) && packet.binary && packet.bytes == expected.bytes
+        let private = encode_push("public", .Some("1"), input)?
+        assert h.broadcast("news", .None, input)?.delivered == 1
+        assert h.pop(peer) is .Some(packet) && packet.binary && packet.bytes == private.bytes
+        assert h.refresh_state(peer, mut before) && before.revision == 3
+    }
+}
+
+test "outgoing updates reset on rejoin, reject stale policy and keep changes off the peer link" {
+    provide { Cycling, Guard.Allow } {
+        let a = Hub.new(Limits {})
+        let b = Hub.new(Limits {})
+        assert a.replicate(1, 11) && b.replicate(2, 22) && a.attach(2, 22) && b.attach(1, 11)
+        let local = subscribe(mut a, "local")?
+        let remote = subscribe(mut b, "remote")?
+        let .Some(before) = a.member_reference(local, "public") else { fail std.Malformed { at: 4 } }
+        let input = Push { event: "notice" }
+        assert a.broadcast_local("news", .None, input)?.delivered == 1
+        assert next_text(mut a, local).contains("notice")
+        before.reply_ref = .Some("late")
+        assert a.complete(local, before, appearance("send")) == .Accepted
+        assert next_text(mut a, local).contains("invalid subscription assigns")
+        assert a.broadcast("news", .None, input)?.filtered == 1
+        assert a.broadcast("news", .None, input)?.delivered == 1
+        assert next_text(mut a, local).contains("third") && a.pop(local).is_none()
+        let .Some(items) = a.publications() else { fail std.Malformed { at: 5 } }
+        assert items.len() == 2
+        for item in items {
+            assert item.topic == "news" && item.event == "notice"
+            assert b.relay(1, 11, item.clone())
+        }
+        assert next_text(mut b, remote) == r#"["1",null,"public","notice",{}]"# && b.pop(remote).is_none()
+        assert !b.has_publications()
+        let .Some(old) = b.member_reference(remote, "public") else { fail std.Malformed { at: 6 } }
+        assert old.revision == 3
+        assert b.receive(remote, r#"["1","1","public","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut b, remote).contains("phx_close") && next_text(mut b, remote).contains("ok")
+        assert b.complete(remote, old, appearance("skip")) == .Ignored
+        assert b.broadcast("news", .None, input)?.delivered == 1
+        assert next_text(mut b, remote) == r#"["1",null,"public","notice",{}]"#
+    }
+}
+
+test "outgoing updates preserve state on full mailboxes and a saturated revision" {
+    provide { Cycling, Guard.Allow } {
+        for topic in ["public", "news"] {
+            let h = Hub.new(Limits { queue_bytes: 256 })
+            let id = subscribe(mut h, "small")?
+            let .Some(to) = h.member_reference(id, "public") else { fail std.Malformed { at: 7 } }
+            assert h.broadcast(topic, .None, Push { event: "oversize" })? == pubsub.Receipt { refused: 1 }
+            assert h.full(id) && h.pop(id).is_none()
+            assert h.states.get_view(to.generation) is .Some(entry) && entry.revision == 1
+        }
+        let h = Hub.new(Limits {})
+        let id = subscribe(mut h, "full")?
+        let .Some(to) = h.member_reference(id, "public") else { fail std.Malformed { at: 8 } }
+        h.states.insert(to.generation, MemberState { revision: std.u64.MAX, values: color("red") })
+        for topic in ["public", "news"] {
+            assert h.broadcast(topic, .None, Push { event: "notice" })? == pubsub.Receipt { refused: 1 }
+        }
+        assert h.states.get_view(to.generation) is .Some(entry) && entry.revision == std.u64.MAX
+        assert h.pop(id).is_none()
+    }
+}
+
+test "outgoing updates do not consume a preference for unsupported legacy packets" {
+    provide { Cycling, Guard.Allow } {
+        let h = Hub.new(Limits {})
+        let legacy = legacy_reader(mut h, "old")?
+        let modern = subscribe(mut h, "new")?
+        let .Some(before) = h.member_reference(legacy, "public") else { fail std.Malformed { at: 9 } }
+        let bytes = Push { event: "notice", payload: Payload.binary([1u8, 255u8]) }
+        let notice = Push { event: "notice" }
+        for topic in ["public", "news"] {
+            assert h.broadcast(topic, .None, bytes)? == pubsub.Receipt { filtered: 1, delivered: 1 }
+            assert h.pop(legacy).is_none() && h.pop(modern) is .Some(packet) && packet.binary
+        }
+        assert h.refresh_state(legacy, mut before) && before.revision == 1
+        for topic in ["public", "news"] {
+            assert h.broadcast(topic, .None, notice)? == pubsub.Receipt { filtered: 1, delivered: 1 }
+            assert next_text(mut h, legacy).contains("notice") && h.pop(modern).is_none()
+        }
+        assert h.refresh_state(legacy, mut before) && before.revision == 3
+    }
+}
+
+test "outgoing updates share a single lazy membership revision and release it at departure" {
+    provide { Cycling, Guard.Allow } {
+        let h = Hub.new(Limits {})
+        let peer = subscribe(mut h, "empty")?
+        assert h.states.is_empty()
+        let input = Push { event: "notice" }
+        for n in 1..33 {
+            let direct = h.broadcast("public", .None, input)?
+            let external = h.broadcast("news", .None, input)?
+            assert direct == external && direct.delivered + direct.filtered == 1
+            if direct.delivered == 1 {
+                assert h.pop(peer).is_some() && h.pop(peer).is_some()
+            }
+            assert h.pop(peer).is_none()
+            let .Some(to) = h.member_reference(peer, "public") else { fail std.Malformed { at: 10 } }
+            assert h.states.len() == 1 && to.revision == n * 2
+            assert h.refresh_state(peer, mut to) && to.state.is_empty()
+        }
+        assert h.disconnect(peer) && h.states.is_empty() && h.hooks.is_empty()
+        assert h.sources.destinations.is_empty() && h.sources.routes.topic_count() == 0
+        let fresh = subscribe(mut h, "empty")?
+        assert h.states.is_empty() && h.broadcast("public", .None, input)?.delivered == 1
+        assert next_text(mut h, fresh).contains("notice")
+    }
+}

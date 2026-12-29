@@ -1,0 +1,99 @@
+namespace eagle
+
+@derive(std.Json)
+priv struct WiringStatus {
+    path: str,
+    status: str,
+}
+
+@derive(std.Json)
+priv struct WiringReport {
+    format: u64 = 1,
+    name: str,
+    layout: str,
+    revision: str,
+    toolchain: str,
+    ok: bool = true,
+    files: Vec<WiringStatus> = [],
+    migrations: Vec<generator.MigrationInfo> = [],
+    @std.Json(omit_empty: true) modules: Vec<WiringStatus> = [],
+}
+
+/// Read only expected regular files. Neither mismatches nor the machine-readable
+/// report include local text, environment values, lock URLs or migration SQL.
+priv fn file_status(root: str, path: str) -> (str, u64) needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? return ("unreadable", 0)) { return ("missing", 0) }
+    let target = std.sys.Fs.resolve(path) ?? return ("unreadable", 0)
+    if root != "." && !std.path.is_under_in(std.path.host_flavor(), target, root) { return ("outside_root", 0) }
+    let meta = std.sys.Fs.stat(path) ?? return ("unreadable", 0)
+    if meta.kind != .File { return ("not_regular", 0) }
+    ("present", meta.len)
+}
+
+priv fn compare_wiring(root: str, file: generator.ManagedFile) -> str needs { std.sys.Fs } {
+    let path = file.path
+    let (status, size) = file_status(root, path)
+    if status != "present" { return status }
+    if size != file.text.len() { return "changed" }
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(path, file.text.len()) ?? return "unreadable"
+    let content = std.bytes.to_str(bytes.view_of()) ?? return "changed"
+    if content == file.text { "match" } else { "changed" }
+}
+
+/// Applications can rename generated modules. Check this convention
+/// only on request and never read the application-owned file contents.
+priv fn check_modules(mut report: WiringReport, mut seen: Set<str>, root: str, paths: [str]) needs { std.sys.Fs } {
+    for path in paths {
+        if !seen.insert(path.clone()) { continue }
+        let (status, size) = file_status(root, path)
+        let value = if status == "present" && size == 0 { "empty" } else { status }
+        if value != "present" { report.ok = false }
+        report.modules.push(WiringStatus { path: path.clone(), status: value })
+    }
+}
+
+priv fn wiring_report(modules: bool) -> WiringReport needs { std.sys.Fs } fails { std.sys.IoError, generator.Error } {
+    let p = generator.read(project_manifest()?)?
+    let root = std.sys.Fs.resolve(".")?
+    let report = WiringReport {
+        name: p.name.clone(), layout: p.layout.clone(), revision: p.revision.clone(),
+        toolchain: generator.TOOLCHAIN.clone(), migrations: generator.migrations(p)?,
+    }
+    for file in generator.wiring(p)? {
+        let status = compare_wiring(root, file)
+        if status != "match" { report.ok = false }
+        report.files.push(WiringStatus { path: file.path.clone(), status })
+    }
+    if modules {
+        let map = generator.outline(p)?
+        let seen: Set<str> = Set.new()
+        check_modules(mut report, mut seen, root, map.entry)
+        for row in map.features {
+            check_modules(mut report, mut seen, root, row.sources)
+            check_modules(mut report, mut seen, root, row.tests)
+        }
+    }
+    report
+}
+
+priv fn doctor(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, generator.Error } {
+    let json = false
+    let modules = false
+    for i in 1..args.len() {
+        if args[i] == "--json" && !json { json = true }
+        else if args[i] == "--modules" && !modules { modules = true }
+        else { fail error("expected doctor [--modules] [--json]") }
+    }
+    let report = wiring_report(modules)?
+    let text = if json { std.json.encode_pretty(report) } else {
+        let out = "${report.name} (${report.layout})  Blood ${report.toolchain}\n"
+        for row in report.files { out.push("${row.status}\t${row.path}\n") }
+        for row in report.modules { out.push("${row.status}\t${row.path}\n") }
+        if report.ok { out.push("Generator wiring matches eagle.json.") }
+        else { out.push("Review the listed files and the generator version before making edits.") }
+        out
+    }
+    text.push("\n")
+    std.sys.Stdio.write_out(text)?
+    if report.ok { 0 } else { 1 }
+}

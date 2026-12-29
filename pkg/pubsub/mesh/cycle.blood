@@ -1,0 +1,68 @@
+namespace mesh
+
+/// Drive this owner from an existing poller. Each link has one bounded
+/// read, at most 64 frames decoded, and one nonblocking write per turn.
+/// Handle notices in order before calling turn again.
+pub fn Mesh.turn(
+    mut m: Mesh, mut poll: std.sys.Poller, events: [std.sys.PollEvent], now_ms: u64,
+) -> Vec<Notice> needs { std.sys.Net, std.sys.Poll } {
+    provide { Protection.Plain } { m.turn_using(mut poll, events, now_ms) }
+}
+
+/// Use the same protection layer for registration and every turn.
+pub fn Mesh.turn_using(
+    mut m: Mesh, mut poll: std.sys.Poller, events: [std.sys.PollEvent], now_ms: u64,
+) -> Vec<Notice> needs { std.sys.Net, std.sys.Poll, Protection } {
+    for event in events {
+        let token = event.token.raw
+        if token == TOKEN_BASE {
+            accept(mut m, mut poll, now_ms)
+        } else if token > TOKEN_BASE && token < TOKEN_END {
+            let .Some(i) = m.links.index_of_opt(token) else { continue }
+            let links = m.links.values_view_mut()
+            if event.writable { links[i].writing = true }
+            if event.readable || event.error || event.hangup { links[i].reading = true }
+        }
+    }
+    let notices: Vec<Notice> = []
+    let expired: Vec<u64> = []
+    let links = m.links.values_view_mut()
+    for link in mut links {
+        if !advance(mut link, m.source, m.config, now_ms, mut poll,
+            mut m.targets, mut m.stats, mut notices) {
+            expired.push(link.token)
+        }
+    }
+    for token in expired { release(mut m, mut poll, token, now_ms, mut notices) }
+    dial(mut m, mut poll, now_ms)
+    notices
+}
+
+/// Maximum sleep before a useful turn, in the units used by Poll.wait.
+/// Supply a nondecreasing monotonic clock in milliseconds to both APIs.
+pub fn Mesh.wait_ns(m: Mesh, now_ms: u64) -> u64 {
+    let deadline = now_ms.saturating_add(m.config.timeout_ms)
+    for peer in m.config.peers {
+        if peer.node < m.source.node { continue }
+        if m.targets.get_view(peer.node) is .Some(target) {
+            if target.token == 0 { deadline = std.num.min(deadline, target.retry_at) }
+        }
+    }
+    for link in m.links.values_view() {
+        if link.failed || link.rx_start != 0 { return 0 }
+        let ready = true
+        if link.protected.slot < 64 {
+            if !link.connecting && (!link.protected.started || link.protected.buffered) { return 0 }
+            ready = link.protected.peer != 0
+        }
+        if ready && !link.tx.is_empty() && !link.blocked { return 0 }
+        if link.order.is_none() {
+            deadline = std.num.min(deadline, link.last_rx.saturating_add(m.config.handshake_ms))
+        } else {
+            let delay = if link.tx.is_empty() && link.protected.outgoing.is_empty() { m.config.heartbeat_ms } else { m.config.timeout_ms }
+            deadline = std.num.min(deadline, link.last_rx.saturating_add(m.config.timeout_ms))
+            deadline = std.num.min(deadline, link.last_tx.saturating_add(delay))
+        }
+    }
+    deadline.saturating_sub(now_ms) * 1_000_000
+}

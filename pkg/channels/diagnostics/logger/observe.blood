@@ -1,0 +1,91 @@
+namespace socketlog
+
+/// Filter on the owner before constructing a record. Per-dispatch logging
+/// is optional because one hot subscription can fill a shared queue.
+pub service Policy default Policy.Normal {
+    fn event(info: channels.Observation) -> Option<std.log.Level>
+    fn loss(_count: u64) -> Option<std.log.Level> { .Some(.Warn) }
+    fn draining(status: socket.DrainProgress) -> Option<std.log.Level> {
+        if status.phase == .Deadline || status.phase == .Interrupted || status.forced != 0 {
+            return .Some(.Warn)
+        }
+        .Some(.Info)
+    }
+}
+
+pub fn level(info: channels.Observation) -> Option<std.log.Level> {
+    match info.operation {
+        .Connect | .Disconnect | .Join | .Leave => .Some(.Info),
+        .Failure | .Overload => .Some(.Warn),
+        .Dispatch => .None,
+    }
+}
+
+pub layer Policy.Normal: Policy {
+    fn event(info: channels.Observation) -> Option<std.log.Level> { level(info) }
+}
+
+pub layer Policy.Verbose: Policy {
+    fn event(info: channels.Observation) -> Option<std.log.Level> {
+        if info.operation == .Dispatch { return .Some(.Debug) }
+        level(info)
+    }
+}
+
+priv fn name(operation: channels.Operation) -> str {
+    match operation {
+        .Connect => "socket.connect", .Disconnect => "socket.disconnect",
+        .Join => "channel.join", .Leave => "channel.leave", .Dispatch => "channel.dispatch",
+        .Failure => "socket.failure", .Overload => "socket.overload",
+    }
+}
+
+priv fn cause(code: channels.Cause) -> str {
+    match code {
+        .None => "", .Denied => "denied", .Invalid => "invalid", .Unmatched => "unmatched",
+        .Stale => "stale", .Application => "application", .Capacity => "capacity",
+        .Membership => "membership", .Metadata => "metadata", .MessageBytes => "message_bytes",
+        .JsonValues => "json_values", .Mailbox => "mailbox", .Origin => "origin",
+        .Session => "session", .Batch => "batch", .Fragment => "fragment", .Timeout => "timeout",
+    }
+}
+
+priv fn phase(state: socket.DrainPhase) -> str {
+    match state {
+        .Started => "started", .Progress => "progress", .Complete => "complete",
+        .Deadline => "deadline", .Interrupted => "interrupted",
+    }
+}
+
+/// Use the listener's existing observation batch. This layer never
+/// invokes the log sink or inspects raw topics, names or payloads.
+pub layer Observe(queue: telemetry.Buffer): diagnostics.Hooks needs { Policy } {
+    fn events(at_ms: u64, batch: channels.Batch) {
+        for item in batch.events {
+            let .Some(priority) = Policy.event(item) else { continue }
+            let kind: telemetry.Transport = match item.transport {
+                .WebSocket => .WebSocket, .LongPoll => .LongPoll, .Application => .Application,
+            }
+            let _ = queue.record(telemetry.Record {
+                event: name(item.operation), stage: cause(item.cause), level: priority,
+                context: .Socket { at_ms, peer: item.peer, channel: item.channel, transport: kind },
+            })
+        }
+        if batch.dropped > 0 && Policy.loss(batch.dropped) is .Some(priority) {
+            let _ = queue.record(telemetry.Record {
+                event: "socket.dropped", level: priority, context: .Loss { at_ms, missed: batch.dropped },
+            })
+        }
+    }
+
+    fn draining(status: socket.DrainProgress) {
+        let .Some(priority) = Policy.draining(status) else { return }
+        let _ = queue.record(telemetry.Record {
+            event: "socket.drain", level: priority, stage: phase(status.phase),
+            context: .Drain {
+                total: status.total, released: status.released, forced: status.forced,
+                groups: status.groups, elapsed_ms: status.elapsed_ms,
+            },
+        })
+    }
+}

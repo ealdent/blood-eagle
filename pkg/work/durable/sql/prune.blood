@@ -1,0 +1,55 @@
+namespace outbox
+
+priv fn discard(queue: Queue, before: i64, limit: i64) -> i64
+    needs { sql.Db } fails { durable.Error, sql.Error } {
+    if sql.Db.dialect() is .Postgres {
+        // Bound the selection in SQL and avoid a network round trip per row.
+        return sql"""
+            DELETE FROM eagle_outbox_jobs WHERE id IN (
+                SELECT id FROM eagle_outbox_jobs
+                WHERE namespace=${queue.name} AND active=0 AND due < $before
+                ORDER BY due, id LIMIT $limit
+            )
+            """.exec()?
+    }
+    // SQLite's writer holds the database. Select the bounded index range
+    // before any delete, including when there are no eligible records.
+    let rows = sql"""
+        SELECT id FROM eagle_outbox_jobs
+        WHERE namespace=${queue.name} AND active=0 AND due < $before
+        ORDER BY due, id LIMIT $limit
+        """.query_as<Identifier>()?
+    for item in rows {
+        let removed = sql"""
+            DELETE FROM eagle_outbox_jobs WHERE id=${item.id} AND namespace=${queue.name} AND active=0
+            """.exec()?
+        if removed != 1 { fail durable.Error.Storage }
+    }
+    rows.len().to_i64()
+}
+
+priv fn remove(queue: Queue, before: i64, limit: i64) -> u64
+    needs { sql.Db } fails { durable.Error, sql.Error } {
+    // Only terminal rows are eligible. They never transition again, so
+    // holding the namespace lock excludes all other removers and producers.
+    let limits = counts(queue, true)?
+    let n = discard(queue, before, limit)?
+    if n == 0 { return 0 }
+    if n < 0 || n > limits.retained || n > limit { fail durable.Error.Storage }
+    let changed = sql"""
+        UPDATE eagle_outbox_limits SET retained=retained-$n
+        WHERE namespace=${queue.name} AND retained=${limits.retained}
+        """.exec()?
+    if changed != 1 { fail durable.Error.Storage }
+    n.to_u64()
+}
+
+/// Release both capacity and idempotency keys. IDs remain unique after pruning.
+pub fn Queue.prune(queue: Queue, before: u64, limit: u64) -> u64
+    needs { sql.Db } fails { durable.Error, sql.Error } {
+    check_time(before)?
+    if limit == 0 || limit > 4096 { fail durable.Error.Invalid }
+    sql.tx_write<u64>({ mut tx =>
+        provide { sql.InTx(tx.id()) } { remove(queue, before.to_i64(), limit.to_i64())? }
+    })?
+}

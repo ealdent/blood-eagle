@@ -1,0 +1,227 @@
+namespace controller
+
+/// A submitted filename is display metadata. The application chooses the
+/// storage key. The complete body is already bounded by the HTTP route.
+pub struct Upload {
+    pub field: str,
+    pub filename: str,
+    pub content_type: str,
+    pub data: Vec<u8>,
+}
+
+pub struct Multipart {
+    pub fields: Params = Params {},
+    pub files: Vec<Upload> = [],
+}
+
+/// File offsets into one validated, buffered multipart message. Retain the
+/// original body unchanged until the last use. No file payload is copied.
+pub struct FilePart {
+    pub field: str,
+    pub filename: str,
+    pub content_type: str,
+    priv start: u64,
+    priv length: u64,
+    priv body_len: u64,
+}
+
+pub fn FilePart.size(file: FilePart) -> u64 { file.length }
+
+/// Use the same body passed to index_multipart. Length and range checks
+/// cannot distinguish different bodies of the same length.
+pub fn FilePart.bytes(file: FilePart, body: [u8]) -> [u8] from { body } fails { Error } {
+    if body.len() != file.body_len || file.start > body.len() || file.length > body.len() - file.start {
+        fail Error.BadInput
+    }
+    body[file.start..file.start + file.length]
+}
+
+pub struct MultipartIndex {
+    pub fields: Params = Params {},
+    pub files: Vec<FilePart> = [],
+}
+
+priv struct Attributes {
+    token: str,
+    pairs: Params = Params {},
+}
+
+/// Multipart attributes may include semicolons or escaped quotes inside a
+/// quoted string. Do not split them into additional fields.
+priv fn attributes(input: str) -> Attributes fails { Error } {
+    let b: [u8] = input
+    let stop = input.find(";") ?? input.len()
+    let out = Attributes { token: std.text.ascii_lower_str(input[0..stop].trim()) }
+    let at = stop
+    while at < b.len() {
+        at += 1
+        while at < b.len() && (b[at] == ' ' || b[at] == '\t') { at += 1 }
+        if at == b.len() { break }
+        let start = at
+        while at < b.len() && b[at] != '=' && b[at] != ';' { at += 1 }
+        if at == b.len() || b[at] != '=' { fail Error.BadInput }
+        let key = std.text.ascii_lower_str(input[start..at].trim())
+        if key.is_empty() { fail Error.BadInput }
+        at += 1
+        while at < b.len() && (b[at] == ' ' || b[at] == '\t') { at += 1 }
+        let value: str = ""
+        if at < b.len() && b[at] == '"' {
+            at += 1
+            let chunk = at
+            while at < b.len() && b[at] != '"' {
+                if b[at] == '\\' {
+                    value.push(input[chunk..at])
+                    at += 1
+                    if at == b.len() || (b[at] != '"' && b[at] != '\\') { fail Error.BadInput }
+                    chunk = at
+                }
+                at += 1
+            }
+            if at == b.len() { fail Error.BadInput }
+            value.push(input[chunk..at])
+            at += 1
+            while at < b.len() && (b[at] == ' ' || b[at] == '\t') { at += 1 }
+            if at < b.len() && b[at] != ';' { fail Error.BadInput }
+        } else {
+            let begin = at
+            while at < b.len() && b[at] != ';' { at += 1 }
+            value = input[begin..at].trim().clone()
+        }
+        out.pairs.pairs.push((key, value))
+    }
+    out
+}
+
+priv struct PartHeaders {
+    field: str,
+    filename: Option<str>,
+    content_type: str,
+}
+
+priv fn part_headers(headers: str, limits: Limits) -> PartHeaders fails { Error } {
+    let attrs: Option<Attributes> = .None
+    let media: Option<str> = .None
+    for line in headers.split("\r\n") {
+        let pair = std.text.split_once(line, ":") ?? fail Error.BadInput
+        let raw: [u8] = line
+        for b in raw {
+            if (b < 32 && b != '\t') || b == 127 { fail Error.BadInput }
+        }
+        match std.text.ascii_lower_str(pair.before) {
+            "content-disposition" => {
+                if attrs.is_some() { fail Error.Duplicate }
+                attrs = .Some(attributes(pair.after)?)
+            },
+            "content-type" => {
+                if media.is_some() { fail Error.Duplicate }
+                media = .Some(pair.after.trim().clone())
+            },
+            _ => (),
+        }
+    }
+    let info = attrs ?? fail Error.BadInput
+    if info.token != "form-data" { fail Error.BadInput }
+    let name = info.pairs.require("name")?
+    if name.is_empty() { fail Error.BadInput }
+    if name.len() > limits.name_bytes { fail Error.TooLarge }
+    PartHeaders {
+        field: name, filename: info.pairs.optional("filename")?,
+        content_type: media ?? "application/octet-stream",
+    }
+}
+
+priv fn part(
+    mut output: MultipartIndex, headers: str, body: [u8], start: u64, stop: u64, limits: Limits,
+) fails { Error } {
+    let PartHeaders { field, filename, content_type } = part_headers(headers, limits)?
+    let length = stop - start
+    if filename is .Some(file) {
+        if output.files.len() >= limits.files || length > limits.file_bytes {
+            fail Error.TooLarge
+        }
+        output.files.push(FilePart {
+            field, filename: file, content_type,
+            start, length, body_len: body.len(),
+        })
+    } else {
+        if output.fields.pairs.len() >= limits.fields || length > limits.field_bytes {
+            fail Error.TooLarge
+        }
+        let value = std.bytes.to_str(body[start..stop]) ?? fail Error.BadInput
+        add_field(mut output.fields, field, move value, limits)?
+    }
+}
+
+priv fn marker_end(body: [u8], start: u64) -> bool {
+    if start > body.len() || body.len() - start < 2 { return false }
+    if std.bytes.starts_with(body[start..body.len()], b"\r\n") { return true }
+    if !std.bytes.starts_with(body[start..body.len()], b"--") { return false }
+    start + 2 == body.len() || std.bytes.starts_with(body[start + 2..body.len()], b"\r\n")
+}
+
+priv fn multipart_boundary(content_type: str, limits: Limits) -> str fails { Error } {
+    if content_type.len() > limits.header_bytes { fail Error.TooLarge }
+    let main = attributes(content_type)?
+    if main.token != "multipart/form-data" { fail Error.Unsupported }
+    let boundary = main.pairs.require("boundary")?
+    if boundary.is_empty() || boundary.len() > 70 || boundary.ends_with(" ") { fail Error.BadInput }
+    let raw: [u8] = boundary
+    for b in raw {
+        if b < 32 || b > 126 { fail Error.BadInput }
+    }
+    boundary
+}
+
+/// Parse a buffered multipart/form-data message. No temporary files, implicit
+/// charset conversion or automatic interpretation of a submitted MIME type.
+pub fn index_multipart(content_type: str, body: [u8], limits: Limits = Limits {}) -> MultipartIndex fails { Error } {
+    if body.len() > limits.bytes { fail Error.TooLarge }
+    let boundary = multipart_boundary(content_type, limits)?
+    let first = "--$boundary"
+    let marker = "\r\n$first"
+    let len = body.len()
+    if !std.bytes.starts_with(body, first) { fail Error.BadInput }
+    let out = MultipartIndex {}
+    let at = first.len()
+    loop {
+        if !marker_end(body, at) { fail Error.BadInput }
+        if body[at] == '-' {
+            at += 2
+            if at == len || std.bytes.starts_with(body[at..len], b"\r\n") { return out }
+            fail Error.BadInput
+        }
+        at += 2
+        let split = std.bytes.find(body, at, len, b"\r\n\r\n")
+        if split == len { fail Error.BadInput }
+        if split - at > limits.header_bytes { fail Error.TooLarge }
+        let headers = std.bytes.to_str(body[at..split]) ?? fail Error.BadInput
+        at = split + 4
+        let stop = std.bytes.find(body, at, len, marker)
+        while stop != len && !marker_end(body, stop + marker.len()) {
+            stop = std.bytes.find(body, stop + 1, len, marker)
+        }
+        if stop == len { fail Error.BadInput }
+        part(mut out, headers, body, at, stop, limits)?
+        at = stop + marker.len()
+    }
+}
+
+pub fn multipart_index(req: http.Request, limits: Limits = Limits {}) -> MultipartIndex fails { Error } {
+    index_multipart(req.header("Content-Type") ?? "", req.body_bytes(), limits)?
+}
+
+/// Convenience API for callers who need to keep file bytes beyond dispatch.
+pub fn parse_multipart(content_type: str, body: [u8], limits: Limits = Limits {}) -> Multipart fails { Error } {
+    let MultipartIndex { fields, files } = index_multipart(content_type, body, limits)?
+    let out = Multipart { fields }
+    for file in move files {
+        let data = file.bytes(body)?.to_vec()
+        let FilePart { field, filename, content_type: media, .. } = file
+        out.files.push(Upload { field, filename, content_type: media, data })
+    }
+    out
+}
+
+pub fn multipart(req: http.Request, limits: Limits = Limits {}) -> Multipart fails { Error } {
+    parse_multipart(req.header("Content-Type") ?? "", req.body_bytes(), limits)?
+}

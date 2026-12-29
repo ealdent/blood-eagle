@@ -1,0 +1,79 @@
+namespace phxboard
+
+test "only a private update on the current child peer can dispatch a report" {
+    let board = mount("private", "csrf", "ticket")?
+    install_station(mut board, "weather-ticket", .Socket)?
+    let join = channels.Message {
+        topic: "lv:weather-private", event: "phx_join",
+        payload: std.json.Value.parse(r#"{"session":"weather-ticket","params":{"_csrf_token":"csrf"}}"#)?,
+    }
+    let update = channels.Message {
+        topic: "lv:weather-private", event: "weather-report",
+        payload: std.json.Value.parse(r#"{"revision":0,"sky":"Rain","cid":1,"generation":0}"#)?,
+    }
+    assert (try private_update(mut board, 7, update)) is .Err(.InvalidToken)
+    assert bind_weather(mut board, 7, "private", join)?.accept
+    assert (try private_update(mut board, 8, update)) is .Err(.InvalidToken)
+    assert (try weather_event(mut board, 7, "private", update)) is .Err(.InvalidToken)
+    for value in [
+        r#"{"revision":0,"sky":"Rain","cid":2,"generation":0}"#,
+        r#"{"revision":0,"sky":"Rain","cid":1,"generation":7}"#,
+        r#"{"revision":0,"sky":"Rain","cid":10,"generation":0}"#,
+    ] {
+        let invalid = channels.Message {
+            topic: "lv:weather-private", event: "weather-report", payload: std.json.Value.parse(value)?,
+        }
+        assert (try private_update(mut board, 7, invalid)) is .Err(.InvalidPatch)
+        assert weather_revision(board) == 0
+    }
+    let before = board.log.snapshot()
+    let action = private_update(mut board, 7, update)?
+    assert action.reply is .None
+    assert action.pushes.len() == 1 && action.pushes[0].event == "diff"
+    assert board.log.snapshot() == before && weather_revision(board) == 1
+    assert (try private_update(mut board, 7, update)) is .Err(.InvalidPatch)
+    leave_weather(mut board, 7, update.topic)
+    assert (try private_update(mut board, 7, update)) is .Err(.InvalidToken)
+    let form = controller.parse("_csrf_token=csrf&revision=1&sky=Clear")?
+    assert (try report_target(board, form)) is .Err(.NotJoined)
+    assert observer_error(.NotJoined).status == 409
+}
+
+test "observer rendering is ordinary HTML and does not echo credentials after admission" {
+    let weather = Weather { root: "private", csrf: "private-token", sky: "Cloudy", revision: 5 }
+    let template = observer_template(r#"<link rel="stylesheet" href="{{url:stylesheet}}"><section {{attrs:panel}}><h1>{{heading}}</h1>{{html:controls}}</section>"#)?
+    let form = observer_page(template, weather, .Ready)?
+    assert form.as_str().contains(r#"<section data-report="form"><h1>Observer</h1>"#)
+    assert form.as_str().contains("/log/private/observer")
+    assert form.as_str().contains("private-token")
+    assert form.as_str().contains("Recorded Cloudy")
+    assert !form.as_str().contains("<script")
+    let receipt = observer_page(template, weather, .Queued)?
+    assert receipt.as_str().contains(r#"data-report="queued""#)
+    assert receipt.as_str().contains("Report queued")
+    assert !receipt.as_str().contains("private-token")
+    let scheduled = observer_page(template, weather, .Scheduled(5))?
+    assert scheduled.as_str().contains("Report scheduled in 5 seconds")
+    assert !scheduled.as_str().contains("private-token")
+    let stopped = observer_page(template, weather, .Cancelled)?
+    assert stopped.as_str().contains("Scheduled report cancelled.")
+    assert !stopped.as_str().contains("private-token")
+}
+
+test "an incompatible observer template fails at startup before a form is rendered" {
+    let missing = try observer_template("<h1>{{heading}}</h1>")
+    assert missing is .Err(.Unknown("stylesheet"))
+    let wrong = try observer_template("<h1>{{heading}}</h1><div {{attrs:panel}}>{{controls}}</div><p>{{url:stylesheet}}</p>")
+    assert wrong is .Err(.WrongType { name: "controls", expected: .Text, actual: .Html })
+}
+
+test "an observer may choose only one supported report delay" {
+    assert report_delay(controller.parse("sky=Cloudy")?)? == 0
+    assert report_delay(controller.parse("delay=0")?)? == 0
+    assert report_delay(controller.parse("delay=5")?)? == 5
+    assert report_delay(controller.parse("delay=60")?)? == 60
+    for raw in ["delay=5&delay=0", "delay=1", "delay=61", "delay=", "delay=-1"] {
+        let form = controller.parse(raw)?
+        assert (try report_delay(form)) is .Err(.InvalidPatch)
+    }
+}

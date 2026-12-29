@@ -1,0 +1,121 @@
+namespace phxboard
+
+priv fn count_request(
+    action: str, attempt: u64 = 0, token: str = "csrf", target: u64 = 4,
+) -> channels.Message {
+    let payload = std.json.object()
+    payload.push("type", .Str { value: "form" })
+    payload.push("event", .Str { value: "count-species" })
+    payload.push("value", .Str { value: "_csrf_token=$token&attempt=$attempt&tally=$action" })
+    payload.push("cid", std.json.Value.from_u64(target))
+    channels.Message { topic: "lv:private", event: "event", payload: payload.finish() }
+}
+
+priv fn tally_state(board: Board) -> Counts fails { pulse.Error } {
+    let .Some(report) = board.summary else { fail .MissingKey }
+    report.session.state().tally.clone()
+}
+
+priv fn count_notice(attempt: u64) -> channels.Message {
+    channels.Message {
+        topic: "lv:private", event: "species-counted", payload: count_notice_body(attempt),
+    }
+}
+
+test "a native count groups names, escapes table contents and rejects ambiguous form submissions" {
+    let board = mount("private", "csrf", "ticket")?
+    let _ = apply(mut board, .Record("BROWN PELICAN"))?
+    let _ = apply(mut board, .Record("<Egret> & tern"))?
+    let result = count_species(count_snapshot(board, 0))
+    assert result.tally.status == "4 distinct species across 5 sightings."
+    assert result.tally.table.as_str().contains("&lt;Egret&gt; &amp; tern")
+    assert result.tally.table.as_str().contains("BROWN PELICAN</th><td>2")
+    assert !result.tally.table.as_str().contains("Brown pelican")
+    let post = controller.parse("_csrf_token=csrf&tally=start")?
+    assert native_count(board, post, .Native).status == 200
+    let invalid = controller.parse("_csrf_token=invalid&tally=start")?
+    assert native_count(board, invalid, .Native).status == 403
+    let mixed = controller.parse("_csrf_token=csrf&tally=start&mark=star:false:bird-1")?
+    assert native_count(board, mixed, .Native).status == 409
+    assert board.summary.is_none()
+}
+
+test "count completion consumes one private result after concurrent edits and leaves the review stream alone" {
+    let board = mount("private", "csrf", "ticket")?
+    let _ = summary_join(mut board)?
+    let jobs = pulse.Jobs.new<SurveyWork, SurveyAnswer>(1, 100)?
+    defer jobs.release()
+    let begin = count_request("start")
+    let _ = count_submit(mut board, jobs, begin, .None, 1)?
+    let ticket = pending_count(board) ?? fail pulse.Error.MissingKey
+    assert jobs.state(ticket) == .Queued && counts_pending(tally_state(board)?)
+    let wake = count_notice(1)
+    let notice = channels.Push { event: wake.event.clone(), payload: channels.Payload.json(wake.payload) }
+    assert notice.application()
+    assert (try summary_event(mut board, wake, "")) is .Err(.InvalidPatch)
+    assert (try count_ready(mut board, jobs, wake, 2)) is .Err(.InvalidPatch)
+    let _ = count_submit(mut board, jobs, count_request("check", 1), .None, 2)?
+    assert counts_pending(tally_state(board)?)
+    let _ = summary_event(mut board, star_request("_csrf_token=csrf&mark=star:false:bird-1"), "")?
+    assert counts_pending(tally_state(board)?) && pending_count(board) == .Some(ticket)
+    assert jobs.step({ _, input => survey_run(input) })
+    assert (try count_ready(mut board, jobs, count_notice(2), 4)) is .Err(.InvalidPatch)
+    let pushed = count_ready(mut board, jobs, wake, 5)?
+    assert pushed.pushes.len() == 1 && pushed.pushes[0].event == "diff"
+    assert counts_status(tally_state(board)?) == "3 distinct species across 3 sightings."
+    assert pending_count(board).is_none() && jobs.len() == 0
+    assert (try count_ready(mut board, jobs, wake, 6)) is .Err(.MissingKey)
+    let _ = count_submit(mut board, jobs, count_request("cancel", 1), .None, 7)?
+    assert counts_status(tally_state(board)?) == "3 distinct species across 3 sightings."
+}
+
+test "count admission, cancellation and late notifications are scoped to the current attempt" {
+    let board = mount("private", "csrf", "ticket")?
+    let _ = summary_join(mut board)?
+    let jobs = pulse.Jobs.new<SurveyWork, SurveyAnswer>(1, 100)?
+    defer jobs.release()
+    let forged = count_request("start", 0, "bad")
+    let other = count_request("start", 0, "csrf", 3)
+    assert (try count_submit(mut board, jobs, forged, .None, 1)) is .Err(.InvalidToken)
+    assert (try count_submit(mut board, jobs, other, .None, 1)) is .Err(.InvalidPatch)
+    assert jobs.len() == 0
+    let busy = jobs.start(.Count(count_snapshot(board, 77)), 2)?
+    let _ = count_submit(mut board, jobs, count_request("start"), .None, 3)?
+    assert counts_status(tally_state(board)?).contains("busy") && pending_count(board).is_none()
+    assert jobs.cancel(busy) && jobs.step({ _, input => survey_run(input) })
+    let _ = count_submit(mut board, jobs, count_request("start", 1), .None, 4)?
+    let first = pending_count(board) ?? fail pulse.Error.MissingKey
+    let _ = count_submit(mut board, jobs, count_request("cancel", 2), .None, 5)?
+    assert counts_status(tally_state(board)?) == "Count cancelled." && jobs.state(first) == .Gone
+    assert jobs.step({ _, input => survey_run(input) })
+    let _ = count_submit(mut board, jobs, count_request("start", 2), .None, 6)?
+    let second = pending_count(board) ?? fail pulse.Error.MissingKey
+    let stale = count_request("cancel", 2)
+    assert (try count_submit(mut board, jobs, stale, .None, 7)) is .Err(.InvalidPatch)
+    assert jobs.step({ _, input => survey_run(input) })
+    assert (try count_ready(mut board, jobs, count_notice(2), 8)) is .Err(.InvalidPatch)
+    assert jobs.state(second) == .Ready
+    cancel_count(jobs, pending_count(board))
+    assert jobs.state(second) == .Gone
+}
+
+test "manual retrieval handles missing notifications, expiry and a changed log" {
+    let board = mount("private", "csrf", "ticket")?
+    let _ = summary_join(mut board)?
+    let jobs = pulse.Jobs.new<SurveyWork, SurveyAnswer>(1, 10)?
+    defer jobs.release()
+    let _ = count_submit(mut board, jobs, count_request("start"), .None, 1)?
+    assert jobs.step({ _, input => survey_run(input) })
+    let _ = count_submit(mut board, jobs, count_request("check", 1), .None, 2)?
+    let first = tally_state(board)?
+    assert first.result.value() is .Some(complete) && complete.table.as_str().contains("Snowy egret")
+    let _ = count_submit(mut board, jobs, count_request("start", 1), .None, 3)?
+    assert jobs.step({ _, input => survey_run(input) })
+    let _ = apply(mut board, .Record("Heron"))?
+    let _ = count_submit(mut board, jobs, count_request("check", 2), .None, 4)?
+    assert counts_status(tally_state(board)?).contains("changed") && tally_state(board)?.result.value().is_none()
+    let _ = count_submit(mut board, jobs, count_request("start", 2), .None, 5)?
+    assert jobs.step({ _, input => survey_run(input) })
+    let _ = count_submit(mut board, jobs, count_request("check", 3), .None, 15)?
+    assert counts_status(tally_state(board)?).contains("expired") && jobs.len() == 0
+}

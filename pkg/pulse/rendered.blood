@@ -1,0 +1,101 @@
+/// A strict HTML interpolation with optional wire-level change boundaries.
+/// The complete, sealed body is still authoritative for all transports.
+namespace pulse
+
+/// Adjacent substitutions can share one slot. These are byte offsets into
+/// the final escaped HTML, never offsets into an application's input.
+@derive(Copy, Eq, Show)
+pub struct Slot {
+    pub start: u32
+    pub end: u32
+}
+
+pub const MAX_SLOTS: u64 = 64
+
+pub struct Rendered {
+    priv markup: html.Html
+    priv slots: Split = Split {}
+}
+
+pub fn Rendered.html(output: Rendered) -> view html.Html { output.markup }
+pub fn Rendered.slots(output: Rendered) -> [Slot] { output.slots.ranges.view_of() }
+
+/// Locate the literal separators in a *finished* interpolation. The standard
+/// HTML package remains responsible for all parsing and escaping. A separator
+/// appearing within a substitution can change the split, never the bytes.
+/// The receiver always gets either the full split or the differences from
+/// another split with exactly identical static fragments.
+priv fn locate_slots(body: [u8], literals: [u8], cuts: [u64]) -> Vec<Slot> {
+    if cuts.is_empty() || cuts.len() > MAX_SLOTS || body.len() > 4294967295 { return [] }
+    // Validate all offsets before any slicing, including boundaries between
+    // UTF-8 code points. Adjacent interpolations have the same offset.
+    let prior = 0u64
+    for cut in cuts {
+        if cut < prior || cut > literals.len() { return [] }
+        if cut < literals.len() && (literals[cut] & 192) == 128 { return [] }
+        prior = cut
+    }
+    let prefix = literals[0..cuts[0]]
+    let suffix = literals[prior..literals.len()]
+    if !std.bytes.starts_with(body, prefix) || !std.bytes.ends_with(body, suffix) { return [] }
+    let last = body.len() - suffix.len()
+    let cursor = prefix.len()
+    if cursor > last { return [] }
+    let slots = Vec.with_capacity<Slot>(cuts.len())
+    for i in 1..cuts.len() {
+        let literal = literals[cuts[i - 1]..cuts[i]]
+        if literal.len() == 0 { continue }
+        let end = std.bytes.find(body, cursor, last, literal)
+        if end == last { return [] }
+        slots.push(Slot { start: cursor.to_u32(), end: end.to_u32() })
+        cursor = end + literal.len()
+    }
+    slots.push(Slot { start: cursor.to_u32(), end: last.to_u32() })
+    slots
+}
+
+/// Accept only sealed HTML. Literal hints that don't reproduce the body
+/// fall back to one ordinary region. No external markup can enter here.
+/// The cuts are UTF-8 byte positions of the holes within the concatenated
+/// literal text. A malformed hint is ignored as a unit.
+pub fn Rendered.split(move markup: html.Html, literals: str, cuts: [u64]) -> Rendered {
+    let slots = locate_slots(markup.as_str(), literals, cuts)
+    Rendered { markup, slots: Split { ranges: slots } }
+}
+
+/// Use bounded scratch bytes for the same literal hints. Invalid UTF-8
+/// falls back to the original unsplit body. The bytes only provide
+/// offsets, never markup to display.
+pub fn Rendered.split_bytes(move markup: html.Html, literals: [u8], cuts: [u64]) -> Rendered {
+    if !std.bytes.is_valid_utf8(literals) { return Rendered { markup } }
+    let slots = locate_slots(markup.as_str(), literals, cuts)
+    Rendered { markup, slots: Split { ranges: slots } }
+}
+
+/// Retain the split only after the ordinary frame admission checks pass.
+pub fn Frame.add_rendered(mut frame: Frame, key: str, move body: Rendered) fails { Error } {
+    let Rendered { markup, slots } = move body
+    frame.add(key, move markup)?
+    replace_slots(mut frame, key, move slots)
+}
+
+pub fn Frame.has_slots(frame: Frame) -> bool { !frame.slots.is_empty() }
+
+pub fn Frame.slots(frame: Frame, key: str) -> Option<[Slot]> from { frame } {
+    if frame.slots.is_empty() { return .None }
+    let slots = frame.slots.get_view_str(key)?
+    .Some(slots.ranges.view_of())
+}
+
+priv fn replace_slots(mut frame: Frame, key: str, move slots: Split) {
+    if fit_slots(mut slots, frame.limits.max_slots_per_region) {
+        frame.slots.insert_str_view(key, move slots)
+    } else if !frame.slots.is_empty() {
+        let _ = frame.slots.remove(key)
+    }
+}
+
+pub fn Component.rendered<S>(move state: S, draw: S -> Rendered fails E) -> Component<S> fails E {
+    let Rendered { markup, slots } = draw(state)?
+    Component<S> { state, markup, slots }
+}

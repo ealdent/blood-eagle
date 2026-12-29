@@ -1,0 +1,49 @@
+namespace socket
+
+test "public upgrade errors have bounded unique selectors and typed challenge headers" {
+    let options = Options {}
+    let body = std.text.join(Vec.filled<str>(1024, "α"), "")
+    for i in 0..16 {
+        options.websocket_errors.push(WebSocketError { code: i.to_u16(), text: body.clone() })
+    }
+    options.validate()?
+    options.websocket_errors.push(WebSocketError { code: 16 })
+    assert (try options.validate()).err() == .Some(.InvalidRefusal)
+    options.websocket_errors = [WebSocketError { code: 1 }, WebSocketError { code: 1, status: .Bearer }]
+    assert (try options.validate()).err() == .Some(.InvalidRefusal)
+    options.websocket_errors = [WebSocketError { code: 1, text: "${body}x" }]
+    assert (try options.validate()).err() == .Some(.InvalidRefusal)
+    for seconds in [0u32, 86401u32] {
+        options.websocket_errors = [WebSocketError { code: 1, status: .RateLimited(seconds) }]
+        assert (try options.validate()).err() == .Some(.InvalidRefusal)
+    }
+}
+
+test "pending application refusal cannot replace a timeout or reveal a poll token" {
+    provide { DeferredConnect, Access(true), std.sys.Random.Fixed } {
+        let error = WebSocketError { code: 7, status: .RateLimited(19), text: "Wait for a seat" }
+        let server = start(Options { websocket_errors: [error], handshake_ms: 20 })
+        for timeout in [false, true] {
+            let c = Client { fd: 1, token: 12, timer: 0, until_ms: 100 }
+            channel_request(mut server, mut c, handshake_request(true)?, PathMatch { transport: .WebSocket }, tick(2))
+            assert c.mode == .Authorizing && c.tx.is_empty()
+            assert server.hub.complete_connect(c.ticket, .Refuse(7))
+            finish_handshake(mut server, mut c, tick(if timeout { 22 } else { 21 }))
+            let wire = std.bytes.to_str(c.tx)?
+            assert wire.starts_with(if timeout { "HTTP/1.1 503" } else { "HTTP/1.1 429" })
+            assert wire.ends_with("Wait for a seat") == !timeout
+            assert wire.contains("Retry-After: 19") == !timeout
+            assert !wire.contains("session=reader") && !wire.contains("101 Switching")
+            assert c.mode == .Closing && c.ticket == 0 && server.handshakes.is_empty()
+        }
+        let .Waiting(poll) = server.begin_poll(1, handshake_request(false)?, tick(30)) else {
+            fail std.Malformed { at: 0 }
+        }
+        assert server.hub.complete_connect(3, .Refuse(7))
+        let .Some(result) = server.take_poll(mut poll, tick(31)) else { fail std.Malformed { at: 1 } }
+        let body = std.bytes.to_str(result.body.as_bytes())?
+        assert body.contains("\"status\":403,\"token\":\"\"") && !body.contains("Wait for a seat")
+        assert server.hub.pending_connects() == 0 && server.hub.count() == 0
+        assert server.verifying_polls == 0 && server.sessions.is_empty()
+    }
+}

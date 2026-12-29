@@ -1,0 +1,113 @@
+namespace socket
+
+// These are application records inside the authenticated, ordered private
+// mesh lane. Each request ID belongs to one peer and connection epoch.
+priv const POLL_REQUEST: u8 = 1
+priv const POLL_REPLY: u8 = 2
+priv const POLL_CANCEL: u8 = 3
+priv const CALL_HEAD: u64 = 17
+priv const ANSWER_HEAD: u64 = 11
+
+/// The public node label is only a routing hint. Preserve all random
+/// bytes of the bearer token and check the full token at its owner.
+priv fn token_owner(token: str) -> Option<u64> {
+    let split = token.find(".") ?? return .None
+    if split == 0 || split > 20 || token.byte(0) == '0' ||
+        token.len() != split + 1 + std.enc.base64_encoded_len(POLL_TOKEN_BYTES, .UrlNoPad) { return .None }
+    for i in 0..split { if !std.text.is_ascii_digit(token.byte(i)) { return .None } }
+    for i in split + 1..token.len() {
+        let b = token.byte(i)
+        if b != '-' && b != '_' && !std.text.is_ascii_digit(b) &&
+            !(b >= 'a' && b <= 'z') && !(b >= 'A' && b <= 'Z') { return .None }
+    }
+    .Some(std.num.parse_u64(token[0..split]) ?? return .None)
+}
+
+priv fn poll_token_bytes(owner: u64) -> u64 {
+    let size = std.enc.base64_encoded_len(POLL_TOKEN_BYTES, .UrlNoPad)
+    if owner == 0 { return size }
+    let label = "$owner"
+    size + label.len() + 1
+}
+
+priv fn route_header(mut wire: std.bytes.Bytes, key: str, value: str) {
+    wire.push_str(key)
+    wire.push_str(": ")
+    wire.push_str(value)
+    wire.push_str("\r\n")
+}
+
+/// Rebuild a single request from the authorized socket metadata. Never
+/// copy a raw receive buffer, pipelined bytes, trailers or hop headers.
+priv fn encode_call(info: channels.Connect, req: http.Request, ticket: u64, cap: u64, maximum: u64)
+    -> Option<Vec<u8>> {
+    let input = req.body_bytes()
+    if input.len() > maximum || info.target.len() > maximum { return .None }
+    let wire = std.bytes.Bytes.new()
+    wire.push_byte(POLL_REQUEST)
+    wire.push_u64_be(ticket)
+    wire.push_u64_be(std.num.min(cap, maximum - ANSWER_HEAD))
+    wire.push_str(if req.method() == .Post { "POST " } else { "GET " })
+    wire.push_str(info.target)
+    wire.push_str(" HTTP/1.1\r\n")
+    let keys = info.headers.keys_view()
+    let values = info.headers.values_view()
+    for i in 0..keys.len() {
+        if keys[i].len() + values[i].len() + 4 > maximum.saturating_sub(wire.len()) { return .None }
+        route_header(mut wire, keys[i], values[i])
+    }
+    for name in ["x-phoenix-longpoll-token", "content-type"] {
+        if !info.headers.contains(name) && req.header(name) is .Some(value) {
+            if value.len() + name.len() + 4 > maximum.saturating_sub(wire.len()) { return .None }
+            route_header(mut wire, name, value)
+        }
+    }
+    if req.method() == .Post || !input.is_empty() {
+        wire.push_str("Content-Length: ")
+        wire.push_u64(input.len())
+        wire.push_str("\r\n")
+    }
+    wire.push_str("\r\n")
+    if wire.len() + input.len() > maximum { return .None }
+    wire.push_bytes(input)
+    .Some(wire.into_vec())
+}
+
+/// Check the exact single-request boundary again at the receiving end.
+/// Only a resumption bearing a token for this owner can enter begin_poll.
+priv fn decode_call(move data: Vec<u8>, options: Options, owner: u64) -> Option<http.Request> {
+    if data.len() <= CALL_HEAD { return .None }
+    data.consume(CALL_HEAD)
+    let wire = std.bytes.Bytes.from_vec(move data)
+    let scan = 0u64
+    let limits = http.ConnLimits {
+        max_head: options.http_head_bytes, max_headers: options.http_headers, max_body: options.http_body_bytes,
+    }
+    let .Whole { req } = http.next_request_with_limits(wire.view_of(), mut scan, limits) else { return .None }
+    if req.head.chunked || req.head.upgrade || req.head.expect_continue || req.wire_len() != wire.len() ||
+        req.body.off.to_u64() > options.http_head_bytes || req.head.header_count.to_u64() > options.http_headers ||
+        (req.head.method != .Post && req.head.method != .Get) { return .None }
+    let request = http.Request.from_wire(req, move wire)
+    let query = std.bytes.to_str(request.query()) ?? return .None
+    let fields = http.Form.parse(query)
+    let param = http.Form.get_cloned(fields, "token") ?? ""
+    let token = request.header("x-phoenix-longpoll-token") ?? param.clone()
+    if token_owner(token) != .Some(owner) { return .None }
+    .Some(move request)
+}
+
+priv fn poll_cancel(ticket: u64) -> Vec<u8> {
+    let wire = std.bytes.Bytes.with_capacity(9)
+    wire.push_byte(POLL_CANCEL)
+    wire.push_u64_be(ticket)
+    wire.into_vec()
+}
+
+priv fn answer_frame(ticket: u64, status: u16, body: [u8]) -> Vec<u8> {
+    let wire = std.bytes.Bytes.with_capacity(ANSWER_HEAD + body.len())
+    wire.push_byte(POLL_REPLY)
+    wire.push_u64_be(ticket)
+    wire.push_u16_be(status)
+    wire.push_bytes(body)
+    wire.into_vec()
+}

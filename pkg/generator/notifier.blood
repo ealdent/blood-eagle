@@ -1,0 +1,135 @@
+namespace generator
+
+priv fn notifier_name(f: Feature) -> str { "${snake(f.context)}_${snake(f.model)}" }
+
+priv fn validate_notifier(previous: Project, f: Feature) fails { Error } {
+    if !allowed_type(f.context) || !allowed_type(f.model) { fail reject("expected CONTEXT MODEL [EVENT ...]") }
+    if !f.plural.is_empty() || !f.fields.is_empty() || f.options.is_empty() || f.options.len() > 32 {
+        fail reject("expected 1 to 32 notification events")
+    }
+    let events: Set<str> = Set.new()
+    for event in f.options {
+        if !identifier(event) || !events.insert(event.clone()) { fail reject("invalid or repeated event $event") }
+    }
+    for other in previous.features {
+        if other.kind != "notifier" { continue }
+        if notifier_name(other) == notifier_name(f) || "${other.context}${other.model}" == "${f.context}${f.model}" {
+            fail reject("notifier already exists")
+        }
+    }
+}
+
+priv fn notifier_source(p: Project, f: Feature, text: str) -> str {
+    template(text.replace("@notice@", "${f.context}${f.model}").replace("@method@", notifier_name(f)), p, f)
+}
+
+// Keep the same ownership checks for both development formats.
+priv fn outbox_writer() -> str {
+    r#"        // A file readable only by this process can still be public if the
+        // same process serves its directory through the static handler.
+        if root.trim().is_empty() { fail @notice@Delivery.Unavailable }
+        let public = std.sys.Fs.resolve("priv/static") ?? fail @notice@Delivery.Unavailable
+        let target = std.sys.Fs.resolve(root) ?? fail @notice@Delivery.Unavailable
+        if target == public || std.path.is_under_in(std.path.host_flavor(), target, public) {
+            fail @notice@Delivery.Unavailable
+        }
+        if !(std.sys.Fs.exists(root) ?? fail @notice@Delivery.Unavailable) {
+            let parent = std.path.parent(root) ?? "."
+            std.sys.Fs.make_dir_all(parent) ?? fail @notice@Delivery.Unavailable
+            // Two first deliveries can race to create the same directory.
+            std.sys.Fs.create_dir_mode(root, 448) catch {
+                std.sys.IoError { kind: .Exists, .. } => {
+                    let existing = std.sys.Fs.resolve(root) ?? fail @notice@Delivery.Unavailable
+                    if existing != target { fail @notice@Delivery.Unavailable }
+                },
+                _ => fail @notice@Delivery.Unavailable,
+            }
+        }
+        let dir = std.sys.Fs.stat(root) ?? fail @notice@Delivery.Unavailable
+        if dir.kind != .Dir || (!(std.os.target() is .Windows) && (dir.mode & 63u16) != 0) {
+            fail @notice@Delivery.Unavailable
+        }
+        let path = std.path.join(target, "$name.@format@")
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 384) ?? fail @notice@Delivery.Unavailable
+        errdefer std.sys.Fs.remove(path) ?? ()
+        defer std.sys.Fs.close(move file) ?? ()
+        std.sys.Fs.write_all(file, @payload@) ?? fail @notice@Delivery.Unavailable"#
+}
+
+priv fn add_notifier(mut plan: Plan, p: Project, f: Feature) {
+    let source = r#"namespace @app@
+
+@derive(std.Json, Eq)
+priv struct @notice@Message {
+    address: str,
+    subject: str,
+    body: str,
+}
+
+@derive(Copy, Eq, Show)
+priv enum @notice@Delivery { Invalid, Unavailable }
+
+/// Supply an application delivery layer in production. Keep messages and
+/// recipient addresses out of logs and observers.
+priv shareable service @notice@Notifier {
+    fn deliver(message: @notice@Message) fails { @notice@Delivery }
+}
+
+/// One local JSON file per message. This development adapter never sends
+/// mail and refuses to overwrite a prior delivery.
+priv layer @notice@Outbox(root: str): @notice@Notifier needs { std.sys.Fs, std.sys.Random } {
+    fn deliver(message: @notice@Message) fails { @notice@Delivery } {
+        if message.address.trim().is_empty() || message.address.len() > 320 || message.address.contains("\r")
+            || message.address.contains("\n") || message.subject.contains("\n") || message.subject.contains("\r")
+            || message.subject.is_empty() || message.subject.len() > 255 || message.body.len() > 65536 {
+            fail @notice@Delivery.Invalid
+        }
+        let random = std.sys.Random.bytes(18) ?? fail @notice@Delivery.Unavailable
+        let name = std.enc.base64_str(random, .UrlNoPad)
+@write@
+    }
+}
+"#
+    let event_source = r#"
+priv fn @method@_@event@(address: str, body: str) needs { @notice@Notifier } fails { @notice@Delivery } {
+    @notice@Notifier.deliver(@notice@Message { address: address.clone(), subject: "@subject@", body: body.clone() })?
+}
+"#
+    let output = source.replace("@write@", outbox_writer().replace("@format@", "json").replace("@payload@", "std.json.encode(message)"))
+    if f.delivery == "mailer" {
+        output = output.replace("Delivery { Invalid, Unavailable }", "Delivery { Invalid, Unavailable, Rejected, Unconfirmed }")
+        output.push(notifier_mailer())
+    }
+    for event in f.options {
+        output.push(event_source.replace("@event@", event).replace("@subject@", label(event)))
+    }
+    let tests = r#"namespace @app@
+
+test "@context@ @model@ notices use a replaceable outbox and never overwrite one another" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs, @notice@Outbox("priv/static/mail") } {
+            assert (try @method@_@event@("reader@example.test", "Private")) == .Err(@notice@Delivery.Unavailable)
+            assert !std.sys.Fs.exists("priv/static/mail")?
+        }
+        provide { std.sys.MemFs, @notice@Outbox("/mail") } {
+            @method@_@event@("reader@example.test", "First")?
+            @method@_@event@("reader@example.test", "Second")?
+            assert (try @method@_@event@("bad\naddress", "ignored")) == .Err(@notice@Delivery.Invalid)
+            let files = std.sys.Fs.list("/mail")?
+            assert files.len() == 2
+            for file in files {
+                let text = std.sys.Fs.read_text(std.path.join("/mail", file.name))?
+                let message = std.json.decode<@notice@Message>(text)?
+                assert message.address == "reader@example.test" && message.subject == "@subject@"
+                assert message.body == "First" || message.body == "Second"
+            }
+        }
+    }
+}
+"#
+    if f.delivery == "mailer" { tests.push(notifier_mailer_tests()) }
+    let sample = tests.replace("@event@", f.options[0]).replace("@subject@", label(f.options[0]))
+    let key = notifier_name(f)
+    plan.create(p.file("${key}_notifier.blood"), notifier_source(p, f, output))
+    plan.create(p.file("${key}_notifier_tests.blood"), notifier_source(p, f, sample))
+}

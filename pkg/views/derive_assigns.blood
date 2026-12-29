@@ -1,0 +1,128 @@
+namespace views
+
+priv fn assign_field(schema: std.meta.Schema, field: std.meta.Field)
+    -> (Hole, std.meta.Def) fails { std.meta.Refused } {
+    if std.meta.is_str(schema, field.ty) {
+        return (Hole.Text, std.meta.declared_use(schema, "views.AssignWriter.text")?)
+    }
+    if std.meta.is_instance(schema, field.ty, "html.Html", 0) {
+        return (Hole.Html, std.meta.declared_use(schema, "views.AssignWriter.markup")?)
+    }
+    if std.meta.is_instance(schema, field.ty, "html.Url", 0) {
+        return (Hole.Url, std.meta.declared_use(schema, "views.AssignWriter.url")?)
+    }
+    if std.meta.is_instance(schema, field.ty, "html.Attrs", 0) {
+        return (Hole.Attrs, std.meta.declared_use(schema, "views.AssignWriter.attrs")?)
+    }
+    fail std.meta.Refused {
+        field: field.name.clone(), reason: "expected str, html.Html, html.Url or html.Attrs",
+    }
+}
+
+// Literal declarations and external files share one parser. Keep the
+// HTML interpolator in Template.compile_trusted for the startup check.
+// The Blood 0.0.25 evaluator refuses raw memory operations on that path.
+// The compiler reports the hole, never the whole layout or any data.
+priv fn embedded_error(reason: TemplateError) -> std.meta.Refused {
+    let message = match reason {
+        .SourceTooLarge => "embedded template is too large",
+        .TooManyHoles => "embedded template has too many holes",
+        .InvalidHole { offset } => "invalid template hole at byte $offset",
+        .Conflict { name } => "template hole '$name' has conflicting kinds",
+        .Missing { name } => "no field for template hole '$name'",
+        .Unknown { name } => "no template hole for field '$name'",
+        .Duplicate { name } => "duplicate field for template hole '$name'",
+        .WrongType { name, .. } => "wrong field type for template hole '$name'",
+        .Markup(_) => "invalid HTML context in embedded template",
+    }
+    std.meta.Refused { field: "", reason: message }
+}
+
+priv fn assign_variant(kind: Hole) -> str {
+    match kind { .Text => "Text", .Html => "Html", .Url => "Url", .Attrs => "Attrs" }
+}
+
+priv fn check_embedded(source: str, shape: [(str, Hole)]) fails { std.meta.Refused } {
+    let template = parse_template(source, TemplateLimits {}) catch { err => fail embedded_error(err) }
+    template.check(shape) catch { err => fail embedded_error(err) }
+}
+
+// Generate a schema visitor and an ordinal switch. The application can
+// change the order or reuse a field in a trusted template without a rebuild.
+priv fn assign_plan(schema: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    std.meta.check_target_non_generic(schema, "views.Assigns")?
+    let fields = match std.meta.def_info(schema, schema.target).shape {
+        .Struct { linear: false, fields } => fields,
+        _ => fail std.meta.Refused { field: "", reason: "views.Assigns requires a non-linear struct" },
+    }
+    if std.meta.is_positional(fields.view_of()) {
+        fail std.meta.Refused { field: "", reason: "views.Assigns requires named fields" }
+    }
+    let attrs = std.meta.def_attrs(schema, schema.target)
+    if std.meta.has_attr(attrs, "name")? {
+        fail std.meta.Refused { field: "", reason: "put @views.Assigns(name: ...) on a field" }
+    }
+    let source: Option<str> = if std.meta.has_attr(attrs, "template")? {
+        .Some(std.meta.attr_str(attrs, "template", "")?)
+    } else { .None }
+    let shape: Vec<(str, Hole)> = []
+    let add = std.meta.declared_use(schema, "views.AssignFields.add")?
+    let kind = std.meta.declared_use(schema, "views.Hole")?
+    let b = std.meta.builder(schema)
+    let spec = std.meta.param(mut b, 0)
+    let record = std.meta.param(mut b, 0)
+    let which = std.meta.param(mut b, 1)
+    let output = std.meta.param(mut b, 2)
+    let names: Vec<str> = []
+    let describe: Vec<std.meta.Expr> = []
+    let cases: Vec<std.meta.MatchArm> = []
+    for i in 0..fields.len() {
+        let field = fields[i]
+        if std.meta.has_attr(field.attrs, "template")? {
+            fail std.meta.Refused { field: field.name.clone(), reason: "put @views.Assigns(template: ...) on the struct" }
+        }
+        let name = std.meta.attr_str(field.attrs, "name", field.name)?
+        if !hole_name(name) {
+            fail std.meta.Refused { field: field.name.clone(), reason: "invalid template field name" }
+        }
+        if names.contains(name) {
+            fail std.meta.Refused { field: field.name.clone(), reason: "duplicate template field name" }
+        }
+        let (field_kind, write) = assign_field(schema, field)?
+        if source.is_some() { shape.push((name.clone(), field_kind)) }
+        let variant = assign_variant(field_kind)
+        let label = std.meta.str_lit(mut b, name)
+        let tag = std.meta.enum_unit(mut b, kind, variant)
+        describe.push(std.meta.fn_call(mut b, add, [
+            std.meta.inout_arg(spec), std.meta.read_arg(label), std.meta.read_arg(tag),
+        ]))
+        let member = std.meta.field_expr(mut b, record, field.name)
+        let send = std.meta.fn_call(mut b, write, [std.meta.inout_arg(output), std.meta.read_arg(member)])
+        let ordinal = std.meta.push_pat(mut b, .U64 { value: i })
+        cases.push(std.meta.arm(mut b, ordinal, send))
+        names.push(move name)
+    }
+    let fallback = std.meta.wild_pat(mut b)
+    let unit = std.meta.unit(mut b)
+    cases.push(std.meta.arm(mut b, fallback, unit))
+    let plan = std.meta.block_stmts(mut b, describe)
+    let select = std.meta.match_expr(mut b, which, cases)
+    let methods: Vec<std.meta.ImplFn> = [
+        std.meta.ImplFn { name: "describe", overflow: .Default, body: plan },
+        std.meta.ImplFn { name: "write_field", overflow: .Default, body: select },
+    ]
+    if source is .Some(text) {
+        check_embedded(text, shape)?
+        methods.push(std.meta.ImplFn {
+            name: "source", overflow: .Default, body: std.meta.str_lit(mut b, text),
+        })
+    }
+    std.meta.emit(b, methods)
+}
+
+@budget(max_steps: 2000000)
+pub fn derive_assigns(schema: std.meta.Schema) -> std.meta.DerivePlan {
+    assign_plan(schema) catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason },
+    }
+}

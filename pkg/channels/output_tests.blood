@@ -1,0 +1,61 @@
+namespace channels
+
+priv layer InvalidOutput: SocketHandler {
+    fn connect(req: Connect) -> Option<str> { .Some(req.target.clone()) }
+    fn join(_id: u64, who: str, m: Message) -> Join {
+        let presence = Tracking { key: who.clone() }
+        let response = if m.topic == "array" { Payload.json<Vec<u64>>([1u64, 2]) } else { Payload.binary([12]) }
+        let events: Vec<Push> = if m.topic == "bad" { [Push { event: "" }] } else { [] }
+        Join { accept: true, response, pushes: events, presence: .Some(move presence) }
+    }
+    fn after_join(_id: u64, _identity: str, _msg: Message) { assert false }
+    fn handle(_id: u64, _identity: str, _msg: Message) -> Action { Action {} }
+    fn leave(_id: u64, _identity: str, _topic: str) {}
+}
+
+test "unsupported or malformed join output cannot leave a subscribed socket or visible presence" {
+    provide { InvalidOutput } {
+        let h = Hub.new(Limits {})
+        assert h.watch_presence(PresenceWatch { topics: ["array", "bad", "binary"] })
+        let legacy = h.connect(Connect { target: "reader", serializer: .V1 })?
+        let frame = r#"{"topic":"binary","event":"phx_join","ref":"1","payload":{}}"#
+        assert h.receive(legacy, frame, false) == .Accepted
+        assert next_text(mut h, legacy).contains("binary replies require version 2")
+        assert !h.joined(legacy, "binary") && h.presence_state("binary").is_empty()
+        let id = h.connect(Connect { target: "modern" })?
+        assert h.receive(id, r#"["1","1","array","phx_join",{}]"#, false) == .Malformed
+        assert h.receive(id, r#"["1","1","bad","phx_join",{}]"#, false) == .Malformed
+        for room in ["array", "bad"] {
+            assert !h.joined(id, room) && h.presence_state(room).is_empty()
+        }
+        assert !h.has_presence_events() && h.pop(id).is_none() && h.pop(legacy).is_none()
+        assert h.disconnect(legacy) && h.disconnect(id) && !h.has_presence_events()
+    }
+}
+
+test "an invalid reply or late broadcast rejects action effects before private or public state changes" {
+    provide { Paint, Guard.Allow } {
+        let h = Hub.new(Limits {})
+        assert h.watch_presence(PresenceWatch { topics: ["room"] })
+        let id = h.connect(Connect { target: "reader" })?
+        assert h.receive(id, r#"["1","1","room","phx_join",{}]"#, false) == .Accepted
+        let _ = h.pop(id)
+        let message = Message { generation: 1, revision: 1, topic: "room", event: "delayed",
+            join_ref: .Some("1"), reply_ref: .Some("3") }
+        let malformed = Push { event: "bad", payload: Payload.json<Vec<u64>>([1u64]) }
+        let paint = Action {
+            reply: .Ok(Payload.json(1u64)), update_state: .Some(color("blue")),
+            tracking: .Track(Tracking { key: "reader" }),
+        }
+        assert h.complete(id, message, move paint) == .Malformed
+        let more = Action {
+            reply: .Ok(Payload.empty()), pushes: [Push { event: "premature" }],
+            update_state: .Some(color("green")), tracking: .Track(Tracking { key: "reader" }),
+            broadcast_from: [malformed],
+        }
+        assert h.complete(id, message, move more) == .Malformed
+        assert !h.has_presence_events() && h.presence_state("room").is_empty() && h.pop(id).is_none()
+        assert h.receive(id, r#"["1","4","room","read",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("red")
+    }
+}

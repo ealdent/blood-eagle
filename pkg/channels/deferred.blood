@@ -1,0 +1,137 @@
+namespace channels
+
+/// Preserve only the owner-issued generation and Phoenix correlation fields.
+/// An application queue can discard the original payload after handling it.
+pub fn Message.reference(m: Message) -> Message {
+    Message {
+        generation: m.generation, revision: m.revision,
+        join_ref: m.join_ref.clone(),
+        reply_ref: m.reply_ref.clone(),
+        topic: m.topic.clone(),
+        event: m.event.clone(),
+    }
+}
+
+/// Resolve the current accepted membership for a trusted owner. Use
+/// the returned reference for server events on this hub only. Keep it
+/// across a delay instead of looking up a possibly replaced join later.
+/// Like an after_join reference, it cannot acknowledge a client request.
+pub fn Hub.member_reference(h: Hub, peer: u64, topic: str) -> Option<Message> needs { Guard } {
+    let .Some(connection) = h.mail.peers.get_view(peer) else { return .None }
+    let .Some(binding) = connection.joins.get_view(topic) else { return .None }
+    if connection.full || !Guard.active(connection.identity) { return .None }
+    let revision = if h.states.get_view(binding.generation) is .Some(state) { state.revision } else { 0u64 }
+    .Some(Message {
+        generation: binding.generation, revision, join_ref: binding.reference.clone(),
+        topic: topic.clone(), event: "phx_join",
+    })
+}
+
+pub fn Hub.current(h: Hub, id: u64, message: Message) -> bool {
+    if message.generation == 0 { return false }
+    let .Some(peer) = h.mail.peers.get_view(id) else { return false }
+    let .Some(binding) = peer.joins.get_view(message.topic) else { return false }
+    binding.generation == message.generation &&
+        (message.join_ref.is_none() || message.join_ref == binding.reference)
+}
+
+/// Apply deferred effects on this hub's owner thread. A client may omit or
+/// reuse a join reference, so the server-generated lifetime is authoritative.
+/// A revoked session cannot broadcast, mutate presence or emit a reply.
+pub fn Hub.complete(mut h: Hub, id: u64, message: Message, move action: Action) -> Received
+    needs { SocketHandler, Guard } {
+    complete_deferred(mut h, id, message, .None, move action)
+}
+
+/// A worker handling a server message cannot reply to a client request.
+/// A notice also belongs to the original private group selection.
+pub fn Hub.complete_inbox(mut h: Hub, id: u64, message: Message, kind: InboxKind, move action: Action)
+    -> Received needs { SocketHandler, Guard } {
+    complete_deferred(mut h, id, message, .Some(kind), move action)
+}
+
+priv fn complete_deferred(mut h: Hub, id: u64, message: Message, inbox: Option<InboxKind>, move action: Action)
+    -> Received needs { SocketHandler, Guard } {
+    if !h.connected(id) { return .Offline }
+    if h.full(id) { return .Full }
+    if !h.current(id, message) || (inbox == .Some(.Notify) && !h.current_notification(id, message)) {
+        observe(mut h.mail, .Failure, id, message.topic, .Stale)
+        return .Ignored
+    }
+    if !h.active(id) {
+        observe(mut h.mail, .Failure, id, message.topic, .Session)
+        let _ = h.mail.changed.insert(id)
+        return .Ignored
+    }
+    if inbox.is_some() && (!(action.reply is .None) || message.reply_ref.is_some()) {
+        observe(mut h.mail, .Failure, id, message.topic, .Application)
+        return .Malformed
+    }
+    apply_action(mut h, id, message, move action, inbox.is_some()) ?? {
+        observe(mut h.mail, .Failure, id, message.topic, .Invalid)
+        return .Malformed
+    }
+    if h.full(id) { .Full } else { .Accepted }
+}
+
+priv fn payload_bytes(data: Payload) -> u64 {
+    if data.bytes is .Some(raw) { raw.len() } else { data.text.len() }
+}
+
+/// A worker can reject an oversized result before queuing it. These limits
+/// cover the action's data, independent of later transport framing and fanout.
+pub fn Action.fits(action: Action, bytes: u64, events: u64) -> bool {
+    let count = action.pushes.len().saturating_add(action.broadcasts.len()).saturating_add(action.broadcast_from.len())
+    if count > events { return false }
+    let size = match action.reply {
+        .None => 0u64,
+        .Ok(data) => payload_bytes(data),
+        .Error(data) => payload_bytes(data),
+    }
+    if size > bytes { return false }
+    if action.tracking is .Track(entry) {
+        size = size.saturating_add(entry.key.len()).saturating_add(wire_size(entry.meta))
+        if size > bytes { return false }
+    }
+    if action.tracking is .Patch(patch) {
+        size = size.saturating_add(patch.size())
+        if size > bytes { return false }
+    }
+    if action.update_subscriptions is .Some(topics) {
+        if topics.len() > events - count { return false }
+        count += topics.len()
+        for name in topics {
+            size = size.saturating_add(name.len())
+            if size > bytes { return false }
+        }
+    }
+    if action.update_info_groups is .Some(groups) {
+        if groups.len() > events - count { return false }
+        for name in groups {
+            size = size.saturating_add(name.len())
+            if size > bytes { return false }
+        }
+    }
+    if action.update_presence is .Some(meta) {
+        size = size.saturating_add(wire_size(meta))
+        if size > bytes { return false }
+    }
+    if action.update_assigns is .Some(assigns) {
+        size = size.saturating_add(wire_size(assigns))
+        if size > bytes { return false }
+    }
+    if action.update_state is .Some(values) {
+        size = size.saturating_add(wire_size(values))
+        if size > bytes { return false }
+    }
+    for push in action.pushes {
+        size = size.saturating_add(push.event.len()).saturating_add(payload_bytes(push.payload))
+    }
+    for push in action.broadcasts {
+        size = size.saturating_add(push.event.len()).saturating_add(payload_bytes(push.payload))
+    }
+    for push in action.broadcast_from {
+        size = size.saturating_add(push.event.len()).saturating_add(payload_bytes(push.payload))
+    }
+    size <= bytes
+}

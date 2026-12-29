@@ -1,0 +1,135 @@
+namespace gettext
+
+priv struct Translation {
+    single: Pattern,
+    multiple: Option<Pattern>,
+    forms: Vec<Pattern>,
+}
+
+priv struct Domain {
+    rule: Plurals,
+    entries: Map<str, Translation> = Map.new(),
+}
+
+/// Compile trusted source once and share the finished catalog among handlers.
+/// The locale is a value, independent of worker identity or task scheduling.
+pub struct Catalog {
+    priv language: str,
+    priv limits: Limits,
+    priv domains: Map<str, Domain> = Map.new(),
+}
+
+pub fn Catalog.new(language: str, limits: Limits = Limits {}) -> Catalog fails { Error } {
+    let _ = tag_for(language, 0)?
+    Catalog { language: language.replace("_", "-"), limits }
+}
+
+pub fn Catalog.language(catalog: Catalog) -> view str { catalog.language }
+pub fn Catalog.domains(catalog: Catalog) -> [str] { catalog.domains.keys_view() }
+
+priv fn valid_domain(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !alpha(b) && !digit(b) && b != '_' && b != '-' && b != '.' { return false }
+    }
+    true
+}
+
+/// Domain and context are independent parts of a message identity.
+pub struct Lookup {
+    pub domain: str = "default"
+    pub context: str = ""
+}
+
+/// A failed load leaves all previously installed domains intact.
+pub fn Catalog.add(mut catalog: Catalog, name: str, po: str) fails { Error } {
+    if !valid_domain(name) { fail .Invalid { line: 0, reason: .Domain } }
+    if catalog.domains.index_of_str_opt(name).is_some() { fail .Invalid { line: 0, reason: .Duplicate } }
+    let domain = parse_po(po, catalog.language, catalog.limits)?
+    catalog.domains.insert(name.clone(), move domain)
+}
+
+priv fn key(context: str, id: str) -> str {
+    if context.is_empty() { id.clone() } else { "$context\0$id" }
+}
+
+priv fn check_key(context: str, id: str, limits: Limits) fails { Error } {
+    if context.len() > limits.message_bytes || id.len() > limits.message_bytes { fail .Limit }
+    if id.is_empty() || id.contains("\0") || context.contains("\0") {
+        fail .Invalid { line: 0, reason: .Syntax }
+    }
+}
+
+priv fn Domain.locate(domain: Domain, id: str, context: str) -> Option<u64> {
+    if context.is_empty() { return domain.entries.index_of_str_opt(id) }
+    domain.entries.index_of_str_opt(key(context, id))
+}
+
+priv fn original(
+    source: str, pairs: [(str, str)], count: Option<u64>, limits: Limits,
+) -> str fails { Error } {
+    render(pattern(source, 0, limits)?, pairs, count, limits.output_bytes)?
+}
+
+priv fn localized(entry: Translation, pairs: [(str, str)], limit: u64) -> str fails { Error } {
+    if entry.multiple.is_some() { fail .Plural }
+    if !entry.forms[0].text.is_empty() {
+        return render(entry.forms[0], pairs, .None, limit)?
+    }
+    return render(entry.single, pairs, .None, limit)?
+}
+
+priv fn counted(
+    entry: Translation, multiple: str, count: u64, pairs: [(str, str)], rule: Plurals, limit: u64,
+) -> str fails { Error } {
+    let .Some(other) = entry.multiple else { fail .Plural }
+    if other.text != multiple { fail .Plural }
+    let slot = rule.index(count)?
+    if !entry.forms[slot].text.is_empty() {
+        return render(entry.forms[slot], pairs, .Some(count), limit)?
+    }
+    if count == 1 { return render(entry.single, pairs, .Some(count), limit)? }
+    return render(other, pairs, .Some(count), limit)?
+}
+
+/// Use the source message for missing, untranslated and fuzzy entries.
+/// The result is ordinary text. Escape it for the chosen output context.
+pub fn Catalog.get(
+    catalog: Catalog, id: str, pairs: [(str, str)] = [], lookup: Lookup = Lookup {},
+) -> str fails { Error } {
+    let domain = lookup.domain
+    let context = lookup.context
+    check_key(context, id, catalog.limits)?
+    check_bindings(pairs, false)?
+    if !valid_domain(domain) { fail .Invalid { line: 0, reason: .Domain } }
+    if catalog.domains.index_of_str_opt(domain) is .Some(page) {
+        let file: view Domain = catalog.domains.values_view()[page]
+        if file.locate(id, context) is .Some(i) {
+            return localized(file.entries.values_view()[i], pairs, catalog.limits.output_bytes)?
+        }
+    }
+    original(id, pairs, .None, catalog.limits)?
+}
+
+/// The selected translation follows the domain's Plural-Forms expression.
+/// When a translation is missing the supplied source strings use n == 1.
+pub fn Catalog.plural(
+    catalog: Catalog, single: str, multiple: str, count: u64, pairs: [(str, str)] = [],
+    lookup: Lookup = Lookup {},
+) -> str fails { Error } {
+    let domain = lookup.domain
+    let context = lookup.context
+    check_key(context, single, catalog.limits)?
+    check_key("", multiple, catalog.limits)?
+    check_bindings(pairs, true)?
+    if !valid_domain(domain) { fail .Invalid { line: 0, reason: .Domain } }
+    if catalog.domains.index_of_str_opt(domain) is .Some(page) {
+        let file: view Domain = catalog.domains.values_view()[page]
+        if file.locate(single, context) is .Some(i) {
+            return counted(file.entries.values_view()[i], multiple, count, pairs, file.rule, catalog.limits.output_bytes)?
+        }
+    }
+    if count == 1 { return original(single, pairs, .Some(count), catalog.limits)? }
+    original(multiple, pairs, .Some(count), catalog.limits)?
+}

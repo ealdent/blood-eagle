@@ -1,0 +1,81 @@
+namespace staticfiles
+
+priv layer Files(site: Site): http.App needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 1)?
+        b.add(.Get, "/*path", 2)?
+    }
+    fn handle(mut req: http.Request) -> http.Response { site.reply(req) }
+}
+
+test "Accept-Encoding honors vetoes, weights, byte ranges and explicit choices" {
+    assert encoding(contentcoding.parse(""), true) == .Identity
+    assert encoding(contentcoding.parse("gzip, br"), true) == .Gzip
+    assert encoding(contentcoding.parse("GZip;q=0.5"), true) == .Gzip
+    assert encoding(contentcoding.parse("*;q=1,gzip;q=0"), true) == .Identity
+    assert encoding(contentcoding.parse("gzip;q=0.4, identity;q=0.8"), true) == .Identity
+    assert encoding(contentcoding.parse("gzip;q=1.001"), true) == .Identity
+    assert encoding(contentcoding.parse("gzip, identity;q=0"), false) == .Unacceptable
+    assert encoding(contentcoding.parse("*;q=0"), true) == .Unacceptable
+    assert encoding(contentcoding.parse("gzip"), true, true) == .Identity
+    assert encoding(contentcoding.parse("gzip,identity;q=0"), true, true) == .Gzip
+}
+
+test "fingerprinted responses vary by encoding and carry representation-specific validators" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/docs")?
+        std.sys.Fs.write("/docs/app.css", std.bytes.of_str("body{color:red}"))?
+        let manifest = assets.digest("/docs")?
+        let url = manifest.url("/app.css")
+        provide { Files(Site.load("/docs")?) } {
+            let plain = http.call(.Get, url)
+            assert plain.status == 200
+            assert plain.header("cache-control") == .Some("public, max-age=31536000, immutable")
+            assert plain.header("vary") == .Some("Accept-Encoding")
+            assert plain.header("content-encoding") == .None
+            assert std.bytes.to_str(plain.body.as_bytes())? == "body{color:red}"
+            let tag = plain.header("etag") ?? ""
+            assert !tag.is_empty()
+            let modified = plain.header("last-modified") ?? ""
+            assert !modified.is_empty()
+            assert http.call(.Get, url, "If-None-Match: $tag\r\n").status == 304
+            assert http.call(.Get, url, "If-Modified-Since: $modified\r\n").status == 304
+            let zip = http.call(.Get, url, "Accept-Encoding: gzip\r\n")
+            assert zip.status == 200
+            assert zip.header("content-encoding") == .Some("gzip")
+            assert zip.header("etag") != plain.header("etag")
+            assert zip.content_type.starts_with("text/css")
+            assert zip.body.as_bytes()[0] == 31 && zip.body.as_bytes()[1] == 139
+            let compressed_tag = zip.header("etag") ?? ""
+            let conditional = http.call(.Get, url, "Accept-Encoding: gzip\r\nIf-None-Match: $compressed_tag\r\n")
+            assert conditional.status == 304
+            assert conditional.header("vary") == .Some("Accept-Encoding")
+            let part = http.call(.Get, url, "Accept-Encoding: gzip\r\nRange: bytes=2-5\r\n")
+            assert part.status == 206
+            assert std.bytes.to_str(part.body.as_bytes())? == "dy{c"
+            assert part.header("content-encoding") == .None
+            assert http.call(.Get, url, "Range: bytes=300-\r\n").status == 416
+            assert http.call(.Get, "/app.css").header("cache-control") == .Some("no-cache")
+        }
+    }
+}
+
+test "static roots refuse hidden files and reserved names, even when percent encoded" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/docs")?
+        for key in ["cache_manifest.json", ".private", "plain.txt.gz", "index.html"] {
+            std.sys.Fs.write("/docs/$key", std.bytes.of_str("hello"))?
+        }
+        provide { Files(Site.new("/docs")) } {
+            for target in ["/cache_manifest.json", "/c%61che_manifest.json", "/.private", "/%2eprivate", "/plain.txt.gz"] {
+                assert http.call(.Get, target).status == 404
+            }
+            assert http.call(.Get, "/").status == 200
+            assert http.call(.Post, "/").status == 405
+            assert http.call(.Get, "/", "Accept-Encoding: identity;q=0\r\n").status == 406
+        }
+        provide { Files(Site.new("/docs", assets.Manifest.empty(), Options { max_bytes: 3 })) } {
+            assert http.call(.Get, "/index.html").status == 413
+        }
+    }
+}

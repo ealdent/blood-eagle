@@ -1,0 +1,175 @@
+namespace pulse
+
+priv fn count(value: u64) -> Frame fails { html.Error, Error } {
+    let frame = Frame.new()
+    frame.add("label", html.strict"<strong>Count</strong>"?)?
+    frame.add("value", html.strict"<output>$value</output>"?)?
+    frame
+}
+
+priv fn counter(n: u64) -> Session<u64> fails { html.Error, Error } {
+    Session.mount<u64>(n, { value => count(value)? })?
+}
+
+test "events carry a base revision, changed content and one-shot browser commands" {
+    let session = counter(4)?
+    assert session.version() == 0
+    let patch = session.dispatch(0, { value =>
+        Transition.render<u64>(value + 1, { next => count(next)? })?
+            .send(Command.navigate("/five", .Replace)?)
+            .send(Command.event<u64>("count", 5))
+            .send(Command.title("Five"))
+    })?
+    assert patch.base == 0 && patch.version == 1 && session.version() == 1
+    assert session.state() == 5
+    assert patch.changes == Changes { write: [Write { key: "value", markup: "<output>5</output>" }] }
+    assert patch.commands[0].value == "/five"
+    assert patch.commands[1].name == "count"
+    assert patch.commands[2].value == "Five"
+    assert std.json.decode<Patch>(std.json.encode(patch))? == patch
+    assert (try Command.navigate("//external")) is .Err(.UnsafeUrl)
+    let stale = session.sync(0)
+    assert stale.reset && stale.version == 1 && stale.changes.write.len() == 2
+    assert stale.commands.is_empty()
+    assert session.sync(1) == Patch { base: 1, version: 1 }
+}
+
+test "stale events never call the handler and failed renders never replace state" {
+    let session = counter(12)?
+    let called = false
+    let rejected = try session.dispatch(9, { value =>
+        called = true
+        Transition.render<u64>(value, { _ => Frame.new() })
+    })
+    assert rejected == .Err(.Stale(0))
+    assert !called
+    let failed = try session.dispatch(0, { value =>
+        Transition.render<u64>(value + 1, { _ =>
+            let frame = Frame.new()
+            frame.add("bad key", html.Html.empty())?
+            frame
+        })?
+    })
+    assert failed == .Err(.InvalidKey)
+    assert session.state() == 12 && session.version() == 0
+    assert session.snapshot().changes.write[1].markup == "<output>12</output>"
+}
+
+test "stores bound sessions and expire on an inclusive idle boundary" {
+    let store = Store.new<u64>(2, 50)?
+    store.open("a", 0, counter(1)?)?
+    store.open("b", 10, counter(2)?)?
+    let third = counter(3)?
+    assert (try store.open("c", 20, move third)) == .Err(.Full)
+    let duplicate = counter(4)?
+    assert (try store.open("a", 25, move duplicate)) == .Err(.DuplicateToken)
+    let version = store.with("b", 40, { mut session =>
+        let patch = session.dispatch(0, { value =>
+            Transition.render<u64>(value + 1, { next => count(next)? })?
+        })?
+        patch.version
+    })?
+    assert version == 1
+    store.open("c", 50, counter(6)?)?
+    assert store.len() == 2
+    assert (try store.with("a", 50, { mut session => session.version() })) == .Err(.Gone)
+    assert (try store.with("b", 90, { mut session => session.version() })) == .Err(.Gone)
+    assert store.len() == 1
+    assert store.prune(99) == 0 && store.prune(100) == 1
+    assert !store.close("c")
+}
+
+test "bindings compose with ordinary controls and escape values" {
+    let click = bind(.Click, Binding { event: "read", value: "1&2", target: "book" })
+    let blur = bind(.Blur, Binding { event: "validate", debounce_ms: 120 })
+    let attrs = click.merge(blur)
+    let button = html.strict"<button $attrs>Read</button>"?
+    assert button.as_str().contains("data-live-click=\"read\"")
+    assert button.as_str().contains("data-live-click-value=\"1&amp;2\"")
+    assert button.as_str().contains("data-live-click-target=\"book\"")
+    assert button.as_str().contains("data-live-blur-delay=\"120\"")
+}
+
+test "keyboard shortcuts and hooks have stable names and plain text commands" {
+    let input = bind(.Input, Binding { event: "search", debounce_ms: 180, key: "ignored" })
+    let escape = bind(.Keydown, Binding { event: "clear", key: "Escape" })
+    let attrs = input.merge(escape).merge(hook("query", "Count")?)
+    let markup = html.strict"<input type=\"search\" $attrs>"?
+    assert markup.as_str().contains("data-live-input=\"search\"")
+    assert markup.as_str().contains("data-live-input-delay=\"180\"")
+    assert !markup.as_str().contains("data-live-input-key")
+    assert markup.as_str().contains("data-live-keydown-key=\"Escape\"")
+    assert markup.as_str().contains("data-live-hook=\"Count\"")
+    assert markup.as_str().contains("id=\"query\"")
+    assert (try hook("", "Count")).is_err()
+    assert (try hook("query", "bad name")).is_err()
+    assert (try Command.focus("#query")).is_err()
+    assert Command.focus("query")? == Command { kind: "focus", value: "query" }
+    assert Command.announce("<1 result>") == Command { kind: "announce", value: "<1 result>" }
+}
+
+test "forwarded bindings use the same raw data as direct escaped attributes" {
+    let source = Binding { event: "validate", value: "A&B", target: "editor", debounce_ms: 100, key: "Enter" }
+    let fields = binding_pairs(.Keydown, source)
+    assert fields == [
+        ("data-live-keydown", "validate"), ("data-live-keydown-value", "A&B"),
+        ("data-live-keydown-target", "editor"), ("data-live-keydown-delay", "100"),
+        ("data-live-keydown-key", "Enter"),
+    ]
+    let direct = bind(.Keydown, source)
+    let forwarded = html.Attrs.new()
+    for (name, value) in fields { forwarded = forwarded.set(name, value) }
+    let first = html.strict"<button $direct>Save</button>"?
+    let second = html.strict"<button $forwarded>Save</button>"?
+    assert first == second && first.as_str().contains("A&amp;B")
+}
+
+test "disposable searches expire the least recently accessed stream only after idle cleanup" {
+    let store = Store.new<u64>(2, 10, .ExpireOldest)?
+    store.open("one", 0, counter(1)?)?
+    store.open("two", 1, counter(2)?)?
+    assert store.with("one", 2, { mut session => session.state().to_owned() })? == 1
+    let duplicate = counter(33)?
+    assert (try store.open("two", 2, move duplicate)) == .Err(.DuplicateToken)
+    assert store.len() == 2
+    store.open("three", 3, counter(3)?)?
+    assert (try store.with("two", 3, { mut session => session.version() })) == .Err(.Gone)
+    assert store.with("one", 4, { mut session => session.state().to_owned() })? == 1
+    store.open("four", 13, counter(4)?)?
+    assert store.len() == 2
+    assert (try store.with("three", 13, { mut session => session.version() })) == .Err(.Gone)
+    assert store.with("one", 13, { mut session => session.state().to_owned() })? == 1
+    store.open("five", 13, counter(5)?)?
+    assert (try store.with("one", 13, { mut session => session.version() })) == .Err(.Gone)
+    assert store.with("four", 13, { mut session => session.state().to_owned() })? == 4
+}
+
+test "browser events name their render phase and never replay through a snapshot" {
+    let session = counter(4)?
+    let patch = session.dispatch(0, { value =>
+        Transition.render<u64>(value + 1, { next => count(next)? })?
+            .send(Command.event("count", value, .Before))
+            .send(Command.event("count", value + 1))
+    })?
+    assert patch.commands[0].kind == "event-before" && patch.commands[0].value == "4"
+    assert patch.commands[1].kind == "event" && patch.commands[1].value == "5"
+    assert patch.commands[1] == Command.event("count", 5u64, .After)
+    assert session.sync(0).commands.is_empty() && session.sync(1).commands.is_empty()
+}
+
+test "timing hints are exclusive and immediate fallbacks leave the binding in place" {
+    let search = Binding { event: "check", timing: .Some(.Blur), debounce_ms: 125 }
+    assert binding_pairs(.Input, search) == [("data-live-input", "check"), ("data-live-input-delay", "blur")]
+    assert binding_pairs(.Click, search) == [("data-live-click", "check")]
+    let delayed = Binding { event: "match", timing: .Some(.Debounce(1)) }
+    assert binding_pairs(.Change, delayed) == [("data-live-change", "match"), ("data-live-change-delay", "1")]
+    let held = Binding { event: "step", timing: .Some(.Throttle(60000)), key: "ArrowUp" }
+    let attrs = bind(.Keydown, held)
+    let button = html.strict"<button $attrs>Step</button>"?
+    assert button.as_str().contains("data-live-keydown-throttle=\"60000\"")
+    assert !button.as_str().contains("data-live-keydown-delay")
+    for invalid in [Timing.Throttle(0), Timing.Debounce(60001)] {
+        let immediate = Binding { event: "run", timing: .Some(invalid), debounce_ms: 30 }
+        assert binding_pairs(.Click, immediate) == [("data-live-click", "run")]
+    }
+}

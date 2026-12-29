@@ -1,0 +1,57 @@
+namespace publisher_chat
+
+// Stand in for a deadline-bounded remote directory. Give shutdown a
+// chance to interrupt a pending lookup. Never run on the listener.
+priv fn lookup_delay(box: channels.PresenceInbox, delay: u64) -> bool needs { std.tasks.Tasks } {
+    let remaining = delay
+    while remaining != 0 {
+        if box.stats().closed { return false }
+        let part = std.num.min(remaining, 25u64)
+        std.tasks.sleep(std.time.millis(part.to_i64())) ?? return false
+        remaining -= part
+    }
+    !box.stats().closed
+}
+
+priv fn refresh_room(p: publisher.Publisher, box: channels.PresenceInbox, delay: u64) needs { std.tasks.Tasks } {
+    for attempt in 0..3 {
+        if attempt != 0 && !lookup_delay(box, 20) { return }
+        let result = p.profile_ticket("room:books", 500)
+        if result is .Rejected(.Full) || result is .Failed(.Busy) || result is .Timeout { continue }
+        let .Ready(work) = result else { return }
+        if work.keys().is_empty() || !lookup_delay(box, delay) { return }
+        let profiles = Map.with_capacity<str, presence.Profile>(work.keys().len())
+        for key in work.keys() {
+            let row = presence.Profile { fields: Map.with_capacity<str, std.json.Value>(1) }
+            row.fields.insert("label", .Str { value: "Reader ${key}" })
+            profiles.insert(key.clone(), move row)
+        }
+        if p.apply_profiles(move work, move profiles) != .Full { return }
+    }
+}
+
+// There is just one watched topic. Read the latest complete set of keys
+// for each burst, including after an inbox overflow. Never let a steady
+// producer starve the lookup by waiting for the inbox to empty.
+priv fn refresh_profiles(p: publisher.Publisher, box: channels.PresenceInbox, delay: u64) needs { std.tasks.Tasks } {
+    loop {
+        let event = box.receive(30_000)
+        match event {
+            .Change(_) | .Resync { .. } => (),
+            .Empty => continue,
+            _ => return,
+        }
+        let queued = box.stats()
+        if queued.closed { return }
+        for _ in 0..(queued.pending + queued.resets) {
+            match box.receive() {
+                .Change(_) | .Resync { .. } => (),
+                .Empty => break,
+                _ => return,
+            }
+        }
+        // An incomplete snapshot is rejected by profile_ticket. The next
+        // complete observer resync triggers a fresh lookup.
+        refresh_room(p, box, delay)
+    }
+}

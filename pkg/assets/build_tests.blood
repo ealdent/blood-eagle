@@ -1,0 +1,133 @@
+namespace assets
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("/www/$path", std.bytes.of_str(text))?
+}
+
+test "cache URLs preserve suffixes and gzip is enabled by type" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/www/img")?
+        put("img/hello.txt", "hello")?
+        put("img/test.png", "binary")?
+        let m = digest("/www")?
+        let name = "img/hello-5d41402abc4b2a76b9719d911017c592.txt"
+        assert m.latest.len() == 2
+        assert m.url("img/hello.txt") == "$name?vsn=d"
+        assert m.url("/img/hello.txt?x=2#top") == "/$name?vsn=d&x=2#top"
+        assert m.url("/img/hello.txt#abc", false) == "/$name#abc"
+        assert m.url("https://cdn.example/other") == "https://cdn.example/other"
+        let hash = integrity("hello")
+        assert m.integrity("/img/hello.txt") == .Some("sha512-$hash")
+        assert m.integrity("other") == .None
+        assert read("/www")?.url("img/hello.txt") == m.url("img/hello.txt")
+        assert m.gzip.len() == 2
+        assert std.sys.Fs.exists("/www/$name.gz")?
+        assert std.sys.Fs.exists("/www/img/hello.txt.gz")?
+        assert !std.sys.Fs.exists("/www/img/test.png.gz")?
+        assert std.sys.Fs.read_text("/www/$name")? == "hello"
+        let again = digest("/www")?
+        assert again.latest.len() == 2 && again.digests.len() == 2
+        assert snapshot("/www")?.len() == 2
+    }
+}
+
+test "dependency changes invalidate stylesheet URLs and preserve original bytes" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/www/css")?
+        std.sys.Fs.make_dir_all("/www/img")?
+        let css = r#"/* url(/img/a.png) */ .x{background:url( '../img/a.png#foo' )} .y{background:url(/img/a.png)} .z{src:url(data:text/plain,hi)}"#
+        put("img/a.png", "one")?
+        put("css/app.css", css)?
+        put("css/layout.css", r#"@import "app.css";"#)?
+        put("js.js", "let x = 1;\n//# sourceMappingURL=js.js.map\n")?
+        put("js.js.map", "{}")?
+        let a = digest("/www")?
+        let css_path = a.url("css/app.css", false)
+        let file = std.sys.Fs.read_text("/www/$css_path")?
+        let image = a.url("img/a.png")
+        assert file == "/* url(/img/a.png) */ .x{background:url( '../$image#foo' )} .y{background:url(/$image)} .z{src:url(data:text/plain,hi)}"
+        assert std.sys.Fs.read_text("/www/css/app.css")? == css
+        let js = a.url("js.js", false)
+        let map = a.url("js.js.map", false)
+        assert std.sys.Fs.read_text("/www/$js")? == "let x = 1;\n//# sourceMappingURL=$map\n"
+        put("img/a.png", "two")?
+        let b = digest("/www")?
+        assert a.url("css/app.css") != b.url("css/app.css")
+        assert a.url("css/layout.css") != b.url("css/layout.css")
+        assert b.digests.len() == 8
+        assert clean("/www", Cleanup { keep: 0 })? == 5
+        assert read("/www")?.digests.len() == 5
+        assert !std.sys.Fs.exists("/www/$css_path")?
+    }
+}
+
+test "cleanup retains current files and the requested number of old versions per source" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/www")?
+        put("untracked.txt.gz", "owned by application")?
+        put("untracked.txt", "plain")?
+        for n in 0..4 {
+            put("app.js", "$n")?
+            let _ = digest("/www")?
+        }
+        assert clean("/www", Cleanup { keep: 1 })? == 4
+        assert read("/www")?.digests.len() == 3
+        let _ = clean("/www", Cleanup { all: true })?
+        assert !std.sys.Fs.exists("/www/cache_manifest.json")?
+        assert !std.sys.Fs.exists("/www/app.js.gz")?
+        assert std.sys.Fs.read_text("/www/app.js")? == "3"
+        assert std.sys.Fs.read_text("/www/untracked.txt.gz")? == "owned by application"
+        assert clean("/www")? == 0
+    }
+}
+
+test "changed output, unsafe manifest names and cycles fail before deletion or generation" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/www")?
+        put("a.css", "@import 'b.css';")?
+        put("b.css", "@import 'a.css';")?
+        let cycle: Option<Manifest> = try digest("/www")
+        assert cycle is .None
+        assert !std.sys.Fs.exists("/www/cache_manifest.json")?
+        let a = digest("/www", Options { rewrite: false })?
+        let changed = a.url("a.css", false)
+        put(changed, "manual edit")?
+        let changed_file: Option<u64> = try clean("/www", Cleanup { all: true })
+        assert changed_file is .None
+        assert std.sys.Fs.read_text("/www/$changed")? == "manual edit"
+        assert std.sys.Fs.exists("/www/b.css.gz")?
+        a.gzip.insert("../victim", "invalid")
+        put("cache_manifest.json", std.json.encode(a))?
+        let bad_manifest: Option<Manifest> = try read("/www")
+        assert bad_manifest is .None
+        let invalid: Option<u64> = try clean("/www", Cleanup { all: true })
+        assert invalid is .None
+    }
+}
+
+test "bounded scans exclude hidden files and cap the bytes used for generation" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/www/dir")?
+        put(".private", "hidden")?
+        put("dir/example.css", "a{}")?
+        assert snapshot("/www")?.len() == 1
+        let deep: Option<Map<str, Stamp>> = try snapshot("/www", Limits { max_depth: 0 })
+        assert deep is .None
+        let large: Option<Map<str, Stamp>> = try snapshot("/www", Limits { max_entries: 1 })
+        assert large is .None
+        let over: Option<Manifest> = try digest("/www", Options { limits: Limits { max_total_bytes: 1 } })
+        assert over is .None
+        let m = digest("/www", Options { gzip: false })?
+        assert m.gzip.len() == 0
+        assert !std.sys.Fs.exists("/www/dir/example.css.gz")?
+    }
+}
+
+test "Phoenix manifests with no gzip ownership data remain readable" {
+    provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/www")?
+        put("cache_manifest.json", r#"{"!comment!":"Generated","version":1,"latest":{},"digests":{}}"#)?
+        let old = read("/www")?
+        assert old.gzip.len() == 0
+    }
+}

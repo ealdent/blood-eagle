@@ -1,0 +1,93 @@
+namespace channelwork
+
+priv fn run_slice(pool: Pool, mut hub: channels.Hub, peer: u64, mut batch: Vec<channels.Prepared>)
+    -> channels.Received needs { channels.SocketHandler, std.sys.Clock } {
+    provide { Dispatch(pool) } {
+        for _ in 0..2 {
+            let .Some(frame) = batch.try_pop() else { assert false; return .Malformed }
+            assert hub.receive_prepared(peer, move frame) == .Accepted
+        }
+        let .Some(frame) = batch.try_pop() else { assert false; return .Malformed }
+        hub.receive_prepared(peer, move frame)
+    }
+}
+
+priv fn finish_head(pool: Pool, mut hub: channels.Hub, peer: u64) -> u64
+    needs { channels.SocketHandler, channels.Guard } {
+    let .Ok(.Channel(head)) = pool.ready.try_recv() else { assert false; return 0 }
+    let generation = head.message.generation
+    assert head.message.reply_ref == .Some("first") && head.message.revision == 0
+    assert head.message.socket_assigns.read<str>() == .Some("private")
+    assert pool.stats().pending == 2 && pool.ready.try_recv().is_err()
+
+    let values: Map<str, std.json.Value> = Map.new()
+    values.insert("color", .Str { value: "green" })
+    let update = channels.Action { update_state: .Some(move values), reply: .Ok(channels.Payload.empty()) }
+    assert pool.done.try_send(Finished { generation, result: .Ready(move update) }).is_ok()
+    let _ = harvest(pool, mut hub, 1)
+    assert packet_text(mut hub, peer).contains("first") && !hub.has_observations()
+
+    let .Ok(.Channel(next)) = pool.ready.try_recv() else { assert false; return 0 }
+    assert next.message.generation == generation && next.message.revision == 1
+    assert next.message.reply_ref == .Some("next")
+    assert std.json.encode(next.message.payload) == r#"{"value":"kept"}"#
+    assert next.message.socket_assigns.read<str>() == .Some("private")
+    let .Some(color) = next.message.state.get_view("color") else { assert false; return 0 }
+    assert color.as_str() == .Some("green")
+    generation
+}
+
+// Decode the entire POST before the join runs. Advance the owner manually
+// to test each slice independently of thread scheduling and network latency.
+test "prepared poll slices observe dispatch before worker completion and fence superseded replies" {
+    let body = std.text.join([
+        r#"["1","1","room:local","phx_join",{}]"#,
+        r#"["1","first","room:local","lookup",{}]"#,
+        r#"["1","next","room:local","lookup",{"value":"kept"}]"#,
+        r#"["1","left","room:local","phx_leave",{}]"#,
+        r#"["2","2","room:local","phx_join",{}]"#,
+        r#"["1","stale","room:local","lookup",{}]"#,
+    ], "\n")
+    let batch = socket.decode_poll(body, socket.Options {}, true)?
+    batch.reverse()
+    let pool = Pool.new(Config { workers: 1, max_in_flight: 2, per_channel: 2, events: ["lookup"] })?
+    defer pool.release()
+    let hub = channels.Hub.new(channels.Limits {})
+    assert hub.instrument()
+    provide { std.sys.Host, Reader, channels.Guard.Allow } {
+        let peer = hub.connect(channels.Connect {
+            target: "reader", subprotocol: .Some("private"), transport: .LongPoll,
+        })?
+        assert run_slice(pool, mut hub, peer, mut batch) == .Accepted
+        let seen = hub.observations()
+        assert seen.events.len() == 4 && seen.dropped == 0
+        let old_channel = seen.events[1].channel
+        assert old_channel != 0 && seen.events[0].operation == .Connect
+        assert seen.events[1].operation == .Join
+        for i in 2..4 {
+            let event = seen.events[i]
+            assert event.peer == peer && event.transport == .LongPoll
+            assert event.operation == .Dispatch && event.channel == old_channel
+        }
+        assert !std.json.encode(seen.events).contains("private")
+        assert packet_text(mut hub, peer).contains("ok") && hub.pop(peer).is_none()
+        let generation = finish_head(pool, mut hub, peer)
+
+        assert run_slice(pool, mut hub, peer, mut batch) == .Ignored && batch.is_empty()
+        assert pool.stats().pending == 1 && pool.stats().cancelled == 1
+        let end = hub.observations()
+        assert end.events.len() == 3 && end.events[0].operation == .Leave
+        assert end.events[0].channel == old_channel && end.events[1].operation == .Join
+        assert end.events[1].channel != old_channel && end.events[2].channel == end.events[1].channel
+        assert end.events[2].operation == .Failure && end.events[2].cause == .Stale
+        assert packet_text(mut hub, peer).contains("left")
+        assert packet_text(mut hub, peer).contains("phx_close")
+        assert packet_text(mut hub, peer).contains("ok")
+
+        let late = channels.Action { reply: .Ok(channels.Payload.empty()) }
+        assert pool.done.try_send(Finished { generation, result: .Ready(move late) }).is_ok()
+        let _ = harvest(pool, mut hub, 2)
+        assert pool.stats().pending == 0 && pool.stats().completed == 1
+        assert !hub.has_observations() && pool.ready.try_recv().is_err() && hub.pop(peer).is_none()
+    }
+}

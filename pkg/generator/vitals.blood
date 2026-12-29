@@ -1,0 +1,206 @@
+namespace generator
+
+priv fn vitals_routes() -> Vec<(str, str, str)> {
+    [
+        ("page", "/vitals", "html"),
+        ("snapshot", "/vitals/metrics.json", "json"),
+        ("prometheus", "/vitals/metrics", "text"),
+    ]
+}
+
+priv fn meter_constructor(p: Project) -> str {
+    let active = route_activity(p)
+    let failures = reports_failures(p)
+    if !active && !failures { return "new(VITALS_ROUTES)" }
+    if !failures && p.runtime < 3 { return "new(VITALS_ROUTES, true)" }
+    let fields = "route_limit: VITALS_ROUTES"
+    if active {
+        fields.push(", activity: true")
+        if p.runtime >= 3 { fields.push(", occupancy: true") }
+    }
+    if failures { fields.push(", failures: true") }
+    "configure(vitals.Options { $fields })"
+}
+
+priv fn vitals_setup(p: Project) -> str {
+    r#"    let operator_email = vitals_operator() ?? return startup_failed("invalid BLOOD_VITALS_EMAIL")
+    let meter = vitals.Meter.@meter@
+    defer meter.release()
+"#.replace("@meter@", meter_constructor(p))
+}
+
+priv fn socket_vitals_routes() -> Vec<(str, str, str)> {
+    [
+        ("socket_page", "/vitals/sockets", "html"),
+        ("socket_snapshot", "/vitals/sockets/metrics.json", "json"),
+        ("socket_prometheus", "/vitals/sockets/metrics", "text"),
+    ]
+}
+
+priv fn socket_vitals_setup() -> str {
+    r#"    let socket_meter = diagnostics.Meter.new(diagnostics.Config { sample_ms: 100, recent: 32 })
+        ?? return startup_failed("invalid socket diagnostics settings")
+    defer socket_meter.release()
+"#
+}
+
+priv fn vitals_report_routes(p: Project, first: u64, sockets: bool) -> str {
+    let policy = p.file("request_vitals.blood")
+    let source = if sockets { p.file("socket_vitals.blood") } else { policy.clone() }
+    let meter = if sockets { "diagnostics.Meter" } else { "vitals.Meter" }
+    let dispatch = if sockets { "serve_socket_vitals" } else { "request_vitals" }
+    let rows = if sockets { socket_vitals_routes() } else { vitals_routes() }
+    let registry = p.file("registry.blood")
+    let routes = ""
+    let id = first
+    for (name, path, format) in rows {
+        let line = r#"    table.push(routes.Route {
+        id: @id@, method: .Get, pattern: "@path@", handler: "vitals.@handler@",
+        pipelines: ["accounts"], middleware: ["headers"], presentation: "@format@", max_body: .Some(0),
+        services: ["session", "auth.Accounts", "@service@"], source: "@file@",
+        sources: [
+            routes.Source { stage: "authorization", file: "@registry@", symbol: "request_account" },
+            routes.Source { stage: "authorization", file: "@policy@", symbol: "vitals_allowed" },
+            routes.Source { stage: "dispatch", file: "@file@", symbol: "@dispatch@" },
+        ],
+        focused_test: "blood test -k vitals",
+    })
+"#
+        routes.push(line.replace("@id@", "$id").replace("@path@", path).replace("@handler@", name)
+            .replace("@policy@", policy).replace("@service@", meter).replace("@dispatch@", dispatch)
+            .replace("@format@", format).replace("@file@", source).replace("@registry@", registry))
+        id += 1
+    }
+    routes
+}
+
+priv fn add_vitals(mut plan: Plan, p: Project, first: u64) {
+    let source = p.file("request_vitals.blood")
+    let routes = vitals_report_routes(p, first, false)
+    let body = r#"namespace @app@
+
+/// Route labels come from the router. The meter also retains totals
+/// when the series limit is reached. Restarting clears the sample.
+priv const VITALS_ROUTES: u64 = 128
+
+/// Read once at startup. An unset address leaves the routes closed.
+/// Never print this value in a settings report or an error.
+priv fn vitals_operator() -> Option<str> needs { std.sys.Env } {
+    let value = std.sys.Env.var("BLOOD_VITALS_EMAIL") ?? return .Some("")
+    .Some(auth.normalize(value) ?? return .None)
+}
+
+/// Replace this policy to authorize a stable account subject or a role.
+/// Each request resolves the account again before copying any metrics.
+priv fn vitals_allowed(operator_email: str, viewer: auth.Scope) -> bool {
+    !operator_email.is_empty() && viewer.user.email == operator_email
+}
+
+priv fn request_vitals_routes() -> Vec<routes.Route> {
+    let table: Vec<routes.Route> = []
+@routes@    table
+}
+
+priv fn vitals_render(handler: str, report: vitals.Sample, sockets: Option<str> = .None) -> http.Response {
+    if handler == "vitals.snapshot" { return http.Response.json(200, report) }
+    if handler == "vitals.prometheus" {
+        return http.Response.ok(vitals.prometheus(report)).with_content_type("text/plain; version=0.0.4; charset=utf-8")
+    }
+    if handler != "vitals.page" { return http.Response.empty(404) }
+    let markup = vitalsview.page(report, vitalsview.Options {
+        detail: "@app@ · Current process", sockets: sockets.clone(),
+    }) ?? return http.Response.empty(500)
+    http.Response.html(200, move markup)
+}
+
+priv fn vitals_denied(req: http.Request, config: session.Config, keys: session.Keys, operator_email: str)
+    -> Option<u16> needs { auth.Accounts, std.sys.Random, std.sys.Clock } {
+    if operator_email.is_empty() { return .Some(404) }
+    match request_account(req, config, keys, true) {
+        .Err(status) => .Some(status),
+        .Ok(viewer) => if vitals_allowed(operator_email, viewer.actor) { .None } else { .Some(403) },
+    }
+}
+
+priv fn vitals_headers(move response: http.Response) -> http.Response {
+    controller.browser_headers(move response)
+        .with_header("Cache-Control", "private, no-store")
+        .with_header("Cross-Origin-Resource-Policy", "same-origin")
+        .with_header("Vary", "Cookie")
+}
+
+priv fn request_vitals(route: routes.Route, req: http.Request, config: session.Config,
+    keys: session.Keys, meter: vitals.Meter, operator_email: str, sockets: Option<str> = .None)
+    -> http.Response needs { auth.Accounts, std.sys.Random, std.sys.Clock } {
+    if vitals_denied(req, config, keys, operator_email) is .Some(status) {
+        return vitals_headers(http.Response.empty(status))
+    }
+    vitals_headers(vitals_render(route.handler, meter.snapshot(), sockets))
+}
+"#
+    plan.create(source, body.replace("@app@", p.name).replace("@routes@", routes))
+    let tests = r#"namespace @app@
+
+test "vitals reports use one private, read-only route group" {
+    let rows = request_vitals_routes()
+    assert rows.len() == 3
+    for route in rows {
+        assert route.method == .Get && !route.inline_handler && route.max_body == .Some(0)
+        assert route.services.contains("auth.Accounts")
+    }
+    assert vitals_render("vitals.page", vitals.Sample {}).status == 200
+    assert vitals_render("vitals.snapshot", vitals.Sample {}).status == 200
+    assert vitals_render("vitals.prometheus", vitals.Sample {}).status == 200
+}
+"#
+    plan.create(p.file("request_vitals_tests.blood"), tests.replace("@app@", p.name))
+}
+
+priv fn add_socket_vitals(mut plan: Plan, p: Project, first: u64) {
+    let routes = vitals_report_routes(p, first, true)
+    let body = r#"namespace @app@
+
+priv fn socket_vitals_routes() -> Vec<routes.Route> {
+    let table: Vec<routes.Route> = []
+@routes@    table
+}
+
+priv fn socket_vitals_render(handler: str, report: diagnostics.Snapshot) -> http.Response {
+    if handler == "vitals.socket_snapshot" { return http.Response.json(200, report) }
+    if handler == "vitals.socket_prometheus" {
+        return http.Response.ok(diagnostics.prometheus(report)).with_content_type("text/plain; version=0.0.4; charset=utf-8")
+    }
+    if handler != "vitals.socket_page" { return http.Response.empty(404) }
+    let markup = socketview.page(report, socketview.Options {
+        refresh: "/vitals/sockets", json: "/vitals/sockets/metrics.json", metrics: "/vitals/sockets/metrics",
+        requests: .Some("/vitals"),
+    }) ?? return http.Response.empty(500)
+    http.Response.html(200, move markup)
+}
+
+priv fn serve_socket_vitals(route: routes.Route, req: http.Request, config: session.Config,
+    keys: session.Keys, meter: diagnostics.Meter, operator_email: str)
+    -> http.Response needs { auth.Accounts, std.sys.Random, std.sys.Clock } {
+    if vitals_denied(req, config, keys, operator_email) is .Some(status) {
+        return vitals_headers(http.Response.empty(status))
+    }
+    vitals_headers(socket_vitals_render(route.handler, meter.snapshot()))
+}
+"#
+    plan.create(p.file("socket_vitals.blood"), body.replace("@app@", p.name).replace("@routes@", routes))
+    let tests = r#"namespace @app@
+
+test "socket vitals shares the operator policy across all three read endpoints" {
+    let rows = socket_vitals_routes()
+    assert rows.len() == 3
+    for route in rows {
+        assert route.method == .Get && !route.inline_handler && route.max_body == .Some(0)
+        assert route.services.contains("auth.Accounts") && route.services.contains("diagnostics.Meter")
+        let response = socket_vitals_render(route.handler, diagnostics.Snapshot {})
+        assert vitals_headers(move response).status == 200
+    }
+    assert socket_vitals_render("vitals.page", diagnostics.Snapshot {}).status == 404
+}
+"#
+    plan.create(p.file("socket_vitals_tests.blood"), tests.replace("@app@", p.name))
+}

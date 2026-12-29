@@ -1,0 +1,159 @@
+namespace auth
+
+@derive(std.Json)
+priv struct Entry {
+    user: User
+    password: Option<Password> = .None
+    sessions: Vec<str> = []
+}
+
+@derive(std.Json, Copy)
+priv struct Session {
+    id: u64
+    authenticated_at: u64
+    issued_at: u64
+    expires_at: u64
+}
+
+@derive(std.Json)
+priv struct Link {
+    address: str
+    // Zero means a new registration. IDs start at one and are never reused.
+    owner: u64
+    change: bool
+    issued_at: u64
+    expires_at: u64
+}
+
+pub struct Directory {
+    priv config: Config
+    priv persistent: bool = false
+    priv batch: Vec<Mutation> = []
+    priv password_jobs: u64 = 0
+    priv last_id: u64 = 0
+    priv users: Map<u64, Entry> = Map.new()
+    priv subjects: Map<str, u64> = Map.new()
+    priv emails: Map<str, u64> = Map.new()
+    priv links: Map<str, Link> = Map.new()
+    priv sessions: Map<str, Session> = Map.new()
+}
+
+pub fn Directory.new(config: Config = Config {}) -> Directory fails { Error } {
+    if config.max_password_jobs == 0 || config.max_users == 0 || config.max_links == 0 || config.max_sessions == 0 ||
+       config.sessions_per_user == 0 || config.session_secs == 0 || config.recent_secs == 0 ||
+       config.login_secs == 0 || config.change_secs == 0 || config.resend_secs >= config.login_secs {
+        fail Error.Configuration
+    }
+    Directory { config: config.clone() }
+}
+
+pub fn Directory.count(db: Directory) -> u64 { db.users.len() }
+
+priv fn fingerprint(token: str) -> str {
+    if token.len() != 43 { return "" }
+    std.enc.base64_str(std.crypto.sha256(token), .UrlNoPad)
+}
+
+priv fn random_token() -> str needs { std.sys.Random } fails { Error } {
+    let raw = std.sys.Random.bytes(32) ?? fail Error.RandomUnavailable
+    defer std.mem.volatile_zero(mut raw)
+    if raw.len() != 32 { fail Error.RandomUnavailable }
+    std.enc.base64_str(raw, .UrlNoPad)
+}
+
+priv fn fresh(db: Directory, raw: str) -> str fails { Error } {
+    let key = fingerprint(raw)
+    if key.is_empty() || db.subjects.contains_str(raw) || db.links.contains_str(key) || db.sessions.contains_str(key) {
+        fail Error.RandomUnavailable
+    }
+    key
+}
+
+priv fn until(now: u64, seconds: u64) -> u64 fails { Error } {
+    if now > std.u64.MAX - seconds { fail Error.Configuration }
+    now + seconds
+}
+
+priv fn remove_session(mut db: Directory, key: str) -> bool {
+    let .Some(session) = db.sessions.remove(key) else { return false }
+    let .Some(i) = db.users.index_of_opt(session.id) else { return true }
+    let users = db.users.values_view_mut()
+    users[i].sessions.retain { item => item != key }
+    if db.persistent {
+        track(mut db, "s/$key", .None)
+        record_user(mut db, session.id)
+    }
+    true
+}
+
+/// Reclaim expired entries on a timer or when a configured bound is reached.
+pub fn Directory.prune(mut db: Directory, now: u64) {
+    retain_links(mut db) { link => link.expires_at > now }
+    let expired: Vec<str> = []
+    for i in 0..db.sessions.len() {
+        if db.sessions.values_view()[i].expires_at <= now { expired.push(db.sessions.keys_view()[i].clone()) }
+    }
+    for key in expired { let _ = remove_session(mut db, key) }
+}
+
+priv fn revoke(mut db: Directory, user: User) -> u64 {
+    let .Some(index) = db.users.index_of_opt(user.id) else { return 0 }
+    let users = db.users.values_view_mut()
+    let prior = std.mem.replace<Vec<str>>(mut users[index].sessions, [])
+    for key in prior {
+        let _ = db.sessions.remove(key)
+        if db.persistent { track(mut db, "s/$key", .None) }
+    }
+    record_user(mut db, user.id)
+    retain_links(mut db) { link => link.owner != user.id && link.address != user.email }
+    prior.len()
+}
+
+priv fn capacity(mut db: Directory, now: u64, replacing: bool) fails { Error } {
+    if replacing || db.sessions.len() < db.config.max_sessions { return }
+    db.prune(now)
+    if db.sessions.len() >= db.config.max_sessions { fail Error.Capacity }
+}
+
+priv fn issue(mut db: Directory, id: u64, move token: str, move key: str, now: u64, auth_time: u64, end: u64) -> Grant fails { Error } {
+    let index = db.users.index_of_opt(id) ?? fail Error.InvalidCredentials
+    let users = db.users.values_view_mut()
+    let entry = users[index].user.clone()
+    let retired: Option<str> = .None
+    if users[index].sessions.len() >= db.config.sessions_per_user {
+        let oldest = users[index].sessions.remove(0) ?? fail Error.InvalidCredentials
+        let _ = db.sessions.remove(oldest)
+        if db.persistent { retired = .Some(move oldest) }
+    }
+    users[index].sessions.push(key.clone())
+    let session = Session { id, issued_at: now, authenticated_at: auth_time, expires_at: end }
+    if db.persistent {
+        if retired is .Some(old) { track(mut db, "s/$old", .None) }
+        record_user(mut db, id)
+        track(mut db, "s/$key", .Some(std.json.encode(session)))
+    }
+    db.sessions.insert(move key, session)
+    Grant { token, scope: Scope { user: entry, authenticated_at: auth_time, expires_at: end } }
+}
+
+pub fn Directory.resume(db: Directory, token: str, now: u64) -> Scope fails { Error } {
+    let found = db.sessions.get_str(fingerprint(token)) ?? fail Error.InvalidCredentials
+    if now < found.issued_at || now >= found.expires_at { fail Error.Expired }
+    let index = db.users.index_of_opt(found.id) ?? fail Error.InvalidCredentials
+    let user = db.users.values_view()[index].user.clone()
+    Scope { user, authenticated_at: found.authenticated_at, expires_at: found.expires_at }
+}
+
+priv fn recent(db: Directory, token: str, now: u64) -> Scope fails { Error } {
+    let scope = Directory.resume(db, token, now)?
+    if !scope.recent(now, db.config.recent_secs) { fail Error.RecentRequired }
+    scope
+}
+
+priv fn directory_renew(mut db: Directory, old: str, move token: str, now: u64) -> Grant fails { Error } {
+    let current = Directory.resume(db, old, now)?
+    let key = fresh(db, token)?
+    let _ = remove_session(mut db, fingerprint(old))
+    // Token rotation never extends the absolute session or recent login window.
+    issue(mut db, current.user.id, move token, move key, now, current.authenticated_at, current.expires_at)?
+}

@@ -1,0 +1,156 @@
+/// A temporary review queue. The log owns each species and the order of
+/// recorded sightings. The browser owns which rows it has put aside.
+/// A reconnect or return visit starts with the whole log again.
+namespace phxboard
+
+priv fn review_controls(data: Summary, connected: bool) -> html.Html fails { html.Error, pulse.Error } {
+    let target = "#${data.root}-review"
+    let action = html.Url.parse_local(summary_path(data.root))?
+    if data.total == 0 { return html.strict"<p>No sightings to review.</p>"? }
+    let reset = if connected {
+        let restore = phxview.Actions.new()
+        let loading = phxview.Loading { id: "review-title", page: true }
+        restore.push("review-reset", "", .Null, loading) ?? fail pulse.Error.InvalidPatch
+        restore.encode()
+    } else { "review-reset" }
+    let shortcuts = if connected && data.total > 8 {
+        section_picker(target) ?? fail pulse.Error.InvalidPatch
+    } else if connected {
+        html.strict"""
+            <button id="review-first" type="button" phx-hook="ShowFirst" phx-target="$target">Show first sighting</button>
+            """?
+    } else {
+        html.strict"<button type=\"button\" phx-click=\"review-first\" phx-target=\"$target\">Show first sighting</button>"?
+    }
+    html.strict"""
+        <h2 id="review-title" tabindex="-1">Review sightings</h2>
+        <form id="summary-mark" method="post" action="$action" hidden
+            phx-submit="summary-star" phx-target="$target">
+          <input type="hidden" name="_csrf_token" value="${data.csrf}">
+        </form>
+        <span hidden id="review-star">Star</span>
+        <span hidden id="review-unstar">Unstar</span>
+        <p>Stars are saved to your field log.</p>
+        <div class="review-tools">
+          <p>Review marks and list order are temporary. Reconnecting restores the full list.</p>
+          <button id="review-reset" type="button" phx-click="$reset" phx-target="$target"
+            phx-disable-with="Restoring…">Restore all</button>
+          $shortcuts
+        </div>
+        """?
+}
+
+/// Every row targets the same component and uses the same hide command.
+/// Build both once when mounting this summary.
+priv struct ReviewActions {
+    target: str
+    remove: str
+}
+
+priv fn review_actions(wire: phxview.Projection) -> ReviewActions fails { phxview.Error } {
+    let cid = wire.id("review") ?? fail phxview.Error.UnknownTarget
+    let hide = phxview.Actions.new()
+    hide.focus("review-reset")?
+    hide.push_component("review-hide", cid)?
+    ReviewActions { target: "$cid", remove: hide.encode() }
+}
+
+priv fn review_row(
+    report: SummaryView, key: str, bird: Bird, checked: bool = false,
+) -> pulse.Rendered fails { html.Error, phxview.Error } {
+    let target = report.actions.target
+    let remove = report.actions.remove
+    let id = report.queue.dom_id(key)?
+    let mark = if checked { "review-reopen" } else { "review-mark" }
+    let pressed = if checked { "true" } else { "false" }
+    let action = if bird.starred { "unstar" } else { "star" }
+    let label = if bird.starred { "Unstar" } else { "Star" }
+    pulse.rendered"""
+        <div class="review-heading">
+          <span id="sighting-$key">${bird.species}</span>
+          <button type="submit" form="summary-mark" name="mark"
+            value="$action:$pressed:$key" aria-labelledby="review-$action sighting-$key">$label</button>
+        </div>
+        <div class="review-tools" role="group" aria-labelledby="sighting-$key">
+          <button type="button" aria-pressed="$pressed" phx-value-key="$key"
+            phx-click="$mark" phx-target="$target">Reviewed</button>
+          <button type="button" phx-value-key="$key" phx-value-reviewed="$pressed" phx-click="review-move" phx-target="$target">Move to top</button>
+          <button type="button" phx-value-key="$key" phx-value-reviewed="$pressed" phx-click="review-pair" phx-target="$target">Keep two</button>
+          <button type="button" phx-value-row="$id" phx-click="$remove">Hide</button>
+        </div>
+        """?
+}
+
+priv fn review_seed(
+    board: Board, report: SummaryView, reset: bool = false,
+) -> phxview.StreamBatch fails { html.Error, phxview.Error } {
+    report.queue.seed_rendered(board.log.state().items, { key, bird =>
+        review_row(report, key, bird)?
+    }, reset)?
+}
+
+/// The hook reports only visible checkmarks. Choose the first row and
+/// its saved star from the authorized log, never from the submitted IDs.
+priv fn first_sighting(
+    items: pulse.Stream<Bird>, report: SummaryView, marks: std.json.Value,
+) -> phxview.StreamBatch fails { html.Error, phxview.Error } {
+    if items.len() == 0 || !marks.is_array() || marks.len() > items.len() {
+        fail phxview.Error.InvalidMessage
+    }
+    let seen = Map.with_capacity<str, ()>(marks.len())
+    for i in 0..marks.len() {
+        let member = marks.at_view(i) ?? fail phxview.Error.InvalidMessage
+        let id = member.as_str_view() ?? fail phxview.Error.InvalidMessage
+        if id.len() > 128 || items.get(id).is_none() || seen.contains_str(id) {
+            fail phxview.Error.InvalidMessage
+        }
+        seen.insert_str_view(id, ())
+    }
+    let key = items.keys()[0]
+    let bird = items.get(key) ?? fail phxview.Error.UnknownTarget
+    let batch = report.queue.batch()
+    let row = review_row(report, key, bird, seen.contains_str(key))?
+    batch.move_rendered(key, move row, .Some(0))?
+    batch
+}
+
+priv fn review_batch(
+    board: Board, report: SummaryView, event: phxview.Event,
+) -> phxview.StreamBatch fails { html.Error, phxview.Error } {
+    if event.target != .Some("review") { fail phxview.Error.InvalidMessage }
+    if event.kind == "hook" && event.name == "review-first" {
+        return first_sighting(board.log.state().items, report, event.value)?
+    }
+    if event.kind != "click" { fail phxview.Error.InvalidMessage }
+    if event.name == "review-reset" { return review_seed(board, report, true)? }
+    let state = board.log.state()
+    let items = state.items
+    if event.value.get_view("row") is .Some(field) {
+        if event.name != "review-hide" || event.value.get_view("key").is_some() { fail phxview.Error.InvalidMessage }
+        let id = field.as_str_view() ?? fail phxview.Error.InvalidMessage
+        let key = report.queue.key_from_dom_id(id)?
+        if items.get(key).is_none() { fail phxview.Error.UnknownTarget }
+        let batch = report.queue.batch()
+        batch.delete_by_dom_id(id)?
+        return batch
+    }
+    let field = event.value.get_view("key") ?? fail phxview.Error.InvalidMessage
+    let key = field.as_str() ?? fail phxview.Error.InvalidMessage
+    let bird = items.get(key) ?? fail phxview.Error.UnknownTarget
+    let batch = report.queue.batch()
+    match event.name {
+        // Accept a key from an older page only after the same membership check.
+        "review-hide" => batch.delete(key)?,
+        "review-mark" | "review-reopen" =>
+            batch.update_rendered(key, review_row(report, key, bird, event.name == "review-mark")?)?,
+        "review-move" | "review-pair" => {
+            let keep = if event.name == "review-pair" { phxview.Keep.First(2) } else { phxview.Keep.All }
+            let reviewed = event.value.get("reviewed") ?? fail phxview.Error.InvalidMessage
+            let flag = reviewed.as_str() ?? fail phxview.Error.InvalidMessage
+            if flag != "true" && flag != "false" { fail phxview.Error.InvalidMessage }
+            batch.move_rendered(key, review_row(report, key, bird, flag == "true")?, .Some(0), keep)?
+        },
+        _ => fail phxview.Error.InvalidMessage,
+    }
+    batch
+}

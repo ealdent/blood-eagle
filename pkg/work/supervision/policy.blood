@@ -1,0 +1,165 @@
+namespace supervision
+
+@derive(Copy, Eq, Show)
+pub enum Strategy { OneForOne, OneForAll, RestForOne }
+
+@derive(Copy, Eq, Show)
+pub enum Restart { Permanent, Transient, Temporary }
+
+@derive(Copy, Eq, Show)
+pub struct Spec {
+    pub id: u64
+    pub restart: Restart = .Permanent
+}
+
+@derive(Copy, Eq, Show)
+pub struct Options {
+    pub strategy: Strategy = .OneForOne
+    pub max_restarts: u64 = 3
+    pub window_ms: u64 = 5000
+    pub delay_ms: u64 = 25
+}
+
+@derive(Copy, Eq, Show)
+pub enum Exit { Normal, Failed }
+
+@derive(Copy, Eq, Show)
+pub enum Reason { Finished, Shutdown, Cancelled, RestartLimit, Unavailable, AlreadyRun }
+
+@derive(Copy, Eq, Show)
+pub struct Report {
+    pub reason: Reason
+    pub starts: u64 = 0
+    pub restarts: u64 = 0
+    pub failures: u64 = 0
+    pub last_failure: Option<u64> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Invalid { ChildCount, Duplicate, RestartBudget, Delay }
+
+@derive(Copy, Eq)
+priv enum Phase { Waiting, Running, Stopping, Retired }
+
+@derive(Copy)
+priv struct Slot {
+    spec: Spec
+    phase: Phase = .Waiting
+    generation: u64 = 0
+    due: u64 = 0
+}
+
+@derive(Copy)
+priv struct Completion {
+    index: u64
+    generation: u64
+    exit: Exit
+}
+
+priv struct Plan {
+    options: Options
+    slots: Vec<Slot> = []
+    recent: Vec<u64> = []
+    oldest: u64 = 0
+    report: Report = Report { reason: .Finished }
+}
+
+priv fn validate(specs: [Spec], options: Options, limit: u64) fails { Invalid } {
+    if specs.len() == 0 || specs.len() >= limit || specs.len() > 1024 { fail .ChildCount }
+    if options.max_restarts > 65536 || options.window_ms == 0 || options.window_ms > 86400000 {
+        fail .RestartBudget
+    }
+    if options.delay_ms > 86400000 { fail .Delay }
+    for i in 0..specs.len() {
+        for j in 0..i {
+            if specs[j].id == specs[i].id { fail .Duplicate }
+        }
+    }
+}
+
+priv fn plan(specs: [Spec], options: Options) -> Plan {
+    let p = Plan { options }
+    for spec in specs { p.slots.push(Slot { spec }) }
+    p
+}
+
+/// A rolling window counts restart waves. Stopping siblings do not
+/// consume another credit when they acknowledge the stop request.
+priv fn admit(mut p: Plan, now: u64) -> bool {
+    if p.options.max_restarts == 0 { return false }
+    if p.recent.len() < p.options.max_restarts {
+        p.recent.push(now)
+    } else {
+        if now.saturating_sub(p.recent[p.oldest]) < p.options.window_ms * 1000000 { return false }
+        p.recent[p.oldest] = now
+        p.oldest = (p.oldest + 1) % p.options.max_restarts
+    }
+    p.report.restarts = p.report.restarts.saturating_add(1)
+    true
+}
+
+priv fn includes(strategy: Strategy, index: u64, cause: u64) -> bool {
+    match strategy {
+        .OneForOne => index == cause,
+        .OneForAll => true,
+        .RestForOne => index >= cause,
+    }
+}
+
+priv fn complete(mut p: Plan, done: Completion, now: u64) -> Vec<u64> {
+    let to_stop: Vec<u64> = []
+    let current = p.slots[done.index]
+    if current.generation != done.generation { return to_stop }
+    if current.phase == .Stopping {
+        p.slots[done.index].phase = if current.spec.restart == .Temporary { .Retired } else { .Waiting }
+        return to_stop
+    }
+    if current.phase != .Running { return to_stop }
+    if done.exit == .Failed {
+        p.report.failures = p.report.failures.saturating_add(1)
+        p.report.last_failure = .Some(current.spec.id)
+    }
+    if current.spec.restart == .Temporary || (current.spec.restart == .Transient && done.exit == .Normal) {
+        p.slots[done.index].phase = .Retired
+        return to_stop
+    }
+    if !admit(mut p, now) {
+        p.report.reason = .RestartLimit
+        return to_stop
+    }
+    let due = now.saturating_add(p.options.delay_ms * 1000000)
+    for i in 0..p.slots.len() {
+        if !includes(p.options.strategy, i, done.index) { continue }
+        if p.slots[i].phase == .Retired { continue }
+        p.slots[i].due = due
+        if i == done.index {
+            p.slots[i].phase = .Waiting
+        } else if p.slots[i].phase == .Running {
+            p.slots[i].phase = .Stopping
+            to_stop.push(i)
+        }
+    }
+    to_stop
+}
+
+/// Restart a group only after every affected child's cleanup has run.
+/// Independent children in OneForOne never enter the Stopping phase.
+priv fn ready(p: Plan) -> bool {
+    for slot in p.slots {
+        if slot.phase == .Stopping { return false }
+    }
+    true
+}
+
+priv fn start(mut p: Plan, index: u64, now: u64) -> Option<u64> {
+    let slot = p.slots[index]
+    if slot.phase != .Waiting || slot.due > now { return .None }
+    if slot.generation == std.u64.MAX {
+        p.report.reason = .RestartLimit
+        return .None
+    }
+    p.slots[index].phase = .Running
+    p.slots[index].generation += 1
+    p.report.starts = p.report.starts.saturating_add(1)
+    .Some(slot.generation + 1)
+}

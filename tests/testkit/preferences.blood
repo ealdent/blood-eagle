@@ -1,0 +1,172 @@
+/// Two forms edit different lists in one encrypted session. Only a
+/// submitted group replaces its saved values. An empty group clears it.
+namespace postage
+
+priv const PREFERENCES_PAGE: u32 = 57
+priv const PREFERENCES_SAVE: u32 = 58
+priv const PREFERENCES_RESET: u32 = 59
+
+@derive(Copy, Eq)
+priv enum SettingAction { Save, Preview }
+
+priv struct PreferencePage {
+    form: views.Form,
+    buttons: views.Submitters<SettingAction>,
+}
+
+priv fn preference_page(links: routes.Links)
+    -> PreferencePage fails { views.Error, views.SubmitError, routes.LinkError } {
+    let form = views.Form { id: "updates", method: .Post, action: links.path(PREFERENCES_SAVE)? }
+    let buttons = form.detached_path("intent")?.submitters<SettingAction>([
+        views.Submitter { value: "save", label: "Save updates", action: .Save },
+        views.Submitter { value: "preview", label: "Preview updates", action: .Preview },
+    ])?
+    PreferencePage { form, buttons }
+}
+
+@derive(std.Json)
+priv struct Preferences {
+    events: Vec<str>,
+    days: Vec<str>,
+}
+
+priv fn event_choices() -> Vec<views.Choice> {
+    [
+        views.Choice { value: "packed", label: "Packed" },
+        views.Choice { value: "sent", label: "Sent" },
+        views.Choice { value: "arrived", label: "Delivered" },
+        views.Choice { value: "archived", label: "Archived", disabled: true },
+    ]
+}
+
+priv fn day_choices() -> Vec<views.Choice> {
+    [
+        views.Choice { value: "weekday", label: "Weekdays" },
+        views.Choice { value: "sat", label: "Saturday" },
+        views.Choice { value: "sun", label: "Sunday", disabled: true },
+    ]
+}
+
+priv fn preference_forms(
+    site: Catalog, state: session.Session, preferences: Preferences, attempted: [(str, str)] = [], preview: bool = false,
+) -> http.Response fails { html.Error, views.Error, routes.LinkError } {
+    let events = site.preferences.form.clone()
+    events.csrf = state.csrf()
+    let field = views.Field {
+        path: events.detached_path("prefs")?.child("events")?,
+        label: "Delivery updates", hint: "Choose up to two events. Clear every box to turn off updates.",
+    }
+    let days = views.Form { id: "availability", method: .Post, action: events.action.clone(), csrf: state.csrf() }
+    let times = views.Field {
+        path: days.path("prefs")?.child("days")?, label: "Available days",
+        hint: "Clear the selection for no preference.",
+    }
+    // Keep invalid drafts for this response only. The submitted control
+    // replaces the saved choices, even when cleared. The other group
+    // continues to display its own saved values.
+    let draft = views.FormState.new()
+    if !attempted.is_empty() {
+        draft.read_change([field.path.clone(), times.path.clone()], attempted)
+        if draft.touched(field.path) {
+            field.errors.push("Select up to two distinct, enabled updates.")
+        }
+        if draft.touched(times.path) {
+            times.errors.push("Choose each available day group at most once.")
+        }
+    }
+    let (updates, active) = draft.bind_selection(move field, preferences.events)?
+    let (availability, available) = draft.bind_selection(move times, preferences.days)?
+    let boxes = updates.checkboxes(event_choices(), active)?
+    let event_form = views.form(events, html.Html.empty())?
+    let submitters = site.preferences.buttons.controls()
+    let marker = availability.selection_marker()?
+    let menu = availability.multiple_select(day_choices(), available)?
+    let day_form = views.form(days, html.strict"$marker$menu<button type=\"submit\">Save days</button>"?)?
+    let reset = views.Link {
+        href: site.shops.path(PREFERENCES_RESET)?, label: "Restore defaults",
+    }.action(.Post, state.csrf())?
+    let summary = "${preferences.events.len()} of 3 updates, ${preferences.days.len()} of 2 day groups"
+    let notice = if !attempted.is_empty() { "No changes saved. Check the selected choices." }
+        else if preview { "Preview only. Save updates to apply these choices." }
+        else { "Saved in this browser session. No notifications are sent." }
+    let page = html.strict"""
+        <main><h1>Delivery preferences</h1>
+          <p>$notice</p>
+          <output>$summary</output><section>$boxes$event_form$submitters</section>$day_form$reset
+        </main>
+        """?
+    let status: u16 = if attempted.is_empty() { 200 } else { 422 }
+    controller.browser_headers(http.Response.html(status, move page))
+}
+
+// The same server choices drive rendering and validation. A duplicate,
+// unknown or disabled value cannot increase the number of enabled matches.
+priv fn permitted(move values: Vec<str>, choices: [views.Choice]) -> Option<Vec<str>> {
+    let count = 0u64
+    for choice in choices {
+        if !choice.disabled && values.contains(choice.value) { count += 1 }
+    }
+    if count != values.len() { return .None }
+    .Some(move values)
+}
+
+// Validate a local draft. Committing it to the session is a separate step.
+priv fn apply_preferences(mut draft: Preferences, fields: controller.MultipartIndex, event_button: bool) -> u16 {
+    for (name, _) in fields.fields.pairs {
+        if name != "_csrf_token" && name != "intent" && name != "prefs[events][]" && name != "prefs[days][]" { return 400 }
+    }
+    let events = fields.selection("prefs[events]") ?? return 400
+    let days = fields.selection("prefs[days]") ?? return 400
+    if events.is_some() == days.is_some() || (event_button && events.is_none()) { return 400 }
+    if events is .Some(selected) {
+        if selected.len() > 2 { return 422 }
+        draft.events = permitted(selected.values(), event_choices()) ?? return 422
+    } else if days is .Some(selected) {
+        draft.days = permitted(selected.values(), day_choices()) ?? return 422
+    }
+    200
+}
+
+priv fn preferences(site: Catalog, req: http.Request)
+    -> http.Response needs { std.sys.Clock, std.sys.Random }
+    fails { session.Error, html.Error, views.Error, routes.LinkError, controller.Error } {
+    let now = seconds()?
+    let config = cookies()
+    let reading = req.route_id == PREFERENCES_PAGE
+    let state = if reading { session.load(req, config, site.keys, now)? } else {
+        let prior = session.existing(config, site.keys, req.header("Cookie") ?? "", now)?
+        prior ?? return http.Response.empty(403)
+    }
+    let saved = if state.get("preferences") is .Some(raw) {
+        std.json.decode<Preferences>(raw) ?? fail session.Error.Unavailable
+    } else { Preferences { events: ["packed"], days: ["weekday"] } }
+    if reading {
+        let reply = preference_forms(site, state, saved)?
+        return state.commit(config, site.keys, now, move reply)?
+    }
+    let data = try {
+        controller.form_data(req, controller.Limits { bytes: 512, fields: 6, files: 0 })?
+    } catch { err => return http.Response.empty(err.status()) }
+    let token = data.csrf_field() ?? return http.Response.empty(400)
+    state.protect(config, req, token) ?? return http.Response.empty(403)
+    if req.route_id == PREFERENCES_RESET {
+        // Only the anti-forgery field belongs to the independent action.
+        if token.is_none() || data.fields.pairs.len() != 1 { return http.Response.empty(400) }
+        state.delete("preferences")
+    } else {
+        // Only the updates form sends a named button. The day form and
+        // clients without a submitter keep their original save behavior.
+        let chosen = site.preferences.buttons.selected(data.fields.pairs) ?? return http.Response.empty(400)
+        let status = apply_preferences(mut saved, data, chosen.is_some())
+        if status == 422 { return preference_forms(site, state, saved, data.fields.pairs)? }
+        if status != 200 { return http.Response.empty(status) }
+        if chosen is .Some(.Preview) {
+            // Render a draft without committing the session or redirecting.
+            return preference_forms(site, state, saved, [], true)?
+        }
+        state.put("preferences", std.json.encode(saved))
+    }
+    let page = controller.RedirectPage { title: "Preferences saved", label: "Review delivery preferences" }
+    let response = page.local(req, site.shops.path(PREFERENCES_PAGE)?, 303)?
+    state.commit(config, site.keys, now, move response)?
+}

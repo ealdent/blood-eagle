@@ -1,0 +1,223 @@
+/// Native multipart posts and Pulse uploads use one validator and commit.
+namespace reading
+
+priv const FILE_LIMIT: u64 = 4096
+priv const CHUNK_LIMIT: u64 = 512
+priv const IMPORT_IDLE: u64 = 30000
+
+priv struct Titles {
+    items: Vec<str> = []
+    issue: str = ""
+}
+
+priv fn validate_titles(bytes: [u8]) -> Titles {
+    if bytes.len() > FILE_LIMIT { return Titles { issue: "Choose a file of at most 4,096 bytes." } }
+    let text = std.bytes.to_str(bytes) ?? return Titles { issue: "Choose a UTF-8 text file." }
+    let titles: Vec<str> = []
+    for item in text.split("\n") {
+        let title = item.trim()
+        if title.is_empty() { continue }
+        if !within_limit(title, 120) { return Titles { issue: "Each title can have at most 120 characters." } }
+        if !plain_text(title) { return Titles { issue: "Choose a plain text file." } }
+        if titles.len() == 40 { return Titles { issue: "Import up to 40 books at a time." } }
+        titles.push(move title)
+    }
+    if titles.is_empty() { return Titles { issue: "Add at least one title to the file." } }
+    Titles { items: titles }
+}
+
+priv fn import_titles(mut session: pulse.Session<Shelf>, version: u64, titles: Titles, replace: bool = false) -> pulse.Patch
+    fails { html.Error, views.Error, pulse.Error }
+{
+    change(mut session, version, "import", { shelf =>
+        let next = shelf.clone()
+        next.issue = ""
+        next.draft = ""
+        if !titles.issue.is_empty() {
+            next.note = titles.issue.clone()
+        } else if titles.items.len() > std.u64.MAX - next.serial {
+            next.note = "No more book IDs are available."
+        } else if replace {
+            let entries: Vec<(str, Book)> = []
+            for title in titles.items {
+                let book = Book { id: next.serial, title: title.clone() }
+                entries.push(("book-${next.serial}", move book))
+                next.serial += 1
+            }
+            let _ = next.books.reset(move entries)?
+            next.filter = .All
+            next.note = "Replaced all books on your shelf."
+        } else if titles.items.len() > 40 - next.books.len() {
+            next.note = "Not enough room. Remove some books before importing."
+        } else {
+            for title in titles.items { add(mut next, title) }
+            next.note = if titles.items.len() == 1 { "Imported 1 book." } else { "Imported ${titles.items.len()} books." }
+        }
+        next
+    })?
+}
+
+priv fn import_form(store: view pulse.Owners<Reader>, req: http.Request) -> http.Response needs { std.sys.Clock } {
+    let token = session_token(req.header("cookie") ?? "") ?? return expired()
+    let form = try {
+        controller.multipart(req, controller.Limits {
+            bytes: 6144, fields: 3, files: 1, name_bytes: 32, header_bytes: 1024,
+        })?
+    } catch {
+        reason => return http.Response.text(reason.status(), "Invalid file submission"),
+    }
+    let csrf = form.fields.require("_csrf_token") ?? return bad_request()
+    let version = std.num.parse_u64(form.fields.require("version") ?? return bad_request()) ?? return bad_request()
+    if form.files.len() != 1 || form.files[0].field != "titles" { return bad_request() }
+    let flag = form.fields.optional("replace") ?? return bad_request()
+    if flag.is_some() && flag != .Some("yes") { return bad_request() }
+    if flag.is_none() && form.fields.pairs.len() != 2 { return bad_request() }
+    let titles = validate_titles(form.files[0].data)
+    let now = now_ms()
+    try {
+        store.with(token, now, { mut user =>
+            if !token_matches(user.shelf.state(), csrf) { fail pulse.Error.InvalidToken }
+            if user.shelf.version() != version { return response(user, 409) }
+            let _ = import_titles(mut user.shelf, version, titles, flag.is_some()) ?? return unavailable()
+            http.Response.empty(303).with_header("Location", filter_path(user.shelf.state().filter))
+        })?
+    } catch {
+        reason => registry_error(reason),
+    }
+}
+
+/// Each transfer is private to one authorized transport connection. It
+/// never enters the shelf. Partial files cannot affect a page revision.
+priv struct Transfer {
+    version: u64
+    touched: u64
+    replace: bool
+    uploads: pulse.Uploads
+    ticket: Option<pulse.Ticket> = .None
+}
+
+priv linear struct Imports {
+    table: std.sync.Shared<std.sync.Mutex<Map<u64, Transfer>>>
+    jobs: pulse.Jobs<Vec<u8>, Titles>
+}
+
+priv fn new_imports() -> Imports fails { pulse.TaskError } {
+    let jobs = pulse.Jobs.new<Vec<u8>, Titles>(32, IMPORT_IDLE)?
+    Imports { table: std.sync.Shared.new_mutex(Map.new<u64, Transfer>()), jobs }
+}
+
+priv fn release_imports(move imports: Imports) {
+    let Imports { table, jobs } = move imports
+    std.sync.Shared.release_mutex(move table)
+    jobs.release()
+}
+
+priv fn cancel_import(mut table: Map<u64, Transfer>, jobs: pulse.Jobs<Vec<u8>, Titles>, id: u64) {
+    let .Some(entry) = table.remove(id) else { return }
+    if entry.ticket is .Some(ticket) { let _ = jobs.cancel(ticket) }
+}
+
+priv fn drop_import(imports: Imports, id: u64) {
+    imports.table.with_mutex { entries => cancel_import(mut entries, imports.jobs, id) }
+}
+
+@derive(std.Json)
+priv struct UploadReply {
+    status: str
+    received: u64 = 0
+    message: str = ""
+    patch: Option<pulse.Patch> = .None
+}
+
+priv fn reject_file(message: str) -> UploadReply { UploadReply { status: "error", message: message.clone() } }
+
+priv fn start_import(
+    mut table: Map<u64, Transfer>, jobs: pulse.Jobs<Vec<u8>, Titles>, id: u64, version: u64,
+    payload: std.json.Value, now: u64,
+) -> UploadReply {
+    cancel_import(mut table, jobs, id)
+    table.retain { _, old =>
+        if now >= old.touched && now - old.touched >= IMPORT_IDLE {
+            if old.ticket is .Some(ticket) { let _ = jobs.cancel(ticket) }
+            return false
+        }
+        true
+    }
+    let _ = jobs.prune(now)
+    if table.len() >= 32 { return reject_file("Imports are busy. Please try again.") }
+    let name = payload.get_view("name") ?? return reject_file("Choose a text file.")
+    let size = payload.get_view("size") ?? return reject_file("Choose a text file.")
+    let file = pulse.File {
+        name: name.as_str() ?? "", size: size.as_u64() ?? 0, media: "text/plain",
+    }
+    if file.size == 0 { return reject_file("Choose a non-empty file.") }
+    let queue = pulse.Uploads.new(pulse.UploadLimits {
+        file_bytes: FILE_LIMIT, total_bytes: FILE_LIMIT, chunk_bytes: CHUNK_LIMIT, idle_ms: IMPORT_IDLE,
+    }) ?? return reject_file("Import unavailable.")
+    let _ = queue.begin("titles", move file, now) ?? return reject_file("Choose a text file of at most 4,096 bytes.")
+    let replace = if payload.get_view("replace") is .Some(flag) {
+        flag.as_bool() ?? return reject_file("Invalid import mode.")
+    } else { false }
+    table.insert(id, Transfer { version, touched: now, uploads: queue, replace })
+    UploadReply { status: "receiving" }
+}
+
+priv fn receive_chunk(
+    mut current: Transfer, jobs: pulse.Jobs<Vec<u8>, Titles>, payload: std.json.Value, now: u64,
+) -> UploadReply {
+    if current.ticket.is_some() { return reject_file("Waiting for validation.") }
+    let offset = payload.get_view("offset") ?? return reject_file("Missing offset.")
+    let data = payload.get_view("data") ?? return reject_file("Missing data.")
+    let raw = std.enc.base64_decode_vec(data.as_str() ?? "", .Standard) ?? return reject_file("Invalid data.")
+    let progress = current.uploads.chunk("titles", offset.as_u64() ?? std.u64.MAX, raw, now)
+        ?? return reject_file("File transfer interrupted. Please try again.")
+    current.touched = now
+    if !progress.complete { return UploadReply { status: "receiving", received: progress.received } }
+    let bytes = current.uploads.consume("titles", now, { _, content => content.to_vec() })
+        ?? return reject_file("File transfer interrupted. Please try again.")
+    let ticket = jobs.start(move bytes, now) ?? return reject_file("Imports are busy. Please try again.")
+    current.ticket = .Some(ticket)
+    UploadReply { status: "working", received: progress.received }
+}
+
+priv fn file_event(
+    imports: Imports, mut session: pulse.Session<Shelf>, id: u64, message: channels.Message, now: u64,
+) -> UploadReply {
+    let field = message.payload.get_view("version") ?? return reject_file("Missing revision.")
+    let version = field.as_u64() ?? return reject_file("Missing revision.")
+    if version != session.version() {
+        drop_import(imports, id)
+        let patch = synchronize(session, version) ?? return reject_file("Reload to synchronize.")
+        return UploadReply { status: "done", patch: .Some(move patch) }
+    }
+    if message.event == "upload:start" {
+        return imports.table.with_mutex { table =>
+            start_import(mut table, imports.jobs, id, version, message.payload, now)
+        }
+    }
+    if message.event == "upload:cancel" {
+        drop_import(imports, id)
+        return UploadReply { status: "cancelled" }
+    }
+    if message.event == "upload:chunk" {
+        return imports.table.with_mutex { table =>
+            let i = table.index_of_opt(id) ?? return reject_file("Start a new import.")
+            let entries = table.values_view_mut()
+            if entries[i].version != version { return reject_file("The reading list changed. Please try again.") }
+            receive_chunk(mut entries[i], imports.jobs, message.payload, now)
+        }
+    }
+    if message.event != "upload:status" { return reject_file("Unknown import event.") }
+    let pending: Option<(pulse.Ticket, bool)> = imports.table.with_mutex { table =>
+        let .Some(i) = table.index_of_opt(id) else { return .None }
+        if table.values_view()[i].version != version { return .None }
+        let ticket = table.values_view()[i].ticket?
+        .Some((ticket, table.values_view()[i].replace))
+    }
+    let .Some((ticket, replace)) = pending else { return reject_file("Start a new import.") }
+    let result = imports.jobs.take(ticket, now) ?? return reject_file("Import expired. Please try again.")
+    let .Some(titles) = result else { return UploadReply { status: "working" } }
+    drop_import(imports, id)
+    let patch = import_titles(mut session, version, titles, replace) ?? return reject_file("Import failed.")
+    UploadReply { status: "done", patch: .Some(move patch) }
+}

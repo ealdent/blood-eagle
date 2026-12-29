@@ -1,0 +1,79 @@
+namespace socket
+
+/// After an interval without a complete incoming frame, queue one Ping.
+/// A matching Pong must arrive before both the reply and idle deadlines.
+@derive(Copy)
+pub struct Probe {
+    pub after_ms: u64 = 20000
+    pub timeout_ms: u64 = 10000
+}
+
+@derive(Copy)
+priv struct ProbeState {
+    sequence: u32 = 0
+    waiting: bool = false
+}
+
+priv fn validate_probe(options: Options) fails { Configuration } {
+    let .Some(probe) = options.websocket_probe else { return }
+    if probe.after_ms == 0 || probe.timeout_ms == 0
+        || probe.after_ms.saturating_add(probe.timeout_ms) > options.idle_ms { fail .InvalidTimeout }
+    // Two frame header bytes and a four-byte sequence number.
+    if options.channels.queue_bytes < 6 { fail .InvalidLimit }
+}
+
+/// A probe wakeup is distinct from an expiry. It must never cancel a
+/// pending join, reject a concurrent read or reset a write deadline.
+priv fn wake_at(c: Client, options: Options) -> u64 {
+    let due = deadline(c)
+    if c.mode != .WebSocket || c.probe.waiting || c.eof { return due }
+    let .Some(probe) = options.websocket_probe else { return due }
+    std.num.min(due, c.until_ms.saturating_sub(options.idle_ms - probe.after_ms))
+}
+
+priv fn queue_probe(mut server: Server, mut c: Client, now: http.Now) {
+    let .Some(probe) = server.options.websocket_probe else { return }
+    if c.eof || c.probe.waiting || c.until_ms <= now.ms
+        || c.until_ms.saturating_sub(server.options.idle_ms - probe.after_ms) > now.ms { return }
+    if c.tx.len() + 6 > server.options.channels.queue_bytes {
+        server.hub.refusal(.WebSocket, .Mailbox, c.peer, true)
+        close_ws(mut c, 1013, now)
+        return
+    }
+    // A per-connection correlation value, never a credential. Avoid
+    // transmitting clock values, peer IDs or application information.
+    c.probe.sequence = c.probe.sequence.wrapping_add(1)
+    c.probe.waiting = true
+    c.until_ms = std.num.min(c.until_ms, now.ms.saturating_add(probe.timeout_ms))
+    let bytes: [u8; 4] = [0; 4]
+    std.bytes.store_u32_be_slice(mut bytes, 0, c.probe.sequence)
+    http.ws_encode_frame_into(mut c.tx, true, http.WS_OPCODE_PING, bytes, .None)
+}
+
+priv fn control(mut server: Server, mut c: Client, now: http.Now,
+    kind: channels.WebSocketControl, payload: [u8]) needs { channels.SocketHandler, channels.Guard }
+{
+    if server.options.websocket_controls {
+        if server.guarded && !server.hub.active(c.peer) {
+            revoke_output(mut server, mut c, now)
+            return
+        }
+        if !server.hub.connected(c.peer) { close_ws(mut c, 1001, now); return }
+    }
+    let event = kind
+    if kind == .Ping {
+        if c.tx.len() + 2 + payload.len() > server.options.channels.queue_bytes {
+            server.hub.refusal(.WebSocket, .Mailbox, c.peer, true)
+            close_ws(mut c, 1013, now)
+            return
+        }
+        http.ws_encode_frame_into(mut c.tx, true, http.WS_OPCODE_PONG, payload, .None)
+    } else if c.probe.waiting && payload.len() == 4 && std.bytes.load_u32_be(payload, 0) == c.probe.sequence {
+        c.probe.waiting = false
+        c.until_ms = now.ms + server.options.idle_ms
+        event = .ProbeReply
+    }
+    if server.options.websocket_controls && channels.SocketHandler.handle_control(c.peer, event, payload) == .Close {
+        close_ws(mut c, 1008, now)
+    }
+}

@@ -1,0 +1,197 @@
+namespace channels
+
+priv fn from_peer(origin: pubsub.Origin, topic: str, event: str, binary: bool = false) -> pubsub.Change {
+    let body: Vec<u8> = if binary { [255u8, 0u8] } else { std.bytes.of_str("{}") }
+    .Message { origin, publication: pubsub.Publication { topic: topic.clone(), event: event.clone(), body, binary } }
+}
+
+priv fn channel_turn(mut h: Hub, mut backend: MemoryLink, move changes: Vec<pubsub.Change>) -> bool
+    needs { SocketHandler } {
+    Hub.apply_channel_changes<MemoryLink, pubsub.Change>(mut h, mut backend, move changes)
+}
+
+test "peer recovery ends failed readers once and snapshots a simultaneous link before the local leave" {
+    provide { Rooms, Guard.Allow } {
+        let local = link(1)
+        let origin = link(2).profile.source
+        let incoming = link(3)
+        let h = Hub.new(Limits { codec: .Some(recovering_codec()) })
+        assert Hub.use_backend<MemoryLink>(mut h, local)
+        assert h.watch_broadcasts(pubsub.Selection { topics: ["room:x"] })
+        let old = h.connect(Connect { target: "old", serializer: .Custom })?
+        assert h.receive(old, "T{}", false) == .Accepted
+        assert next_text(mut h, old).contains("ok") && next_text(mut h, old).contains("presence_state")
+        let observer = h.connect(Connect { target: "observer" })?
+        join_lifetime(mut h, observer, "1", "room:x")
+        assert next_text(mut h, old).contains("presence_diff")
+        let .Some(prior) = h.member_reference(old, "room:x") else { fail std.Malformed { at: 1 } }
+        assert channel_turn(mut h, mut local, [.Up(origin)])
+        let _ = local.output.drain()
+        // The first failure ends delivery immediately. An unrelated
+        // publication later in this turn must not bypass the terminal.
+        assert channel_turn(mut h, mut local, [
+            from_peer(origin, "room:x", "changed"),
+            from_peer(origin, "room:x", "later"),
+            .Up(incoming.profile.source),
+            from_peer(origin, "room:x", "changed"),
+        ])
+        assert h.departures() == 1 && !h.current(old, prior)
+        assert h.connected(old) && !h.full(old) && !h.joined(old, "room:x") && h.joined(observer, "room:x")
+        assert next_text(mut h, old).contains("phx_error") && h.pop(old).is_none()
+        for name in ["changed", "later", "changed"] {
+            assert next_text(mut h, observer).contains(name)
+            let .Message(sent) = h.next_broadcast() else { fail std.Malformed { at: 2 } }
+            assert sent.remote == .Some(origin) && sent.publication.event == name
+        }
+        assert !h.has_broadcasts() && next_text(mut h, observer).contains("leaves")
+        assert h.presence_state("room:x").len() == 1 && h.has_publications()
+        let newcomer = Hub.new(Limits {})
+        assert Hub.use_backend<MemoryLink>(mut newcomer, incoming)
+        assert apply(mut newcomer, mut incoming, [.Up(local.profile.source)])
+        assert apply(mut newcomer, mut incoming, notices(mut local))
+        assert newcomer.presence_state("room:x").len() == 2
+        assert Hub.flush_backend<MemoryLink>(mut h, mut local)
+        let changes = notices(mut local)
+        assert changes.len() == 1 && apply(mut newcomer, mut incoming, move changes)
+        assert newcomer.presence_state("room:x").len() == 1
+        assert incoming.rejected == 0 && local.rejected == 0 && h.remote_count() == 2
+        assert h.receive(old, "T{}", false) == .Accepted && !h.current(old, prior)
+        assert next_text(mut h, old).contains("phx_reply") && next_text(mut h, old).contains("observer")
+    }
+}
+
+test "peer recovery honors the reader policy independently for legacy and custom serializers" {
+    provide { LegacyViews } {
+        for legacy in [LegacyBinary.Filter, LegacyBinary.Rejoin] {
+            for application in [BroadcastFailure.Disconnect, BroadcastFailure.Rejoin] {
+                let codec = recovering_codec()
+                codec.on_broadcast_failure = application
+                let h = Hub.new(Limits { codec: .Some(move codec), legacy_binary_broadcasts: legacy })
+                let local = link(1)
+                let origin = link(2).profile.source
+                assert Hub.use_backend<MemoryLink>(mut h, local)
+                let old = legacy_reader(mut h, "common")?
+                let quiet = legacy_reader(mut h, "muted")?
+                let private = legacy_reader(mut h, "describe")?
+                let limited = application_peer(mut h)?
+                let plain = subscribe(mut h, "common")?
+                assert h.receive(limited, "K{}", false) == .Accepted
+                assert next_text(mut h, limited).contains("other")
+                assert channel_turn(mut h, mut local, [.Up(origin), from_peer(origin, "public", "notice", true)])
+                assert h.joined(old, "public") == (legacy == .Filter) && !h.full(old)
+                if legacy == .Rejoin { assert next_text(mut h, old).contains("phx_error") }
+                assert h.pop(old).is_none() && h.joined(quiet, "public") && h.pop(quiet).is_none()
+                assert next_text(mut h, private).contains("description") && h.joined(private, "public")
+                assert h.full(limited) == (application == .Disconnect)
+                if application == .Rejoin {
+                    assert next_text(mut h, limited).contains("phx_error")
+                    assert h.joined(limited, "other") && !h.joined(limited, "public")
+                }
+                assert h.pop(plain) is .Some(packet) && packet.binary
+                assert !h.has_publications() && local.rejected == 0
+            }
+        }
+    }
+}
+
+test "peer recovery retires external subscriptions before later messages and leaves pure delivery unchanged" {
+    provide { Following } {
+        let local = link(1)
+        let origin = link(2).profile.source
+        let h = Hub.new(Limits { legacy_binary_broadcasts: .Rejoin })
+        assert Hub.use_backend<MemoryLink>(mut h, local)
+        let old = legacy_reader(mut h, "raw")?
+        let plain = subscribe(mut h, "raw")?
+        assert apply(mut h, mut local, [.Up(origin), from_peer(origin, "public", "notice", true)])
+        assert h.joined(old, "public") && h.pop(old).is_none() && h.pop(plain).is_some()
+        assert channel_turn(mut h, mut local, [
+            from_peer(origin, "public", "notice", true),
+            from_peer(origin, "news", "notice"),
+        ])
+        assert next_text(mut h, old).contains("phx_error") && h.pop(old).is_none()
+        assert h.pop(plain) is .Some(packet) && packet.binary
+        assert next_text(mut h, plain).contains("notice") && h.members("public").len() == 1
+        assert h.sources.routes.subscriber_count() == 1
+    }
+}
+
+test "peer recovery keeps a rejected route and stale incarnation out of channel termination" {
+    provide { Subscribers } {
+        let backend = tables()?
+        let h = Hub.new(Limits { legacy_binary_broadcasts: .Rejoin })
+        assert Hub.use_routed_backend<TableLink>(mut h, backend)
+        let old = h.connect(Connect { target: "common", serializer: .V1 })?
+        let frame = r#"{"topic":"room:1","event":"phx_join","ref":"1","payload":{}}"#
+        assert h.receive(old, frame, false) == .Accepted && next_text(mut h, old).contains("phx_reply")
+        let allowed = pubsub.Origin { node: 2, incarnation: 22 }
+        let stale = pubsub.Origin { node: 2, incarnation: 21 }
+        let blocked = pubsub.Origin { node: 3, incarnation: 33 }
+        let unauthorized: Vec<pubsub.Change> = [
+            .Up(allowed), .Up(blocked), from_peer(blocked, "room:1", "notice", true),
+            from_peer(stale, "room:1", "notice", true),
+        ]
+        assert Hub.apply_channel_changes<TableLink, pubsub.Change>(mut h, mut backend, move unauthorized)
+        assert h.joined(old, "room:1") && h.departures() == 0 && h.pop(old).is_none()
+        assert backend.refused == [stale] && h.remote_count() == 2
+        assert Hub.apply_channel_changes<TableLink, pubsub.Change>(mut h, mut backend,
+            [from_peer(allowed, "room:1", "notice", true)])
+        assert h.departures() == 1 && next_text(mut h, old).contains("phx_error") && h.pop(old).is_none()
+        assert h.remote_count() == 2 && !h.has_publications()
+    }
+}
+
+test "peer recovery cannot hide a terminal serializer failure or mailbox overflow" {
+    provide { Subscribers } {
+        let local = link(1)
+        let origin = link(2).profile.source
+        let codec = recovering_codec()
+        codec.encode = fatal_write
+        let h = Hub.new(Limits { queue_packets: 1, codec: .Some(move codec), legacy_binary_broadcasts: .Rejoin })
+        assert Hub.use_backend<MemoryLink>(mut h, local)
+        let old = legacy_reader(mut h, "common")?
+        let fatal = application_peer(mut h)?
+        assert h.push(old, "public", Push { event: "earlier" })?
+        assert channel_turn(mut h, mut local, [.Up(origin), from_peer(origin, "public", "notice", true)])
+        assert h.departures() == 2 && h.members("public").is_empty()
+        assert h.full(old) && h.full(fatal) && h.pop(fatal).is_none()
+        assert next_text(mut h, old).contains("earlier") && h.pop(old).is_none()
+        assert h.disconnect(old) && h.disconnect(fatal) && h.departures() == 2
+        assert local.rejected == 0 && !h.has_publications()
+    }
+}
+
+test "peer recovery groups failures across publications and leaves successful common packets shared" {
+    provide { Subscribers } {
+        let local = link(1)
+        let origin = link(2).profile.source
+        let h = Hub.new(Limits { legacy_binary_broadcasts: .Rejoin, codec: .Some(recovering_codec()) })
+        assert Hub.use_backend<MemoryLink>(mut h, local) && h.instrument()
+        let ids: Vec<u64> = []
+        for _ in 0..32 { ids.push(application_peer(mut h)?) }
+        assert channel_turn(mut h, mut local, [.Up(origin), from_peer(origin, "public", "ok")])
+        for id in ids { assert h.pop(id).is_some() }
+        let baseline = std.perf.heap_bytes()
+        assert apply(mut h, mut local, [from_peer(origin, "public", "ok")])
+        let direct = std.perf.heap_bytes() - baseline
+        for id in ids { assert h.pop(id).is_some() }
+        let start = std.perf.heap_bytes()
+        assert channel_turn(mut h, mut local, [from_peer(origin, "public", "ok")])
+        let recovered = std.perf.heap_bytes() - start
+        if std.perf.steps() == 0 { assert recovered == direct }
+        let usage = h.mailbox_usage()
+        assert usage.shared_packets == 1 && usage.packets == 32
+        assert usage.retained_bytes * 32 == usage.logical_bytes
+        for id in ids { assert h.pop(id).is_some() }
+        let old = legacy_reader(mut h, "common")?
+        assert channel_turn(mut h, mut local, [
+            from_peer(origin, "public", "notice"),
+            from_peer(origin, "public", "notice", true),
+            from_peer(origin, "public", "after"),
+        ])
+        for id in ids { assert next_text(mut h, id).contains("phx_error") && h.pop(id).is_none() }
+        assert next_text(mut h, old).contains("notice") && next_text(mut h, old).contains("phx_error")
+        assert h.pop(old).is_none() && h.members("public").is_empty() && h.departures() == 33
+        let counts = h.observations().counts
+        assert counts.failures == 33 && counts.leaves == 33 && counts.overloads == 0
+    }
+}

@@ -1,0 +1,119 @@
+namespace phxview
+
+priv fn provider_set(p: Projection) -> FileSet fails { Error, pulse.UploadError } {
+    FileSet.new(p, "list", pulse.UploadLimits {
+        storage: .External, files: 2, total_bytes: 5, file_bytes: 4,
+        idle_ms: 30, accepted: ["text/plain"],
+    }, "first")?
+}
+
+priv fn external_request() -> channels.Message fails { std.json.Bad } {
+    packet("allow_upload", r#"{"ref":"list","cid":1,"entries":[{"name":"next.txt","ref":"1","size":2,"type":"text/plain"},{"name":"list.txt","ref":"0","size":3,"type":"text/plain"}]}"#)?
+}
+
+priv fn public_target(key: str) -> std.json.Value {
+    let fields = std.json.object()
+    put(mut fields, "path", string("/staging/$key"))
+    fields.finish()
+}
+
+test "application uploader authenticates each completion separately and waits for browser acknowledgement" {
+    let session = mounted()?
+    let wire = Projection.mount("shelf", session)?
+    let input = provider_set(wire)?
+    input.select(wire, 7, two_files(.Some("first"))?, 1)?
+    let request = external_request()?
+    let dest = Destination { uploader: "FieldLog" }
+    let grant = input.allow_external(wire, 7, request, ["second", "first"], 2, dest, { key, file, receipt =>
+        assert (key == "0" && file.size == 3 && receipt == "first") ||
+            (key == "1" && file.size == 2 && receipt == "second")
+        public_target(key)
+    })?
+    let reply = grant.reply(std.json.Value.parse(r#"{"diff":{}}"#)?)?
+    let final = grant.into_reply(std.json.Value.parse(r#"{"diff":{}}"#)?)?
+    assert final.encode() == reply.encode()
+    let entries = reply.get("entries")?
+    assert entries.get("0")?.get("uploader")?.as_str() == .Some("FieldLog")
+    assert entries.get("1")?.get("data")?.get("path")?.as_str() == .Some("/staging/1")
+    assert grant_size(entries) == entries.encode().len()
+    assert !entries.encode().contains("second") && !selection_attrs(input)?.contains("first")
+    let forbidden = try { input.join(wire, 7, file_join()?, 3)?; false }
+        catch { Error.InvalidMessage => true, _ => ? }
+    assert forbidden
+    let receipt = packet("progress", r#"{"ref":"list","cid":1,"entry_ref":"0","progress":100}"#)?
+    let early = try { input.progress(wire, 7, receipt, 3)?; false }
+        catch { pulse.UploadError.Incomplete => true, _ => ? }
+    assert early && !input.state().entries[0].done
+    let calls = 0u64
+    let wrong = try {
+        let _ = input.confirm_external(wire, "0", "second", 4, { _, _ => calls += 1; 3u64 })?
+        false
+    } catch { Error.InvalidTicket => true, _ => ? }
+    assert wrong && calls == 0
+    let short = try {
+        let _ = input.confirm_external(wire, "0", "first", 4, { _, _ => 2u64 })?
+        false
+    } catch { pulse.UploadError.Incomplete => true, _ => ? }
+    assert short && input.state().entries[0].received == 0
+    let _ = input.confirm_external(wire, "0", "first", 4, { _, _ => 3u64 })?
+    let repeated = try {
+        let _ = input.confirm_external(wire, "0", "first", 5, { _, _ => calls += 1; 3u64 })?
+        false
+    } catch { Error.InvalidTicket => true, _ => ? }
+    assert repeated && calls == 0
+    let _ = input.confirm_external(wire, "1", "second", 5, { _, _ => 2u64 })?
+    input.progress(wire, 7, receipt, 6)?
+    let pending = try { input.consume_external(wire, 7, 6, { _ => () })?; false }
+        catch { pulse.UploadError.Incomplete => true, _ => ? }
+    assert pending
+    input.progress(wire, 7, packet("progress", r#"{"ref":"list","cid":1,"entry_ref":"1","progress":100}"#)?, 7)?
+    let names = input.consume_external(wire, 7, 7, { files =>
+        let saved: Vec<str> = []
+        files.for_each { _, file => saved.push(file.name.clone()) }
+        saved
+    })?
+    assert names.len() == 2 && names[0] == "list.txt" && names[1] == "next.txt"
+    assert input.len() == 0 && input.reserved() == 0
+}
+
+test "external grants commit as a group and cannot outlive cancellation or expiry" {
+    let session = mounted()?
+    let wire = Projection.mount("shelf", session)?
+    let input = provider_set(wire)?
+    input.select(wire, 7, two_files(.Some("first"))?, 1)?
+    let request = external_request()?
+    let dest = Destination { uploader: "FieldLog" }
+    let ordinary = try { let _ = input.allow(wire, 7, request, ["second", "first"], 2)?; false }
+        catch { pulse.UploadError.WrongStorage => true, _ => ? }
+    assert ordinary
+    let small = Destination { uploader: "FieldLog", metadata_bytes: 80 }
+    let large = try {
+        let _ = input.allow_external(wire, 7, request, ["second", "first"], 2, small, { key, _, _ =>
+            public_target(key)
+        })?
+        false
+    } catch { pulse.UploadError.TooLarge => true, _ => ? }
+    assert large && !input.state().entries[0].preflighted && !input.state().entries[1].preflighted
+    let rejected = try {
+        let _ = input.allow_external(wire, 7, request, ["second", "first"], 2, dest, { key, _, _ =>
+            if key == "0" { fail Error.InvalidTicket }
+            public_target(key)
+        })?
+        false
+    } catch { Error.InvalidTicket => true, _ => ? }
+    assert rejected && !input.state().entries[0].preflighted && !input.state().entries[1].preflighted
+    let _ = input.allow_external(wire, 7, request, ["second", "first"], 2, dest, { key, _, _ =>
+        public_target(key)
+    })?
+    assert input.cancel(7, "0") && input.reserved() == 2
+    let cancelled = try {
+        let _ = input.confirm_external(wire, "0", "first", 3, { _, _ => 3u64 })?
+        false
+    } catch { Error.InvalidTicket => true, _ => ? }
+    assert cancelled
+    let expired = try {
+        let _ = input.confirm_external(wire, "1", "second", 31, { _, _ => 2u64 })?
+        false
+    } catch { pulse.UploadError.Expired => true, _ => ? }
+    assert expired && input.len() == 0 && input.reserved() == 0
+}

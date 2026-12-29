@@ -1,0 +1,107 @@
+namespace chat
+
+@derive(Copy)
+priv enum CodecCase { Heartbeat, Event, Text, Rows }
+
+priv fn sample(which: CodecCase) -> str {
+    match which {
+        .Heartbeat => r#"[null,"7","phoenix","heartbeat",{}]"#,
+        .Event => r#"["1","4","books:42","review",{"rating":4,"body":"Enjoyed it."}]"#,
+        .Text => {
+            let body = std.text.repeat("A", 16384)
+            "[\"3\",\"5\",\"books:42\",\"note\",{\"body\":\"$body\"}]"
+        },
+        .Rows => {
+            let rows = std.text.join(Vec.filled<str>(128, r#"{"name":"Jane","value":[2,4,6]}"#), ",")
+            "[\"1\",\"2\",\"books:42\",\"results\",{\"items\":[$rows]}]"
+        },
+    }
+}
+
+priv fn decoding(mut b: std.perf.Bencher, which: CodecCase) -> u64 {
+    let input = sample(which)
+    let total = 0u64
+    while b.step() {
+        let m = channels.decode(input, false, 65536) ?? return 0
+        if !m.payload.is_object() { return 0 }
+        total = total.wrapping_add(m.topic.len().black_box())
+    }
+    total
+}
+
+priv layer ProfileRoom(size: u64): channels.SocketHandler {
+    fn connect(_req: channels.Connect) -> Option<str> { .Some("reader") }
+    fn assign_socket(_req: channels.Connect, _name: str, mut setup: channels.SocketSetup) {
+        if size != 0 { setup.assign<str>(std.text.repeat("a", size)) }
+    }
+    fn join(_id: u64, _name: str, m: channels.Message) -> channels.Join {
+        let bytes = if size == 0 { 0u64 } else { size + 2 }
+        channels.Join { accept: m.socket_assigns.bytes() == bytes }
+    }
+    fn handle(_id: u64, _name: str, _m: channels.Message) -> channels.Action { channels.Action {} }
+    fn leave(_id: u64, _name: str, _topic: str) {}
+}
+
+/// Prepare the connection and its optional private string once. Each step
+/// includes one join, one leave and the three outgoing frames.
+priv fn membership(mut b: std.perf.Bencher, size: u64, configured: bool = false, custom: bool = false) -> u64 {
+    provide { ProfileRoom(size) } {
+        let limits = channels.Limits {}
+        if configured { limits.codec = .Some(compact()) }
+        let h = channels.Hub.new(limits)
+        let serializer: channels.Serializer = if custom { .Custom } else { .V2 }
+        let id = h.connect(channels.Connect { target: "/socket", serializer }) ?? return 0
+        let join = if custom { r#"{"j":"1","r":"1","t":"books","e":"phx_join","p":{}}"# }
+            else { r#"["1","1","books","phx_join",{}]"# }
+        let leave = if custom { r#"{"j":"1","r":"2","t":"books","e":"phx_leave","p":{}}"# }
+            else { r#"["1","2","books","phx_leave",{}]"# }
+        let total = 0u64
+        while b.step() {
+            if h.receive(id, join, false) != .Accepted { return 0 }
+            if !h.joined(id, "books") { return 0 }
+            if h.receive(id, leave, false) != .Accepted { return 0 }
+            if h.joined(id, "books") { return 0 }
+            for _ in 0..3 {
+                let .Some(packet) = h.pop(id) else { return 0 }
+                total = total.wrapping_add(packet.bytes.len().black_box())
+            }
+            h.acknowledge()
+        }
+        total
+    }
+}
+
+priv fn report(b: std.perf.Bencher, result: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let row = b.finish()
+    row.checksum = result
+    let line = std.perf.BenchReport.to_json(row)
+    std.sys.Stdio.write_out("$line\n")?
+}
+
+/// An explicit local mode. No listener, random inputs or network I/O.
+priv fn profile() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for which in [CodecCase.Heartbeat, CodecCase.Event, CodecCase.Text, CodecCase.Rows] {
+        let name = match which {
+            .Heartbeat => "decode_heartbeat", .Event => "decode_event",
+            .Text => "decode_text", .Rows => "decode_rows",
+        }
+        let b = std.perf.Bencher.new(name)
+        let result = decoding(mut b, which)
+        if result == 0 { return 1 }
+        report(b, result)?
+    }
+    for size in [0u64, 16u64, 1500u64] {
+        let b = std.perf.Bencher.new("join_leave_$size")
+        let result = membership(mut b, size)
+        if result == 0 { return 1 }
+        report(b, result)?
+    }
+    for custom in [false, true] {
+        let name = if custom { "join_leave_custom" } else { "join_leave_v2_configured" }
+        let b = std.perf.Bencher.new(name)
+        let result = membership(mut b, 0, true, custom)
+        if result == 0 { return 1 }
+        report(b, result)?
+    }
+    0
+}

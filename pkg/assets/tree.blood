@@ -1,0 +1,118 @@
+namespace assets
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidRoot, OverlappingRoots, InvalidPath, InvalidManifest, InvalidText, InvalidCoding, Limit, ReferenceCycle, Occupied, Changed,
+}
+
+/// The entry limit counts directories, sidecars and old generations too.
+@derive(Copy)
+pub struct Limits {
+    pub max_depth: u64 = 32
+    pub max_entries: u64 = 50_000
+    pub max_file_bytes: u64 = 33_554_432
+    pub max_total_bytes: u64 = 268_435_456
+    /// Pending encoded bytes retained across all compressors. When an
+    /// original and a fingerprint share one buffer, charge it once.
+    pub max_encoded_bytes: u64 = 268_435_456
+}
+
+@derive(Copy, Eq)
+pub struct Stamp {
+    pub modified_ns: i64
+    pub bytes: u64
+    pub inode: u64
+    pub inode_hi: u64
+    pub device: u64
+}
+
+priv const MAX_LOGICAL_BYTES: u64 = 4096
+
+priv fn filename_byte(c: u8) -> bool {
+    c >= 32 && c != 127 && c != '\\' && c != ':' && c != '?' && c != '#'
+}
+
+/// Logical names always use URL separators and never include a leading slash.
+pub fn logical(name: str) -> bool {
+    if name.is_empty() || name.len() > MAX_LOGICAL_BYTES || name.starts_with(".") || name.starts_with("/") ||
+        name.ends_with("/") || name.contains("//") || name.contains("/.") { return false }
+    for i in 0..name.len() {
+        if !filename_byte(name.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn extension_at(name: str) -> u64 {
+    let i = name.rfind(".") ?? { return name.len() }
+    if name[i..name.len()].contains("/") { return name.len() }
+    i
+}
+
+priv fn fingerprint(name: str, hash: str) -> str {
+    let i = extension_at(name)
+    "${name[0..i]}-$hash${name[i..name.len()]}"
+}
+
+pub fn fingerprinted(name: str) -> bool {
+    let i = extension_at(name)
+    i >= 33 && name.byte(i - 33) == '-' && std.enc.is_lower_hex(name[i-32..i])
+}
+
+priv fn excluded(name: str) -> bool {
+    name == "cache_manifest.json" || name.ends_with("/cache_manifest.json") ||
+    sidecar(name) || fingerprinted(name)
+}
+
+priv fn check_root(root: str) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if root.is_empty() || std.sys.Fs.stat(root)?.kind != .Dir { fail .InvalidRoot }
+}
+
+/// Check each component before cleanup, including names loaded from disk.
+/// The caller must own the directory for the duration of the operation.
+priv fn regular(root: str, name: str) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if !logical(name) { fail .InvalidPath }
+    let path = root.clone()
+    for part in name.split("/") {
+        path.push("/")
+        path.push(part)
+        if !std.sys.Fs.exists(path)? { return false }
+        let kind = std.sys.Fs.stat(path)?.kind
+        if kind != .Dir && kind != .File { fail .InvalidPath }
+    }
+    std.sys.Fs.stat(path)?.kind == .File
+}
+
+priv fn visit(
+    dir: str, prefix: str, depth: u64, limits: Limits,
+    mut budget: u64, mut files: Map<str, Stamp>,
+) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if depth > limits.max_depth || depth > 128 { fail .Limit }
+    let entries = std.sys.Fs.list(dir)?
+    if entries.len() > budget { fail .Limit }
+    budget -= entries.len()
+    for entry in entries {
+        if entry.hidden || entry.name.starts_with(".") { continue }
+        let name = "$prefix${entry.name}"
+        if !logical(name) { fail .InvalidPath }
+        let path = "$dir/${entry.name}"
+        let stat = std.sys.Fs.stat(path)?
+        if stat.kind == .Dir {
+            visit(path, "$name/", depth + 1, limits, mut budget, mut files)?
+        } else if stat.kind == .File && !excluded(name) {
+            files.insert(move name, Stamp {
+                modified_ns: stat.modified.ns, bytes: stat.len, inode: stat.inode,
+                inode_hi: stat.inode_hi, device: stat.dev,
+            })
+        }
+    }
+}
+
+/// Metadata only. Symlinks, dot files and build outputs never become inputs.
+pub fn snapshot(root: str, limits: Limits = Limits {}) -> Map<str, Stamp>
+    needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    check_root(root)?
+    let files: Map<str, Stamp> = Map.new()
+    let budget = limits.max_entries
+    visit(root, "", 0, limits, mut budget, mut files)?
+    files
+}

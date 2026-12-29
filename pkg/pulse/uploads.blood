@@ -1,0 +1,212 @@
+/// Keys identify bounded uploads received in memory, by a writer or externally.
+/// Filenames are untrusted metadata. All times are monotonic milliseconds.
+namespace pulse
+
+@derive(Copy, Eq, Show)
+pub enum UploadError {
+    InvalidLimits, InvalidKey, InvalidName, InvalidType, Exists, Missing, Full,
+    TooLarge, InvalidChunk, Offset { expected: u64 }, Incomplete, Expired, Complete, WrongStorage,
+}
+
+/// Choose one storage strategy for every file in a selection.
+@derive(Copy, Eq, Show)
+pub enum UploadStorage { Memory, Writer, External }
+
+pub struct UploadLimits {
+    pub storage: UploadStorage = .Memory
+    pub files: u64 = 1
+    pub total_bytes: u64 = 1048576
+    pub file_bytes: u64 = 1048576
+    pub chunk_bytes: u64 = 32768
+    pub idle_ms: u64 = 30000
+    /// Exact media strings only. Use file_types instead for picker rules.
+    pub accepted: Vec<str> = []
+    pub file_types: Vec<UploadType> = []
+}
+
+@derive(Eq, Show, std.Json)
+pub struct File {
+    pub name: str
+    pub media: str
+    pub size: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Progress {
+    pub received: u64
+    pub total: u64
+    pub complete: bool
+}
+
+priv struct Transfer {
+    file: File
+    touched: u64
+    received: u64 = 0
+    data: Vec<u8> = []
+    awaiting_confirmation: bool = false
+}
+
+pub struct Uploads {
+    priv limits: UploadLimits
+    priv entries: Map<str, Transfer>
+    priv reserved: u64
+    priv expiry: Expiry = Expiry {}
+}
+
+pub fn Uploads.new(move limits: UploadLimits = UploadLimits {}) -> Uploads fails { UploadError } {
+    if limits.files == 0 || limits.file_bytes == 0 || limits.total_bytes == 0
+        || limits.chunk_bytes == 0 || limits.idle_ms == 0 {
+        fail .InvalidLimits
+    }
+    validate_file_types(limits)?
+    Uploads { limits, entries: Map.new(), reserved: 0 }
+}
+
+pub fn Uploads.len(uploads: Uploads) -> u64 { uploads.entries.len() }
+pub fn Uploads.reserved(uploads: Uploads) -> u64 { uploads.reserved }
+pub fn Uploads.keys(uploads: Uploads) -> [str] { uploads.entries.keys_view() }
+
+pub fn Uploads.cancel(mut uploads: Uploads, key: str) -> bool {
+    let .Some(entry) = uploads.entries.shift_remove(key) else { return false }
+    uploads.reserved -= entry.file.size
+    true
+}
+
+pub fn Uploads.prune(mut uploads: Uploads, now_ms: u64) -> u64 {
+    let idle = uploads.limits.idle_ms
+    if !expiry_due(uploads.expiry, now_ms, idle) { return 0 }
+    let before = uploads.len()
+    let next = Expiry {}
+    let bytes = 0u64
+    uploads.entries.retain { _, entry =>
+        if expiry_keep(mut next, entry.touched, now_ms, idle) { return true }
+        bytes += entry.file.size
+        false
+    }
+    uploads.expiry = next
+    uploads.reserved -= bytes
+    before - uploads.len()
+}
+
+priv fn simple_name(name: str, allow_slash: bool) -> bool {
+    if name.is_empty() || name.len() > 255 || name == "." || name == ".." { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c < 32 || c == 127 || c == '\\' || (!allow_slash && c == '/') { return false }
+    }
+    true
+}
+
+priv fn validate_upload(limits: UploadLimits, key: str, file: File) fails { UploadError } {
+    if !valid_key(key) { fail .InvalidKey }
+    if !simple_name(file.name, false) { fail .InvalidName }
+    if limits.file_types.is_empty() {
+        if !simple_name(file.media, true) { fail .InvalidType }
+        if !limits.accepted.is_empty() && !limits.accepted.contains(file.media) { fail .InvalidType }
+    } else if !accepted_file(limits.file_types, file) {
+        fail .InvalidType
+    }
+    if file.size > limits.file_bytes || file.size > limits.total_bytes { fail .TooLarge }
+}
+
+/// The declared media type is only an admission hint. Inspect actual content
+/// in consume. Reserve the full declared size before accepting any bytes.
+pub fn Uploads.begin(mut uploads: Uploads, key: str, move file: File, now_ms: u64) -> Progress fails { UploadError } {
+    uploads.begin_with(key, move file, now_ms, { _, _ => () })?
+}
+
+/// Run application admission after checking the file and available capacity.
+/// A failure does not reserve a slot or bytes. Expiration still applies.
+pub fn Uploads.begin_with(
+    mut uploads: Uploads, key: str, move file: File, now_ms: u64,
+    validate: (str, File) -> () from {} fails E,
+) -> Progress fails { UploadError, E } {
+    validate_upload(uploads.limits, key, file)?
+    let _ = uploads.prune(now_ms)
+    if uploads.entries.contains_str(key) { fail .Exists }
+    if uploads.len() >= uploads.limits.files || file.size > uploads.limits.total_bytes - uploads.reserved {
+        fail .Full
+    }
+    validate(key, file)?
+    let total = file.size
+    let external = uploads.limits.storage == .External
+    uploads.entries.insert_str_view(key, Transfer { file, touched: now_ms, awaiting_confirmation: external })
+    expiry_note(mut uploads.expiry, now_ms)
+    uploads.reserved += total
+    Progress { received: 0, total, complete: total == 0 && !external }
+}
+
+priv fn transfer_index(mut uploads: Uploads, key: str, now: u64) -> u64 fails { UploadError } {
+    let i = uploads.entries.index_of_str_opt(key) ?? fail .Missing
+    if expired(uploads.entries.values_view()[i].touched, now, uploads.limits.idle_ms) {
+        let _ = uploads.cancel(key)
+        fail .Expired
+    }
+    i
+}
+
+priv fn progress_of(entry: Transfer) -> Progress {
+    Progress { received: entry.received, total: entry.file.size, complete: !entry.awaiting_confirmation && entry.received == entry.file.size }
+}
+
+/// Polling progress does not extend the idle deadline.
+pub fn Uploads.progress(mut uploads: Uploads, key: str, now_ms: u64) -> Progress fails { UploadError } {
+    let index = transfer_index(mut uploads, key, now_ms)?
+    progress_of(uploads.entries.values_view()[index])
+}
+
+priv fn chunk_index(
+    mut uploads: Uploads, storage: UploadStorage, key: str, offset: u64, size: u64, now_ms: u64,
+) -> u64 fails { UploadError } {
+    if uploads.limits.storage != storage { fail .WrongStorage }
+    let i = transfer_index(mut uploads, key, now_ms)?
+    let item = uploads.entries.values_view()[i]
+    if item.received == item.file.size { fail .Complete }
+    if offset != item.received { fail .Offset { expected: item.received } }
+    if size == 0 || size > uploads.limits.chunk_bytes { fail .InvalidChunk }
+    if size > item.file.size - item.received { fail .TooLarge }
+    i
+}
+
+priv fn advance_chunk(mut entry: Transfer, size: u64, now_ms: u64) -> Progress {
+    entry.received += size
+    entry.touched = std.num.max(entry.touched, now_ms)
+    progress_of(entry)
+}
+
+pub fn Uploads.chunk(
+    mut uploads: Uploads, key: str, offset: u64, bytes: [u8], now_ms: u64,
+) -> Progress fails { UploadError } {
+    let i = chunk_index(mut uploads, .Memory, key, offset, bytes.len(), now_ms)?
+    let entries = uploads.entries.values_view_mut()
+    entries[i].data.push_bytes(bytes)
+    advance_chunk(mut entries[i], bytes.len(), now_ms)
+}
+
+/// Inspect a completed in-memory file without retiring it. Use this to
+/// prepare a single commit across independent upload controls. The read
+/// never refreshes the deadline. The owner still cancels or consumes it.
+pub fn Uploads.read_complete<R>(
+    uploads: Uploads, key: str, now_ms: u64, read: (File, [u8]) -> R from {} fails E,
+) -> R fails { UploadError, E } {
+    if uploads.limits.storage != .Memory { fail .WrongStorage }
+    let i = uploads.entries.index_of_str_opt(key) ?? fail .Missing
+    let entries = uploads.entries.values_view()
+    if expired(entries[i].touched, now_ms, uploads.limits.idle_ms) { fail .Expired }
+    if entries[i].data.len() != entries[i].file.size { fail .Incomplete }
+    read(entries[i].file, entries[i].data.view_of())?
+}
+
+/// The callback sees the complete file once. If it fails, the bytes remain
+/// available for a retry or explicit cancellation until the idle deadline.
+pub fn Uploads.consume<R>(
+    mut uploads: Uploads, key: str, now_ms: u64, save: (File, [u8]) -> R fails E,
+) -> R fails { UploadError, E } {
+    if uploads.limits.storage != .Memory { fail .WrongStorage }
+    let i = transfer_index(mut uploads, key, now_ms)?
+    let entries = uploads.entries.values_view()
+    if entries[i].data.len() != entries[i].file.size { fail .Incomplete }
+    let result = save(entries[i].file, entries[i].data.view_of())?
+    let _ = uploads.cancel(key)
+    result
+}

@@ -1,0 +1,113 @@
+/// At most one delayed report belongs to this connected survey. The
+/// publisher owns the timer. Its handle never appears in browser input.
+namespace phxboard
+
+priv struct DelayedReport {
+    timer: publisher.Timer
+    revision: u64
+    sky: str
+}
+
+priv fn waiting_report(station: Station) -> Option<view pulse.Scheduled<DelayedReport>> {
+    station.pending.current("conditions", "report")
+}
+
+priv fn report_delay(form: controller.Params) -> u64 fails { pulse.Error } {
+    let requested = form.optional("delay") ?? fail .InvalidPatch
+    match requested ?? "0" {
+        "0" => 0, "5" => 5, "60" => 60, _ => fail .InvalidPatch,
+    }
+}
+
+priv fn pending_form(
+    state: Weather, action: html.Url, pending: Option<pulse.Scheduled<DelayedReport>>,
+) -> html.Html fails { html.Error } {
+    let .Some(waiting) = pending else { return html.Html.empty() }
+    if waiting.value.revision != state.revision { return html.Html.empty() }
+    html.strict"""
+        <form id="scheduled-report" action="$action" method="post">
+          <input type="hidden" name="_csrf_token" value="${state.csrf}">
+          <p>Scheduled ${waiting.value.sky}. A new report replaces this one.</p>
+          <button type="submit" name="cancel" value="${waiting.generation}">Cancel report</button>
+        </form>
+        """?
+}
+
+priv fn cancel_report(
+    mut board: Board, bus: publisher.Publisher, form: controller.Params, template: views.Template,
+) -> http.Response fails { pulse.Error } {
+    if !form.all("sky").is_empty() || !form.all("delay").is_empty() { fail .InvalidPatch }
+    let station = board.station.take() ?? fail .MissingKey
+    defer restore(mut board, move station)
+    let state = station.session.state()
+    if !equal_token(state.csrf, form.require("_csrf_token") ?? "") { fail .InvalidToken }
+    if station.target.is_none() { fail .NotJoined }
+    let serial = std.num.parse_u64(form.require("cancel") ?? "") ?? fail .InvalidPatch
+    let .Some(old) = waiting_report(station) else { fail .InvalidPatch }
+    if old.generation != serial || old.value.revision != state.revision { fail .InvalidPatch }
+    let summary = observer_page(template, state, .Cancelled) ?? fail .InvalidPatch
+    // If the owner already claimed the timer, clearing the generation
+    // still prevents that private callback from accepting the old report.
+    let retired = station.pending.take("conditions", "report", serial) ?? fail .InvalidPatch
+    let _ = bus.cancel_timer(retired.value.timer)
+    http.Response.html(200, summary)
+}
+
+priv fn schedule_report(
+    mut board: Board, bus: publisher.Publisher, form: controller.Params, seconds: u64,
+    template: views.Template,
+) -> http.Response needs { std.sys.Clock } fails { pulse.Error } {
+    if !form.all("cancel").is_empty() { fail .InvalidPatch }
+    let (address, report, root) = report_target(board, form)?
+    let notice = ObserverNotice.Scheduled(seconds)
+    let summary = observer_page(template, Weather { root, csrf: "" }, notice) ?? fail .InvalidPatch
+    let station = board.station.take() ?? fail .MissingKey
+    defer restore(mut board, move station)
+    // Reserve before superseding. A full queue keeps the previous timer.
+    let (_, replaced) = station.pending.schedule("conditions", "report", { generation, _ =>
+        report.generation = generation
+        let change = channels.Push { event: "weather-report", payload: channels.Payload.json(report) }
+        let alarm = bus.info_after(address, move change, seconds * 1000)
+        let .Armed(timer) = alarm else { fail pulse.Error.Full }
+        DelayedReport { timer, revision: report.revision, sky: report.sky.clone() }
+    })?
+    if replaced is .Some(old) { let _ = bus.cancel_timer(old.value.timer) }
+    http.Response.html(202, summary)
+}
+
+priv fn change_schedule(
+    store: view pulse.Owners<Board>, bus: publisher.Publisher, owner: str, now: u64,
+    form: controller.Params, seconds: u64, template: views.Template,
+) -> http.Response needs { std.sys.Clock } {
+    try {
+        store.with(owner, now, { mut board =>
+            if seconds == 0 { return cancel_report(mut board, bus, form, template)? }
+            schedule_report(mut board, bus, form, seconds, template)?
+        })?
+    } catch {
+        reason => observer_error(reason),
+    }
+}
+
+/// Never accept a superseded message, even if the new timer is for the
+/// same conditions and revision. A newer manual edit also wins.
+priv fn take_report(
+    mut station: Station, generation: u64, revision: u64, sky: str,
+) fails { pulse.Error } {
+    station.pending.finish("conditions", "report", generation, { held =>
+        if held.revision != revision || held.sky != sky { fail pulse.Error.InvalidPatch }
+    }) ?? fail pulse.Error.InvalidPatch
+}
+
+/// An immediate update advanced the weather revision, so the old timer
+/// can no longer win. Free its publisher slot before its original deadline.
+priv fn retire_stale_report(mut board: Board, bus: publisher.Publisher) {
+    let .Some(current) = board.station else { return }
+    let .Some(old) = waiting_report(current) else { return }
+    if old.value.revision == current.session.state().revision { return }
+    let id = old.generation
+    let station = board.station.take() ?? return
+    defer restore(mut board, move station)
+    let entry = station.pending.take("conditions", "report", id) ?? return
+    let _ = bus.cancel_timer(entry.value.timer)
+}

@@ -1,0 +1,103 @@
+namespace postage
+
+// Only the running estimate becomes mutable request state. The cap and
+// per-unit price are shared, private startup settings for the selected ID.
+priv struct Tariff {
+    zone: str,
+    initial: Estimate,
+    per_unit: u64,
+    max_units: u64,
+}
+
+priv const GROUND: u32 = 31
+priv const AIR: u32 = 32
+priv const SAMPLE: u32 = 33
+
+priv fn surcharge(rate: Tariff, units: u64) -> Option<u64> {
+    if units == 0 || units > rate.max_units { return .None }
+    .Some(units * rate.per_unit)
+}
+
+priv struct PricingTable {
+    rates_by_route: routes.Defaults<Option<Tariff>>,
+    item: views.TypedTemplate<DeliveryLine>,
+    comparison: DeliveryTable,
+}
+
+priv fn rates(move parcels: Vec<routes.Route>)
+    -> (Vec<routes.Route>, PricingTable) fails {
+        routes.DeclarationError, views.TemplateError, std.NotFound,
+        views.Error, views.SubmitError, views.SlotError, html.Error
+    } {
+    let root = routes.Scope {
+        prefix: "/rates", max_body: .Some(512), through: [routes.Pipeline { name: "pricing", steps: ["quantity"] }],
+    }
+    let ground = root.nest(routes.Scope { prefix: "/ground" })?
+    let air = root.nest(routes.Scope { prefix: "/air" })?
+    let standard = Tariff { zone: "ground", initial: Estimate { cents: 200 }, per_unit: 12, max_units: 1000 }
+    let express = Tariff { zone: "air", initial: Estimate { cents: 500 }, per_unit: 40, max_units: 50 }
+    let sample = express.clone()
+    sample.initial.cents = 10
+    sample.max_units = 2
+    let (declarations, rates_by_route) = routes.with_defaults<Option<Tariff>>([
+        routes.Group { table: move parcels, defaults: .None },
+        routes.Group { table: ground.mount([
+            routes.Route { id: GROUND, method: .Get, pattern: "/full/{units}", handler: "price" },
+        ])?, defaults: .Some(move standard) },
+        routes.Group { table: air.mount([
+            routes.Route { id: AIR, method: .Get, pattern: "/full/{units}", handler: "price" },
+            routes.Route { id: SAMPLE, method: .Get, pattern: "/sample/{units}", handler: "price" },
+        ])?, defaults: .Some(move express), overrides: [(SAMPLE, .Some(move sample))] },
+    ])?
+    (declarations, PricingTable {
+        rates_by_route, item: views.Template.embedded<DeliveryLine>()?, comparison: delivery_table()?,
+    })
+}
+
+priv layer Pricing(settings: PricingTable, share: routes.Destination): endpoint.Site needs { endpoint.Site } {
+    fn middleware() -> endpoint.Middleware { .Explicit }
+
+    fn handle(route: routes.Route, req: http.Request, mut tx: endpoint.Exchange) {
+        if route.id == DELIVERY_PAGE || route.id == SHARED_RATES {
+            // Both pages read rates directly. Refuse any new middleware
+            // declaration until they implement the corresponding step.
+            tx.stage = "delivery"
+            if !route.middleware.is_empty() { tx.reject(http.Response.empty(500)); return }
+            tx.response = if route.id == SHARED_RATES {
+                shared_delivery(settings, route.pattern, req) ?? http.Response.empty(500)
+            } else {
+                delivery(settings, share, route.pattern, req) ?? http.Response.empty(500)
+            }
+            return
+        }
+        let entry = settings.rates_by_route.get(route.id) ?? { tx.reject(http.Response.empty(500)); return }
+        let .Some(rate) = entry else {
+            endpoint.dispatch(route, req, mut tx)
+            return
+        }
+        endpoint.pipeline<Estimate>(
+            route, req, mut tx, rate.initial,
+            { step, incoming, mut ctx =>
+                if step != "quantity" {
+                    ctx.tx.reject(http.Response.empty(500))
+                    return false
+                }
+                let units = std.num.parse_u64(incoming.param(0) ?? "") ?? 0
+                let .Some(fee) = surcharge(rate, units) else {
+                    ctx.tx.reject(http.Response.empty(422))
+                    return false
+                }
+                ctx.assigns.cents += fee
+                true
+            },
+            { _, _, mut ctx =>
+                ctx.tx.stage = "price"
+                ctx.tx.response = http.Response.json(200, ctx.assigns)
+            },
+            { _, _, mut ctx =>
+                ctx.tx.response = ctx.tx.response.with_header("X-Rate-Zone", rate.zone)
+            },
+        )
+    }
+    ..
+}

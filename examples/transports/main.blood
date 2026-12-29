@@ -1,0 +1,113 @@
+namespace transports
+
+priv enum Policy { Plain, Redirect(controller.Https), Strict(controller.Https), Sharing(controller.Cors) }
+
+priv fn page(route: routes.Route, req: http.Request) -> http.Response {
+    if route.handler == "unavailable" { return http.Response.empty(503).with_header("Retry-After", "10") }
+    if route.handler == "preflight" { return http.Response.no_content().with_header("Allow", "GET, HEAD, OPTIONS") }
+    if route.handler == "health" { http.Response.no_content() } else { http.Response.ok(req.param(0) ?? "") }
+}
+
+priv layer Hello(policy: Policy): endpoint.Site {
+    fn enter(_step: str, _req: http.Request, mut _tx: endpoint.Exchange) -> bool { true }
+    fn handle(route: routes.Route, req: http.Request, mut tx: endpoint.Exchange) {
+        tx.response = match policy {
+            .Plain => page(route, req),
+            .Redirect(site) => site.upgrade(req),
+            .Strict(site) => site.secure(page(route, req)),
+            .Sharing(cors) => {
+                if route.handler == "health" { page(route, req) }
+                else { cors.run(req, { => page(route, req) }) }
+            },
+        }
+    }
+    fn unmatched(req: http.Request, mut tx: endpoint.Exchange) {
+        match policy {
+            .Plain | .Sharing(_) => (),
+            .Redirect(site) => tx.response = site.upgrade(req),
+            .Strict(site) => {
+                let reply = std.mem.replace<http.Response>(mut tx.response, http.Response.status(500))
+                tx.response = site.secure(move reply)
+            },
+        }
+    }
+    fn leave(_step: str, mut _tx: endpoint.Exchange) {}
+}
+
+priv fn declarations(sharing: bool) -> Vec<routes.Route> {
+    let table: Vec<routes.Route> = [
+        routes.Route { id: 1, method: .Get, pattern: "/echo/{word}", handler: "echo" },
+        routes.Route { id: 2, method: .Get, pattern: "/health", handler: "health", inline_handler: true },
+    ]
+    if sharing {
+        table.push(routes.Route {
+            id: 3, method: .Options, pattern: "/echo/{word}", handler: "preflight", inline_handler: true,
+        })
+    }
+    table
+}
+
+pub fn main() -> u8 fails {
+    std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, endpoint.InvalidLimits,
+} {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let port = std.num.parse_u64(std.sys.Env.var("BLOOD_PORT") ?? "4443") ?? 0
+        if port == 0 || port > 65535 { return 2 }
+        if args.len() == 2 && args[0] == "uploads" {
+            let directory = uploads.Directory.open(args[1]) ?? return 2
+            let table = declarations(false)
+            table.push(routes.Route {
+                id: 3, method: .Post, pattern: "/upload", handler: "upload", max_body: .Some(65536),
+            })
+            provide { Hello(.Plain), Ingest(directory), errorview.Standard, errorview.Render(.Json), endpoint.Silent } {
+                endpoint.serve_bounded(port.to_u16(), move table, endpoint.defaults())?
+            }
+            return 0
+        }
+        if args.len() == 1 && args[0] == "errors" {
+            let table = declarations(false)
+            table.push(routes.Route { id: 3, method: .Get, pattern: "/unavailable", handler: "unavailable" })
+            provide { Hello(.Plain), errorview.Standard, errorview.Render(.Html), endpoint.Silent } {
+                endpoint.serve_bounded(port.to_u16(), move table, endpoint.defaults())?
+            }
+            return 0
+        }
+        let sharing = args.len() == 2 && args[0] == "cors"
+        let redirect = args.len() == 2 && args[0] == "redirect"
+        let strict = args.len() == 4 && args[0] == "https" && args[3] == "--hsts"
+        let policy: Policy = if redirect {
+            .Redirect(controller.Https.new(args[1]) ?? return 2)
+        } else if sharing {
+            .Sharing(controller.Cors.new(http.CorsConfig {
+                allow_origins: [args[1].clone()], allow_methods: "GET, HEAD",
+                allow_headers: "X-Reading-List", max_age_secs: .Some(60),
+            }, "X-Request-ID") ?? return 2)
+        } else if strict {
+            .Strict(controller.Https.new("https://localhost:$port",
+                .Some(controller.StrictTransport { max_age_seconds: 60 })) ?? return 2)
+        } else { .Plain }
+        provide { Hello(policy), endpoint.Silent, endpoint.SharedSite(declarations(sharing)),
+                  endpoint.Inline, endpoint.Worker, http.Ticker.None, http.SseHub.None, http.PipeLane.None } {
+            let config = http.ServerConfig { port: port.to_u16(), max_conns: 256, handshake_timeout_ms: 3000 }
+            let signals = std.sys.Signals.open([.Int, .Term])?
+            defer signals.close() ?? ()
+            let limits = endpoint.defaults()
+            if args.len() == 2 && args[0] == "unix" {
+                endpoint.run_unix(args[1], move config, limits, signals)?
+            } else if (args.len() == 3 && args[0] == "https") || strict {
+                let identity = https.load("localhost", args[1], args[2]) ?? {
+                    std.sys.Stdio.eprintln("Could not load the test certificate and key for localhost.")
+                    return 2
+                }
+                https.run(move config, limits, signals, move identity)?
+            } else if (args.len() == 1 && args[0] == "http") || redirect || sharing {
+                endpoint.run(move config, limits, signals)?
+            } else {
+                std.sys.Stdio.eprintln("usage: transports http | errors | uploads DIRECTORY | unix PATH | cors ORIGIN | redirect HTTPS_ORIGIN | https CERT_PEM KEY_PEM [--hsts]")
+                return 2
+            }
+        }
+        0
+    }
+}

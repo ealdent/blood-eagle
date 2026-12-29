@@ -1,0 +1,105 @@
+namespace durable
+
+test "a lost external handoff stays out of retry, cancellation and terminal pruning" {
+    provide { Volatile } {
+        let q = Queue.open(2)?
+        let job = request("receipt")
+        job.deadline = 20
+        job.max_attempts = 1
+        let id = q.submit(job.clone())?
+        let lease = take(mut q, 3, 8)?
+        assert (try q.begin_effect(lease, 2)).err() == .Some(.Stale)
+        q.begin_effect(lease, 4)?
+        assert (try q.begin_effect(lease, 4)).err() == .Some(.Stale)
+        assert !q.cancel(id, 4)?
+        let extended = q.extend(lease, 5, 20)?
+        assert extended.until == 20 && q.next_due()? == .Some(20)
+        assert (try q.finish(lease, .Complete, 6)).err() == .Some(.Stale)
+        let _ = q.submit(request("other"))?
+        let other = take(mut q, 21, 8)?
+        assert other.id > id
+        assert q.finish(other, .Complete, 22)? == .Completed
+        assert q.poll(22, 5)? is .Idle
+        let held = Review { id, attempt: 1 }
+        assert q.reviews()? == [held] && q.next_due()?.is_none()
+        assert (try q.finish(extended, .Retry, 22)).err() == .Some(.Stale)
+        assert !q.cancel(id, 23)? && q.prune(40, 2)? == 1
+        assert q.submit(move job)? == id && q.len()? == 1
+        assert (try q.resolve(held, .Discard, 10)).err() == .Some(.Stale)
+        assert q.resolve(held, .Delivered, 45)? == .Completed
+        assert (try q.resolve(held, .Retry, 45)).err() == .Some(.Stale)
+        let saved = q.lookup("receipt")? ?? fail Error.Missing
+        assert saved.is_valid() && saved.at == 45
+        assert q.reviews()?.is_empty() && q.prune(46, 2)? == 1
+    }
+}
+
+test "only the selected review can resume an uncertain attempt" {
+    provide { Volatile } {
+        let q = Queue.open(1)?
+        let id = q.submit(request("ship"))?
+        let one = take(mut q, 10, 20)?
+        q.begin_effect(one, 10)?
+        assert q.finish(one, .Unconfirmed, 11)? == .Review
+        assert q.poll(1000, 5)? is .Idle && q.prune(2000, 5)? == 0
+        assert (try q.submit(request("full"))).err() == .Some(.Full)
+        let old = Review { id, attempt: 1 }
+        assert q.resolve(old, .Retry, 2001)? == .Pending && q.next_due()? == .Some(2011)
+        let two = take(mut q, 2011, 20)?
+        assert two.attempt == 2 && q.finish(two, .Unconfirmed, 2012)? == .Review
+        assert (try q.resolve(old, .Delivered, 2012)).err() == .Some(.Stale)
+        assert q.resolve(Review { id, attempt: 2 }, .Retry, 2012)? == .Pending
+        let last = take(mut q, 2027, 20)?
+        q.begin_effect(last, 2028)?
+        assert q.finish(last, .Unconfirmed, 2029)? == .Review
+        assert q.resolve(Review { id, attempt: 3 }, .Retry, 2030)? == .Exhausted
+        assert q.prune(2031, 1)? == 1
+        assert q.submit(request("ship"))? > id
+        assert (try q.resolve(old, .Retry, 2032)).err() == .Some(.Stale)
+    }
+}
+
+test "reviews are ordered across removal holes, paged and independent of scheduling" {
+    provide { Volatile } {
+        let q = Queue.open(12)?
+        for i in 1..13 {
+            let id = q.submit(request("mail-$i"))?
+            let lease = take(mut q, 1, 10)?
+            assert id == i && lease.id == i
+            if i == 2 || i == 5 { assert q.finish(lease, .Complete, 2)? == .Completed }
+            else { assert q.finish(lease, .Unconfirmed, 2)? == .Review }
+        }
+        assert q.prune(3, 12)? == 2
+        assert q.reviews(0, 1)? == [Review { id: 1, attempt: 1 }]
+        assert q.reviews(1, 3)? == [
+            Review { id: 3, attempt: 1 }, Review { id: 4, attempt: 1 }, Review { id: 6, attempt: 1 },
+        ]
+        assert q.reviews(6)?.len() == 6 && q.reviews(12)?.is_empty()
+        assert (try q.reviews(1, 0)).err() == .Some(.Invalid)
+        assert (try q.reviews(1, 4097)).err() == .Some(.Invalid)
+        let page = q.reviews()?
+        for item in page { assert q.resolve(item, .Discard, 4)? == .Exhausted }
+        assert q.prune(5, 12)? == 10 && q.len()? == 0
+    }
+}
+
+test "a known refusal after starting an effect keeps the existing retry policy" {
+    provide { Volatile } {
+        let q = Queue.open(2)?
+        let id = q.submit(request("mail"))?
+        let lease = take(mut q, 5, 10)?
+        q.begin_effect(lease, 6)?
+        assert q.finish(lease, .Retry, 7)? == .Pending && q.next_due()? == .Some(17)
+        let next = take(mut q, 17, 10)?
+        assert next.id == id && next.attempt == 2
+        q.begin_effect(next, 18)?
+        assert q.finish(next, .Complete, 20)? == .Completed && q.reviews()?.is_empty()
+        let due = request("deadline")
+        due.deadline = 30
+        let deadline = q.submit(move due)?
+        let last = take(mut q, 22, 20)?
+        q.begin_effect(last, 22)?
+        assert q.poll(31, 10)? is .Idle
+        assert q.resolve(Review { id: deadline, attempt: 1 }, .Retry, 32)? == .Expired
+    }
+}

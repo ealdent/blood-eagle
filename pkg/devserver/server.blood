@@ -1,0 +1,188 @@
+namespace devserver
+
+pub fn default_origins() -> Vec<str> {
+    ["http://127.0.0.1:4000", "http://localhost:4000"]
+}
+
+pub struct Options {
+    pub root: str
+    pub origins: Vec<str> = default_origins()
+    pub scan: assets.Limits = assets.Limits {}
+    pub poll_ms: u64 = 200
+    pub heartbeat_ms: u64 = 15_000
+    pub write_ms: u64 = 15_000
+    pub idle_ms: u64 = 10_000
+    pub drain_ms: u64 = 1000
+    pub connections: u64 = 256
+    pub max_in_flight: u64 = 16
+    pub max_file_bytes: u64 = 16_777_216
+}
+
+pub layer Files(site: staticfiles.Site): http.WorkerHandler needs { std.sys.Fs } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        .Reply(site.reply(req))
+    }
+}
+
+priv fn allow(origin: str, port: u16, origins: [str]) -> bool {
+    if origin.is_empty() || origin == "http://127.0.0.1:$port" || origin == "http://localhost:$port" {
+        return true
+    }
+    for allowed in origins { if origin == allowed { return true } }
+    false
+}
+
+priv fn cors(move result: http.Outcome, origin: str, id: http.ConnId) -> http.Outcome needs { http.SseHub } {
+    if origin.is_empty() { return move result }
+    match move result {
+        .Sse { head, config, flight } => {
+            if (try head.headers.set("Access-Control-Allow-Origin", origin)).is_err() ||
+                (try head.headers.set("Vary", "Origin")).is_err() {
+                http.SseHub.unsubscribe_all(id)
+                return .Reply(http.Response.status(403))
+            }
+            .Sse { head, config, flight }
+        },
+        other => move other,
+    }
+}
+
+/// Optional routes for a short development report. Serve only bounded,
+/// precomputed snapshots. The response callback runs on the listener.
+pub shareable service BuildReport {
+    fn enabled() -> bool
+    fn read(as_json: bool) -> http.Response
+}
+
+pub layer BuildReport.Off: BuildReport {
+    fn enabled() -> bool { false }
+    fn read(_as_json: bool) -> http.Response { http.Response.status(404) }
+}
+
+/// Notify subscribers without changing the running application's cursor.
+pub fn notify_build(json: str) -> u64 needs { http.SseHub } {
+    streams.publish(TOPIC, http.SseFrame { event: "build", data: json.clone() }) ?? 0
+}
+
+priv layer Pages(port: u16, origins: Vec<str>, events: streams.EventOptions, files: bool)
+    : streams.App needs { Reload, BuildReport, http.SseHub } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_stream(.Get, RELOAD_PATH, 1)?
+        b.add(.Get, "/__eagle/status", 2)?
+        if !files && BuildReport.enabled() {
+            b.add(.Get, "/__eagle/build", 5)?
+            b.add(.Get, "/__eagle/build.json", 6)?
+        }
+        if !files { return }
+        b.add_with_plan(.Get, "/", 3, .Worker { max_bytes: .Some(0) })?
+        b.add_with_plan(.Get, "/*path", 4, .Worker { max_bytes: .Some(0) })?
+    }
+
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        let host = req.header("host") ?? ""
+        if host != "127.0.0.1:$port" && host != "localhost:$port" {
+            return .Reply(http.Response.status(403))
+        }
+        .Proceed
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(response) { return .Reply(move response) }
+        if req.route_id == 2 {
+            return .Reply(http.Response.text(200, Reload.cursor()).with_header("Cache-Control", "no-store"))
+        }
+        let origin = req.header("origin") ?? ""
+        if !allow(origin, port, origins) { return .Reply(http.Response.status(403)) }
+        if req.route_id == 5 || req.route_id == 6 {
+            let report = BuildReport.read(req.route_id == 6)
+                .with_header("Cache-Control", "no-store")
+                .with_header("Vary", "Origin")
+                .with_header("X-Content-Type-Options", "nosniff")
+            if origin.is_empty() { return .Reply(move report) }
+            return .Reply(report.with_header("Access-Control-Allow-Origin", origin))
+        }
+        if req.route_id != 1 { return .Reply(http.Response.status(404)) }
+        if req.method() == .Head { return .Reply(http.Response.empty(200).with_content_type("text/event-stream")) }
+        let last_id = req.header("last-event-id") ?? ""
+        cors(subscribe(meta, last_id, events), origin, meta.conn_id)
+    }
+}
+
+/// Run just the status and reload routes on a bound loopback listener.
+/// The caller supplies the feed, owns shutdown and chooses the allowed
+/// cross-origin application(s). No public directory or file workers.
+pub fn serve_events(move server: http.BoundServer, origins: Vec<str>,
+    events: streams.EventOptions = streams.EventOptions {}) needs {
+    Reload, http.SseHub, std.sys.Clock, std.sys.Net, std.sys.Poll
+} fails { std.sys.IoError, http.RouteConflict } {
+    provide { BuildReport.Off } { serve_reporting(move server, origins, events)? }
+}
+
+/// Like serve_events with application-provided build reports.
+pub fn serve_reporting(move server: http.BoundServer, origins: Vec<str>,
+    events: streams.EventOptions = streams.EventOptions {}) needs {
+    Reload, BuildReport, http.SseHub, std.sys.Clock, std.sys.Net, std.sys.Poll
+} fails { std.sys.IoError, http.RouteConflict } {
+    provide {
+        Pages(server.port(), origins, events, false), streams.Inline(streams.Limits {}),
+        http.Ticker.None, http.WorkerLane.None, http.PipeLane.None,
+    } {
+        server.run()?
+    }
+}
+
+/// Serve mutable files over loopback. Scans and filesystem reads run outside
+/// the HTTP reactor. A task wake flag keeps shutdown independent of poll_ms.
+pub fn serve(port: u16, options: Options) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks,
+} fails { assets.Error, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    if port == 0 || options.poll_ms < 10 || options.poll_ms > 60_000 ||
+        options.connections == 0 || options.connections > std.sys.TIMER_SLOTS ||
+        options.max_in_flight == 0 || options.max_in_flight > endpoint.MAX_IN_FLIGHT ||
+        options.max_file_bytes == 0 || options.max_file_bytes > 268_435_456 ||
+        options.write_ms == 0 || options.idle_ms == 0 { fail assets.Error.Limit }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let watcher = Watcher.new(options.root, options.scan)?
+    // The initial snapshot belongs to the monitor task. Transfer ownership
+    // once so only one copy lives for the life of the server.
+    let initial = std.sync.Channel.new<Watcher>(1)
+    defer initial.release()
+    if initial.try_send(move watcher).is_err() { fail assets.Error.Limit }
+    let stop = std.sync.WaitFlag.new()
+    defer stop.close()
+    let config = http.ServerConfig {
+        port, max_conns: options.connections, drain_ms: options.drain_ms,
+        config: http.Config {
+            max_body: 0, idle_ms: options.idle_ms, read_progress_ms: options.idle_ms,
+            write_ms: options.write_ms,
+        },
+    }
+    let limits = endpoint.Limits {
+        workers: std.num.min(endpoint.defaults().workers, options.max_in_flight),
+        max_in_flight: options.max_in_flight, max_response_bytes: options.max_file_bytes + 65_536,
+    }
+    let events = streams.EventOptions { heartbeat_ms: options.heartbeat_ms, write_timeout_ms: options.write_ms }
+    let site = staticfiles.Site.new(options.root, assets.Manifest.empty(), staticfiles.Options {
+        gzip: false, max_bytes: options.max_file_bytes,
+    })
+    let hub = http.SseHubConfig { max_pending_per_conn: 8, max_topics: 1, max_topics_per_conn: 1 }
+    let interval = options.poll_ms
+    provide {
+        http.SseHub.Memory(hub), Feed(std.sys.Clock.now()), BuildReport.Off, Pages(port, options.origins.clone(), events, true),
+        streams.Inline(streams.Limits {}), Files(site), http.Ticker.None, http.PipeLane.None,
+    } {
+        scope {
+            let scans = fork {
+                let entry: Option<Watcher> = try initial.recv()
+                if entry is .Some(first) { monitor(move first, stop, interval) }
+            }
+            defer {
+                stop.notify_all()
+                std.tasks.Task.join_ok<()>(move scans)
+            }
+            try { endpoint.run(move config, limits, signals)? }
+            catch { endpoint.InvalidLimits {} => fail assets.Error.Limit, _ => ? }
+        }
+    }
+}

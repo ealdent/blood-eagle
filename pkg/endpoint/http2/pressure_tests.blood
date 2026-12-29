@@ -1,0 +1,50 @@
+namespace http2
+
+priv layer PressureProbe(count: std.sync.Shared<std.sync.Mutex<u64>>): endpoint.Application
+    needs { endpoint.Application } {
+    fn pending_refused(event: endpoint.PendingBodyRefusal) {
+        assert event.maximum_bytes == 8
+        count.with_mutex { mut n =>
+            if n == 0 {
+                assert event.declared && event.held_bytes == 6 && event.offered_bytes == 3
+            } else {
+                assert !event.declared && event.held_bytes == 7 && event.offered_bytes == 2
+            }
+            n += 1
+        }
+    }
+    ..
+}
+
+test "report pending byte pressure once on headers and once before dropping the partial stream" {
+    let count = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move count)
+    provide { TurnApp, PressureProbe(count), socket.Ingress.Buffered, http.WorkerLane.None, NoStreams, http.SseHub.None } {
+        let builder = http.RouterBuilder.new()
+        endpoint.Application.routes(mut builder)?
+        let router = builder.compile()?
+        let options = Options { body_bytes: 8, pending_body_bytes: 8 }
+        let date = [0u8; 37]
+        let line = b"Date: Mon, 01 Jun 2026 12:34:56 GMT\r\n"
+        for i in 0..37 { date[i] = line[i] }
+        let now = http.Now { ms: 1, date }
+        let (client, peer) = turn_peer(options)?
+        let tickets = Tickets { pending_bytes: 6 }
+        let headers = turn_headers("POST", "/parts")
+        headers.push(http.H2Field.new("content-length", "3"))
+        let _ = client.open_stream(move headers, false, mut peer.rx)?
+        let upload = client.open_stream(turn_headers("POST", "/parts"), false, mut peer.rx)?
+        client.send_data(upload, [1u8], false, mut peer.rx)?
+        client.send_data(upload, [2u8, 3], true, mut peer.rx)?
+        // A permanent oversize rejection never reaches the pressure hook.
+        let large = turn_headers("POST", "/parts")
+        large.push(http.H2Field.new("content-length", "9"))
+        let _ = client.open_stream(move large, false, mut peer.rx)?
+        begin_input_turn(mut peer.inputs, mut tickets, options.pending_body_bytes)
+        decode_frames(mut peer, mut tickets, router, true, now, options, socket.Paths.empty())
+        end_input_turn(peer.inputs, mut tickets)
+        assert !peer.dead && !peer.closing && peer.inputs.open.is_empty()
+        assert tickets.pending_bytes == 6
+    }
+    assert count.with_mutex { n => n } == 2
+}

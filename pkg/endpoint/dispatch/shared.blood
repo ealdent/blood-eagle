@@ -1,0 +1,79 @@
+namespace dispatch
+
+/// Each request owns a reference to the reactor that accepted it. Two
+/// reactors may issue the same connection slot and generation.
+priv struct ReturnPath {
+    owner: Option<u64> = .None
+    closed: bool = false
+    used: u64 = 0
+    wake: http.OffloadWake = http.OffloadWake.none()
+    pending: Vec<http.OffloadResult<http.Outcome>> = []
+}
+
+priv struct Scheduled {
+    request: Job
+    target: std.sync.Shared<std.sync.Mutex<ReturnPath>>
+}
+
+priv struct Group {
+    limits: endpoint.Limits
+    jobs: std.sync.Channel<Scheduled>
+    stopping: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    used: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+}
+
+priv fn validate(limits: endpoint.Limits, listeners: u64) needs { std.tasks.Tasks }
+    fails { endpoint.InvalidLimits, http.WorkerLimitExceeded } {
+    if listeners == 0 || listeners > 32 || limits.workers == 0 ||
+       limits.workers > limits.max_in_flight || limits.max_in_flight > endpoint.MAX_IN_FLIGHT {
+        fail endpoint.InvalidLimits {}
+    }
+    // Leave carriers for one signal waiter, the worker group and each reactor.
+    let limit = std.num.min(http.WorkerPool.max_workers(), std.tasks.Tasks.carrier_limit().saturating_sub(listeners + 2))
+    if limits.workers > limit { fail http.WorkerLimitExceeded { requested: limits.workers, limit } }
+}
+
+priv fn new_group(limits: endpoint.Limits) -> Group {
+    Group { limits, jobs: std.sync.Channel.new<Scheduled>(limits.max_in_flight) }
+}
+
+priv fn stop(group: Group) {
+    if !group.stopping.swap(true, .AcqRel) { group.jobs.close() }
+}
+
+priv fn drop_target(move target: std.sync.Shared<std.sync.Mutex<ReturnPath>>) {
+    target.release_mutex_with(|move p: ReturnPath| {
+        let ReturnPath { wake, pending, .. } = move p
+        wake.release()
+        for item in move pending { discard(move item) }
+    })
+}
+
+priv fn release_group(move group: Group) {
+    stop(group)
+    let Group { jobs, .. } = move group
+    jobs.close_drain(|move scheduled: Scheduled| {
+        let Scheduled { request, target } = move scheduled
+        request.req.rx.zeroize()
+        drop_target(move target)
+    })
+}
+
+priv fn reserve(group: Group) -> bool {
+    let used = group.used.load(.Relaxed)
+    while used < group.limits.max_in_flight {
+        let (seen, ok) = group.used.compare_exchange(used, used + 1, .Relaxed, .Relaxed)
+        if ok { return true }
+        used = seen
+    }
+    false
+}
+
+priv fn refuse(group: Group, move req: http.Request) -> Result<(), (http.Overloaded, http.Request)> {
+    .Err((http.Overloaded {
+        in_flight: group.used.load(.Relaxed), max_in_flight: group.limits.max_in_flight,
+        retry_after_secs: .Some(group.limits.retry_after_secs),
+    }, move req))
+}
+
+priv fn active(path: ReturnPath, id: u64) -> bool { !path.closed && path.owner == .Some(id) }

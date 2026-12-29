@@ -1,0 +1,117 @@
+namespace secure
+
+/// Each slot owns exactly one linear socket handle until release. The
+/// stream APIs consume their receiver and return its successor.
+priv enum Peer {
+    Empty,
+    Starting(tls.io.Handshake),
+    Active(tls.io.Stream),
+    Ending(tls.io.Wire),
+}
+
+@derive(Copy, Eq)
+priv enum Policy { Http11, Http2, Both }
+
+pub struct Owner {
+    priv server: tls.TlsServer
+    priv protocol: Policy
+    priv peers: std.sync.Mutex<Vec<Peer>>
+}
+
+pub fn Owner.new(move server: tls.TlsServer, http2_only: bool = false) -> Owner {
+    Owner { server, protocol: if http2_only { .Http2 } else { .Http11 }, peers: std.sync.Mutex.new<Vec<Peer>>(Vec.new_linear<Peer>()) }
+}
+
+/// Use only with a listener able to serve both application protocols.
+pub fn Owner.negotiated(move server: tls.TlsServer) -> Owner {
+    Owner { server, protocol: .Both, peers: std.sync.Mutex.new<Vec<Peer>>(Vec.new_linear<Peer>()) }
+}
+
+priv fn selected(owner: Owner, slot: u64) -> socket.Protocol {
+    if owner.protocol == .Http2 { return .Http2 }
+    if owner.protocol == .Http11 { return .Http11 }
+    std.sync.Mutex.with<Vec<Peer>, socket.Protocol>(owner.peers, { mut entries =>
+        if slot < entries.len_linear() && entries[slot] is .Active(stream) {
+            if stream.alpn() == .Some("h2") { return .Http2 }
+            return .Http11
+        }
+        .Fixed
+    })
+}
+
+priv fn close_peer(move peer: Peer) needs { std.sys.Net } {
+    match move peer {
+        .Empty => (),
+        .Starting(hs) => hs.close(),
+        .Active(stream) => stream.close(),
+        .Ending(wire) => wire.close(),
+    }
+}
+
+pub fn Owner.close(move owner: Owner) needs { std.sys.Net } {
+    let Owner { server, peers, .. } = move owner
+    let slots = std.sync.Mutex.into_inner<Vec<Peer>>(move peers)
+    for peer in move slots { close_peer(move peer) }
+    server.close()
+}
+
+/// Swap a single slot out before any network operation. The socket owner
+/// assigns dense reusable slots and invokes callbacks serially.
+priv fn swap(owner: Owner, slot: u64, move replacement: Peer) -> Peer {
+    std.sync.Mutex.with<Vec<Peer>, Peer>(owner.peers, { mut entries =>
+        if slot >= entries.len_linear() {
+            entries.reserve(slot + 1 - entries.len_linear())
+            while entries.len_linear() <= slot { entries.push_linear(Peer.Empty) }
+        }
+        std.mem.replace<Peer>(mut entries[slot], move replacement)
+    })
+}
+
+priv fn put(owner: Owner, slot: u64, move peer: Peer) needs { std.sys.Net } {
+    close_peer(swap(owner, slot, move peer))
+}
+
+priv fn start(owner: Owner, slot: u64, move fd: std.os.Fd)
+    -> socket.Stage needs { std.sys.Net, std.sys.Random } {
+    let seed: [u8; 32] = [0; 32]
+    let bytes = std.sys.Random.bytes(32) ?? {
+        std.sys.Net.close_quiet(move fd)
+        return .Closed
+    }
+    defer std.mem.volatile_zero(mut bytes)
+    for i in 0..32 { seed[i] = bytes[i] }
+    defer std.mem.volatile_zero(mut seed)
+    let handshake = tls.io.Handshake.server_manual(owner.server, move fd, seed)
+    put(owner, slot, .Starting(move handshake))
+    .Read
+}
+
+priv fn advance(owner: Owner, slot: u64) -> socket.Stage needs { std.sys.Net } {
+    let handshake = match swap(owner, slot, .Empty) {
+        .Starting(hs) => move hs,
+        other => { close_peer(move other); return .Closed },
+    }
+    // The listener enforces a monotonic deadline and detaches the poll
+    // registration before advance, which closes the handle on failure.
+    let step = handshake.advance() ?? return .Closed
+    match move step {
+        .Waiting { hs } => {
+            let wait: socket.Stage = if hs.wants_write() { .Write } else { .Read }
+            put(owner, slot, .Starting(move hs))
+            wait
+        },
+        .Open { stream } => {
+            let accepted = match stream.alpn() {
+                .Some("h2") => owner.protocol != .Http11,
+                .Some("http/1.1") | .None => owner.protocol != .Http2,
+                _ => false,
+            }
+            if !accepted {
+                stream.close()
+                return .Closed
+            }
+            put(owner, slot, .Active(move stream))
+            .Open
+        },
+    }
+}

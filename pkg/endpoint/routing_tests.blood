@@ -1,0 +1,94 @@
+namespace endpoint
+
+priv fn wire_request(text: str) -> Option<http.Request> {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str(text)
+    let cursor = 0u64
+    let .Whole { req } = http.next_request(rx.view_of(), mut cursor, 1024) else { return .None }
+    .Some(http.Request.from_wire(req, move rx))
+}
+
+test "a buffered adapter receives the original request and a matched worker identity" {
+    let b = http.RouterBuilder.new()
+    b.add_with_plan(.Get, "/books/{shelf}/{id}", 41, .Worker {})?
+    let router = b.compile()?
+    let text = "HEAD /books/first/17?preview=true HTTP/1.1\r\nHost: example.com\r\n\r\n"
+    let prepared = prepare_request(router, wire_request(text) ?? { assert false; return })
+    let policy = prepared.policy() ?? { assert false; return }
+    assert policy.body_plan is .Worker { .. }
+    let .Worker(req) = prepared.buffered(router) else { assert false; return }
+    assert req.route_id == 41 && req.pattern == "/books/{shelf}/{id}" && req.method() == .Head
+    assert req.param(0) == .Some("first") && req.param(1) == .Some("17")
+    assert std.bytes.eq(req.query(), "preview=true")
+    let again = prepare_request(router, wire_request(text) ?? { assert false; return })
+    assert again.input(router).is_none()
+}
+
+test "apply route limits on complete bodies and preserve stream input ownership" {
+    let b = http.RouterBuilder.new()
+    b.add_with_plan(.Post, "/file/{id}", 19, .Spool { max_bytes: 64 })?
+    b.add_with_plan(.Post, "/message", 7, .Buffer { max_bytes: .Some(2) })?
+    let router = b.compile()?
+    let upload = "POST /file/2 HTTP/1.1\r\nHost: book\r\nContent-Length: 0\r\n\r\n"
+    let msg = "POST /message HTTP/1.1\r\nHost: book\r\nContent-Length: 3\r\n\r\nabc"
+    let prepared = prepare_request(router, wire_request(upload) ?? { assert false; return })
+    let policy = prepared.policy() ?? { assert false; return }
+    assert policy.effective_max_body() == .Some(64)
+    let req = prepared.input(router) ?? { assert false; return }
+    assert req.route_id == 19 && req.param(0) == .Some("2")
+    assert buffered_request(router, wire_request(upload) ?? { assert false; return }) is .Early(http.Response { status: 501, .. })
+    assert buffered_request(router, wire_request(msg) ?? { assert false; return }) is .Early(http.Response { status: 413, .. })
+}
+
+test "recycling a tentative head drops the route match and retains the wire storage" {
+    let builder = http.RouterBuilder.new()
+    builder.add_with_plan(.Get, "/a/{id}", 1, .Worker {})?
+    builder.add_with_plan(.Get, "/b/{id}", 2, .Buffer {})?
+    let router = builder.compile()?
+    let req = wire_request("GET /a/4 HTTP/1.1\r\nHost: book\r\n\r\n") ?? { assert false; return }
+    let prepared = prepare_request(router, move req)
+    let initial = prepared.policy() ?? { assert false; return }
+    assert initial.body_plan is .Worker { .. }
+    let start = std.perf.heap_bytes()
+    let rx = prepared.into_rx()
+    assert std.perf.heap_bytes() == start
+    assert std.bytes.eq(rx.view_of(), "GET /a/4 HTTP/1.1\r\nHost: book\r\n\r\n")
+    rx.clear()
+    rx.push_str("GET /b/17 HTTP/1.1\r\nHost: book\r\n\r\n")
+    let at = 0u64
+    let .Whole { req: parsed } = http.next_request(rx.view_of(), mut at, 0) else { assert false; return }
+    let action = buffered_request(router, http.Request.from_wire(parsed, move rx))
+    let .Inline(next) = move action else { assert false; return }
+    assert next.route_id == 2 && next.param(0) == .Some("17")
+}
+
+test "routing failures still reach the application's inline error renderer" {
+    let b = http.RouterBuilder.new()
+    b.add_with_plan(.Post, "/submit", 2, .Worker {})?
+    let router = b.compile()?
+    let unknown = wire_request("GET /other HTTP/1.1\r\nHost: example.com\r\n\r\n") ?? { assert false; return }
+    let wrong = wire_request("GET /submit HTTP/1.1\r\nHost: example.com\r\n\r\n") ?? { assert false; return }
+    let .Inline(missing) = buffered_request(router, move unknown) else { assert false; return }
+    let .Inline(method) = buffered_request(router, move wrong) else { assert false; return }
+    assert missing.match_status == 404
+    assert method.match_status == 405 && method.allow.contains("POST")
+}
+
+test "absolute HTTP targets keep the original bytes and route captures relative to the path" {
+    let b = http.RouterBuilder.new()
+    b.add_with_plan(.Get, "/books/{shelf}/{id}", 41, .Worker {})?
+    b.add_with_plan(.Get, "/", 42, .Discard)?
+    let router = b.compile()?
+    let text = "HEAD https://library.local:444/books/first/17?preview=true HTTP/1.1\r\nHost: library.local:444\r\n\r\n"
+    let msg = wire_request(text) ?? { assert false; return }
+    let .Worker(req) = buffered_request(router, move msg) else { assert false; return }
+    assert req.route_id == 41 && req.method() == .Head
+    assert req.param(0) == .Some("first") && req.param(1) == .Some("17")
+    assert std.bytes.eq(req.query(), "preview=true")
+    assert std.bytes.eq(req.rx.view_of(), text)
+    let home = wire_request("GET http://library.local?one HTTP/1.1\r\nHost: library.local\r\n\r\n") ?? { assert false; return }
+    let .Inline(index) = buffered_request(router, move home) else { assert false; return }
+    assert index.route_id == 42 && std.bytes.eq(index.path(), "/") && std.bytes.eq(index.query(), "one")
+    let connect = wire_request("CONNECT library.local:444 HTTP/1.1\r\nHost: library.local:444\r\n\r\n") ?? { assert false; return }
+    assert buffered_request(router, move connect) is .Early(http.Response { status: 400, .. })
+}

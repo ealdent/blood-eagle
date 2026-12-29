@@ -1,0 +1,121 @@
+namespace socket
+
+/// One GET and one staged POST can coexist for the same long-poll
+/// session. Each belongs to a separate stream on a shared connection.
+pub struct StreamWait {
+    priv client: Client
+    priv response_bytes: u64 = std.u64.MAX
+}
+pub enum StreamPoll { Reply(http.Response), Waiting(StreamWait) }
+
+/// A zero deadline asks the codec to yield to other descriptors and
+/// then call take_poll again, even without another network event.
+pub fn StreamWait.deadline(wait: StreamWait) -> u64 {
+    if wait.client.posting { 0 } else { wait.client.until_ms }
+}
+
+/// The codec has already checked its HTTP framing. This uses the same
+/// origin, version, credential, body, session and mailbox policies as HTTP/1.
+/// A finite response budget reserves the minimal reply before accepting
+/// a new session or dispatching any POST. Pending streams retain the cap.
+pub fn Server.begin_poll(mut server: Server, token: u64, req: http.Request, now: http.Now,
+    response_bytes: u64 = std.u64.MAX)
+    -> StreamPoll needs { channels.SocketHandler, channels.Guard, std.sys.Random } {
+    let .Some(route) = match_path(server.routes, req.path()) else { return .Reply(http.Response.status(404)) }
+    if route.transport != .LongPoll { return .Reply(http.Response.status(404)) }
+    if req.body_bytes().len() > server.options.http_body_bytes { return .Reply(http.Response.status(413)) }
+    let client = Client { fd: -1, token, timer: 0, until_ms: now.ms, streams: true }
+    channel_request(mut server, mut client, req, route, now, response_bytes)
+    if client.mode == .Pending || client.mode == .Authorizing {
+        return .Waiting(StreamWait { client, response_bytes })
+    }
+    if client.guard_peer != 0 && !server.hub.active(client.guard_peer) {
+        revoke_output(mut server, mut client, now)
+    }
+    .Reply(client.collected.pop() ?? http.Response.status(500))
+}
+
+/// Recheck authorization before draining messages. Drop the handle as soon
+/// as this returns a reply. A reset or disconnection must cancel it instead.
+/// A smaller response budget tightens the cap from begin_poll. Reserve
+/// canonical HTTP headers using the same accounting as http2.encode.
+pub fn Server.take_poll(mut server: Server, mut wait: StreamWait, now: http.Now,
+    response_bytes: u64 = std.u64.MAX)
+    -> Option<http.Response> needs { channels.SocketHandler, channels.Guard } {
+    if response_bytes < wait.response_bytes {
+        wait.response_bytes = response_bytes
+        if wait.client.posting && !can_reply_poll(mut server, mut wait.client, now, response_bytes, false) {
+            cancel_post(mut server, wait.client.poll_peer)
+            wait.client.posting = false
+            return .Some(wait.client.collected.pop() ?? http.Response.status(500))
+        }
+        if wait.client.mode == .Authorizing &&
+            !can_reply_poll(mut server, mut wait.client, now, response_bytes, true) {
+            drop_handshake(mut server, wait.client.ticket)
+            wait.client.ticket = 0
+            return .Some(wait.client.collected.pop() ?? http.Response.status(500))
+        }
+    }
+    if wait.client.mode == .Authorizing {
+        finish_handshake(mut server, mut wait.client, now)
+        if wait.client.mode == .Authorizing { return .None }
+    } else if wait.client.mode != .Pending { return .None }
+    if wait.client.guard_peer != 0 && !server.hub.active(wait.client.guard_peer) {
+        revoke_output(mut server, mut wait.client, now)
+    } else if wait.client.mode == .Pending {
+        flush_waiter(mut server, mut wait.client, now, wait.response_bytes)
+    }
+    .Some(wait.client.collected.pop() ?? return .None)
+}
+
+pub fn Server.cancel_poll(mut server: Server, move wait: StreamWait) {
+    if wait.client.ticket != 0 { drop_handshake(mut server, wait.client.ticket) }
+    if wait.client.mode == .Pending { end_wait(mut server, wait.client) }
+}
+
+// Cache only the two canonical header costs. No actual Origin is retained.
+// An initial zero-length response includes one Content-Length digit.
+@derive(Copy)
+priv struct PollHeadSizes { plain: u64 = 0, cors: u64 = 0 }
+
+priv fn poll_head_size(origin: str) -> u64 {
+    let response = poll_headers(origin, http.Response.status(200).with_content_type("application/json"))
+    response.body = .SizedEmpty(0)
+    let bytes = std.bytes.Bytes.new()
+    http.write_response(mut bytes, move response, b"", false, .HeadOnly)
+    bytes.len() - origin.len()
+}
+
+priv fn stream_poll_budget(mut cache: PollHeadSizes, origin: str, date: [u8], maximum: u64) -> u64 {
+    let base = if origin.is_empty() {
+        if cache.plain == 0 { cache.plain = poll_head_size("") }
+        cache.plain
+    } else {
+        if cache.cors == 0 { cache.cors = poll_head_size("x") }
+        cache.cors + origin.len()
+    }
+    // Reserve each extra digit only while the remaining body still
+    // reaches that power of ten. A 100-byte allowance can fit 99 bytes.
+    let remaining = maximum.saturating_sub(base + date.len())
+    let power = 10u64
+    while remaining >= power {
+        remaining -= 1
+        if power > std.u64.MAX / 10 { break }
+        power *= 10
+    }
+    remaining
+}
+
+// Reflected Origin can leave room for an empty failure but too little
+// for a new token. Do not grant an unreachable session or apply a POST
+// whose confirmation could never be sent.
+priv fn can_reply_poll(mut server: Server, mut c: Client, now: http.Now,
+    response_bytes: u64, opening: bool) -> bool {
+    let available = stream_poll_budget(mut server.poll_heads, c.origin, now.date, response_bytes)
+    let key = if opening { poll_token_bytes(poll_owner(server)) } else { 0u64 }
+    if available >= poll_envelope(key) { return true }
+    server.hub.refusal(.LongPoll, .MessageBytes, 0, true)
+    if available >= poll_envelope(0) { poll_reply(mut c, 500, now) }
+    else { reject(mut c, 500, now) }
+    false
+}

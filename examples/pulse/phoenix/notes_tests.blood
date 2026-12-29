@@ -1,0 +1,251 @@
+namespace phxboard
+
+priv fn note_reply(action: channels.Action) -> channels.Payload fails { pulse.Error } {
+    let .Ok(payload) = action.reply else { fail .InvalidPatch }
+    payload.clone()
+}
+
+test "a typed child client validates only used fields and preserves independent weather revisions" {
+    let board = mount("private", "csrf", "ticket")?
+    install_station(mut board, "weather-ticket", .Socket)?
+    let first = board.log.snapshot()
+    let client = phxview.TestClient.new("weather-private")?
+    let visit = client.child_join("weather-ticket", std.json.Value.parse(r#"{"_csrf_token":"csrf"}"#)?)?
+    let _ = client.accept(bind_weather(mut board, 7, "private", visit)?)?
+    let initial = client.markup("details") ?? fail pulse.Error.MissingKey
+    assert initial.contains("phx-change=\"check-notes\"") && !initial.contains("role=\"alert\"")
+    let fields: Vec<(str, str)> = [
+        ("_csrf_token", "csrf"), ("notes_revision", "0"), ("survey[site]", " "),
+        ("survey[_unused_recorder]", ""), ("survey[recorder]", ""),
+    ]
+    let missing = client.bound_form(survey_events(), .Change, fields, "", "survey[unknown]")?
+    assert (try weather_event(mut board, 7, "private", missing)) is .Err(.InvalidPatch)
+    let edit = client.change_form("survey-notes", "survey[site]", phxview.FormFill {
+        values: [("survey[site]", " ")],
+    })?
+    let posted = edit.payload.get("value")?.as_str() ?? fail pulse.Error.InvalidPatch
+    assert controller.parse(posted)?.pairs == fields
+    let _ = client.reply(note_reply(weather_event(mut board, 7, "private", edit)?)?)?
+    let edited = client.markup("details") ?? fail pulse.Error.MissingKey
+    assert edited.contains("Enter a survey site.") && !edited.contains("name.</li>")
+    let both = client.submit_form("survey-notes")?
+    let _ = client.reply(note_reply(weather_event(mut board, 7, "private", both)?)?)?
+    let unsaved = client.markup("details") ?? fail pulse.Error.MissingKey
+    assert unsaved.contains("Enter a survey site.") && unsaved.contains("name.</li>")
+    let weather = client.form("weather", [("_csrf_token", "csrf"), ("revision", "0"), ("sky", "Clear")])?
+    let _ = client.reply(note_reply(weather_event(mut board, 7, "private", weather)?)?)?
+    let conditions = client.markup("conditions") ?? fail pulse.Error.MissingKey
+    assert conditions.contains("Recorded Clear")
+    let saved = client.submit_form("survey-notes", phxview.FormFill {
+        values: [("survey[site]", "North & <south>"), ("survey[recorder]", "Lea")],
+    })?
+    let _ = client.reply(note_reply(weather_event(mut board, 7, "private", saved)?)?)?
+    let details = client.markup("details") ?? fail pulse.Error.MissingKey
+    assert details.contains("Saved North &amp; &lt;south&gt; · Lea") && !details.contains("role=\"alert\"")
+    assert (try weather_event(mut board, 7, "private", saved)) is .Err(.InvalidPatch)
+    let version = weather_revision(board)
+    let duplicate = client.action(weather_event(mut board, 7, "private", weather)?)?
+    assert duplicate.reply is .Ok(_) && duplicate.events.is_empty()
+    assert weather_revision(board) == version
+    let stale = client.bound_form(survey_events(), .Recover, fields, "", "survey[site]")?
+    let _ = client.reply(note_reply(weather_event(mut board, 7, "private", stale)?)?)?
+    let kept = client.markup("details") ?? fail pulse.Error.MissingKey
+    assert kept.contains("Saved North &amp; &lt;south&gt; · Lea") && !kept.contains("role=\"alert\"")
+    assert board.log.snapshot() == first
+}
+
+test "duplicate survey values, invalid tokens and stale native writes cannot replace saved details" {
+    let board = mount("private", "csrf", "ticket")?
+    install_station(mut board, "weather-ticket", .Native)?
+    let details = "notes_revision=0&survey[site]=Cove&survey[recorder]=Robin"
+    let bad = controller.parse("_csrf_token=wrong&$details")?
+    assert native_weather(mut board, bad).status == 403
+    let repeated = controller.parse("_csrf_token=csrf&$details&survey[site]=Inlet")?
+    assert native_weather(mut board, repeated).status == 409
+    let good = controller.parse("_csrf_token=csrf&$details")?
+    assert native_weather(mut board, good).status == 303
+    assert native_weather(mut board, good).status == 409
+    let doc = page(board, .Native)?
+    assert doc.as_str().contains("Saved Cove · Robin")
+}
+
+test "a valid child handoff saves only in HTTP and a reconnect cannot repeat it" {
+    let board = mount("private", "csrf", "ticket")?
+    install_station(mut board, "weather-ticket", .Socket)?
+    let client = phxview.TestClient.new("weather-private")?
+    let visit = client.child_join("weather-ticket", std.json.Value.parse(r#"{"_csrf_token":"csrf"}"#)?)?
+    let _ = client.accept(bind_weather(mut board, 7, "private", visit)?)?
+    let choice = phxview.FormFill { submitter: .Some(("sheet", "print")) }
+    let edits = choice.clone()
+    edits.values = [("survey[site]", "North & <south>"), ("survey[recorder]", "Lea")]
+    let submit = client.submit_form("survey-notes", edits)?
+    let _ = client.reply(note_reply(weather_event(mut board, 7, "private", submit)?)?)?
+    let result = client.markup("details") ?? fail pulse.Error.MissingKey
+    assert result.contains("phx-trigger-action=\"true\"") && result.contains("value=\"North &amp; &lt;south&gt;\"")
+    // Take all values for HTTP from the one-shot handoff. The user
+    // supplied the edits on the LiveView submission, before this reply.
+    let post = client.follow_trigger_action("survey-notes", choice)?
+    assert post.triggered && post.method == "POST" && post.action == "/log/private/weather"
+    let fields = controller.parse(post.encoded()?)?.pairs
+    assert fields == [
+        ("_csrf_token", "csrf"), ("notes_revision", "0"),
+        ("survey[site]", "North & <south>"), ("survey[recorder]", "Lea"), ("sheet", "print"),
+    ]
+    let native = page(board, .Socket)?
+    assert !native.as_str().contains("phx-trigger-action") && !native.as_str().contains("Saved North")
+    let .Some(station) = board.station else { fail pulse.Error.MissingKey }
+    assert station.session.version() == 0 && station.session.state().notes.revision == 0
+    let _ = client.accept(channels.Join { accept: true, response: station.projection.join_payload(station.session)? })?
+    let fresh = client.markup("details") ?? fail pulse.Error.MissingKey
+    assert !fresh.contains("phx-trigger-action") && !fresh.contains("Saved North")
+    let stale = try {
+        let _ = client.follow_trigger_action("survey-notes", choice)?
+        false
+    } catch { phxview.Error.InvalidCommand => true, _ => ? }
+    assert stale
+    let invalid = controller.Params { pairs: fields.clone() }
+    invalid.pairs.push(("sheet", "print"))
+    assert !prepared_print(board, invalid)
+    assert native_weather(mut board, invalid).status == 409
+    let altered = controller.parse("_csrf_token=csrf&notes_revision=0&sheet=print&survey[site]=Different&survey[recorder]=Lea")?
+    assert !prepared_print(board, altered)
+    let mixed = controller.Params { pairs: fields.clone() }
+    mixed.pairs.push(("find", "Gull"))
+    assert !prepared_print(board, mixed)
+    let form = controller.Params { pairs: fields }
+    assert prepared_print(board, form) && competing_edit(board, 12, form).is_none()
+    let response = native_weather(mut board, form)
+    assert !prepared_print(board, form)
+    assert response.status == 303
+    let printed = print_page(board, "")?
+    assert printed.as_str().contains("Saved North &amp; &lt;south&gt; · Lea")
+    assert native_weather(mut board, form).status == 409
+}
+
+test "discard restores committed survey values and rejects a stale reset or an unverified field" {
+    let board = mount("private", "csrf", "ticket")?
+    install_station(mut board, "weather-ticket", .Socket)?
+    let client = phxview.TestClient.new("weather-private")?
+    let visit = client.child_join("weather-ticket", std.json.Value.parse(r#"{"_csrf_token":"csrf"}"#)?)?
+    let _ = client.accept(bind_weather(mut board, 7, "private", visit)?)?
+    let saved = client.submit_form("survey-notes", phxview.FormFill {
+        values: [("survey[site]", "Cove · South"), ("survey[recorder]", "Lee")],
+    })?
+    let _ = client.reply(note_reply(weather_event(mut board, 7, "private", saved)?)?)?
+    let change = client.change_form("survey-notes", "survey[site]", phxview.FormFill {
+        values: [("survey[site]", ""), ("survey[recorder]", "Other")],
+    })?
+    let _ = client.reply(note_reply(weather_event(mut board, 7, "private", change)?)?)?
+    let edited = client.markup("details") ?? fail pulse.Error.MissingKey
+    assert edited.contains("Enter a survey site.") && edited.contains("Other")
+    let forged = client.bound_form(survey_events(), .Change, [
+        ("_csrf_token", "csrf"), ("notes_revision", "1"),
+    ], "", "discard_notes")?
+    assert (try weather_event(mut board, 7, "private", forged)) is .Err(.InvalidPatch)
+    let restore = client.reset_form("survey-notes")?
+    assert restore.payload.get("event")?.as_str() == .Some("check-notes")
+    assert restore.payload.get("meta")?.get("_target")?.as_str() == .Some("discard_notes")
+    let raw = restore.payload.get("value")?.as_str() ?? fail pulse.Error.InvalidPatch
+    let fields = controller.parse(raw)?
+    assert fields.require("discard_notes")? == "yes" && fields.require("survey[recorder]")? == "Other"
+    assert fields.require("survey[_unused_site]")? == "" && fields.require("survey[_unused_recorder]")? == ""
+    let _ = client.reply(note_reply(weather_event(mut board, 7, "private", restore)?)?)?
+    let restored = (client.markup("details") ?? fail pulse.Error.MissingKey).to_owned()
+    assert restored.contains("Restored saved details.") && !restored.contains("role=\"alert\"")
+    let update = controller.parse(client.native_form("survey-notes")?.encoded()?)?
+    assert update.require("survey[site]")? == "Cove · South" && update.require("survey[recorder]")? == "Lee"
+    assert update.require("notes_revision")? == "2" && update.all("discard_notes").is_empty()
+    assert (try weather_event(mut board, 7, "private", restore)) is .Err(.InvalidPatch)
+    let _ = client.reply(note_reply(weather_event(mut board, 7, "private", change)?)?)?
+    assert client.markup("details") == .Some(restored)
+    let print = print_page(board, "")?
+    assert print.as_str().contains("Saved Cove · South · Lee") && !print.as_str().contains("Other")
+}
+
+test "an ordinary form discards unsaved details with a token and its own current revision" {
+    let board = mount("private", "csrf", "ticket")?
+    install_station(mut board, "weather-ticket", .Native)?
+    let blank = controller.parse("_csrf_token=csrf&notes_revision=0&survey[site]=Cove&survey[recorder]=")?
+    assert native_weather(mut board, blank).status == 303
+    let doc = page(board, .Native)?
+    assert doc.as_str().contains("Enter the recorder")
+    let press = phxview.FormFill { submitter: .Some(("discard_notes", "yes")) }
+    let post = phxview.read_form(doc, "survey-notes", press)?
+    assert post.method == "POST" && post.action == "/log/private/weather"
+    let valid = controller.parse(post.encoded()?)?
+    assert valid.require("discard_notes")? == "yes"
+    let invalid = controller.parse("_csrf_token=wrong&notes_revision=0&discard_notes=yes")?
+    assert native_weather(mut board, invalid).status == 403
+    let encoded = post.encoded()?
+    for extra in ["&discard_notes=yes", "&sheet=print"] {
+        let mixed = controller.parse("$encoded$extra")?
+        assert native_weather(mut board, mixed).status == 409
+    }
+    assert native_weather(mut board, valid).status == 303
+    assert native_weather(mut board, valid).status == 409
+    let cleared = page(board, .Native)?
+    assert cleared.as_str().contains("Cleared the unsaved details.")
+    let current = controller.parse(phxview.read_form(cleared, "survey-notes")?.encoded()?)?
+    assert current.require("notes_revision")? == "1" && current.require("survey[site]")? == ""
+    assert current.require("survey[recorder]")? == "" && current.all("discard_notes").is_empty()
+}
+
+test "discard revokes the pending HTTP print handoff" {
+    let board = mount("private", "csrf", "ticket")?
+    install_station(mut board, "weather-ticket", .Socket)?
+    let client = phxview.TestClient.new("weather-private")?
+    let visit = client.child_join("weather-ticket", std.json.Value.parse(r#"{"_csrf_token":"csrf"}"#)?)?
+    let _ = client.accept(bind_weather(mut board, 7, "private", visit)?)?
+    let choice = phxview.FormFill { submitter: .Some(("sheet", "print")) }
+    let edits = choice.clone()
+    edits.values = [("survey[site]", "Bay"), ("survey[recorder]", "Lee")]
+    let submit = client.submit_form("survey-notes", edits)?
+    let _ = client.reply(note_reply(weather_event(mut board, 7, "private", submit)?)?)?
+    let form = controller.parse(client.native_form("survey-notes", choice)?.encoded()?)?
+    assert prepared_print(board, form)
+    let mixed = controller.Params { pairs: form.pairs.clone() }
+    mixed.pairs.push(("discard_notes", "yes"))
+    assert !prepared_print(board, mixed)
+    let discard = client.reset_form("survey-notes")?
+    let _ = client.reply(note_reply(weather_event(mut board, 7, "private", discard)?)?)?
+    let .Some(station) = board.station else { fail pulse.Error.MissingKey }
+    assert station.printing.is_none() && !prepared_print(board, form)
+    assert native_weather(mut board, form).status == 409
+}
+
+priv fn path_check(meta: str, fields: str) -> channels.Message fails { std.json.Bad } {
+    let payload = std.json.object()
+    payload.push("type", .Str { value: "form" })
+    payload.push("event", .Str { value: "check-notes" })
+    payload.push("value", .Str { value: fields.clone() })
+    payload.push("meta", std.json.Value.parse(meta)?)
+    channels.Message { topic: "lv:weather-private", event: "event", payload: payload.finish() }
+}
+
+test "a command path can select validation without authorizing another survey action" {
+    let board = mount("private", "csrf", "ticket")?
+    install_station(mut board, "weather-ticket", .Socket)?
+    let client = phxview.TestClient.new("weather-private")?
+    let visit = client.child_join("weather-ticket", std.json.Value.parse(r#"{"_csrf_token":"csrf"}"#)?)?
+    let _ = client.accept(bind_weather(mut board, 7, "private", visit)?)?
+    let fields = "_csrf_token=csrf&notes_revision=0&survey[site]=&survey[_unused_recorder]=&survey[recorder]="
+    let check = path_check(r#"{"_target":["survey","site"]}"#, fields)?
+    let _ = client.reply(note_reply(weather_event(mut board, 7, "private", check)?)?)?
+    let edited = client.markup("details") ?? fail pulse.Error.MissingKey
+    assert edited.contains("Enter a survey site.") && !edited.contains("name.</li>")
+    for meta in [
+        r#"{"_target":["discard_notes"]}"#, r#"{"_target":["save-notes"]}"#,
+        r#"{"_target":["survey","site","private"]}"#, r#"{"_target":["other","site"]}"#,
+        r#"{"_target":["survey[site]"]}"#, r#"{"_target":"survey[site]&discard_notes"}"#,
+    ] {
+        let refused = path_check(meta, fields)?
+        assert (try weather_event(mut board, 7, "private", refused)) is .Err(.InvalidPatch)
+    }
+    let forged = path_check(r#"{"_target":["survey","site"]}"#, "$fields&discard_notes=yes")?
+    assert (try weather_event(mut board, 7, "private", forged)) is .Err(.InvalidPatch)
+    let wrong = path_check(r#"{"_target":["survey","site"]}"#, "notes_revision=0")?
+    assert (try weather_event(mut board, 7, "private", wrong)) is .Err(.InvalidToken)
+    let .Some(station) = board.station else { fail pulse.Error.MissingKey }
+    let state = station.session.state()
+    assert state.notes.revision == 0 && state.notes.saved.is_none() && !state.notes.restored
+}

@@ -1,0 +1,91 @@
+namespace catalog
+
+test "framework preserves the client contract" {
+    provide { Shelf, Books, endpoint.Silent, endpoint.Adapter(catalog_routes()) } {
+        client_contract()
+        assert http.call(.Get, "/api/books/7").header("X-Content-Type-Options") == .Some("nosniff")
+    }
+}
+
+test "storage failure stays inside one request" {
+    provide { Broken, Books, endpoint.Silent, endpoint.Adapter(catalog_routes()) } {
+        failure_contract()
+        assert http.call(.Get, "/books/42").status == 500
+    }
+}
+
+test "literal wins over ID, wrong methods and misses bypass middleware" {
+    provide { Shelf, Books, endpoint.Silent, endpoint.Adapter(catalog_routes()) } {
+        assert_json("/api/books/featured", 200, r#"{"id":7,"title":"The Secret Garden"}"#)
+        let wrong = http.call(.Post, "/api/books/42")
+        assert wrong.status == 405
+        assert wrong.header("Allow") == .Some("GET, HEAD")
+        assert wrong.header("X-Content-Type-Options") == .None
+        let absent = http.call(.Get, "/unknown")
+        assert absent.status == 404
+        assert absent.header("X-Content-Type-Options") == .None
+        let blocked = http.call(.Get, "/api/books/42", "", "unexpected")
+        assert blocked.status == 400
+        assert blocked.header("X-Content-Type-Options") == .Some("nosniff")
+    }
+}
+
+test "book page and fragment share the catalog operation" {
+    provide { Shelf, Books, endpoint.Silent, endpoint.Adapter(catalog_routes()) } {
+        let page = http.call(.Get, "/books/42")
+        assert page.status == 200
+        assert view_text(page).contains("The Wind &amp; the Willows")
+        let details = http.call(.Get, "/books/42/edition?edition=hardcover")
+        assert view_text(details).contains("<b>Hardcover</b>")
+        let missing = http.call(.Get, "/books/99")
+        assert missing.status == 404
+        assert view_text(missing).contains("<h1>Book not found</h1>")
+        assert_json("/api/books/99", 404, r#"{"error":"book_not_found"}"#)
+    }
+}
+
+test "configuration exposes public defaults and override sources" {
+    let defaults = settings(.None, .None, .None, 3)?
+    assert defaults.port == 4000 && defaults.port_source == "default"
+    let changed = settings(.Some("4100"), .Some("250"), .Some("off"), 12)?
+    assert changed.port == 4100 && changed.port_source == "BLOOD_PORT"
+    assert !changed.trace && changed.delay_ms == 250
+    for bad in ["", "0", "65536", "9999999999999999999999999999", "oops"] {
+        assert (try settings(.Some(bad.clone()), .None, .None, 3)).is_err()
+    }
+}
+
+test "health is a nonblocking route with no catalog dependency at dispatch" {
+    provide { Broken, Books, endpoint.Silent, endpoint.Adapter(catalog_routes()) } {
+        let res = http.call(.Get, "/health")
+        assert res.status == 200 && (std.bytes.to_str(res.body.as_bytes()) ?? "") == "ok"
+    }
+}
+
+test "worker and admission defaults are bounded and explicit overrides are validated" {
+    let small = settings(.None, .None, .None, 3)?
+    assert small.workers == 3 && small.max_in_flight == 32
+    let large = settings(.None, .None, .None, 12)?
+    assert large.workers == 8 && large.workers_source == "default"
+    let explicit = settings(.None, .None, .None, 4, .Some("2"), .Some("4"))?
+    assert explicit.workers == 2 && explicit.max_in_flight == 4
+    assert explicit.max_in_flight_source == "BLOOD_MAX_IN_FLIGHT"
+    for bad in ["", "-1", "0", "4", "42949672960000000000"] {
+        assert (try settings(.None, .None, .None, 3, .Some(bad.clone()))).is_err()
+    }
+    for bad in ["", "-1", "0", "1", "65537", "bad"] {
+        assert (try settings(.None, .None, .None, 3, .None, .Some(bad.clone()))).is_err()
+    }
+}
+
+test "inline JSON requires the nonblocking in-memory service and a quiet observer" {
+    let cfg = settings(.None, .None, .Some("off"), 2, .None, .None, .None, .None, .Some("on"))?
+    let table = catalog_routes(cfg.inline_json)
+    assert table[0].inline_handler && table[1].inline_handler && table[2].inline_handler
+    assert !table[3].inline_handler && !table[4].inline_handler
+    assert (try settings(.None, .Some("1"), .Some("off"), 2, .None, .None, .None, .None, .Some("on"))).is_err()
+    assert (try settings(.None, .None, .None, 2, .None, .None, .None, .None, .Some("on"))).is_err()
+    let wait = settings(.None, .Some("100"), .Some("lifecycle"), 2, .None, .None, .Some("42"), .Some("500"))?
+    assert wait.trace_starts && wait.trace && wait.timeout_ms == 500 && wait.delayed_id == .Some(42)
+    assert (try settings(.None, .None, .None, 2, .None, .None, .None, .Some("0"))).is_err()
+}

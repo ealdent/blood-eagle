@@ -1,0 +1,108 @@
+namespace generator
+
+priv fn validate_delivery(p: Project, f: Feature) fails { Error } {
+    if f.delivery.is_empty() { return () }
+    if f.delivery != "mailer" || (f.kind != "auth" && f.kind != "notifier") {
+        fail reject("use mailer delivery for a notifier or account service")
+    }
+    if p.name == "mailer" || (split_layout(p) && p.data_name() == "mailer") {
+        fail reject("mailer is reserved for the delivery package")
+    }
+}
+
+priv fn uses_mailer(p: Project, account: Feature) -> bool {
+    for f in p.features {
+        if f.kind == "notifier" && f.context == account.context && f.model == account.model {
+            return f.delivery == "mailer"
+        }
+    }
+    false
+}
+
+// Generate the same typed delivery service for test inboxes, private local
+// previews and application-selected relays. Keep the deterministic step
+// separate for a worker replaying an existing intent.
+priv fn notifier_mailer() -> str {
+    let source = r#"
+priv fn @method@_prepare_mail(sender: mailer.Mailbox, message: @notice@Message, key: str, instant: std.time.Timestamp)
+    -> mailer.Prepared fails { @notice@Delivery } {
+    if message.subject.len() > 255 || message.body.len() > 65536 { fail @notice@Delivery.Invalid }
+    let letter = mailer.Message {
+        sender: sender.clone(),
+        to: [mailer.Mailbox { address: message.address.clone() }],
+        subject: message.subject.clone(),
+        body: .Text(message.body.clone()),
+    }
+    letter.prepare(key, instant) ?? fail @notice@Delivery.Invalid
+}
+
+/// One fresh notification. To replay persisted work use the same creation
+/// time and key with @method@_prepare_mail and reconcile uncertain outcomes.
+priv layer @notice@Mailer(sender: mailer.Mailbox): @notice@Notifier
+    needs { mailer.Adapter, std.sys.Clock, std.sys.Random } {
+    fn deliver(message: @notice@Message) fails { @notice@Delivery } {
+        let random = std.sys.Random.bytes(18) ?? fail @notice@Delivery.Unavailable
+        let key = std.enc.base64_str(random, .UrlNoPad)
+        let prepared = @method@_prepare_mail(sender, message, key, std.sys.Clock.wall())?
+        let _ = mailer.Adapter.deliver(move prepared) catch {
+            mailer.DeliveryError.Full | mailer.DeliveryError.Unavailable => fail @notice@Delivery.Unavailable,
+            mailer.DeliveryError.Conflict | mailer.DeliveryError.Rejected => fail @notice@Delivery.Rejected,
+            mailer.DeliveryError.Unconfirmed => fail @notice@Delivery.Unconfirmed,
+        }
+    }
+}
+
+/// A development adapter. A .eml file can contain a sign-in link.
+/// Keep the directory private and delete previews after use.
+priv layer @notice@Preview(root: str): mailer.Adapter needs { std.sys.Fs } {
+    fn deliver(move message: mailer.Prepared) -> mailer.Outcome fails { mailer.DeliveryError } {
+        let name = std.enc.base64_str(std.crypto.sha256(message.id()), .UrlNoPad)
+@write@
+        .Accepted
+    }
+}
+"#
+    let writer = outbox_writer().replace("@format@", "eml").replace("@payload@", "message.wire()")
+        .replace("@notice@Delivery.Unavailable", "mailer.DeliveryError.Unavailable")
+    source.replace("@write@", writer)
+}
+
+priv fn notifier_mailer_tests() -> str {
+    r#"
+test "@context@ @model@ produces MIME for the application adapter and private previews" {
+    let sender = mailer.Mailbox { address: "notices@example.test" }
+    let inbox = std.sync.Shared.new_mutex(mailer.Inbox.new(1))
+    defer std.sync.Shared.release_mutex(move inbox)
+    provide { std.sys.Host } {
+        provide { mailer.Memory(inbox), @notice@Mailer(sender) } {
+            @method@_@event@("reader@example.test", "First")?
+            assert (try @method@_@event@("bad", "ignored")) == .Err(@notice@Delivery.Invalid)
+            assert (try @method@_@event@("reader@example.test", "Second")) == .Err(@notice@Delivery.Unavailable)
+            let received = inbox.with_mutex { mut box =>
+                let key = box.ids()[0].clone()
+                box.take(key)
+            }
+            let .Some(message) = received else {
+                assert false
+                return ()
+            }
+            assert message.sender() == "notices@example.test"
+            assert message.recipients() == ["reader@example.test"]
+            assert message.wire().contains("\r\nMIME-Version: 1.0\r\n")
+        }
+        provide { std.sys.MemFs, @notice@Preview("priv/static/mail"), @notice@Mailer(sender) } {
+            assert (try @method@_@event@("reader@example.test", "Private")) == .Err(@notice@Delivery.Unavailable)
+            assert !std.sys.Fs.exists("priv/static/mail")?
+        }
+        provide { std.sys.MemFs, @notice@Preview("/mail"), @notice@Mailer(sender) } {
+            @method@_@event@("reader@example.test", "First")?
+            let files = std.sys.Fs.list("/mail")?
+            assert files.len() == 1 && files[0].name.ends_with(".eml")
+            let image = std.sys.Fs.read_text(std.path.join("/mail", files[0].name))?
+            assert image.contains("To: <reader@example.test>\r\n")
+            assert image.ends_with("\r\nRmlyc3Q=\r\n")
+        }
+    }
+}
+"#
+}

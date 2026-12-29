@@ -1,0 +1,114 @@
+namespace library
+
+@derive(std.Json, sql.Row, Eq, Show)
+priv struct Author {
+    author: str,
+    books: i64,
+    years: i64,
+    earliest: i64,
+    latest: i64,
+}
+
+/// The report covers the matching collection, regardless of the current
+/// book cursor. Only a bounded number of summaries cross the mailbox.
+priv fn find_authors(source: queries.Source, search: Search) -> Vec<Author> needs { sql.Db }
+    fails { queries.Error, sql.Error } {
+    let plan = queries.Report {
+        group_by: ["author"],
+        measures: [
+            queries.Measure { name: "books", function: .Count },
+            queries.Measure { name: "years", function: .CountDistinct, field: "year" },
+            queries.Measure { name: "earliest", function: .Minimum, field: "year" },
+            queries.Measure { name: "latest", function: .Maximum, field: "year" },
+        ],
+        order: [queries.Sort { field: "books", direction: .Desc }],
+        take: .Some(search.limit),
+    }
+    let filters = restrictions(search)
+    source.report(queries.unrestricted(), filters, plan)?.query_as<Author>()?
+}
+
+priv fn author_query(req: http.Request, allow_recent: bool) -> AuthorQuery fails { controller.Error } {
+    let fields = controller.query(req, controller.Limits { bytes: 4096, fields: 16 })?
+    for (key, _) in fields.pairs {
+        if key == "recent" && allow_recent { continue }
+        if key != "author" && key != "from" && key != "to" && key != "limit" { fail controller.Error.BadInput }
+    }
+    let recent = std.num.parse_u64(fields.optional("recent")? ?? "0") ?? fail controller.Error.BadInput
+    if recent > 5 { fail controller.Error.BadInput }
+    AuthorQuery { search: parse_search(fields)?, recent }
+}
+
+priv fn author_link(query: Search, links: routes.Links) -> str fails { routes.LinkError } {
+    let selection = Search { author: query.author.clone(), from_year: query.from_year, to_year: query.to_year }
+    page_link(selection, links, 13)?
+}
+
+@derive(Copy)
+priv enum AuthorCell { Name, Count, Years, Range, Recent }
+
+priv fn author_page(result: AuthorReport, request: AuthorQuery, state: session.Session, links: routes.Links) -> http.Response
+    fails { html.Error, routes.LinkError } {
+    let query = request.search
+    let report = views.Grid<AuthorCell> {
+        caption: "Up to ${query.limit} authors, ordered by number of books",
+        columns: [
+            views.column<AuthorCell>("author", "Author", .Name, true),
+            views.column<AuthorCell>("books", "Books", .Count),
+            views.column<AuthorCell>("years", "Distinct years", .Years),
+            views.column<AuthorCell>("range", "Published", .Range),
+        ],
+        empty: html.strict"No authors match these filters."?,
+    }
+    let show = request.recent > 0
+    if show { report.columns.push(views.column<AuthorCell>("recent", "Latest titles", .Recent)) }
+    let table = views.grid<Author, AuthorCell>(move report, result.summaries, { row, kind, _ =>
+        match kind {
+            .Name => {
+                let selection = Search { author: row.author.clone(), from_year: query.from_year, to_year: query.to_year }
+                let target = html.Url.parse_local(page_link(selection, links, 1)?)?
+                html.strict"<a href=\"$target\">${row.author}</a>"?
+            },
+            .Recent => recent_titles(result, row.author, links)?,
+            .Count => html.strict"${row.books}"?,
+            .Years => html.strict"${row.years}"?,
+            .Range => if row.earliest == row.latest {
+                html.strict"${row.earliest}"?
+            } else { html.strict"${row.earliest}–${row.latest}"? },
+        }
+    }) ?? return controller.problem(.Html, 500)
+    let back = html.Url.parse_local(page_link(query, links, 1)?)?
+    let toggle = html.Url.parse_local(page_link(query, links, 13, if show { 0 } else { 3 })?)?
+    let label = if show { "Hide titles" } else { "Show up to 3 latest titles per author" }
+    let body = html.strict"""
+      <p><a href="$back">Browse matching books</a> · <a href="$toggle">$label</a></p>
+      <div class="authors">$table</div>
+      """?
+    page(200, "Authors", body, state)?
+}
+
+priv fn author_route(id: u32, action: str) -> routes.Route {
+    let file = "examples/library/authors.blood"
+    let route = routes.Route {
+        id, method: .Get, pattern: "/authors", handler: "authors.index", source: file.clone(),
+        max_body: .Some(0), focused_test: "blood test examples/library",
+        sources: [
+            routes.Source { stage: "dispatch", file: if action == "api" { "examples/library/api.blood" } else { file.clone() }, symbol: action.clone() },
+            routes.Source { stage: "validation", file: file.clone(), symbol: "author_query" },
+            routes.Source { stage: "storage", file: file.clone(), symbol: "find_authors" },
+        ],
+    }
+    if action != "api" {
+        route.sources.push(routes.Source { stage: "storage", file: "examples/library/highlights.blood", symbol: "highlights" })
+        route.operation.params.push(http.ParamContract {
+            name: "recent", wire_name: "recent", location: .Query, type_name: "u64", required: false,
+        })
+    }
+    route.operation.summary = "Summarize books by author in descending count order."
+    for (name, kind) in [("author", "str"), ("from", "i64"), ("to", "i64"), ("limit", "u64")] {
+        route.operation.params.push(http.ParamContract {
+            name: name.clone(), wire_name: name.clone(), location: .Query, type_name: kind.clone(), required: false,
+        })
+    }
+    route
+}

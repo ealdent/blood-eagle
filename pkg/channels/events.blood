@@ -1,0 +1,533 @@
+namespace channels
+
+priv fn Hub.reply(mut h: Hub, id: u64, m: Message, ok: bool, response: Payload) fails { Invalid } {
+    let wire = h.serializer(id)
+    let packet = if wire == .Custom {
+        custom_packet(h.limits, .Reply(ok), m.topic, "phx_reply", m.join_ref, m.reply_ref, response) ?? {
+            encoder_failed(mut h.mail, id, m.topic)
+            return
+        }
+    } else if wire == .V1 && response.bytes.is_some() {
+        observe(mut h.mail, .Failure, id, m.topic, .Application)
+        let problem = Payload.json(Problem { reason: "binary replies require version 2" })
+        encode_reply(m, false, problem, wire)?
+    } else { encode_reply(m, ok, response, wire)? }
+    let _ = enqueue(mut h.mail, id, move packet, h.limits)
+}
+
+@derive(std.Json)
+priv struct Problem { reason: str }
+
+priv fn Hub.reject(mut h: Hub, id: u64, m: Message, reason: str) fails { Invalid } {
+    h.reply(id, m, false, Payload.json(Problem { reason: reason.clone() }))?
+}
+
+priv fn Hub.announce(mut h: Hub, topic: str, except: Option<u64>, move diff: presence.Diff) {
+    let _ = presence_change(mut h, topic, except, move diff, true)
+}
+
+priv fn Hub.depart(mut h: Hub, id: u64, topic: str, reason: Termination, draining: bool = false)
+    needs { SocketHandler } {
+    if !h.bus.unsubscribe(topic, id) { return }
+    end_membership(mut h, id, topic, reason, draining, false)
+}
+
+// The subscriber is already off the bus. During a grouped error the
+// last terminal transition owns any change in the topic count.
+priv fn end_membership(mut h: Hub, id: u64, topic: str, reason: Termination,
+    draining: bool, more: bool) needs { SocketHandler } {
+    if !h.hooks.is_empty() { remove_hook(mut h.hooks, topic, id) }
+    if h.instrumented() {
+        if reason == .Error { observe(mut h.mail, .Failure, id, topic, .Application) }
+        observe_leave(mut h.mail, id, topic, !more && h.bus.members(topic).is_empty())
+    }
+    let .Some(slot) = h.mail.peers.index_of_opt(id) else { return }
+    let peers = h.mail.peers.values_view_mut()
+    let .Some(binding) = peers[slot].joins.remove(topic) else { return }
+    if h.mail.watch.peer_details {
+        if h.mail.watch.join_ids.remove(binding.generation) is .Some(number) {
+            let _ = h.mail.watch.owners.remove(number)
+        }
+    }
+    if !h.sources.destinations.is_empty() { drop_sources(mut h.sources, binding.generation) }
+    if !h.groups.addresses.is_empty() { drop_info_groups(mut h.groups, binding.generation) }
+    h.departed += 1
+    let last = finish_membership(mut h.states, move binding, reason)
+    let assigned = h.connection_data.index_of_opt(id)
+    exchange_socket_fields(mut h.connection_data, assigned, mut last.socket_assigns)
+    SocketHandler.terminate(id, peers[slot].identity, topic, last)
+    exchange_socket_fields(mut h.connection_data, assigned, mut last.socket_assigns)
+    SocketHandler.leave(id, peers[slot].identity, topic)
+    if draining { retire_presence(mut h, topic, id) }
+    else {
+        match move h.presence.untrack(topic, id) {
+            .Some(diff) => h.announce(topic, .None, move diff),
+            .None => (),
+        }
+    }
+    if !(reason is .Disconnect(_)) {
+        let packet = final_packet(topic, last, h.serializer(id), h.limits) ?? {
+            encoder_failed(mut h.mail, id, topic)
+            return
+        }
+        let _ = enqueue(mut h.mail, id, move packet, h.limits)
+    }
+}
+
+/// End all channel lifetimes, emit departures to remaining peers and discard
+/// queued packets. A repeated disconnect cannot call leave a second time.
+pub fn Hub.disconnect(mut h: Hub, id: u64, reason: Disconnection = .Transport) -> bool needs { SocketHandler } {
+    remove_peer(mut h, id, reason, false)
+}
+
+/// Final removal while the entire owner is stopping. All local readers
+/// are leaving, so only metadata observers and replication consume leave
+/// diffs. Use disconnect for ordinary transport loss and individual exits.
+pub fn Hub.retire(mut h: Hub, id: u64, reason: Disconnection = .Shutdown) -> bool needs { SocketHandler } {
+    remove_peer(mut h, id, reason, true)
+}
+
+priv fn remove_peer(mut h: Hub, id: u64, reason: Disconnection, draining: bool) -> bool needs { SocketHandler } {
+    if !h.connected(id) { return false }
+    if h.preparing.count != 0 { drop_joins(mut h.preparing, id) }
+    loop {
+        let topics = h.bus.topics(id)
+        if topics.len() == 0 { break }
+        let name = topics[0].clone()
+        h.depart(id, name, .Disconnect(reason), draining)
+    }
+    let fields = if h.connection_data.is_empty() { SocketAssigns {} }
+        else { h.connection_data.remove(id) ?? SocketAssigns {} }
+    observe(mut h.mail, .Disconnect, id)
+    // Owner-requested removal can target an idle transport. Wake
+    // the descriptor even though there are no queued messages left.
+    if !draining && reason == .Requested { let _ = h.mail.changed.insert(id) }
+    else { let _ = h.mail.changed.remove(id) }
+    let .Some(socket) = discard_mailbox(mut h.mail, id, move fields) else { return false }
+    SocketHandler.disconnected(socket, reason)
+    true
+}
+
+pub fn Hub.disconnect_identity(mut h: Hub, identity: str) -> Vec<u64> needs { SocketHandler } {
+    let ids: Vec<u64> = []
+    for i in 0..h.mail.peers.len() {
+        if h.mail.peers.values_view()[i].identity == identity { ids.push(h.mail.peers.keys_view()[i]) }
+    }
+    for id in ids { let _ = h.disconnect(id, .Requested) }
+    ids
+}
+
+priv fn Hub.join(mut h: Hub, id: u64, mut m: Message) needs { SocketHandler } fails { Invalid } {
+    // A duplicate join ends the old channel first. A late message carrying
+    // the old reference must never act on the new membership.
+    if h.preparing.count != 0 { cancel_join(mut h.preparing, id, m.topic) }
+    h.depart(id, m.topic, .Rejoin)
+    let .Some(slot) = h.mail.peers.index_of_opt(id) else { return }
+    let refused: Option<str> = if h.generation == std.u64.MAX { .Some("channel capacity reached") }
+        else { join_refusal(h, id, h.mail.peers.values_view()[slot], m.topic) }
+    if refused is .Some(reason) {
+        observe(mut h.mail, .Overload, id, m.topic, .Membership)
+        h.reject(id, m, reason)?
+        return
+    }
+    let ticket = h.generation + 1
+    let assigned = h.connection_data.index_of_opt(id)
+    exchange_socket_fields(mut h.connection_data, assigned, mut m.socket_assigns)
+    let start = SocketHandler.start_join(id, h.mail.peers.values_view()[slot].identity, m, ticket)
+    if start == .Local {
+        let result = SocketHandler.join(id, h.mail.peers.values_view()[slot].identity, m)
+        exchange_socket_fields(mut h.connection_data, assigned, mut m.socket_assigns)
+        h.finish_join(id, mut m, move result)?
+        return
+    }
+    // Do not hold private data in a pending join, even when the worker
+    // needs its own copy for a lookup. Restore it before a fallible reply.
+    exchange_socket_fields(mut h.connection_data, assigned, mut m.socket_assigns)
+    if start == .Busy {
+        observe(mut h.mail, .Overload, id, m.topic, .Membership)
+        h.reject(id, m, "busy")?
+        return
+    }
+    h.generation = ticket
+    hold_join(mut h.preparing, id, mut m, ticket)
+}
+
+priv fn Hub.finish_join(mut h: Hub, id: u64, mut m: Message, move result: Join)
+    needs { SocketHandler } fails { Invalid } {
+    let .Some(slot) = h.mail.peers.index_of_opt(id) else { return }
+    if !result.accept {
+        observe(mut h.mail, .Failure, id, m.topic, .Denied)
+        h.reply(id, m, false, result.response)?
+        return
+    }
+    // Validate the whole result before registering any membership. A
+    // rejected join cannot receive later broadcasts or produce a presence.
+    if !result.response.valid() || !valid_events(result.pushes) {
+        SocketHandler.leave(id, h.mail.peers.values_view()[slot].identity, m.topic)
+        fail .Payload
+    }
+    if result.response.bytes.is_some() && h.serializer(id) == .V1 {
+        SocketHandler.leave(id, h.mail.peers.values_view()[slot].identity, m.topic)
+        observe(mut h.mail, .Failure, id, m.topic, .Application)
+        h.reject(id, m, "binary replies require version 2")?
+        return
+    }
+    if result.intercept is .Some(rule) {
+        if !valid_hook(rule, h.limits) {
+            SocketHandler.leave(id, h.mail.peers.values_view()[slot].identity, m.topic)
+            observe(mut h.mail, .Failure, id, m.topic, .Metadata)
+            h.reject(id, m, "invalid interception policy")?
+            return
+        }
+    }
+    if result.subscriptions is .Some(rule) && !valid_subscriptions(h, m, rule) {
+        SocketHandler.leave(id, h.mail.peers.values_view()[slot].identity, m.topic)
+        observe(mut h.mail, .Failure, id, m.topic, .Metadata)
+        h.reject(id, m, "invalid external subscriptions")?
+        return
+    }
+    if !result.info_groups.is_empty() && !valid_groups(h.groups, m.generation, result.info_groups) {
+        SocketHandler.leave(id, h.mail.peers.values_view()[slot].identity, m.topic)
+        observe(mut h.mail, .Failure, id, m.topic, .Metadata)
+        h.reject(id, m, "channel subscription unavailable")?
+        return
+    }
+    if !fits_state(result.state, h.limits.state_bytes) {
+        SocketHandler.leave(id, h.mail.peers.values_view()[slot].identity, m.topic)
+        observe(mut h.mail, .Failure, id, m.topic, .Metadata)
+        h.reject(id, m, "channel state too large")?
+        return
+    }
+    let joined: Option<presence.Diff> = .None
+    if result.presence is .Some(tracking) {
+        let change = h.presence.track(m.topic, id, tracking.key, tracking.meta.clone()) ?? {
+            SocketHandler.leave(id, h.mail.peers.values_view()[slot].identity, m.topic)
+            observe(mut h.mail, .Failure, id, m.topic, .Metadata)
+            h.reject(id, m, "invalid presence")?
+            return
+        }
+        joined = .Some(move change)
+    }
+    let _ = h.bus.subscribe(m.topic, id)
+    let generation = m.generation
+    if generation == 0 {
+        h.generation += 1
+        generation = h.generation
+    }
+    h.mail.peers.with_value_mut(slot, { mut peer =>
+        peer.joins.insert(m.topic.clone(), Binding { generation, reference: m.join_ref.clone() })
+    })
+    if !result.state.is_empty() {
+        let initial = std.mem.replace<Map<str, std.json.Value>>(mut result.state, Map.new())
+        h.states.insert(generation, MemberState { revision: 1, values: move initial })
+    }
+    if result.intercept is .Some(rule) { register_hook(mut h.hooks, m, id, rule) }
+    if result.subscriptions is .Some(rule) { register_sources(mut h.sources, id, m, generation, rule) }
+    if !result.info_groups.is_empty() {
+        set_groups(mut h.groups, h.mail, id, m.topic, generation, result.info_groups)
+    }
+    observe_join(mut h.mail, id, m.topic, generation)
+    h.reply(id, m, true, result.response)?
+    if joined.is_some() || result.presence_snapshot { send_presence_state(mut h, id, m.topic)? }
+    match move joined {
+        .Some(diff) => h.announce(m.topic, .Some(id), move diff),
+        .None => (),
+    }
+    for event in result.pushes { let _ = h.push(id, m.topic, event)? }
+    if !h.full(id) {
+        // An application may retain the newly accepted address for work
+        // from another task. A join already has its own acknowledgment.
+        m.generation = generation
+        m.reply_ref = .None
+        let .Some(peer) = h.mail.peers.get_view(id) else { return }
+        let assigned = h.connection_data.index_of_opt(id)
+        exchange_socket_fields(mut h.connection_data, assigned, mut m.socket_assigns)
+        SocketHandler.after_join(id, peer.identity, m)
+        exchange_socket_fields(mut h.connection_data, assigned, mut m.socket_assigns)
+    }
+}
+
+/// Commit exactly one outstanding join. Pending requests never appear in
+/// the membership bus. Capacity and session authority may have changed
+/// while a worker was running. Recheck both before exposing its result.
+pub fn Hub.complete_join(mut h: Hub, id: u64, reference: Message, move decision: JoinDecision) -> Received
+    needs { SocketHandler, Guard } {
+    if !h.connected(id) { return .Offline }
+    if !h.waiting_for_join(id, reference) {
+        observe(mut h.mail, .Failure, id, reference.topic, .Stale)
+        return .Ignored
+    }
+    let .Some(original) = take_join(mut h.preparing, id, reference.topic) else { return .Ignored }
+    if h.full(id) { return .Full }
+    if !h.active(id) {
+        observe(mut h.mail, .Failure, id, reference.topic, .Session)
+        let _ = h.mail.changed.insert(id)
+        return .Ignored
+    }
+    let result = match move decision {
+        .Reject(response) => Join { accept: false, response },
+        .Continue(values) => {
+            let .Some(peer) = h.mail.peers.get_view(id) else { return .Offline }
+            if join_refusal(h, id, peer, reference.topic) is .Some(reason) {
+                observe(mut h.mail, .Overload, id, reference.topic, .Membership)
+                h.reject(id, reference, reason) ?? return .Malformed
+                if h.full(id) { return .Full }
+                return .Accepted
+            }
+            if !fits_state(values, h.limits.state_bytes) {
+                observe(mut h.mail, .Failure, id, reference.topic, .Metadata)
+                h.reject(id, reference, "join data too large") ?? return .Malformed
+                if h.full(id) { return .Full }
+                return .Accepted
+            }
+            // Preserve the normal owner authorization and interception
+            // policy. Lookup values are visible only during this callback.
+            original.generation = 0
+            original.state = move values
+            let assigned = h.connection_data.index_of_opt(id)
+            exchange_socket_fields(mut h.connection_data, assigned, mut original.socket_assigns)
+            let plan = SocketHandler.join(id, peer.identity, original)
+            exchange_socket_fields(mut h.connection_data, assigned, mut original.socket_assigns)
+            original.state = Map.new()
+            original.generation = reference.generation
+            move plan
+        },
+    }
+    h.finish_join(id, mut original, move result) ?? {
+        observe(mut h.mail, .Failure, id, reference.topic, .Invalid)
+        h.reject(id, reference, "invalid channel join") ?? return .Malformed
+        return .Malformed
+    }
+    if h.full(id) { .Full } else { .Accepted }
+}
+
+priv fn valid_events(events: [Push]) -> bool {
+    for event in events {
+        if !valid_name(event.event) || !event.payload.valid() { return false }
+    }
+    true
+}
+
+priv fn apply_action(mut h: Hub, id: u64, m: Message, move action: Action, internal: bool = false)
+    needs { SocketHandler } fails { Invalid } {
+    if action.close && action.channel_error { fail .Payload }
+    // A bad late output must not strand a changed tracker or private
+    // state without its corresponding notifications. Queue admission is
+    // still per recipient and happens only after validation.
+    match action.reply {
+        .Ok(data) => { if !data.valid() { fail .Payload } },
+        .Error(data) => { if !data.valid() { fail .Payload } },
+        .None => (),
+    }
+    if !(action.reply is .None) && !valid_ref(m.reply_ref) { fail .Metadata }
+    if !valid_events(action.pushes) || !valid_events(action.broadcasts) ||
+        !valid_events(action.broadcast_from) { fail .Payload }
+    if action.update_state is .Some(values) {
+        if !writable_state(h, m, values) {
+            observe(mut h.mail, .Failure, id, m.topic, .Metadata)
+            if internal { fail .Payload }
+            h.reject(id, m, "channel state changed or too large")?
+            return
+        }
+    }
+    let writes_state = action.update_state.is_some()
+    let writes_policy = action.update_assigns.is_some() || action.update_subscriptions.is_some()
+        || action.update_info_groups.is_some()
+    // writable_state already checked this revision for a state change.
+    let current = writes_state || !writes_policy || fresh_revision(h, m)
+    if action.update_assigns is .Some(values) {
+        if !current || !can_assign(h, m, id, action.assign_to, values) {
+            observe(mut h.mail, .Failure, id, m.topic, .Metadata)
+            if internal { fail .Payload }
+            let reason = if action.assign_to == .Subscriptions { "invalid subscription assigns" }
+                else { "invalid interception assigns" }
+            h.reject(id, m, reason)?
+            return
+        }
+    }
+    if action.update_subscriptions is .Some(topics) {
+        if !current || !h.sources.destinations.contains(m.generation) ||
+            !valid_sources(h.sources, m.topic, m.generation, topics) {
+            observe(mut h.mail, .Failure, id, m.topic, .Metadata)
+            if internal { fail .Payload }
+            h.reject(id, m, "invalid external subscriptions")?
+            return
+        }
+    }
+    if action.update_info_groups is .Some(groups) {
+        if !current || !valid_groups(h.groups, m.generation, groups) {
+            observe(mut h.mail, .Failure, id, m.topic, .Metadata)
+            if internal { fail .Payload }
+            h.reject(id, m, "channel subscription unavailable")?
+            return
+        }
+    }
+    let snapshot = action.presence_snapshot || action.tracking is .Track(_)
+    let changed = change_presence(mut h.presence, id, m.topic, action) ?? {
+        observe(mut h.mail, .Failure, id, m.topic, .Metadata)
+        if internal { fail .Payload }
+        h.reject(id, m, "invalid presence")?
+        return
+    }
+    if writes_state {
+        let next = std.mem.replace<Option<Map<str, std.json.Value>>>(mut action.update_state, .None)
+        match move next {
+            .Some(values) => h.states.insert(m.generation, MemberState { revision: m.revision + 1, values }),
+            .None => (),
+        }
+    }
+    // One revision covers all private policy and state changes made by
+    // this action. A stale completion cannot roll back one of them.
+    if writes_policy && !writes_state { advance_revision(mut h.states, m.generation) }
+    if action.update_subscriptions is .Some(topics) { set_sources(mut h.sources, m.generation, topics) }
+    if action.update_info_groups is .Some(groups) {
+        let replaced = h.groups.addresses.contains(m.generation)
+        set_groups(mut h.groups, h.mail, id, m.topic, m.generation, groups, m.revision + 1)
+        if replaced { SocketHandler.cancel_notifications(id, m.generation) }
+    }
+    if action.update_assigns.is_some() {
+        let fields = std.mem.replace<Option<Map<str, std.json.Value>>>(mut action.update_assigns, .None)
+        match move fields {
+            .Some(values) => assign(mut h, m, id, action.assign_to, move values),
+            .None => (),
+        }
+    }
+    match action.reply {
+        .None => (),
+        .Ok(data) => h.reply(id, m, true, data)?,
+        .Error(data) => {
+            observe(mut h.mail, .Failure, id, m.topic, .Application)
+            h.reply(id, m, false, data)?
+        },
+    }
+    if snapshot { send_presence_state(mut h, id, m.topic)? }
+    match move changed {
+        .Some(diff) => h.announce(m.topic, if snapshot { .Some(id) } else { .None }, move diff),
+        .None => (),
+    }
+    for event in action.pushes { let _ = h.push(id, m.topic, event)? }
+    for event in action.broadcasts { let _ = h.publish(m.topic, .None, event, action.broadcast_scope)? }
+    for event in action.broadcast_from {
+        let _ = publish_as(mut h, m.topic, .Some(id), event, action.broadcast_scope, action.broadcast_sender)?
+    }
+    if action.close { h.depart(id, m.topic, .Close) }
+    if action.channel_error { h.depart(id, m.topic, .Error) }
+}
+
+priv fn Hub.dispatch(mut h: Hub, id: u64, mut m: Message) -> Received needs { SocketHandler } fails { Invalid } {
+    if m.topic == "phoenix" && m.event == "heartbeat" {
+        h.reply(id, m, true, Payload.empty())?
+        return .Accepted
+    }
+    if m.event == "phx_join" {
+        h.join(id, mut m)?
+        return .Accepted
+    }
+    if h.preparing.count != 0 && m.event == "phx_leave" {
+        if pending_leave(h.preparing, id, m) is .Some(current) {
+            if !current {
+                observe(mut h.mail, .Failure, id, m.topic, .Stale)
+                return .Ignored
+            }
+            cancel_join(mut h.preparing, id, m.topic)
+            h.reply(id, m, true, Payload.empty())?
+            return .Accepted
+        }
+    }
+    let .Some(peer) = h.mail.peers.get_view(id) else { return .Offline }
+    let .Some(current) = peer.joins.get_view(m.topic) else {
+        if m.event == "phx_leave" { h.reply(id, m, true, Payload.empty())? }
+        else {
+            observe(mut h.mail, .Failure, id, m.topic, .Unmatched)
+            h.reject(id, m, "unmatched topic")?
+        }
+        return .Accepted
+    }
+    if m.join_ref.is_some() && m.join_ref != current.reference {
+        observe(mut h.mail, .Failure, id, m.topic, .Stale)
+        return .Ignored
+    }
+    if m.event == "phx_leave" {
+        h.reply(id, m, true, Payload.empty())?
+        h.depart(id, m.topic, .Leave)
+    } else {
+        m.generation = current.generation
+        let action = handle_event(mut h.connection_data, mut h.states, id, peer.identity, mut m)
+        observe(mut h.mail, .Dispatch, id, m.topic)
+        apply_action(mut h, id, m, move action)?
+    }
+    .Accepted
+}
+
+priv fn Hub.admission(mut h: Hub, id: u64, size: u64) -> Received {
+    if !h.connected(id) { return .Offline }
+    if h.full(id) { return .Full }
+    if size > h.limits.message_bytes {
+        observe(mut h.mail, .Failure, id, "", .MessageBytes)
+        return .TooLarge
+    }
+    .Accepted
+}
+
+priv fn Hub.deliver(mut h: Hub, id: u64, mut m: Message) -> Received needs { SocketHandler } {
+    let result = h.dispatch(id, mut m) ?? {
+        observe(mut h.mail, .Failure, id, m.topic, .Invalid)
+        return .Malformed
+    }
+    if h.full(id) { .Full } else { result }
+}
+
+/// Decode one packet, invoke the application if it belongs to a live join,
+/// then append its results to bounded FIFO mailboxes. No socket I/O occurs.
+pub fn Hub.receive(mut h: Hub, id: u64, bytes: [u8], binary: bool) -> Received needs { SocketHandler } {
+    let status = h.admission(id, bytes.len())
+    if status != .Accepted { return status }
+    let wire = h.serializer(id)
+    let m = try {
+        if wire == .Custom {
+            unpack_prepared(prepare_custom(h.limits, bytes, binary)?)
+        } else { decode(bytes, binary, h.limits.message_bytes, wire, h.limits.json_values)? }
+    } catch {
+        Invalid.TooLarge => {
+            observe(mut h.mail, .Failure, id, "", .JsonValues)
+            return .TooLarge
+        },
+        Invalid.Shape | Invalid.Metadata | Invalid.Payload => {
+            observe(mut h.mail, .Failure, id, "", .Invalid)
+            return .Malformed
+        },
+    }
+    h.deliver(id, mut m)
+}
+
+/// Dispatch a transport-owned packet. Text follows the borrowed decoder.
+/// For binary, validate the peer and wire size before taking apart the
+/// envelope. The handler receives the original allocation as its body.
+pub fn Hub.receive_packet(mut h: Hub, id: u64, move packet: Packet) -> Received needs { SocketHandler } {
+    if !packet.binary || h.serializer(id) == .Custom { return h.receive(id, packet.bytes, packet.binary) }
+    let status = h.admission(id, packet.bytes.len())
+    if status != .Accepted { return status }
+    let message = take_binary(move packet.bytes, h.serializer(id)) ?? {
+        observe(mut h.mail, .Failure, id, "", .Invalid)
+        return .Malformed
+    }
+    h.deliver(id, mut message)
+}
+
+/// Check current membership, mailbox and size constraints at dispatch time.
+/// The hub checks both byte and JSON value bounds even for frames prepared elsewhere.
+pub fn Hub.receive_prepared(mut h: Hub, id: u64, move packet: Prepared) -> Received needs { SocketHandler } {
+    let status = h.admission(id, packet.size)
+    if status != .Accepted { return status }
+    if packet.value_bound > h.limits.json_values {
+        observe(mut h.mail, .Failure, id, "", .JsonValues)
+        return .TooLarge
+    }
+    if packet.serializer != h.serializer(id) || (packet.serializer == .Custom &&
+        !(h.limits.codec is .Some(codec) && codec.version == packet.custom_version)) {
+        observe(mut h.mail, .Failure, id, "", .Invalid)
+        return .Malformed
+    }
+    let message = unpack_prepared(move packet)
+    h.deliver(id, mut message)
+}

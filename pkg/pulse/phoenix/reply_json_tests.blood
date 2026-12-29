@@ -1,0 +1,205 @@
+namespace phxview
+
+priv fn compare_encoding(
+    mut editable: Projection, mut compact: Projection, session: pulse.Session<u64>, patch: pulse.Patch,
+) fails { Error } {
+    let channel = compact.clone()
+    let ordinary = editable.reply(session, patch)?
+    let expected = ordinary.encode()
+    let text = compact.encode_reply(session, patch)?
+    assert text == expected
+    assert channel.reply_payload(session, patch)?.size() == expected.len()
+    assert channel.version() == compact.version() && channel.version() == editable.version()
+}
+
+test "direct replies and pushes match the editable projection for one sealed body and ordered effects" {
+    let session = mounted()?
+    let editable = Projection.mount("shelf", session)?
+    let compact = editable.clone()
+    let one = step_forward(mut session)?
+    let direct = compact.clone()
+    assert direct_change(mut direct, session, one, false, { delta => std.json.encode(delta) })? ==
+        .Some(r#"{"c":{"1":{"0":"<p>Two</p>"}}}"#)
+    compare_encoding(mut editable, mut compact, session, one)?
+    let changed = session.dispatch(1, { _ =>
+        let transition = pulse.Transition.render<u64>(4, { _ =>
+            let frame = pulse.Frame.new()
+            let text = "Heron 🪶 \n à < \" &"
+            frame.add("first", html.strict"<p>$text</p>"?)?
+            frame.add("second", html.strict"<strong>Fixed</strong>"?)?
+            frame
+        })?
+        transition.send(pulse.Command.announce("Saved \"heron\" 🪶\n")).send(pulse.Command.focus("name")?)
+    })?
+    let push = compact.clone()
+    let event = push.push(session, changed)?
+    let reference = editable.clone()
+    let diff = reference.reply(session, changed)?.get("diff")?
+    assert event.event == "diff" && event.payload.size() == diff.encode().len()
+    compare_encoding(mut editable, mut compact, session, changed)?
+    assert (try compact.encode_reply(session, changed)) is .Err(.OutOfSync)
+}
+
+test "reorder, removal, new components, navigation, hook responses and no-ops retain their reply shape" {
+    let session = mounted()?
+    let editable = Projection.mount("shelf", session)?
+    let compact = editable.clone()
+    let noop = session.sync(0)
+    compare_encoding(mut editable, mut compact, session, noop)?
+    let first = step_forward(mut session)?
+    let extra = compact.clone()
+    let info = member("status", string("ready"))
+    let reference = editable.clone()
+    let expected = reference.reply(session, first, .Some(info.clone()))?.encode()
+    assert extra.encode_reply(session, first, .Some(move info))? == expected
+    first.commands.push(pulse.Command.navigate("/saved")?)
+    first.commands.push(pulse.Command.title("Saved"))
+    compare_encoding(mut editable, mut compact, session, first)?
+    let remove = step_forward(mut session)?
+    compare_encoding(mut editable, mut compact, session, remove)?
+    let reorder = step_forward(mut session)?
+    compare_encoding(mut editable, mut compact, session, reorder)?
+    assert compact.id("third") == editable.id("third")
+}
+
+test "the direct writer checks revisions, identities and markup before committing" {
+    let session = mounted()?
+    let compact = Projection.mount("shelf", session)?
+    let good = step_forward(mut session)?
+    let wrong = good.clone()
+    wrong.changes.write[0].markup = "untrusted"
+    assert (try compact.reply_payload(session, wrong)) is .Err(.OutOfSync)
+    wrong = good.clone()
+    wrong.changes.write[0].key = "missing"
+    assert (try compact.encode_reply(session, wrong)) is .Err(.OutOfSync)
+    wrong = good.clone()
+    wrong.version = 2
+    assert (try compact.reply_payload(session, wrong)) is .Err(.OutOfSync)
+    wrong = good.clone()
+    wrong.commands.push(pulse.Command { kind: "unknown", value: "" })
+    assert (try compact.encode_reply(session, wrong)) is .Err(.InvalidCommand)
+    assert compact.version() == 0
+    assert compact.encode_reply(session, good)? == r#"{"diff":{"c":{"1":{"0":"<p>Two</p>"}}}}"#
+}
+
+priv fn pair_frame(step: u64) -> pulse.Frame fails { html.Error, pulse.Error } {
+    let frame = pulse.Frame.new()
+    let label = "Lake <shore> & 🪶"
+    frame.add("plain", html.strict"<p>$label $step</p>"?)?
+    frame.add("same", html.strict"<p>Unchanged</p>"?)?
+    if step == 3 {
+        frame.add("split", html.strict"<output>Plain $step</output>"?)?
+    } else if step == 2 {
+        frame.add_rendered("split", pulse.rendered"<strong>$label $step</strong>"?)?
+    } else {
+        frame.add_rendered("split", pulse.rendered"<dd>$label $step</dd>"?)?
+    }
+    frame
+}
+
+priv fn next_pair(mut session: pulse.Session<u64>) -> pulse.Patch fails { html.Error, pulse.Error } {
+    let version = session.version()
+    let changes = session.dispatch(version, { n =>
+        pulse.Transition.render<u64>(n + 1, { step => pair_frame(step)? })?
+    })?
+    assert changes.changes.write.len() == 2
+    changes.changes.write.swap(0, 1)
+    changes.commands.push(pulse.Command.announce("Count \"1\"\n🪶"))
+    changes.commands.push(pulse.Command.focus("plain")?)
+    move changes
+}
+
+test "many changes encode in request order with exact fields, UTF-8 and ordered hook commands" {
+    let session = pulse.Session.mount<u64>(0, { n => pair_frame(n)? })?
+    let reference = Projection.mount("station", session)?
+    let compact = reference.clone()
+    let pushing = reference.clone()
+    let replying = reference.clone()
+    let client = TestClient.new("station")?
+    let browser = TestClient.new("station")?
+    let joined = reference.join(session)?.get("rendered")?
+    client.mount(joined)?
+    browser.mount(joined)?
+    for i in 1..6 {
+        let patch = next_pair(mut session)?
+        let old = reference.clone()
+        let direct = compact.clone()
+        let text = direct_change(mut direct, session, patch, true, { delta => std.json.encode(delta) })?
+        // Changing between structured and opaque markup requires a new wrapper.
+        if i == 3 || i == 4 {
+            assert text.is_none() && direct.version() == i - 1
+        } else {
+            assert text == .Some(old.reply(session, patch)?.encode())
+        }
+        let message = pushing.push(session, patch)?
+        let result = client.action(channels.Action { pushes: [move message] })?
+        assert result.event("eagle:announce").is_some()
+        let response = browser.reply(replying.reply_payload(session, patch)?)?
+        assert response.get("diff")?.get("c")?.len() == 2
+        compare_encoding(mut reference, mut compact, session, patch)?
+        assert compact.layout_bytes() == reference.layout_bytes()
+        for key in session.frame().keys() {
+            let stored = session.frame().body(key) ?? fail Error.OutOfSync
+            assert client.markup(key) == .Some(stored.as_str())
+            assert browser.markup(key) == .Some(stored.as_str())
+        }
+    }
+}
+
+test "many changes refuse forged or repeated keys without saving a partial layout" {
+    let session = pulse.Session.mount<u64>(0, { n => pair_frame(n)? })?
+    let projection = Projection.mount("station", session)?
+    let before = projection.clone()
+    let patch = next_pair(mut session)?
+    let bad = patch.clone()
+    bad.changes.write[1].markup = "altered"
+    assert (try projection.reply_payload(session, bad)) is .Err(.OutOfSync)
+    bad = patch.clone()
+    bad.changes.write[1].key = "missing"
+    assert (try projection.push(session, bad)) is .Err(.OutOfSync)
+    let copy = patch.changes.write[0].clone()
+    bad.changes.write[1] = move copy
+    assert (try projection.encode_reply(session, bad)) is .Err(.OutOfSync)
+    assert projection.version() == 0 && projection.layout_bytes() == before.layout_bytes()
+    assert projection.encode_reply(session, patch)? == before.reply(session, patch)?.encode()
+    assert projection.version() == 1
+}
+
+test "component replies encode client events and hook results without losing their order" {
+    let page = pulse.Session.mount<u64>(0, { n => pair_frame(n)? })?
+    let ordinary = Projection.mount("station", page)?
+    let compact = ordinary.clone()
+    let packets = ordinary.clone()
+    let direct = ordinary.clone()
+    let client = TestClient.new("station")?
+    client.mount(ordinary.join(page)?.get("rendered")?)?
+    let patch = next_pair(mut page)?
+    patch.commands.push(pulse.Command.event("before", "Gull & \"Tern\"", .Before))
+    patch.commands.push(pulse.Command.event("after", 2u64))
+    let callback = std.json.Value.parse(r#"{"saved":true,"ids":[1,2],"comment":"↩"}"#)?
+    let expected = ordinary.reply(page, patch, .Some(callback.clone()))?.encode()
+    let text = direct_change(mut direct, page, patch, true, { delta => std.json.encode(delta) }, [], .Some(callback.clone()))?
+    assert text == .Some(expected.clone())
+    assert compact.encode_reply(page, patch, .Some(callback.clone()))? == expected
+    let payload = packets.reply_payload(page, patch, .Some(callback.clone()))?
+    assert payload.size() == expected.len()
+    let result = client.action(channels.Action { reply: .Ok(move payload) })?
+    assert (result.hook ?? fail Error.InvalidMessage).encode() == callback.encode()
+    assert (result.event("after") ?? fail Error.InvalidMessage).as_u64() == .Some(2)
+    assert ordinary.version() == compact.version() && ordinary.layout_bytes() == packets.layout_bytes()
+}
+
+test "malformed hook data cannot advance a direct reply or push" {
+    let page = mounted()?
+    let wire = Projection.mount("shelf", page)?
+    let patch = step_forward(mut page)?
+    let bad = patch.clone()
+    bad.commands.push(pulse.Command { kind: "event-before", name: "before", value: "[" })
+    assert (try wire.reply_payload(page, bad, .Some(.Null))) is .Err(.InvalidCommand)
+    assert (try wire.push(page, bad)) is .Err(.InvalidCommand)
+    assert wire.version() == 0
+    let ordinary = wire.clone()
+    patch.commands.push(pulse.Command.event("valid", true))
+    let expected = ordinary.reply(page, patch, .Some(.Null))?.encode()
+    assert wire.encode_reply(page, patch, .Some(.Null))? == expected && wire.version() == 1
+}

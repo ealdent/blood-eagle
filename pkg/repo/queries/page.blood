@@ -1,0 +1,148 @@
+namespace queries
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Direction { Asc, Desc }
+
+@derive(Eq, Show, std.Json)
+pub struct Sort {
+    pub field: str,
+    pub direction: Direction = .Asc,
+}
+
+/// The values in after correspond to the effective order, including the
+/// primary key. Empty means start at the first row.
+pub struct Window {
+    pub take: u64 = 50,
+    pub order: Vec<Sort> = [],
+    pub after: Vec<sql.Val> = [],
+}
+
+/// Retrieve the nearest earlier rows in the same presentation order.
+/// An empty before starts at the end of the result set.
+pub struct PreviousWindow {
+    pub take: u64 = 50,
+    pub order: Vec<Sort> = [],
+    pub before: Vec<sql.Val> = [],
+}
+
+@derive(Copy)
+priv struct Key {
+    slot: u64,
+    direction: Direction,
+}
+
+priv fn keys(source: Source, order: [Sort]) -> Vec<Key> fails { Error } {
+    if order.len() > source.limits.keys { fail Error.InvalidOrder }
+    let result: Vec<Key> = []
+    let complete = false
+    for item in order {
+        if complete { fail Error.InvalidOrder }
+        let slot = position(source, item.field)?
+        if !source.columns[slot].rule.sortable { fail Error.Denied }
+        for other in result {
+            if slot == other.slot { fail Error.InvalidOrder }
+        }
+        result.push(Key { slot, direction: item.direction })
+        complete = slot == source.key
+    }
+    if !complete {
+        if result.len() == source.limits.keys { fail Error.InvalidOrder }
+        result.push(Key { slot: source.key, direction: .Asc })
+    }
+    result
+}
+
+pub fn Source.ordering(source: Source, order: [Sort]) -> Vec<Sort> fails { Error } {
+    let result: Vec<Sort> = []
+    for key in keys(source, order)? {
+        result.push(Sort { field: source.columns[key.slot].rule.name.clone(), direction: key.direction })
+    }
+    result
+}
+
+priv fn ordering(source: Source, order: [Key], reverse: bool = false) -> sql.Query {
+    let builder = sql.begin(order.len(), 32)
+    builder.lit("ORDER BY ")
+    for i in 0..order.len() {
+        if i != 0 { builder.lit(", ") }
+        builder.push_ident(source.columns[order[i].slot].column)
+        let asc = order[i].direction == .Asc
+        if reverse {
+            builder.lit(if asc { " DESC NULLS FIRST" } else { " ASC NULLS FIRST" })
+        } else {
+            builder.lit(if asc { " ASC NULLS LAST" } else { " DESC NULLS LAST" })
+        }
+    }
+    builder.finish()
+}
+
+/// Compare the first unequal column. NULL sorts last in the public order.
+/// It can only tie going forward. Going back, all present values precede it.
+priv fn seek(source: Source, order: [Key], cursor: [sql.Val], reverse: bool) -> sql.Query fails { Error } {
+    if order.len() != cursor.len() { fail Error.InvalidCursor }
+    let builder = sql.begin(order.len() * order.len() + order.len(), 64)
+    let emitted = false
+    for i in 0..order.len() {
+        let col = source.columns[order[i].slot]
+        if cursor[i] is .Null {
+            if !col.nullable { fail Error.InvalidCursor }
+            if !reverse { continue }
+        } else if !accepts(col, cursor[i], source.limits.bytes) { fail Error.InvalidCursor }
+        if emitted { builder.lit(" OR ") }
+        emitted = true
+        builder.lit("(")
+        for j in 0..i {
+            builder.push_ident(source.columns[order[j].slot].column)
+            if cursor[j] is .Null { builder.lit(" IS NULL AND ") } else {
+                builder.lit(" = ")
+                builder.push_val(cursor[j].clone())
+                builder.lit(" AND ")
+            }
+        }
+        if cursor[i] is .Null {
+            builder.push_ident(col.column)
+            builder.lit(" IS NOT NULL)")
+            continue
+        }
+        if col.nullable && !reverse { builder.lit("(") }
+        builder.push_ident(col.column)
+        builder.lit(if (order[i].direction == .Asc) != reverse { " > " } else { " < " })
+        builder.push_val(cursor[i].clone())
+        if col.nullable && !reverse {
+            builder.lit(" OR ")
+            builder.push_ident(col.column)
+            builder.lit(" IS NULL)")
+        }
+        builder.lit(")")
+    }
+    if !emitted { fail Error.InvalidCursor }
+    builder.finish()
+}
+
+/// Fetch one extra row to detect a continuation without a separate count.
+pub fn Source.page(source: Source, scope_filter: sql.Query, filters: [Filter], window: Window)
+    -> sql.Query fails { Error } {
+    let (statement, _) = scan(source, scope_filter, filters, window.take, window.order, window.after, false)?
+    statement
+}
+
+/// Fetch earlier rows nearest first, with one extra for lookahead. A raw
+/// consumer must discard the lookahead before reversing the display rows.
+pub fn Source.page_before(source: Source, scope_filter: sql.Query, filters: [Filter], window: PreviousWindow)
+    -> sql.Query fails { Error } {
+    let (statement, _) = scan(source, scope_filter, filters, window.take, window.order, window.before, true)?
+    statement
+}
+
+priv fn scan(source: Source, scope_filter: sql.Query, filters: [Filter], take: u64,
+    fields: [Sort], cursor: [sql.Val], reverse: bool) -> (sql.Query, Vec<Key>) fails { Error } {
+    if take == 0 || take > source.limits.rows { fail Error.InvalidSize }
+    let clauses = predicates(source, scope_filter, filters)?
+    let order = keys(source, fields)?
+    if !cursor.is_empty() { clauses.push(seek(source, order, cursor, reverse)?) }
+    let restriction = sql.where_all(clauses)
+    let sorted = ordering(source, order, reverse)
+    let limit = (take + 1).to_i64()
+    let statement = sql"SELECT ${source.projection} FROM ${source.table} $restriction $sorted LIMIT $limit"
+    (move statement, move order)
+}

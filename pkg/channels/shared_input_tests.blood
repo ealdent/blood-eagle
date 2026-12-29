@@ -1,0 +1,90 @@
+namespace channels
+
+priv fn redact_post(_recipient: Recipient, m: Message) -> Outgoing {
+    if m.event == "sample" { return .Suppress }
+    // A direct reader must never see the source body for this event.
+    .Replace(Push { event: "redacted" })
+}
+
+priv fn follow_post(_recipient: Recipient, m: Message) -> Outgoing {
+    if m.event == "sample" { return .Suppress }
+    if m.topic != "news" || m.event != "notice" { return .Suppress }
+    if m.binary is .Some(bytes) {
+        if bytes.len() == 3 && bytes[0] == 7 && bytes[2] == 255 {
+            return .Replace(Push { event: "bytes" })
+        }
+        return .Suppress
+    }
+    .Replace(Push { event: "original", payload: Payload.json(m.payload) })
+}
+
+priv layer PairedRules: SocketHandler {
+    fn connect(req: Connect) -> Option<str> { .Some(req.target.clone()) }
+    fn join(_id: u64, _name: str, m: Message) -> Join {
+        if m.topic == "news" {
+            let rule = Intercept { events: ["notice", "sample"], handle: redact_post }
+            return Join { accept: true, intercept: .Some(move rule) }
+        }
+        let rule = Subscriptions { topics: ["news"], handle: follow_post }
+        Join { accept: true, subscriptions: .Some(move rule) }
+    }
+    fn handle(_id: u64, _name: str, _m: Message) -> Action { Action {} }
+    fn leave(_id: u64, _name: str, _topic: str) {}
+}
+
+test "direct rewriting and sibling subscriptions use the current original through successive text and binary posts" {
+    provide { PairedRules, Guard.Allow } {
+        let h = Hub.new(Limits {})
+        let id = subscribe(mut h, "reader")?
+        join_news(mut h, id)
+        let .Some(direct) = h.member_reference(id, "news") else { assert false; return }
+        let .Some(follower) = h.member_reference(id, "public") else { assert false; return }
+        for name in ["first", "last"] {
+            let text = Push { event: "notice", payload: Payload.json(assigns_for(name)) }
+            assert h.publish("news", .None, text)?.delivered == 2
+            assert next_text(mut h, id) == r#"["s",null,"news","redacted",{}]"#
+            let copy = next_text(mut h, id)
+            assert copy.contains("original") && copy.contains(name) && !copy.contains("redacted")
+            let binary = Push { event: "notice", payload: Payload.binary([7, 0, 255]) }
+            assert h.publish("news", .None, binary)?.delivered == 2
+            assert next_text(mut h, id) == r#"["s",null,"news","redacted",{}]"#
+            assert next_text(mut h, id) == r#"["1",null,"public","bytes",{}]"#
+            assert h.publish_from(id, direct, "news", text)?.delivered == 1
+            assert next_text(mut h, id).contains(name)
+            assert h.publish_from(id, follower, "news", binary)?.delivered == 1
+            assert next_text(mut h, id).contains("redacted")
+            assert h.publish("news", .Some(id), text)? == pubsub.Receipt {}
+            assert h.pop(id).is_none()
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct PolicyBatch { values: Vec<u64> }
+
+priv fn suppress_cost(mut h: Hub, post: Push, expected: u64) -> u64 fails { Invalid } {
+    let before = std.perf.heap_bytes()
+    let receipt = h.broadcast("news", .None, post)?
+    let bytes = std.perf.heap_bytes() - before
+    assert receipt == pubsub.Receipt { filtered: expected }
+    bytes
+}
+
+test "adding a direct rule to a large followed event does not require another payload allocation" {
+    provide { PairedRules } {
+        for binary in [false, true] {
+            let h = Hub.new(Limits {})
+            let id = subscribe(mut h, "reader")?
+            let payload = if binary { Payload.binary(Vec.filled<u8>(32_768, 13)) }
+                else { Payload.json(PolicyBatch { values: Vec.filled<u64>(4096, 17) }) }
+            let post = Push { event: "sample", payload }
+            let followers = suppress_cost(mut h, post, 1)?
+            join_news(mut h, id)
+            let both = suppress_cost(mut h, post, 2)?
+            // Small descriptors and metadata can differ. A second copy of
+            // the binary bytes or a second decoded number array cannot fit.
+            assert both < followers + 16_384
+            assert h.pop(id).is_none()
+        }
+    }
+}

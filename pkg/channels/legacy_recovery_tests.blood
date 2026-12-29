@@ -1,0 +1,79 @@
+namespace channels
+
+priv fn legacy_view(viewer: Recipient, event: Message) -> Outgoing {
+    let .Some(setting) = viewer.assigns.get_view("view") else { return .Forward }
+    if setting.as_str() == .Some("describe") { return .Replace(Push { event: "description" }) }
+    policy(viewer, event)
+}
+
+priv layer LegacyViews: SocketHandler {
+    fn connect(req: Connect) -> Option<str> { .Some(req.target.clone()) }
+    fn join(_id: u64, who: str, _m: Message) -> Join {
+        if who == "common" { return Join { accept: true } }
+        let plan = Intercept { events: ["notice"], handle: legacy_view, assigns: assigns_for(who) }
+        Join { accept: true, intercept: .Some(move plan) }
+    }
+    fn handle(_id: u64, _who: str, _m: Message) -> Action { Action {} }
+    fn leave(_id: u64, _who: str, _topic: str) {}
+}
+
+test "binary broadcast recovery affects only V1 readers that need the common packet" {
+    provide { LegacyViews, Guard.Allow } {
+        let h = Hub.new(Limits { legacy_binary_broadcasts: .Rejoin })
+        let first = legacy_reader(mut h, "common")?
+        let second = legacy_reader(mut h, "plain")?
+        let muted = legacy_reader(mut h, "muted")?
+        let described = legacy_reader(mut h, "describe")?
+        let excluded = legacy_reader(mut h, "common")?
+        let modern = subscribe(mut h, "common")?
+        let .Some(before) = h.member_reference(first, "public") else { fail std.Malformed { at: 1 } }
+        let data = Push { event: "notice", payload: Payload.binary([0, 128, 255]) }
+        let receipt = h.publish("public", .Some(excluded), data)?
+        assert receipt == pubsub.Receipt { delivered: 2, filtered: 1, refused: 2 }
+        for id in [first, second] {
+            let end = decode(next_text(mut h, id), false, 512, .V1)?
+            assert end.event == "phx_error" && end.join_ref.is_none() && end.reply_ref == .Some("1")
+            assert end.payload.get("reason")?.as_str() == .Some("channel_crash")
+            assert h.connected(id) && !h.full(id) && !h.joined(id, "public")
+        }
+        assert h.pop(muted).is_none() && h.joined(muted, "public")
+        assert h.pop(excluded).is_none() && h.joined(excluded, "public")
+        assert next_text(mut h, described) == r#"{"topic":"public","event":"description","ref":null,"payload":{}}"#
+        assert h.joined(described, "public")
+        let .Some(packet) = h.pop(modern) else { fail std.Malformed { at: 2 } }
+        assert packet.binary && packet.bytes == encode_broadcast("public", data)?.bytes
+        let again = r#"{"topic":"public","event":"phx_join","ref":"1","payload":{}}"#
+        assert h.receive(first, again, false) == .Accepted
+        assert next_text(mut h, first).contains("phx_reply") && !h.current(first, before)
+        assert h.complete(first, before, Action { close: true }) == .Ignored
+        assert h.joined(first, "public")
+    }
+}
+
+test "V1 and custom broadcast recovery policies are independent and pure sends keep filtering" {
+    provide { Subscribers } {
+        for v1 in [LegacyBinary.Filter, LegacyBinary.Rejoin] {
+            for application in [BroadcastFailure.Disconnect, BroadcastFailure.Rejoin] {
+                let codec = recovering_codec()
+                codec.on_broadcast_failure = application
+                let h = Hub.new(Limits { codec: .Some(move codec), legacy_binary_broadcasts: v1 })
+                let old = legacy_reader(mut h, "common")?
+                let data = Push { event: "notice", payload: Payload.binary([42]) }
+                assert h.broadcast("public", .None, data)? == pubsub.Receipt { filtered: 1 }
+                assert h.joined(old, "public") && h.pop(old).is_none()
+                let other = application_peer(mut h)?
+                let result = h.publish("public", .None, data)?
+                assert h.joined(old, "public") == (v1 == .Filter)
+                assert !h.full(old) && h.full(other) == (application == .Disconnect)
+                if v1 == .Filter {
+                    assert result == pubsub.Receipt { refused: 1, filtered: 1 }
+                    assert h.pop(old).is_none()
+                } else {
+                    assert result == pubsub.Receipt { refused: 2 }
+                    assert next_text(mut h, old).contains("phx_error")
+                }
+                if application == .Rejoin { assert next_text(mut h, other).contains("phx_error") }
+            }
+        }
+    }
+}

@@ -1,0 +1,222 @@
+namespace publisher
+
+test "local receipts share command order with an ordinary publication, call and expired publication" {
+    provide { std.tasks.PoolTasks, Public, channels.Guard.Allow, channels.Inbox.Ignore, Questions } {
+        let p = Publisher.new()?
+        defer p.release()
+        let h = channels.Hub.new(channels.Limits {})
+        assert start(p, Owner { first: 7 }, false, .None)
+        let id = room(mut h)
+        let peer = room(mut h)
+        let .Some(to) = p.target(id, call_target()) else { assert false; return }
+        assert p.broadcast_wait(.Local, "room", event("expired"), .None, 1) is .Timeout
+        scope {
+            let first = fork { p.broadcast_from_wait(.Local, to, "room", event("other"), 5000) }
+            wait_for(p, 2)
+            assert p.broadcast(.Local, "room", event("both")) == .Queued(3)
+            let call = fork { ask(p, to, "private") }
+            wait_for(p, 4)
+            let last = fork { p.broadcast_wait(.Local, "room", event("done"), .None, 5000) }
+            wait_for(p, 5)
+            drain(p, mut h)
+            assert std.tasks.Task.join_ok<BroadcastResult>(move first) is .Applied(s) && s.delivered == 1
+            assert std.tasks.Task.join_ok<str>(move call) == "private"
+            assert std.tasks.Task.join_ok<BroadcastResult>(move last) is .Applied(s) && s.delivered == 2
+        }
+        for name in ["both", "private", "done"] { assert text(mut h, id).contains(name) }
+        for name in ["other", "both", "done"] { assert text(mut h, peer).contains(name) }
+        assert h.pop(id).is_none() && h.pop(peer).is_none()
+        let stats = p.stats()
+        assert stats.pending == 0 && stats.bytes == 0 && p.answers.len() == 0
+        assert stats.delivered == 5 && stats.applied == 4 && stats.answered == 1
+        assert stats.timeouts == 1 && stats.stale == 1 && stats.failed == 0
+    }
+}
+
+test "a receipt counts a slow inbox separately and cluster delivery stays independent" {
+    provide { std.tasks.PoolTasks, Public, channels.Guard.Allow, channels.Inbox.Ignore, channels.Calls.Ignore } {
+        let p = Publisher.new(Config { response_bytes: 24 })?
+        defer p.release()
+        let h = channels.Hub.new(channels.Limits { queue_packets: 1 })
+        assert h.replicate(1, 11) && h.attach(2, 22)
+        assert start(p, Owner { first: 7 }, true, .None)
+        let slow = room(mut h)
+        let .Some(to) = p.target(slow, call_target()) else { assert false; return }
+        let peer = room(mut h)
+        assert p.broadcast(.Local, "room", event("earlier"), .Some(peer)) == .Queued(1)
+        scope {
+            let job = fork { p.broadcast_wait(.Cluster, "room", event("post"), .None, 5000) }
+            wait_for(p, 2)
+            drain(p, mut h)
+            let .Applied(receipt) = std.tasks.Task.join_ok<BroadcastResult>(move job) else { assert false; return }
+            assert receipt == pubsub.Receipt { delivered: 1, refused: 1 }
+        }
+        assert text(mut h, peer).contains("post") && h.pop(peer).is_none()
+        assert text(mut h, slow).contains("earlier") && h.full(slow)
+        let messages = h.publications() ?? []
+        assert messages.len() == 1 && messages[0].event == "post"
+        assert p.stats().delivered == 2 && p.stats().refused == 1
+        scope {
+            let job = fork { p.broadcast_from_wait(.Cluster, to, "room", event("refused"), 5000) }
+            wait_for(p, 1)
+            drain(p, mut h)
+            assert std.tasks.Task.join_ok<BroadcastResult>(move job) is .Failed(.Busy)
+        }
+        assert h.pop(peer).is_none() && !h.has_publications() && p.stats().failed == 1
+    }
+}
+
+test "a timed result cannot hide a rejected admission or publish after an undersized reply" {
+    provide { std.tasks.PoolTasks, Public, channels.Guard.Allow, channels.Inbox.Ignore, channels.Calls.Ignore } {
+        let p = Publisher.new(Config { messages: 1, response_bytes: 23 })?
+        defer p.release()
+        let h = channels.Hub.new(channels.Limits {})
+        assert start(p, Owner { first: 7 }, false, .None)
+        let peer = room(mut h)
+        assert p.broadcast_wait(.Cluster, "room", event("post")) is .Rejected(.Unavailable)
+        assert p.broadcast_wait(.Local, "room", event("phx_leave")) is .Rejected(.Invalid)
+        assert p.broadcast_wait(.Local, "room", event("zero"), .None, 0) is .Rejected(.Invalid)
+        scope {
+            let job = fork { p.broadcast_wait(.Local, "room", event("post"), .None, 5000) }
+            wait_for(p, 1)
+            assert p.broadcast_wait(.Local, "room", event("blocked")) is .Rejected(.Full)
+            drain(p, mut h)
+            assert std.tasks.Task.join_ok<BroadcastResult>(move job) is .Failed(.TooLarge)
+        }
+        assert h.pop(peer).is_none() && p.stats().failed == 1 && p.stats().rejected == 4
+        scope {
+            let job = fork { p.broadcast_wait(.Local, "room", event("pending"), .None, 5000) }
+            wait_for(p, 1)
+            p.close()
+            assert std.tasks.Task.join_ok<BroadcastResult>(move job) is .Closed
+        }
+        assert p.broadcast_wait(.Local, "room", event("after")) is .Rejected(.Closed)
+        assert p.answers.len() == 0 && p.pending() == 0 && p.stats().discarded == 1
+    }
+}
+
+test "the waiting producer sees stale when a sender is replaced or revoked before dispatch" {
+    provide { std.tasks.PoolTasks, Public, channels.Inbox.Ignore, channels.Calls.Ignore } {
+        let p = Publisher.new()?
+        defer p.release()
+        let h = channels.Hub.new(channels.Limits {})
+        assert start(p, Owner { first: 7 }, false, .None)
+        let id = room(mut h)
+        let peer = room(mut h)
+        let .Some(to) = p.target(id, call_target()) else { assert false; return }
+        scope {
+            let first = fork { p.broadcast_from_wait(.Local, to, "room", event("denied"), 5000) }
+            wait_for(p, 1)
+            provide { Revoked } { drain(p, mut h) }
+            assert std.tasks.Task.join_ok<BroadcastResult>(move first) is .Failed(.Stale)
+        }
+        scope {
+            let old = fork { p.broadcast_from_wait(.Local, to, "room", event("replaced"), 5000) }
+            wait_for(p, 1)
+            assert h.receive(id, r#"["1","1","room","phx_join",{}]"#, false) == .Accepted
+            provide { channels.Guard.Allow } { drain(p, mut h) }
+            assert std.tasks.Task.join_ok<BroadcastResult>(move old) is .Failed(.Stale)
+        }
+        assert p.stats().stale == 2 && p.stats().applied == 0 && h.pop(peer).is_none()
+    }
+}
+
+// Force the timeout race deterministically. A saved sender's active
+// check runs after the owner claims the command, before it enqueues
+// the publication on other sockets.
+priv layer MissingProducer(reply: std.sync.Channel<Response>, stop: std.sync.Shared<std.sync.WaitFlag>): channels.Guard {
+    fn active(_identity: str) -> bool {
+        stop.with({ flag => flag.notify_all() })
+        reply.close()
+        true
+    }
+    fn resume(_identity: str, _request: channels.Connect) -> bool { true }
+}
+
+test "a producer that goes away during dispatch cannot roll back a claimed post or divert the next reply" {
+    let reply = std.sync.Channel.new<Response>(1)
+    defer reply.release()
+    let stop = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer { std.sync.Shared.release<std.sync.WaitFlag>(move stop) }
+    provide { std.tasks.PoolTasks, Public, channels.Inbox.Ignore, channels.Calls.Ignore } {
+        let p = Publisher.new()?
+        defer p.release()
+        let h = channels.Hub.new(channels.Limits {})
+        assert start(p, Owner { first: 7 }, false, .None)
+        let id = room(mut h)
+        let peer = room(mut h)
+        let .Some(to) = p.target(id, call_target()) else { assert false; return }
+        let (cmd, bytes, valid) = attributed(p, .Local, to, "room", event("claimed"))
+        let port = Port { sender: reply.sink(), cancelled: stop.share() }
+        assert offer(p, .Local, valid, bytes, move cmd, false, .Some(.Query(move port))) == .Queued(1)
+        scope {
+            let later = fork { p.broadcast_wait(.Local, "room", event("later"), .None, 5000) }
+            wait_for(p, 2)
+            provide { MissingProducer(reply, stop) } { drain(p, mut h) }
+            assert std.tasks.Task.join_ok<BroadcastResult>(move later) is .Applied(r) && r.delivered == 2
+        }
+        assert stop.with({ flag => flag.is_set() }) && reply.try_recv() is .Err(.Closed)
+        assert text(mut h, peer).contains("claimed") && text(mut h, peer).contains("later")
+        assert text(mut h, id).contains("later") && h.pop(id).is_none() && h.pop(peer).is_none()
+        assert p.stats().applied == 2 && p.stats().delivered == 3 && p.answers.len() == 0
+    }
+}
+
+test "ordinary tickets move producer bodies into the queue without reply reservations" {
+    let p = Publisher.new()?
+    defer p.release()
+    assert start(p, Owner { first: 7 }, false, .None)
+    let .Some(to) = p.target(1, call_target()) else { assert false; return }
+    let first = channels.Push { event: "a", payload: channels.Payload.binary(Vec.filled<u8>(65_536, 1)) }
+    let second = channels.Push { event: "b", payload: channels.Payload.binary(Vec.filled<u8>(65_536, 2)) }
+    let before = std.perf.heap_bytes()
+    assert p.broadcast(.Local, "room", move first) == .Queued(1)
+    assert p.broadcast_from(.Local, to, "room", move second) == .Queued(2)
+    let used = std.perf.heap_bytes() - before
+    assert p.answers.len() == 0 && p.stats().pending == 2 && p.stats().bytes >= 131_072
+    // Queue descriptors can grow. Copying either body cannot fit.
+    assert used < 32_768
+}
+
+priv fn mute(_recipient: channels.Recipient, _message: channels.Message) -> channels.Outgoing { .Suppress }
+
+priv layer QuietReader: channels.SocketHandler {
+    fn connect(req: channels.Connect) -> Option<str> { .Some(req.target.clone()) }
+    fn join(_peer: u64, _identity: str, _message: channels.Message) -> channels.Join {
+        let muted = channels.Intercept { events: ["quiet"], handle: mute }
+        channels.Join { accept: true, intercept: .Some(move muted) }
+    }
+    fn handle(_peer: u64, _identity: str, _message: channels.Message) -> channels.Action {
+        channels.Action {}
+    }
+    fn leave(_peer: u64, _identity: str, _topic: str) {}
+}
+
+test "a filter counts separately from both an excluded recipient and a full mailbox" {
+    provide { std.tasks.PoolTasks, channels.Guard.Allow, channels.Inbox.Ignore, channels.Calls.Ignore } {
+        let p = Publisher.new()?
+        defer p.release()
+        assert start(p, Owner { first: 7 }, false, .None)
+        let h = channels.Hub.new(channels.Limits { queue_packets: 1 })
+        let muted = 0u64
+        provide { QuietReader } { muted = room(mut h) }
+        provide { Public } {
+            let blocked = room(mut h)
+            let reader = room(mut h)
+            let excluded = room(mut h)
+            assert p.broadcast(.Local, "room", event("first")) == .Queued(1)
+            drain(p, mut h)
+            for peer in [muted, reader, excluded] { assert text(mut h, peer).contains("first") }
+            scope {
+                let job = fork { p.broadcast_wait(.Local, "room", event("quiet"), .Some(excluded), 5000) }
+                wait_for(p, 1)
+                drain(p, mut h)
+                let .Applied(receipt) = std.tasks.Task.join_ok<BroadcastResult>(move job) else { assert false; return }
+                assert receipt == pubsub.Receipt { delivered: 1, filtered: 1, refused: 1 }
+            }
+            assert text(mut h, reader).contains("quiet") && text(mut h, blocked).contains("first")
+            assert h.pop(excluded).is_none() && h.pop(muted).is_none()
+            assert p.stats().filtered == 1 && p.stats().refused == 1 && p.stats().delivered == 5
+        }
+    }
+}

@@ -1,0 +1,282 @@
+namespace channels
+
+/// A task-owned device has a deadline independent of any socket. The
+/// listener chooses a fresh private scope before admitting a registration.
+@derive(Copy, Eq)
+pub struct LeaseIssuer {
+    pub first: u64
+    pub second: u64
+}
+
+@derive(Copy, Eq)
+pub struct Lease {
+    priv issuer: LeaseIssuer
+    priv slot: u64
+    priv serial: u64
+}
+
+pub fn Lease.ticket(lease: Lease) -> u64 { lease.serial }
+
+/// A reusable index below the configured entry limit, suitable for a
+/// bounded application table. Always check the ticket before reuse.
+pub fn Lease.storage_slot(lease: Lease) -> u64 { lease.slot }
+
+@derive(Copy)
+pub struct LeaseLimits {
+    pub entries: u64 = 0
+    pub bytes: u64 = 262_144
+    pub batch: u64 = 16
+}
+
+pub fn LeaseLimits.valid(limits: LeaseLimits) -> bool {
+    limits.entries <= 4096 && limits.bytes != 0 && limits.bytes <= 16_777_216 &&
+        limits.batch != 0 && limits.batch <= 64
+}
+
+@derive(Copy, std.Json)
+pub struct LeaseStats {
+    pub active: u64 = 0
+    pub bytes: u64 = 0
+    pub issued: u64 = 0
+    pub updated: u64 = 0
+    pub renewed: u64 = 0
+    pub released: u64 = 0
+    pub expired: u64 = 0
+    pub discarded: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum LeaseError { Invalid, Disabled, Capacity, TooLarge, Stale, Conflict }
+
+pub enum LeaseRequest {
+    Track { topic: str, entry: Tracking, ttl_ms: u64 },
+    Update { lease: Lease, meta: Map<str, std.json.Value>, ttl_ms: u64 },
+    Patch { lease: Lease, patch: PresencePatch, ttl_ms: u64 },
+    Renew { lease: Lease, ttl_ms: u64 },
+    Untrack(Lease),
+    Status,
+}
+
+@derive(Copy)
+pub enum LeaseChange { Tracked(Lease), Updated, Renewed, Untracked, Stats(LeaseStats) }
+
+pub fn LeaseRequest.size(r: LeaseRequest) -> u64 {
+    match r {
+        .Track { topic, entry, .. } => topic.len().saturating_add(entry.key.len())
+            .saturating_add(presence.metadata_size(entry.meta)).saturating_add(8),
+        .Update { meta, .. } => presence.metadata_size(meta).saturating_add(40),
+        .Patch { patch, .. } => patch.size().saturating_add(40),
+        .Renew { .. } => 40,
+        .Untrack(_) => 32,
+        .Status => 0,
+    }
+}
+
+priv fn ttl_valid(ttl_ms: u64) -> bool { ttl_ms > 0 && ttl_ms <= 86_400_000 }
+
+priv fn fields_valid(meta: Map<str, std.json.Value>) -> bool {
+    !meta.contains("phx_ref") && !meta.contains("phx_ref_prev")
+}
+
+pub fn LeaseRequest.valid(r: LeaseRequest) -> bool {
+    match r {
+        .Track { topic, entry, ttl_ms } => valid_name(topic) && valid_name(entry.key) &&
+            ttl_valid(ttl_ms) && fields_valid(entry.meta),
+        .Update { meta, ttl_ms, .. } => ttl_valid(ttl_ms) && fields_valid(meta),
+        .Patch { patch, ttl_ms, .. } => ttl_valid(ttl_ms) && patch.valid(),
+        .Renew { ttl_ms, .. } => ttl_valid(ttl_ms),
+        .Untrack(_) => true,
+        .Status => true,
+    }
+}
+
+pub fn LeaseRequest.belongs(r: LeaseRequest, issuer: LeaseIssuer) -> bool {
+    match r {
+        .Update { lease, .. } => lease.issuer == issuer,
+        .Patch { lease, .. } => lease.issuer == issuer,
+        .Renew { lease, .. } => lease.issuer == issuer,
+        .Untrack(lease) => lease.issuer == issuer,
+        _ => true,
+    }
+}
+
+priv struct TaskDevice {
+    serial: u64
+    topic: str
+    names: u64
+    bytes: u64
+}
+
+priv struct TaskLeases {
+    issuer: LeaseIssuer = LeaseIssuer { first: 0, second: 0 }
+    limits: LeaseLimits = LeaseLimits {}
+    stats: LeaseStats = LeaseStats {}
+    entries: Map<u64, TaskDevice> = Map.new()
+    free: Vec<u64> = []
+    timers: std.sys.TimerHeap = std.sys.TimerHeap.new()
+}
+
+pub fn Hub.enable_leases(mut h: Hub, issuer: LeaseIssuer, limits: LeaseLimits) -> bool {
+    if h.serial != 0 || h.leases.limits.entries != 0 || !limits.valid() || limits.entries == 0 ||
+        (issuer.first == 0 && issuer.second == 0) { return false }
+    h.leases.issuer = issuer
+    h.leases.limits = limits
+    true
+}
+
+pub fn Hub.lease_stats(h: Hub) -> LeaseStats { h.leases.stats }
+
+priv fn rejection(reason: presence.Rejection) -> LeaseError {
+    match reason {
+        .MetadataTooLarge => .TooLarge,
+        .Capacity => .Capacity,
+        .Untracked => .Stale,
+        .StaleReference => .Conflict,
+        _ => .Invalid,
+    }
+}
+
+priv fn register_task(mut h: Hub, move topic: str, move entry: Tracking, until: u64)
+    -> Lease fails { LeaseError } {
+    let names = topic.len().saturating_add(entry.key.len())
+    let bytes = names.saturating_add(presence.metadata_size(entry.meta))
+    if topic.len() > h.limits.membership.topic_bytes { fail .Invalid }
+    if bytes > h.leases.limits.bytes { fail .TooLarge }
+    if h.serial == std.u64.MAX || h.leases.stats.active >= h.leases.limits.entries ||
+        bytes > h.leases.limits.bytes - h.leases.stats.bytes { fail .Capacity }
+    // The shared tracker uses distinct IDs for sockets and independent
+    // tasks. An allocated task ID never appears in socket membership.
+    let serial = h.serial + 1
+    let diff = try { h.presence.track(topic, serial, entry.key, move entry.meta)? } catch {
+        reason => fail rejection(reason),
+    }
+    h.serial = serial
+    let slot = h.leases.free.pop() ?? h.leases.entries.len()
+    h.leases.timers.set(slot, .Some(until))
+    let _ = presence_change(mut h, topic, .None, move diff, true)
+    h.leases.entries.insert(slot, TaskDevice { serial, topic, names, bytes })
+    h.leases.stats.active += 1
+    h.leases.stats.bytes += bytes
+    h.leases.stats.issued += 1
+    Lease { issuer: h.leases.issuer, slot, serial }
+}
+
+priv fn remove_task(mut h: Hub, slot: u64) {
+    let .Some(entry) = h.leases.entries.remove(slot) else { return }
+    h.leases.timers.set(slot, .None)
+    h.leases.free.push(slot)
+    h.leases.stats.active -= 1
+    h.leases.stats.bytes -= entry.bytes
+    if h.presence.untrack(entry.topic, entry.serial) is .Some(diff) {
+        let _ = presence_change(mut h, entry.topic, .None, move diff, true)
+    }
+}
+
+priv fn current_task(mut h: Hub, lease: Lease, now: u64) -> u64 fails { LeaseError } {
+    let .Some(index) = h.leases.entries.index_of_opt(lease.slot) else { fail .Stale }
+    if h.leases.entries.values_view()[index].serial != lease.serial { fail .Stale }
+    let .Some(expiry) = h.leases.timers.due_of(lease.slot) else { fail .Stale }
+    if expiry <= now {
+        remove_task(mut h, lease.slot)
+        h.leases.stats.expired += 1
+        fail .Stale
+    }
+    index
+}
+
+priv enum TaskUpdate { Replace(Map<str, std.json.Value>), Edit(PresencePatch) }
+
+priv fn update_task(mut h: Hub, lease: Lease, move change: TaskUpdate, now: u64, until: u64)
+    fails { LeaseError } {
+    let index = current_task(mut h, lease, now)?
+    let entries = h.leases.entries.values_view()
+    let topic = entries[index].topic.clone()
+    let meta = match move change {
+        .Replace(fields) => move fields,
+        .Edit(patch) => {
+            let fields = try { h.presence.metadata(topic, lease.serial, patch.expected_ref)? } catch {
+                reason => fail rejection(reason),
+            }
+            apply_fields(patch, mut fields)
+            move fields
+        },
+    }
+    let base = h.leases.stats.bytes - entries[index].bytes
+    let bytes = entries[index].names.saturating_add(presence.metadata_size(meta))
+    if bytes > h.leases.limits.bytes { fail .TooLarge }
+    if bytes > h.leases.limits.bytes - base { fail .Capacity }
+    let diff = try { h.presence.update(topic, lease.serial, move meta)? } catch {
+        reason => fail rejection(reason),
+    }
+    h.leases.entries.with_value_mut(index, { mut current => current.bytes = bytes })
+    h.leases.timers.set(lease.slot, .Some(until))
+    h.leases.stats.bytes = base + bytes
+    h.leases.stats.updated = h.leases.stats.updated.saturating_add(1)
+    let _ = presence_change(mut h, topic, .None, move diff, true)
+}
+
+priv fn deadline(now: u64, ttl: u64) -> u64 fails { LeaseError } {
+    if ttl > std.u64.MAX - now { fail .Invalid }
+    now + ttl
+}
+
+/// Apply a request at one owner timestamp. A metadata replacement also
+/// renews the deadline. A renewal alone preserves all public references.
+pub fn Hub.lease(mut h: Hub, move request: LeaseRequest, now_ms: u64) -> LeaseChange fails { LeaseError } {
+    if h.leases.limits.entries == 0 { fail .Disabled }
+    if !request.valid() { fail .Invalid }
+    if !request.belongs(h.leases.issuer) { fail .Stale }
+    match move request {
+        .Track { topic, entry, ttl_ms } => {
+            let until = deadline(now_ms, ttl_ms)?
+            .Tracked(register_task(mut h, move topic, move entry, until)?)
+        },
+        .Update { lease, meta, ttl_ms } => {
+            update_task(mut h, lease, .Replace(move meta), now_ms, deadline(now_ms, ttl_ms)?)?
+            .Updated
+        },
+        .Patch { lease, patch, ttl_ms } => {
+            update_task(mut h, lease, .Edit(move patch), now_ms, deadline(now_ms, ttl_ms)?)?
+            .Updated
+        },
+        .Renew { lease, ttl_ms } => {
+            let until = deadline(now_ms, ttl_ms)?
+            let _ = current_task(mut h, lease, now_ms)?
+            h.leases.timers.set(lease.slot, .Some(until))
+            h.leases.stats.renewed = h.leases.stats.renewed.saturating_add(1)
+            .Renewed
+        },
+        .Untrack(lease) => {
+            let _ = current_task(mut h, lease, now_ms)?
+            remove_task(mut h, lease.slot)
+            h.leases.stats.released += 1
+            .Untracked
+        },
+        .Status => .Stats(h.leases.stats),
+    }
+}
+
+pub fn Hub.expire_leases(mut h: Hub, now_ms: u64) {
+    for _ in 0..h.leases.limits.batch {
+        let .Some(slot) = h.leases.timers.pop_due(now_ms) else { return }
+        remove_task(mut h, slot)
+        h.leases.stats.expired += 1
+    }
+}
+
+pub fn Hub.until_expiry(h: Hub, now_ms: u64) -> u64 {
+    let .Some(next) = h.leases.timers.next() else { return std.u64.MAX }
+    next.saturating_sub(now_ms).saturating_mul(1_000_000)
+}
+
+/// Release non-socket presence before the final observer turn. No new
+/// lease request may succeed during that turn.
+pub fn Hub.close_leases(mut h: Hub) {
+    if h.leases.limits.entries == 0 { return }
+    h.leases.limits.entries = 0
+    while !h.leases.entries.is_empty() {
+        let slot = h.leases.entries.keys_view()[0]
+        remove_task(mut h, slot)
+        h.leases.stats.discarded += 1
+    }
+}

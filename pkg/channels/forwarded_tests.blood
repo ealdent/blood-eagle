@@ -1,0 +1,109 @@
+namespace channels
+
+test "forwarded public pushes preserve the destination topic, reference, serializer and private replacement" {
+    provide { Following } {
+        let h = Hub.new(Limits { codec: .Some(application_codec()) })
+        let first = subscribe(mut h, "raw")?
+        let next = subscribe(mut h, "raw")?
+        let filtered = subscribe(mut h, "brief")?
+        let other = h.connect(Connect { target: "raw" })?
+        assert h.receive(other, r#"["1","r","elsewhere","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut h, other).contains("ok")
+        let another = h.connect(Connect { target: "raw" })?
+        assert h.receive(another, r#"["2","r","public","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut h, another).contains("ok")
+        let legacy = h.connect(Connect { target: "raw", serializer: .V1 })?
+        assert h.receive(legacy, r#"{"ref":"1","topic":"public","event":"phx_join","payload":{}}"#, false) == .Accepted
+        assert next_text(mut h, legacy).contains("ok")
+        let custom = h.connect(Connect { target: "raw", serializer: .Custom })?
+        assert h.receive(custom, "J{}", false) == .Accepted && next_text(mut h, custom).contains("ok")
+        let post = Push { event: "notice", payload: Payload.json(assigns_for(std.text.repeat("a", 256))) }
+        assert h.broadcast("news", .None, post)? == pubsub.Receipt { delivered: 7 }
+        let key = h.shared_packet_key(first)
+        assert key.is_some() && h.shared_packet_key(next) == key
+        for id in [filtered, other, another, legacy, custom] {
+            assert h.shared_packet_key(id) != key
+        }
+        assert h.shared_packet_key(filtered).is_none() && h.shared_packet_key(custom).is_none()
+        let original = encode_push("public", .Some("1"), post)?
+        let queued = h.mailbox_usage()
+        assert queued.packets == 7 && queued.logical_bytes - queued.retained_bytes == original.bytes.len()
+        assert h.pop(first, original.bytes.len() - 1).is_none() && h.shared_packet_key(first) == key
+        assert next_text(mut h, filtered).contains("headline")
+        assert next_text(mut h, other).starts_with(r#"["1",null,"elsewhere","notice","#)
+        assert next_text(mut h, another).starts_with(r#"["2",null,"public","notice","#)
+        assert next_text(mut h, legacy).starts_with("{")
+        assert next_text(mut h, custom).starts_with("push 1 - public notice ")
+        assert h.disconnect(first) && h.shared_packet_key(next) == key
+        assert h.pop(next) is .Some(p) && p.bytes == original.bytes
+        assert h.mailbox_usage() == MailboxUsage {}
+    }
+}
+
+test "a slow follower refuses its own copy while other readers share one public binary frame" {
+    provide { Following } {
+        let h = Hub.new(Limits { queue_packets: 1 })
+        let slow = subscribe(mut h, "raw")?
+        let first = subscribe(mut h, "raw")?
+        let next = subscribe(mut h, "raw")?
+        let skipped = subscribe(mut h, "raw")?
+        assert h.push(slow, "public", Push { event: "existing" })?
+        let post = Push { event: "notice", payload: Payload.binary(Vec.filled<u8>(8192, 31)) }
+        let expected = encode_push("public", .Some("1"), post)?
+        assert h.broadcast("news", .Some(skipped), post)? == pubsub.Receipt { delivered: 2, refused: 1 }
+        assert h.full(slow) && h.disconnect(slow) && h.pop(skipped).is_none()
+        let limit = expected.bytes.len()
+        assert h.mailbox_usage() == MailboxUsage {
+            packets: 2, logical_bytes: limit * 2, retained_bytes: limit, shared_packets: 1,
+        }
+        let buf = std.bytes.Bytes.new()
+        assert h.write_next<std.bytes.Bytes>(first, mut buf, copy_binary, limit)
+        assert buf.into_vec() == expected.bytes && h.queued_bytes(next) == limit
+        assert h.pop(next) is .Some(packet) && packet.bytes == expected.bytes && packet.binary
+        assert h.mailbox_usage() == MailboxUsage {}
+        h.mail.next_buffer = std.u64.MAX
+        assert h.broadcast("news", .None, post)?.delivered == 3
+        assert h.mailbox_usage().shared_packets == 0
+        for id in [first, next, skipped] {
+            assert h.pop(id) is .Some(packet) && packet.bytes == expected.bytes
+        }
+    }
+}
+
+test "a shared frame does not share a follower's updates or bypass its next policy decision" {
+    provide { Cycling, Guard.Allow } {
+        let h = Hub.new(Limits {})
+        let first = subscribe(mut h, "red")?
+        let second = subscribe(mut h, "blue")?
+        let third = subscribe(mut h, "green")?
+        let post = Push { event: "notice", payload: Payload.json(assigns_for(std.text.repeat("z", 256))) }
+        assert h.broadcast("news", .None, post)? == pubsub.Receipt { delivered: 3 }
+        let shared = h.shared_packet_key(first)
+        assert shared.is_some()
+        for id in [first, second, third] {
+            assert h.member_reference(id, "public") is .Some(m) && m.revision == 2
+            assert h.shared_packet_key(id) == shared
+            assert next_text(mut h, id).contains("notice")
+        }
+        // An excluded reader keeps its previous preference. Other readers
+        // cycle through suppression and a private rewrite independently.
+        assert h.broadcast("news", .Some(first), post)? == pubsub.Receipt { filtered: 2 }
+        assert h.broadcast("news", .None, post)? == pubsub.Receipt { delivered: 2, filtered: 1 }
+        assert h.pop(first).is_none()
+        for id in [second, third] {
+            assert h.shared_packet_key(id).is_none()
+            assert next_text(mut h, id).contains("third")
+        }
+        assert h.broadcast("news", .None, post)? == pubsub.Receipt { delivered: 3 }
+        assert h.shared_packet_key(first).is_none() && next_text(mut h, first).contains("third")
+        assert h.member_reference(first, "public") is .Some(m) && m.revision == 4
+        let paired = h.shared_packet_key(second)
+        assert paired.is_some() && paired != shared
+        for id in [second, third] {
+            assert h.member_reference(id, "public") is .Some(m) && m.revision == 5
+            assert h.shared_packet_key(id) == paired
+            assert next_text(mut h, id).contains("notice")
+        }
+        assert h.mailbox_usage() == MailboxUsage {}
+    }
+}

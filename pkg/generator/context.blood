@@ -1,0 +1,217 @@
+namespace generator
+
+priv fn context_text(p: Project, f: Feature, schema: Feature) -> str {
+    let columns: Vec<str> = []
+    let params: Vec<str> = []
+    let setters: Vec<str> = []
+    let encoded = ""
+    for field in schema.fields {
+        let raw = if encoded_field(field) { r#"${std.json.encode(draft.@name@)}"# } else { r#"${draft.@name@}"# }
+        if optional_field(field) && encoded_field(field) {
+            encoded.push("            let stored_${field.name}: Option<str> = if draft.${field.name} is .Some(value) { .Some(std.json.encode(value)) } else { .None }\n")
+            raw = r#"${stored_@name@}"#
+        }
+        let param = raw.replace("@name@", field.name)
+        columns.push(field.name.clone())
+        params.push(param.clone())
+        setters.push("${field.name}=$param")
+    }
+    let timestamp = ""
+    if timestamps(schema) {
+        timestamp.push("            let stamped = std.time.format_rfc3339(std.sys.Clock.wall())\n")
+        columns.push("inserted_at")
+        columns.push("updated_at")
+        params.push(r#"$stamped"#)
+        params.push(r#"$stamped"#)
+        setters.push(r#"updated_at=$stamped"#)
+    }
+    timestamp.push(encoded)
+    let source = r#"namespace @app@
+
+/// @context@ owns the operations on @table@. A service caller never needs
+/// a database handle or a transaction that crosses a worker boundary.
+priv shareable service @store@ {
+    fn list(after: @key_type@) -> Vec<@model@> fails { Failure }
+@summary_service@@association_service@    fn get(id: @key_type@) -> @model@ fails { Failure }
+    fn create(draft: @model@Draft) -> @model@ fails { Failure }
+    fn update(id: @key_type@, expected: i64, draft: @model@Draft) -> @model@ fails { Failure }
+    fn delete(id: @key_type@, expected: i64) fails { Failure }
+}
+
+priv enum @model@Command {
+    List(@key_type@), @summary_command@@association_command@Find(@key_type@), Create(@model@Draft),
+    Update { id: @key_type@, expected: i64, draft: @model@Draft },
+    Delete { id: @key_type@, expected: i64 },
+}
+
+priv enum @model@Reply { Page(Vec<@model@>), @summary_reply@@association_reply@Record(@model@), Deleted }
+
+@summary_type@@association_source@priv fn find_@key@(@subject_param@id: @key_type@) -> Option<@model@> needs { sql.Db } fails { Failure } {
+    sql"SELECT @primary@, @columns@, version FROM @table@ WHERE @predicate@@primary@=@sql_id@".query_opt<@model@>() ?? fail Failure.Unavailable
+}
+
+priv fn @key@_conflict(@subject_param@id: @key_type@) -> Failure needs { sql.Db } fails { Failure } {
+    if find_@key@(@subject_arg@id)?.is_some() { .Stale } else { .Missing }
+}
+
+@constraint_fn@/// Runs inside the owner. Interpolated values are bound SQL parameters.
+priv fn execute_@key@(@subject_param@cmd: @model@Command@sequence_arg@) -> @model@Reply needs { @owner_services@ } fails { Failure } {
+    match cmd {
+        .List(after) => {
+            let page = sql"SELECT @primary@, @columns@, version FROM @table@ WHERE @predicate@@primary@ > @sql_after@ ORDER BY @primary@ LIMIT @page_fetch@".query_as<@model@>() ?? fail Failure.Unavailable
+            .Page(page)
+        },
+@summary_dispatch@@association_dispatch@        .Find(id) => .Record(find_@key@(@subject_arg@id)? ?? fail Failure.Missing),
+        .Create(draft) => {
+@next_id@@timestamp@            let row = sql"INSERT INTO @table@(@id_column@@owner_column@@columns@) VALUES(@id_value@@owner_value@@params@) RETURNING @primary@, @columns@, version".returning_one<@model@>() @create_failure@
+            .Record(row)
+        },
+        .Update { id, expected, draft } => {
+@timestamp@            let row = sql"UPDATE @table@ SET @setters@, version=version+1 WHERE @predicate@@primary@=@sql_id@ AND version=$expected RETURNING @primary@, @columns@, version".returning_opt<@model@>() @update_failure@
+            .Record(row ?? fail @key@_conflict(@subject_arg@id)?)
+        },
+        .Delete { id, expected } => {
+            let count = sql"DELETE FROM @table@ WHERE @predicate@@primary@=@sql_id@ AND version=$expected".exec() @delete_failure@
+            if count == 0 { fail @key@_conflict(@subject_arg@id)? }
+            .Deleted
+        },
+    }
+}
+
+priv fn submit_@key@(sender: repo.Sender<Command, Result<Reply, Failure>>, @subject_param@move cmd: @model@Command)
+    -> @model@Reply fails { Failure } {
+    let reply = submit(sender, @command@)?
+    let .@model@(data) = move reply else { fail Failure.Unavailable }
+    move data
+}
+
+priv fn @key@_record(sender: repo.Sender<Command, Result<Reply, Failure>>, @subject_param@move cmd: @model@Command)
+    -> @model@ fails { Failure } {
+    let .Record(row) = submit_@key@(sender, @subject_arg@move cmd)? else { fail Failure.Unavailable }
+    row
+}
+
+priv layer @model@Repository(sender: repo.Sender<Command, Result<Reply, Failure>>@principal@): @store@ {
+    fn list(after: @key_type@) -> Vec<@model@> fails { Failure } {
+        let .Page(entries) = submit_@key@(sender, @owner_arg@.List(after))? else { fail Failure.Unavailable }
+        entries
+    }
+
+@summary_method@@association_method@    fn get(id: @key_type@) -> @model@ fails { Failure } {
+        @key@_record(sender, @owner_arg@.Find(id))?
+    }
+
+    fn create(draft: @model@Draft) -> @model@ fails { Failure } {
+        @key@_record(sender, @owner_arg@.Create(draft.clone()))?
+    }
+
+    fn update(id: @key_type@, expected: i64, draft: @model@Draft) -> @model@ fails { Failure } {
+        @key@_record(sender, @owner_arg@.Update { id, expected, draft: draft.clone() })?
+    }
+
+    fn delete(id: @key_type@, expected: i64) fails { Failure } {
+        let _ = submit_@key@(sender, @owner_arg@.Delete { id, expected })?
+    }
+}
+"#
+    let uuid = binary_ids(p)
+    let next_id = if uuid {
+        r#"            let next = ids.with { mut sequence => try sequence.next() }
+            let .Ok(key) = next else { fail Failure.Unavailable }
+            let record_id = key.text()
+"#
+    } else { "" }
+    source = summary_context(source, p, f, schema)
+    let out = association_context(source, p, f, schema).replace("@constraint_fn@", constraint_lookup(p, schema)).replace("@table@", sql_table(schema))
+        .replace("@create_failure@", write_failure(schema, false)).replace("@update_failure@", write_failure(schema, true))
+        .replace("@delete_failure@", delete_failure(f))
+        .replace("@next_id@", next_id).replace("@timestamp@", timestamp).replace("@sequence_arg@", sequence_parameter(p))
+        .replace("@owner_services@", owner_services(p))
+        .replace("@id_column@", if uuid { "@primary@, " } else { "" })
+        .replace("@primary@", sql_primary(schema))
+        .replace("@id_value@", if uuid { r#"$record_id, "# } else { "" })
+        .replace("@sql_id@", if uuid { r#"${id.text()}"# } else { r#"$id"# })
+        .replace("@sql_after@", if uuid { r#"${after.text()}"# } else { r#"$after"# })
+        .replace("@key_type@", key_type(p)).replace("@id_type@", id_type(p))
+        .replace("@first_cursor@", first_cursor(p))
+        .replace("@columns@", std.text.join(columns, ", "))
+        .replace("@params@", std.text.join(params, ", ")).replace("@setters@", std.text.join(setters, ", "))
+    let scoped = requested_scope(schema)
+    let command = if scoped { ".@model@ { subject: subject.clone(), cmd: move cmd }" } else { ".@model@(move cmd)" }
+    let code = out.replace("@subject_param@", if scoped { "subject: str, " } else { "" })
+        .replace("@subject_arg@", if scoped { "subject, " } else { "" })
+        .replace("@owner_arg@", if scoped { "principal.user.subject, " } else { "" })
+        .replace("@principal@", if scoped { ", principal: auth.Scope" } else { "" })
+        .replace("@predicate@", owner_predicate(p, schema))
+        .replace("@owner_column@", if scoped { "owner_subject, " } else { "" })
+        .replace("@owner_value@", if scoped { r#"$subject, "# } else { "" })
+        .replace("@command@", command)
+    if p.linked_reads == .Some(true) { code = linked_repository(code, f) }
+    if library(p) {
+        code = code.replace("priv shareable service", "pub shareable service")
+            .replace("priv layer @model@Repository", "pub layer @model@Repository")
+            .replace("repo.Sender<Command, Result<Reply, Failure>>", "Sender")
+    }
+    template(page_bounds(code, p, f), p, f)
+}
+
+priv fn add_context(mut plan: Plan, p: Project, f: Feature, schema: Feature) {
+    let stem = "${snake(f.context)}_${f.plural}"
+    let test_source = r#"namespace @app@
+
+test "@context@ round trips @table@ and rejects stale writes" {
+    provide { std.sys.Clock.Live@random_clock@, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        assert migrate()? > 0
+        assert migrate()? == 0
+@seed@        let queue = repo.Queue.new<Command, Result<Reply, Failure>>(8)?
+        defer queue.release()
+        let sender = queue.sender()
+        defer sender.release()
+        scope {
+            let owner = fork { database_owner(queue) }
+            defer { queue.close(); std.tasks.Task.join_ok<()>(move owner) }
+            provide { @model@Repository(sender) } {
+                let .Ok(draft) = validate_@key@([@examples@]) else { fail Failure.Unavailable }
+                assert @store@.list(@first_page@)?.is_empty()
+                let first = @store@.create(draft)?
+                @id_assertion@
+@duplicate@                assert @store@.get(@first_key@)? == first
+                assert @store@.list(@first_page@)? == [first.clone()]
+                assert @store@.list(@first_key@)?.is_empty()
+                let edited = @store@.update(@first_key@, first.version, draft)?
+                assert edited.version == 2
+                assert (try @store@.update(@first_key@, 1, draft)) == .Err(Failure.Stale)
+                assert (try @store@.delete(@first_key@, 1)) == .Err(Failure.Stale)
+                @store@.delete(@first_key@, 2)?
+                assert (try @store@.get(@first_key@)) == .Err(Failure.Missing)
+            }
+        }
+    }
+}
+"#
+    plan.create(p.file("$stem.blood"), context_text(p, f, schema))
+    let scoped = requested_scope(schema)
+    let tests = test_repository(test_source, scoped)
+    if scoped { tests.push(isolation_test(schema)) }
+    let duplicate = if has_unique(schema) {
+        r#"                let .Err(Failure.Invalid(issue)) = try @store@.create(draft) else { fail Failure.Unavailable }
+                assert issue.code == "unique"
+"#
+    } else { "" }
+    if has_redacted(schema) {
+        tests = tests.replace("@id_assertion@", "@id_assertion@\n                assert std.text.show(first).contains(\"[REDACTED]\")")
+    }
+    if external_table(schema) { tests = tests.replace("assert migrate()? > 0", "let _ = migrate()?") }
+    if !f.preload.is_empty() { tests = association_tests(tests, f, schema) }
+    if !f.summary_field.is_empty() { tests = summary_tests(tests, f) }
+    let code = id_tests(p, tests).replace("@seed@", setup_fixture(schema)).replace("@duplicate@", duplicate)
+    if p.linked_reads == .Some(true) {
+        code = ordinary_watch(move code)
+        code.push(linked_read_test(p, scoped))
+    }
+    if library(p) {
+        code = code.replace("repo.Queue.new<Command, Result<Reply, Failure>>", "Owner.new")
+            .replace("database_owner(queue)", "queue.run()")
+    }
+    plan.create(p.file("${stem}_tests.blood"), template(code.replace("@examples@", examples(p, schema)), p, f))
+}

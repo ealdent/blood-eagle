@@ -1,0 +1,110 @@
+namespace channels
+
+priv struct SeenPacket {
+    destination: Option<pubsub.Origin> = .None
+    event: str
+    binary: bool
+}
+
+priv struct RoutedLink {
+    authenticated: bool = true
+    stale: Option<pubsub.Origin> = .None
+    rejected: Vec<pubsub.Origin> = []
+    sent: Vec<SeenPacket> = []
+    resets: u64 = 0
+}
+
+impl pubsub.Backend for RoutedLink {
+    fn profile(link: Self) -> pubsub.Profile {
+        pubsub.Profile {
+            source: pubsub.Origin { node: 1, incarnation: 11 }, authenticated: link.authenticated,
+            frame_bytes: 128, snapshot: pubsub.BufferLimits {},
+        }
+    }
+    fn publish(mut link: Self, move packet: pubsub.Publication) {
+        link.sent.push(SeenPacket { event: packet.event, binary: packet.binary })
+    }
+    fn initialize(mut _link: Self, _remote: pubsub.Origin, _packets: [pubsub.Publication]) -> bool { true }
+    fn reject(mut link: Self, remote: pubsub.Origin) { link.rejected.push(remote) }
+    fn reset(mut link: Self) { link.resets += 1 }
+}
+
+impl pubsub.Directed for RoutedLink {
+    fn publish_to(mut link: Self, remote: pubsub.Origin, move packet: pubsub.Publication) -> bool {
+        if link.stale == .Some(remote) { return false }
+        link.sent.push(SeenPacket { destination: .Some(remote), event: packet.event, binary: packet.binary })
+        true
+    }
+}
+
+test "directed fan-out selects one authenticated lifetime and skips the sender's own audience" {
+    provide { Rooms } {
+        let h = Hub.new(Limits {})
+        let link = RoutedLink { authenticated: false }
+        let remote = pubsub.Origin { node: 2, incarnation: 22 }
+        let event = Push { event: "private-node", payload: Payload.binary([17u8]) }
+        assert h.broadcast_to(remote, "room:x", event) == .Unavailable
+        assert !Hub.use_direct_backend<RoutedLink>(mut h, link)
+        link.authenticated = true
+        assert Hub.use_direct_backend<RoutedLink>(mut h, link)
+        assert h.directed() && h.destinations().is_empty()
+        assert h.watch_broadcasts(pubsub.Selection { topics: ["room:x"] })
+        let id = h.connect(Connect { target: "sam" })?
+        assert h.receive(id, r#"["1","1","room:x","phx_join",{}]"#, false) == .Accepted
+        let _ = h.pop(id)
+        let _ = h.pop(id)
+        assert h.broadcast_to(remote, "room:x", event) == .Stale
+        assert h.attach(2, 22) && h.attach(3, 33)
+        assert h.destinations().len() == 2
+        assert h.broadcast_to(remote, "", event) == .Invalid
+        assert h.broadcast_to(remote, "room:x", Push { event: "phx_reply" }) == .Invalid
+        assert h.broadcast_to(remote, "room:x", Push { event: "presence_diff" }) == .Invalid
+        assert h.broadcast_to(remote, "room:x", event) == .Queued
+        assert h.pop(id).is_none() && !h.has_broadcasts()
+        assert h.broadcast("room:x", .None, Push { event: "all" })?.delivered == 1
+        assert next_text(mut h, id).contains("all")
+        assert h.broadcast_to(remote, "room:x", Push { event: "last" }) == .Queued
+        assert !Hub.flush_backend<RoutedLink>(mut h, mut link)
+        assert h.has_publications() && link.sent.is_empty()
+        link.authenticated = false
+        assert !Hub.flush_direct_backend<RoutedLink>(mut h, mut link)
+        assert h.has_publications() && link.sent.is_empty()
+        link.authenticated = true
+        assert Hub.flush_direct_backend<RoutedLink>(mut h, mut link)
+        assert !h.has_publications() && link.sent.len() == 3
+        assert link.sent[0].destination == .Some(remote) && link.sent[0].binary
+        assert link.sent[1].destination.is_none() && link.sent[1].event == "all"
+        assert link.sent[2].destination == .Some(remote) && link.sent[2].event == "last"
+        assert h.detach(2, 22) && h.attach(2, 44)
+        assert h.broadcast_to(remote, "room:x", event) == .Stale
+        assert !h.has_publications()
+    }
+}
+
+test "direct pressure preserves earlier deltas and a stale transport affects only its destination" {
+    let h = Hub.new(Limits {})
+    let link = RoutedLink {}
+    let config = Replication { queue: pubsub.BufferLimits { messages: 2 } }
+    assert Hub.use_direct_backend<RoutedLink>(mut h, link, config)
+    assert h.attach(2, 22) && h.attach(3, 33)
+    let first = pubsub.Origin { node: 2, incarnation: 22 }
+    let second = pubsub.Origin { node: 3, incarnation: 33 }
+    let event = Push { event: "order" }
+    let data: Vec<u8> = []
+    for _ in 0..128 { data.push(1u8) }
+    let huge = Push { event: "too-big", payload: Payload.binary(move data) }
+    assert h.broadcast_to(first, "room:x", huge) == .TooLarge
+    assert h.broadcast_to(first, "room:x", event) == .Queued
+    assert h.broadcast_to(second, "room:x", event) == .Queued
+    assert h.broadcast_to(first, "room:x", event) == .Full
+    link.stale = .Some(first)
+    assert !Hub.flush_direct_backend<RoutedLink>(mut h, mut link)
+    assert link.resets == 0 && link.rejected.len() == 1 && link.rejected[0] == first
+    assert link.sent.len() == 1 && link.sent[0].destination == .Some(second)
+    assert !h.has_publications()
+    assert h.broadcast_to(second, "room:x", event) == .Queued
+    let _ = h.broadcast("room:x", .None, event)?
+    let _ = h.broadcast("room:x", .None, event)?
+    assert !Hub.flush_direct_backend<RoutedLink>(mut h, mut link)
+    assert link.sent.len() == 1 && link.resets == 1
+}

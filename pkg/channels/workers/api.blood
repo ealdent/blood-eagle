@@ -1,0 +1,132 @@
+namespace channelwork
+
+/// Choose application event names to move off the socket owner. An empty
+/// events list selects every application event when client_events is true.
+/// The separate join list
+/// is opt-in. Matching topics run Handler.join before owner authorization.
+pub struct Config {
+    pub events: Vec<str> = []
+    /// Disable client dispatch when only inbox or admission work belongs
+    /// on workers. The owner still observes leave and cancellation.
+    pub client_events: bool = true
+    pub join_topics: Vec<str> = []
+    pub max_joins: u64 = 1
+    /// Zero keeps initial WebSocket and long-poll authorization local.
+    /// Positive values delegate both to Handler.connect before admission.
+    pub max_connects: u64 = 0
+    pub workers: u64 = 4
+    pub max_in_flight: u64 = 64
+    pub per_channel: u64 = 4
+    /// A nonzero cap covers every event and join on the same socket or
+    /// long-poll session, including callbacks still exiting cancellation.
+    pub per_peer: u64 = 0
+    /// All selected events and joins for one exact topic across sockets.
+    /// Zero disables topic accounting. Connection jobs have no topic.
+    pub per_topic: u64 = 0
+    /// Bound outstanding input bytes and keep queued JSON in compact
+    /// wire form. Zero keeps the ordinary decoded-value path.
+    pub max_input_bytes: u64 = 0
+    pub timeout_ms: u64 = 5000
+    pub result_bytes: u64 = 262144
+    pub result_events: u64 = 32
+    /// Measure worker callbacks separately for connections, joins and events.
+    pub timings: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Invalid { Workers, Capacity, Timeout, Events, Topics, Result }
+
+pub fn Config.validate(c: Config) fails { Invalid } {
+    if c.workers == 0 || c.workers > 64 || c.workers > c.max_in_flight { fail .Workers }
+    if c.max_in_flight > 4096 || c.per_channel == 0 || c.per_channel > c.max_in_flight { fail .Capacity }
+    if c.per_peer > c.max_in_flight || c.per_topic > c.max_in_flight { fail .Capacity }
+    if c.timeout_ms == 0 || c.timeout_ms > 600000 { fail .Timeout }
+    if c.events.len() > 256 || (!c.client_events && !c.events.is_empty()) { fail .Events }
+    for event in c.events {
+        if event.is_empty() || event.len() > 255 || event == "phx_join" || event == "phx_leave" { fail .Events }
+    }
+    if c.max_connects > c.workers { fail .Capacity }
+    if c.join_topics.len() > 256 { fail .Topics }
+    if !c.join_topics.is_empty() && (c.max_joins == 0 || c.max_joins > c.workers) { fail .Capacity }
+    for pattern in c.join_topics {
+        if pattern.is_empty() || pattern.len() > 255 { fail .Topics }
+        let star = pattern.find("*") ?? pattern.len()
+        if star < pattern.len() && star + 1 != pattern.len() { fail .Topics }
+    }
+    if c.result_bytes == 0 || c.result_bytes > 16_777_216 || c.result_events > 1024 { fail .Result }
+}
+
+@derive(std.Json)
+pub struct Stats {
+    pub pending: u64 = 0
+    pub joining: u64 = 0
+    pub connecting: u64 = 0
+    pub active: u64 = 0
+    pub peak: u64 = 0
+    pub submitted: u64 = 0
+    pub rejected: u64 = 0
+    pub peer_rejected: u64 = 0
+    pub topic_rejected: u64 = 0
+    pub input_rejected: u64 = 0
+    pub input_bytes: u64 = 0
+    pub peak_input_bytes: u64 = 0
+    pub completed: u64 = 0
+    pub cancelled: u64 = 0
+    pub timed_out: u64 = 0
+    pub too_large: u64 = 0
+}
+
+pub struct Context {
+    /// Zero for a connection lookup. No peer exists before admission.
+    pub peer: u64
+    pub deadline_ms: u64
+    priv generation: u64
+    priv state: std.sync.Shared<std.sync.Mutex<Registry>>
+}
+
+/// Check before work with external side effects and between bounded steps.
+pub fn Context.cancelled(ctx: Context) -> bool needs { std.sys.Clock } {
+    if std.sys.Clock.now() / 1_000_000 >= ctx.deadline_ms { return true }
+    ctx.state.with_mutex { registry =>
+        if registry.closed { true }
+        else if ctx.peer == 0 {
+            if registry.opening.get_view(ctx.generation) is .Some(slot) { slot.cancelled || slot.expired }
+            else { true }
+        }
+        else if registry.active.get_view(ctx.generation) is .Some(lane) {
+            lane.cancelled || lane.expired ||
+                (lane.head.call != 0 && abandoned(registry.replies, lane.head.call))
+        }
+        else { true }
+    }
+}
+
+/// Runs on a worker task. The owner applies the returned action only to
+/// the same live, authorized channel generation.
+pub shareable service Handler {
+    /// The request may contain private credentials. Only the owner can
+    /// issue an identity, using values from a successful lookup.
+    fn connect(_ctx: Context, _request: channels.Connect) -> channels.ConnectDecision {
+        .Reject
+    }
+    /// A selected join needs explicit approval from this preliminary
+    /// lookup and the normal owner-side policy. The default denies it.
+    fn join(_ctx: Context, _identity: str, _message: channels.Message) -> channels.JoinDecision {
+        .Reject(channels.Payload.empty())
+    }
+    /// Private application requests, inaccessible from client events.
+    fn call(_ctx: Context, _identity: str, _message: channels.Message) -> Option<channels.Answer> { .None }
+    /// Selected server messages never enter perform, even with the same
+    /// application event name. Reply fields are invalid on this path.
+    fn inbox(_ctx: Context, _identity: str, _message: channels.Message, _kind: channels.InboxKind)
+        -> channels.Action { channels.Action {} }
+    fn perform(ctx: Context, identity: str, message: channels.Message) -> channels.Action
+}
+
+@derive(std.Json)
+priv struct ErrorReply { reason: str }
+
+priv fn refused(reason: str) -> channels.Action {
+    let body = channels.Payload.json(ErrorReply { reason: reason.clone() })
+    channels.Action { reply: .Error(move body) }
+}

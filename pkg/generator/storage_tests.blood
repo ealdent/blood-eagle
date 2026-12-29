@@ -1,0 +1,153 @@
+namespace generator
+
+priv fn table_request(kind: str, args: [str], name: str, external: bool = false) -> Feature fails { Error } {
+    let request = feature(kind, args)?
+    request.storage = .Some(Storage { table: name.clone(), external })
+    request
+}
+
+test "a physical table name is independent of the resource plural" {
+    let p = Project { name: "catalog", format: 2 }
+    let schema = table_request("schema", ["Author", "authors", "name:unique"], "catalog_people")?
+    let started = extend(p, schema)?
+    let original = saved(started)?
+    assert original.features == [schema.clone()]
+    assert (try upgrade(original, REVISION, LEGACY_TOOLCHAIN)).is_err()
+    assert (try upgrade(original)).is_ok()
+    let table = find_text(started, "author_schema.blood")?
+    assert table.contains("name: \"create_catalog_people\"") && table.contains("CREATE TABLE catalog_people")
+    let plans = extend(original, feature("resource", ["Library", "Author", "authors"])?)?
+    let app = saved(plans)?
+    assert app.features[0] == schema && app.features[1].storage.is_none() && app.features[2].storage.is_none()
+    for edit in plans.edits { assert edit.path != "author_schema.blood" }
+    let owner = find_text(plans, "library_authors.blood")?
+    for operation in ["INSERT INTO", "UPDATE", "SELECT id FROM", "DELETE FROM"] {
+        assert owner.contains("$operation catalog_people")
+    }
+    let routes = find_text(plans, "authors_json.blood")?
+    assert routes.contains("path: \"/authors\"") && !routes.contains("catalog_people")
+    let links = find_text(plans, "authors_json_links.blood")?
+    assert !links.contains("catalog_people")
+    let registry = find_text(plans, "registry.blood")?
+    assert registry.contains("author_migration()") && !registry.contains("verify_storage")
+}
+
+test "managed and external declarations retain physical integer and UUIDv7 parent keys" {
+    for strategy in ["", "uuidv7"] {
+        let p = Project { name: "catalog", layout: "split", id_type: strategy.clone(), format: 2 }
+        let accounts = saved(extend(p, feature("auth", ["Accounts", "User", "users"])?)?)?
+        let author = table_request("resource", ["Library", "Author", "authors", "name:unique"], "old_people", true)?
+        author.options.push("scope")
+        let started = extend(accounts, author)?
+        let app = saved(started)?
+        let data = domain_project(app)
+        assert data.features[0].storage == author.storage
+        let schema = find_text(started, "pkg/catalog_data/author_schema.blood")?
+        assert !schema.contains("CREATE TABLE") && !schema.contains("sql.Migration")
+        let sample = find_text(started, "apps/catalog/author_parents_tests.blood")?
+        assert sample.contains("CREATE TABLE old_people") && sample.contains("CREATE UNIQUE INDEX old_people_by_owner")
+        let store = find_text(started, "pkg/catalog_data/registry.blood")?
+        assert store.contains("pub fn verify_storage()") && !store.contains("sql.migrate")
+        assert store.contains("PRAGMA table_info") && store.contains("PRAGMA foreign_key_list")
+        assert store.contains("eagle_indexes(\"old_people\", true, [\"name\"])")
+        let boot = find_text(started, "apps/catalog/registry.blood")?
+        assert boot.contains("catalog_data.verify_storage()?") && !boot.contains("PRAGMA")
+        for parent in ["authors", "old_people"] {
+            let child = table_request("resource", [
+                "Library", "Book", "books", "author_id:references:$parent", "title:unique",
+            ], "catalog_volumes")?
+            assert (try extend(app, child)).is_err()
+            child.options.push("scope")
+            let next = extend(app, child)?
+            let row = find_text(next, "pkg/catalog_data/book_schema.blood")?
+            assert row.contains("CREATE TABLE catalog_volumes")
+            assert row.contains("FOREIGN KEY (owner_subject, author_id) REFERENCES old_people(owner_subject, id)")
+            assert !row.contains("ON old_people(")
+            let column = if strategy == "uuidv7" { "TEXT" } else { "INTEGER" }
+            assert row.contains("author_id $column NOT NULL")
+            let context = find_text(next, "pkg/catalog_data/library_books.blood")?
+            assert context.contains("SELECT id FROM old_people WHERE owner_subject=")
+            let fixture = find_text(next, "apps/catalog/book_parents_tests.blood")?
+            assert fixture.contains("INSERT INTO old_people(") && fixture.contains("CREATE TABLE old_people")
+            assert fixture.contains("catalog_data.validate_author(")
+            let check = find_text(next, "pkg/catalog_data/registry.blood")?
+            assert check.contains("book_migration()") && !check.contains("author_migration()")
+            assert check.contains("eagle_indexes(\"old_people\", true, [\"id\", \"name\"])")
+            let api = find_text(next, "apps/catalog/books_json.blood")?
+            let value = if strategy == "uuidv7" { ".Uuid" } else { ".Integer" }
+            assert api.contains("name: \"author_id\", value: $value")
+            assert !api.contains("catalog_volumes") && !api.contains("old_people")
+        }
+    }
+}
+
+test "a no-migration library keeps storage fixtures out of production" {
+    let p = Project { name: "catalog", layout: "library" }
+    let first = table_request("context", ["Library", "Author", "authors", "name"], "", true)?
+    let app = saved(extend(p, first)?)?
+    let second = table_request("context", [
+        "Library", "Book", "books", "title:unique", "author_id:references:authors",
+    ], "archive", true)?
+    let plan = extend(app, second)?
+    let registry = find_text(plan, "registry.blood")?
+    assert registry.contains("eagle_foreign_keys(\"archive\", false, [(\"author_id\", \"authors\", \"id\")])")
+    assert !registry.contains("sql.migrate") && !registry.contains("_migration()")
+    for edit in plan.edits {
+        if !edit.path.ends_with("_tests.blood") { assert !edit.text.contains("CREATE TABLE") }
+    }
+    let sample = find_text(plan, "book_schema_tests.blood")?
+    assert sample.contains("CREATE TABLE authors") && sample.contains("CREATE TABLE archive")
+    assert sample.contains("CREATE INDEX _eagle_fk_external_archive_1")
+    let context = find_text(plan, "library_books_tests.blood")?
+    assert context.contains("seed_book_parents()?") && !context.contains("assert migrate()? > 0")
+}
+
+test "storage settings reserve logical and physical names and cannot be silently converted" {
+    let p = Project { name: "catalog" }
+    for name in ["", "select", "schema_migrations", "sqlite_private", "bad;", "two words", "../escape"] {
+        let request = table_request("schema", ["Author", "authors", "name"], name)?
+        assert (try extend(p, request)).is_err()
+    }
+    let owner = table_request("schema", ["Author", "authors", "owner_subject"], "", true)?
+    assert (try extend(p, owner)).is_err()
+    for kind in ["embedded", "links"] {
+        let args: Vec<str> = if kind == "embedded" { ["Address", "city"] } else { ["Author"] }
+        assert (try extend(p, table_request(kind, args, "anything", true)?)).is_err()
+    }
+    let app = saved(extend(p, table_request("schema", ["Author", "authors", "name"], "people")?)?)?
+    for name in ["authors", "people"] {
+        assert (try extend(app, feature("schema", ["Book", name.clone(), "title"])?)).is_err()
+        assert (try extend(app, table_request("schema", ["Book", "books", "title"], name)?)).is_err()
+    }
+    let args: Vec<str> = ["Library", "Author", "authors"]
+    assert (try extend(app, table_request("context", args, "people", true)?)).is_err()
+    assert (try extend(app, table_request("context", args, "other")?)).is_err()
+    let ok = saved(extend(app, table_request("context", args, "people")?)?)?
+    ok.features[1].storage = .Some(Storage { external: true })
+    assert (try read(metadata(ok))).is_err()
+    let legacy = Project { name: "catalog", runtime: 0 }
+    assert (try extend(legacy, table_request("schema", ["Author", "authors", "name"], "people")?)).is_err()
+}
+
+test "table inventory reports resolved references and original migration positions" {
+    let p = Project { name: "catalog", layout: "split", id_type: "uuidv7" }
+    assert tables(p)?.is_empty()
+    let embedded = saved(extend(p, feature("embedded", ["Address", "city"])?)?)?
+    let author = table_request("resource", ["Library", "Author", "authors", "name"], "old_people", true)?
+    let parent = saved(extend(embedded, author)?)?
+    let book = table_request("context", [
+        "Library", "Book", "books", "title", "author_id:references:authors",
+    ], "stored_books")?
+    let records = saved(extend(parent, book)?)?
+    let info = tables(records)?
+    assert info.len() == 2 && info[0].table == "old_people" && info[0].migration.is_none()
+    assert info[1].plural == "books" && info[1].table == "stored_books" && info[1].migration == .Some(6)
+    assert info[1].schema_file == "pkg/catalog_data/book_schema.blood" && info[1].id_type == "uuidv7"
+    assert info[1].references == [TableReference { field: "author_id", table: "old_people", column: "id" }]
+    assert tables(records, "Book")? == [info[1].clone()]
+    let sql = table_sql(records, "Book")?
+    assert sql.contains("CREATE TABLE stored_books") && sql.contains("REFERENCES old_people(id)")
+    assert sql.contains("CREATE INDEX _eagle_fk_6_1") && sql.ends_with(";\n")
+    assert table_sql(records, "Author")?.contains("CREATE TABLE old_people")
+    assert (try tables(records, "Address")).is_err() && (try table_sql(records, "Unknown")).is_err()
+}

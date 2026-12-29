@@ -1,0 +1,123 @@
+namespace durable
+
+/// A request may submit work, but the application owns the queue and
+/// worker tasks. Share one owner per journal for its entire lifetime.
+pub struct Owner {
+    priv state: std.sync.Shared<std.sync.Mutex<Queue>>
+}
+
+pub fn Owner.open(capacity: u64) -> Owner needs { Journal } fails { Error } {
+    let queue = Queue.open(capacity)?
+    Owner { state: std.sync.Shared.new_mutex(move queue) }
+}
+
+pub fn Owner.release(move owner: Owner) {
+    let Owner { state } = move owner
+    std.sync.Shared.release_mutex(move state)
+}
+
+pub fn Owner.close(owner: Owner) {
+    owner.state.with_mutex { mut q => q.close() }
+}
+
+pub fn Owner.lookup(owner: Owner, key: str) -> Option<Job> fails { Error } {
+    owner.state.with_mutex { q => q.lookup(key)? }
+}
+
+pub fn Owner.submit(owner: Owner, move request: Request) -> u64 needs { Journal } fails { Error } {
+    owner.state.with_mutex { mut q => q.submit(move request)? }
+}
+
+pub fn Owner.cancel(owner: Owner, id: u64) -> bool needs { Journal, std.sys.Clock } fails { Error } {
+    owner.state.with_mutex { mut q => q.cancel(id, clock()?)? }
+}
+
+pub fn Owner.prune(owner: Owner, before: u64, limit: u64) -> u64 needs { Journal } fails { Error } {
+    owner.state.with_mutex { mut q => q.prune(before, limit)? }
+}
+
+priv fn clock() -> u64 needs { std.sys.Clock } fails { Error } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { fail .Invalid }
+    ns.to_u64() / 1000000
+}
+
+pub fn Owner.poll(owner: Owner, duration: u64) -> Poll needs { Journal, std.sys.Clock } fails { Error } {
+    owner.state.with_mutex { mut q => q.poll(clock()?, duration)? }
+}
+
+pub fn Owner.extend(owner: Owner, lease: Lease, duration: u64) -> Lease
+    needs { Journal, std.sys.Clock } fails { Error } {
+    owner.state.with_mutex { mut q => q.extend(lease, clock()?, duration)? }
+}
+
+pub fn Owner.finish(owner: Owner, lease: Lease, outcome: Outcome) -> State
+    needs { Journal, std.sys.Clock } fails { Error } {
+    owner.state.with_mutex { mut q => q.finish(lease, outcome, clock()?)? }
+}
+
+/// The operation runs outside the queue lock. Deduplicate side effects
+/// using the application's stable key. The job can be delivered again.
+pub shareable service Handler {
+    fn perform(delivery: Delivery, stop: std.tasks.CancelToken) -> Outcome
+}
+
+@derive(Copy)
+pub struct Options {
+    pub lease_ms: u64 = 30000
+    pub idle_ms: u64 = 50
+    /// Mark each attempt before calling Handler. Unfinished handoffs
+    /// require explicit resolution instead of automatic redelivery.
+    pub review_on_loss: bool = false
+}
+
+/// The runner releases all storage ownership between claiming a job and
+/// calling Handler. An adapter checks its own clock while updating a lease.
+pub service Consumer {
+    fn poll(duration: u64) -> Poll fails { Error }
+    fn begin_effect(_lease: Lease) fails { Error } { fail Error.Invalid }
+    fn finish(lease: Lease, outcome: Outcome) -> State fails { Error }
+}
+
+pub layer Local(owner: Owner): Consumer needs { Journal, std.sys.Clock } {
+    fn poll(duration: u64) -> Poll fails { Error } { owner.poll(duration)? }
+    fn begin_effect(lease: Lease) fails { Error } { owner.begin_effect(lease)? }
+    fn finish(lease: Lease, outcome: Outcome) -> State fails { Error } {
+        owner.finish(lease, outcome)?
+    }
+}
+
+pub fn Owner.run(owner: Owner, stop: std.tasks.CancelToken, options: Options) needs {
+    Journal, Handler, std.sys.Clock, std.tasks.Tasks
+} fails { Error } {
+    provide { Local(owner) } { run(stop, options)? }
+}
+
+pub fn run(stop: std.tasks.CancelToken, options: Options) needs {
+    Consumer, Handler, std.sys.Clock, std.tasks.Tasks
+} fails { Error } {
+    if options.idle_ms == 0 || options.idle_ms > 60000 || options.lease_ms == 0 || options.lease_ms > MAX_INTERVAL {
+        fail .Invalid
+    }
+    while !stop.is_cancelled() && !std.tasks.scope_cancelled() {
+        match Consumer.poll(options.lease_ms)? {
+            .Idle => { if stop.wait_timeout(options.idle_ms * 1000000) { break } },
+            .Continue => continue,
+            .Ready(work) => {
+                if clock()? >= work.lease.until { continue }
+                if options.review_on_loss {
+                    try { Consumer.begin_effect(work.lease)? } catch {
+                        Error.Stale => continue,
+                        other => fail other,
+                    }
+                    if clock()? >= work.lease.until { continue }
+                }
+                let outcome = Handler.perform(work, stop)
+                try { let _ = Consumer.finish(work.lease, outcome)? } catch {
+                    Error.Stale => continue,
+                    other => fail other,
+                }
+            },
+        }
+    }
+}

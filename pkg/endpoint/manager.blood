@@ -1,0 +1,93 @@
+namespace endpoint
+
+priv enum Completion {
+    Done,
+    Io(std.sys.IoError),
+    Conflict(http.RouteConflict),
+}
+
+/// There is one scoped listener task per manager. This service never
+/// reaches parallel HTTP workers. Their handler has no Unix requirement.
+pub service ListenerTask {
+    fn run(move server: Bound) fails { std.sys.IoError, http.RouteConflict }
+}
+
+priv layer RunTcp: ListenerTask needs { Site, Observer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    fn run(move server: Bound) fails { std.sys.IoError, http.RouteConflict } {
+        server.run()?
+    }
+}
+
+priv layer RunUnix: ListenerTask needs { Site, Observer, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    fn run(move server: Bound) fails { std.sys.IoError, http.RouteConflict } {
+        let local = UnixBound { inner: move server }
+        local.run()?
+    }
+}
+
+priv fn receive_listener(slot: std.sync.Channel<Bound>) -> Completion needs { ListenerTask } {
+    let server = slot.recv() ?? return .Io(std.sys.io(.Invalid, "missing endpoint listener"))
+    try {
+        ListenerTask.run(move server)?
+        Completion.Done
+    } catch {
+        std.sys.IoError { kind, path } => Completion.Io(std.sys.IoError { kind, path }),
+        err => Completion.Conflict(err),
+    }
+}
+
+/// Own the signal watcher and other non-shareable resources on the caller.
+/// Check for an early exit with Control.status or Control.wait_timeout.
+pub service Manager {
+    fn supervise() fails { std.sys.IoError, ProfileError }
+}
+
+/// Run the linear listener in a child task. The calling task retains its
+/// own services and signal watcher. Returning from Manager.supervise always
+/// initiates graceful drain and joins both the listener and all workers.
+pub fn Bound.run_managed(move server: Bound) needs {
+    Manager,
+    Site, Observer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict, ProfileError } {
+    provide { RunTcp } { server.supervise()? }
+}
+
+/// Same shutdown and error handling as Bound.run_managed on a local listener.
+pub fn UnixBound.run_managed(move local: UnixBound) needs {
+    Manager, Site, Observer, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict, ProfileError } {
+    let UnixBound { inner } = move local
+    provide { RunUnix } { inner.supervise()? }
+}
+
+/// Run a custom listener on one scoped task and apply the same shutdown
+/// protocol as run_managed. The supplied task owns the bound server.
+pub fn Bound.supervise(move server: Bound) needs { Manager, ListenerTask, std.sys.Net, std.tasks.Tasks }
+    fails { std.sys.IoError, http.RouteConflict, ProfileError } {
+    let handle = server.server.handle()
+    defer handle.release()
+    let slot = std.sync.Channel.new<Bound>(1)
+    defer slot.close_drain(|move listener: Bound| { listener.close() })
+    match slot.try_send(move server) {
+        .Ok(_) => (),
+        .Err(.Full(s)) => { s.close(); fail std.sys.io(.Invalid, "full endpoint slot") },
+        .Err(.Closed(s)) => { s.close(); fail std.sys.io(.Invalid, "closed endpoint slot") },
+    }
+    slot.close()
+    scope {
+        let service = fork { receive_listener(slot) }
+        Manager.supervise() catch {
+            err => {
+                handle.shutdown()
+                let _ = std.tasks.Task.join_ok<Completion>(move service)
+                fail err
+            },
+        }
+        handle.shutdown()
+        match std.tasks.Task.join_ok<Completion>(move service) {
+            .Done => (),
+            .Io(err) => fail err,
+            .Conflict(err) => fail err,
+        }
+    }
+}

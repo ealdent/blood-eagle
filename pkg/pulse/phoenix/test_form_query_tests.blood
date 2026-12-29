@@ -1,0 +1,173 @@
+namespace phxview
+
+test "rendered form query uses only the selected anonymous form and its own submitter" {
+    let page = html.strict"""
+        <input name="unbound" form="" value="exclude">
+        <form method="post" action="/first"><button name="mode" value="wrong">Finish</button></form>
+        <form method="post" action="/finish" class="action">
+          <input type="hidden" name="_csrf_token" value="a&amp;b">
+          <input name="comment" value="old">
+          <input name="incomplete" form="" value="exclude">
+          <input name="elsewhere" form="other" value="other">
+          <button type="submit" name="mode" value="log">Finish</button>
+          <button type="submit" name="mode" value="print">Print</button>
+        </form>
+        <form id="other"><button name="mode" value="other">Finish</button></form>
+        """?
+    let client = controls_client(page)?
+    let query = ElementQuery { tag: "form", class_name: "action", text: .Some("Print") }
+    let input = choose_button("Finish")
+    input.values = [("comment", "A & B")]
+    let posted = read_form_element(page, query, input)?
+    assert posted.method == "POST" && posted.action == "/finish"
+    assert posted.encoded()? == "_csrf_token=a%26b&comment=A+%26+B&mode=log"
+    let native = client.native_form_element(query, input)?
+    assert native.encoded()? == posted.encoded()?
+    assert read_form(page, "other")?.encoded()? == "elsewhere=other"
+    let missing = try {
+        let _ = client.submit_form_element(query, input)?
+        false
+    } catch { Error.InvalidCommand => true, _ => ? }
+    assert missing
+}
+
+test "rendered form query reuses change and submit validation without a form id" {
+    let page = html.strict"""
+        <form class="details" action="/one" phx-submit="save"></form>
+        <form class="details" action="/two" phx-change="check" phx-submit="save" phx-target="#notice">
+          <input name="revision" type="hidden" value="2">
+          <input name="title" value="Old">
+          <input name="note" value="">
+          <button type="submit" name="save" value="done">Done</button>
+        </form>
+        """?
+    let client = controls_client(page)?
+    let query = ElementQuery { tag: "form", class_name: "details", attrs: [("action", "/two")] }
+    let edit = FormFill { values: [("title", "North")] }
+    let change = client.change_form_element(query, "title", edit)?
+    assert change.payload.get("cid")?.as_u64() == client.id("editor")
+    assert change.payload.get("event")?.as_str() == .Some("check")
+    assert change.payload.get("meta")?.get("_target")?.as_str() == .Some("title")
+    assert change.payload.get("value")?.as_str() == .Some("revision=2&title=North&_unused_note=&note=")
+    edit.submitter = .Some(("save", "done"))
+    let sent = client.submit_form_element(query, edit)?
+    assert sent.payload.get("event")?.as_str() == .Some("save")
+    assert sent.payload.get("cid")?.as_u64() == client.id("editor")
+    assert sent.payload.get("value")?.as_str() == .Some("revision=2&title=North&note=&save=done")
+    let invalid = try {
+        let _ = client.change_form_element(query, "title", edit)?
+        false
+    } catch { TestFormError.InvalidSubmitter => true, _ => ? }
+    assert invalid
+    edit.values = [("revision", "3")]
+    let hidden = try {
+        let _ = client.submit_form_element(query, edit)?
+        false
+    } catch { TestFormError.Unavailable { name } => name == "revision", _ => ? }
+    assert hidden
+}
+
+test "rendered form query rejects duplicate and missing selectors and preserves named form association" {
+    let page = html.strict"""
+        <input form="current" name="before" value="1">
+        <form id="other" phx-submit="save"></form>
+        <form id="current" phx-submit="save"><input name="title" value="New"></form>
+        <button form="current" type="submit" name="after" value="2">Confirm</button>
+        """?
+    let client = controls_client(page)?
+    let query = ElementQuery { tag: "form", attrs: [("phx-submit", "save")] }
+    let ambiguous = try {
+        let _ = client.submit_form_element(query)?
+        false
+    } catch { Error.DuplicateItem => true, _ => ? }
+    assert ambiguous
+    query.attrs = [("id", "current")]
+    let chosen = choose_button("Confirm")
+    let fields = read_form_element(page, query, chosen)?.encoded()?
+    assert fields == "before=1&title=New&after=2"
+    assert client.submit_form_element(query, chosen)?.payload.get("value")?.as_str() == .Some(fields)
+    query.attrs = [("id", "gone")]
+    let missing = try {
+        let _ = read_form_element(page, query)?
+        false
+    } catch { Error.UnknownTarget => true, _ => ? }
+    let wrong = try {
+        let _ = client.native_form_element(ElementQuery { tag: "button" })?
+        false
+    } catch { Error.InvalidCommand => true, _ => ? }
+    assert missing && wrong
+    let duplicate = html.strict"""
+        <form id="duplicate"></form>
+        <form id="duplicate" class="choose"></form>
+        """?
+    let invalid = try {
+        let _ = read_form_element(duplicate, ElementQuery { tag: "form", class_name: "choose" })?
+        false
+    } catch { TestFormError.DuplicateId => true, _ => ? }
+    assert invalid
+}
+
+test "rendered form query follows a stream row through replacement and removal" {
+    let stream = Stream.new("weather", "observations", "records")?
+    let page = stream_fixture(stream)?
+    let wire = Projection.mount("weather", page)?
+    let client = TestClient.new("weather")?
+    let seed = stream.batch()
+    for n in 1..3 {
+        seed.insert("r$n", html.strict"""
+            <form method="post" phx-submit="save" phx-target="#weather-observations">
+              <input type="hidden" name="id" value="$n">
+              <button name="action" value="open">Open</button>
+            </form>
+            """?)?
+    }
+    let _ = client.accept(channels.Join { accept: true, response: wire.join_stream_payload(page, [seed])? })?
+    let query = ElementQuery { tag: "form", component: "observations", row: "r2" }
+    let input = choose_button("Open")
+    let original = client.submit_form_element(query, input)?
+    assert original.payload.get("cid")?.as_u64() == client.id("observations")
+    assert original.payload.get("value")?.as_str() == .Some("id=2&action=open")
+    let edits = stream.batch()
+    edits.update("r2", html.strict"""
+        <form phx-submit="reopen"><button name="action" value="retry">Open</button></form>
+        """?)?
+    let _ = client.reply(wire.stream_payload(page, [edits])?)?
+    let current = client.submit_form_element(query, input)?
+    assert current.payload.get_view("cid").is_none()
+    assert current.payload.get("value")?.as_str() == .Some("action=retry")
+    assert current.payload.get("event")?.as_str() == .Some("reopen")
+    let drop = stream.batch()
+    drop.delete("r2")?
+    let _ = client.reply(wire.stream_payload(page, [drop])?)?
+    let stale = try {
+        let _ = client.submit_form_element(query, input)?
+        false
+    } catch { Error.UnknownTarget => true, _ => ? }
+    assert stale
+}
+
+test "rendered form query distinguishes identical anonymous forms at the same position in two components" {
+    let page = pulse.Session.mount<u64>(0, { _ =>
+        let frame = pulse.Frame.new()
+        for part in ["coast", "marsh"] {
+            frame.add(part, html.strict"""
+                <form phx-submit="record">
+                  <input name="site" type="hidden" value="$part">
+                </form>
+                """?)?
+        }
+        frame
+    })?
+    let wire = Projection.mount("region", page)?
+    let client = TestClient.new("region")?
+    client.mount(wire.join(page)?.get("rendered")?)?
+    let query = ElementQuery { tag: "form" }
+    assert client.count_elements(query)? == 2
+    for part in ["coast", "marsh"] {
+        query.component = part.clone()
+        assert client.count_elements(query)? == 1
+        let selected = client.submit_form_element(query)?
+        assert selected.payload.get("value")?.as_str() == .Some("site=$part")
+        assert selected.payload.get_view("cid").is_none()
+    }
+}

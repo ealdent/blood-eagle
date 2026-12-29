@@ -1,0 +1,83 @@
+namespace worker
+
+@derive(std.Json)
+priv struct Book { id: u64, title: str }
+
+@derive(std.Json)
+priv struct Export { id: u64, books: Vec<Book> }
+
+/// Capture the immutable input at acceptance so replay after an upgrade uses
+/// the same data. This copy of the two-row fixture keeps the worker HTTP-free.
+priv fn snapshot(id: u64) -> Export {
+    Export { id, books: [
+        Book { id: 42, title: "The Wind & the Willows <River Edition>" },
+        Book { id: 7, title: "The Secret Garden" },
+    ] }
+}
+
+priv fn enqueue(mut db: kv.KvDb, id: u64) -> bool needs { std.sys.Fs } fails { kv.Error } {
+    let key = "pending/$id"
+    if db.contains(key)? || db.contains("exports/$id")? { return false }
+    db.put(key, std.json.encode(snapshot(id)))?
+    true
+}
+
+/// The crash test waits for the committed marker, then kills this process
+/// while it waits on a pipe. Normal runs never wait for stdin.
+priv fn checkpoint(message: str, hold: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$message\n")?
+    if hold { let _ = std.sys.Stdio.read_all_bytes(1)? }
+}
+
+/// One owner holds the database lock throughout. A stopped owner leaves no
+/// stale claim. Publishing and marking complete deliberately use two writes.
+priv fn drain(mut db: kv.KvDb, hold: bool)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { kv.Error, std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let pending = db.scan_prefix("pending/")?
+    for item in pending {
+        let record = std.json.decode<Export>(std.text.from_utf8(item.value)?)?
+        let id = record.id
+        if std.text.from_utf8(item.key)? != "pending/$id" { fail std.Malformed { at: 0 } }
+        let target = "exports/$id"
+        if db.get(target)? is .Some(published) {
+            if published != item.value { fail std.Malformed { at: 0 } }
+            checkpoint("replayed $id", false)?
+        } else {
+            db.put(target, item.value)?
+            checkpoint("written $id", hold)?
+        }
+        db.delete(item.key)?
+        checkpoint("completed $id", false)?
+    }
+}
+
+priv fn list_exports(db: kv.KvDb)
+    needs { std.sys.Fs, std.sys.Stdio } fails { kv.Error, std.sys.IoError }
+{
+    for record in db.scan_prefix("exports/")? {
+        std.sys.Stdio.write_out(record.value)?
+        std.sys.Stdio.write_out("\n")?
+    }
+}
+
+priv fn run_exports(command: str, dir: str, id: u64, hold: bool)
+    needs { std.sys.Fs, std.sys.Stdio }
+    fails { kv.Error, std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let db = kv.KvDb.open_with(dir, kv.Config { durability: .Stable })?
+    {
+        errdefer kv.KvDb.close_quiet(move db)
+        if command == "enqueue" {
+            let fresh = enqueue(mut db, id)?
+            let status = if fresh { "accepted" } else { "duplicate" }
+            checkpoint("$status $id", hold)?
+        } else if command == "drain" {
+            drain(mut db, hold)?
+        } else {
+            list_exports(db)?
+        }
+    }
+    kv.KvDb.close(move db)?
+}

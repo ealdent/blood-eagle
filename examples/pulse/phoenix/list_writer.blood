@@ -1,0 +1,108 @@
+/// In the automatic mode a writer reads complete lines incrementally.
+/// No upload bytes are copied into a framework buffer. The application
+/// retains only the unfinished line and the names pending a group save.
+namespace phxboard
+
+priv struct ListEntry {
+    consumed: u64 = 0
+    pending: Vec<u8> = []
+    names: Vec<str> = []
+    error: Option<ImportError> = .None
+}
+
+priv struct ListWriter {
+    files: Map<str, ListEntry> = Map.new()
+}
+
+priv fn ListEntry.finish_line(mut entry: ListEntry) fails { ImportError } {
+    if entry.pending.is_empty() { return }
+    let text = std.bytes.to_str(entry.pending.view_of()) ?? fail .Invalid
+    let name = text.trim()
+    if !valid_species(name) { fail .Invalid }
+    if entry.names.len() >= 40 { fail .Full }
+    entry.names.push(move name)
+    entry.pending.clear()
+}
+
+priv fn ListEntry.parse(mut entry: ListEntry, bytes: [u8], last: bool) fails { ImportError } {
+    for b in bytes {
+        if b == '\n' {
+            entry.finish_line()?
+        } else if std.text.is_ascii_space(b) && (entry.pending.is_empty() || entry.pending.len() == 240) {
+            // Ignore leading spaces and any trailing whitespace beyond
+            // the limit. A later non-space would make this line too long.
+            continue
+        } else {
+            if entry.pending.len() == 240 { fail .Invalid }
+            entry.pending.push(b)
+        }
+    }
+    if last {
+        entry.finish_line()?
+        if entry.names.is_empty() { fail .Invalid }
+    }
+}
+
+/// Invalid text is a form error, distinct from an interrupted transfer.
+/// Keep acknowledging its remaining chunks so the final submit can show
+/// one error and discard the entire group, including valid earlier files.
+priv fn write_line_chunk(
+    mut writer: ListWriter, key: str, file: pulse.File, offset: u64, bytes: [u8],
+) fails { ImportError } {
+    if offset == 0 {
+        if writer.files.contains_str(key) || writer.files.len() == IMPORT_FILES { fail .Invalid }
+        writer.files.insert_str_view(key, ListEntry {})
+    }
+    let i = writer.files.index_of_str_opt(key) ?? fail .Invalid
+    let entries = writer.files.values_view_mut()
+    if entries[i].consumed != offset || offset > file.size || bytes.len() > file.size - offset { fail .Invalid }
+    entries[i].consumed += bytes.len()
+    if entries[i].error.is_some() { return }
+    let last = entries[i].consumed == file.size
+    if (try entries[i].parse(bytes, last)) is .Err(problem) {
+        entries[i].error = .Some(problem)
+        entries[i].pending.clear()
+        entries[i].names.clear()
+    }
+}
+
+priv fn retain_list_entries(mut writer: ListWriter, visible: phxview.FileSetState) {
+    writer.files.retain { key, _ =>
+        for item in visible.entries { if item.entry == key { return true } }
+        false
+    }
+}
+
+priv fn append_entry(
+    writer: ListWriter, key: str, file: pulse.File, room: u64, mut names: Vec<str>,
+) fails { ImportError } {
+    let entry = writer.files.get_view_str(key) ?? fail .Invalid
+    if entry.error is .Some(problem) { fail problem }
+    if entry.consumed != file.size || !entry.pending.is_empty() || entry.names.is_empty() { fail .Invalid }
+    if entry.names.len() > room - names.len() { fail .Full }
+    for name in entry.names { names.push(name.clone()) }
+}
+
+priv fn write_list(
+    mut transfer: phxview.FileSet, mut writer: ListWriter, p: phxview.Projection, id: u64,
+    message: channels.Message, now: u64,
+) -> pulse.Progress fails { phxview.Error, pulse.UploadError, ImportError } {
+    transfer.write_chunk(p, id, message, now, { key, file, offset, bytes =>
+        write_line_chunk(mut writer, key, file, offset, bytes)?
+    })?
+}
+
+priv fn take_written(
+    mut transfer: phxview.FileSet, writer: ListWriter, p: phxview.Projection, id: u64, now: u64, room: u64,
+) -> Vec<str> fails { ImportError } {
+    try {
+        transfer.consume_written(p, id, now, { files =>
+            let names: Vec<str> = []
+            files.for_each { key, file => append_entry(writer, key, file, room, mut names)? }?
+            names
+        })?
+    } catch {
+        ImportError.Full => fail .Full,
+        _ => fail .Invalid,
+    }
+}

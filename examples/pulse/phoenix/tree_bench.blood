@@ -1,0 +1,257 @@
+/// Forty terminal components under four sections and one heading.
+/// The fixture keeps labels cheap to expose reconciliation costs.
+namespace phxboard
+
+priv fn tree_bench_card(code: u64, count: u64) -> pulse.Component<u64> from {} fails { html.Error } {
+    pulse.Component.render<u64>(count, { value => html.strict"<button>$code ($value)</button>"? })?
+}
+
+priv fn tree_bench_level(
+    depth: u64, batch: pulse.Batch<u64, u64>,
+) -> Vec<pulse.Replacement<u64>> from {} fails { html.Error, pulse.Error } {
+    if depth > 3 { fail pulse.Error.InvalidLimits }
+    let out = Vec.with_capacity<pulse.Replacement<u64>>(batch.len())
+    for i in 0..batch.len() {
+        let card = tree_bench_card(batch.assign(i).to_owned(), 1)?
+        out.push(batch.replace(i, move card))
+    }
+    out
+}
+
+priv fn tree_bench_expand(key: str, code: u64, count: u64) -> Vec<pulse.Assign<u64>> from {} {
+    let out: Vec<pulse.Assign<u64>> = []
+    if key == "root" {
+        for i in 1..5 { out.push(pulse.Assign<u64> { key: "section-$i", value: i }) }
+    } else if code < 10 && count > 0 {
+        for i in 0..10 {
+            let n = code * 10 + i
+            out.push(pulse.Assign<u64> { key: "item-$n", value: n })
+        }
+    }
+    out
+}
+
+priv fn tree_bench_mount() -> pulse.ComponentTree<u64, u64> fails { pulse.Error, html.Error } {
+    let seed = pulse.ComponentTree.new<u64, u64>(45, 3)?
+    let plan = seed.plan([pulse.Assign<u64> { key: "root", value: 0 }], tree_bench_level, tree_bench_expand)?
+    move plan.next
+}
+
+priv fn tree_bench_render(tree: pulse.ComponentTree<u64, u64>) -> pulse.Frame fails { pulse.Error } {
+    let frame = pulse.Frame.new()
+    tree.render(mut frame)?
+    frame
+}
+
+pub fn bench_component_tree_mount(mut b: std.perf.Bencher) -> u64 {
+    let total = 0u64
+    while b.step() {
+        let tree = tree_bench_mount() ?? return 0
+        if tree.len() != 45 { return 0 }
+        total = total.wrapping_add(tree.len().black_box())
+    }
+    total
+}
+
+pub fn bench_component_tree_collapse(mut b: std.perf.Bencher) -> u64 {
+    let tree = tree_bench_mount() ?? return 0
+    let total = 0u64
+    while b.step() {
+        let edit = tree.plan_event("section-3", { code, current =>
+            tree_bench_card(code, 1 - current)?
+        }, tree_bench_level, tree_bench_expand) ?? return 0
+        let n = edit.lifecycle.mounted.len() + edit.lifecycle.removed.len()
+        if n != 10 { return 0 }
+        total = total.wrapping_add(n.black_box())
+        tree = move edit.next
+    }
+    total
+}
+
+pub fn bench_component_tree_rebuild_leaf(mut b: std.perf.Bencher) -> u64 {
+    let page = pulse.Session.mount<pulse.ComponentTree<u64, u64>>(tree_bench_mount() ?? return 0, tree_bench_render) ?? return 0
+    let total = 0u64
+    while b.step() {
+        let version = page.version()
+        let patch = page.dispatch(version, { previous =>
+            let edit = previous.plan_event("item-31", { code, count =>
+                tree_bench_card(code, count + 1)?
+            }, tree_bench_level, tree_bench_expand)?
+            pulse.Transition.render<pulse.ComponentTree<u64, u64>>(move edit.next, tree_bench_render)?
+        }) ?? return 0
+        if patch.changes.write.len() != 1 || patch.changes.write[0].key != "item-31" { return 0 }
+        total = total.wrapping_add(patch.changes.write[0].markup.len().black_box())
+    }
+    total
+}
+
+pub fn bench_component_tree_dispatch_leaf(mut b: std.perf.Bencher) -> u64 {
+    let page = pulse.Session.mount<pulse.ComponentTree<u64, u64>>(tree_bench_mount() ?? return 0, tree_bench_render) ?? return 0
+    let total = 0u64
+    while b.step() {
+        let version = page.version()
+        let patch = page.dispatch_leaf(version, "item-31", { code, count =>
+            tree_bench_card(code, count + 1)?
+        }) ?? return 0
+        if patch.changes.write.len() != 1 || patch.changes.write[0].key != "item-31" { return 0 }
+        total = total.wrapping_add(patch.changes.write[0].markup.len().black_box())
+    }
+    total
+}
+
+/// Update the same leaves and encode all returned patches. A batch
+/// shares one revision, while the independent route advances per leaf.
+priv fn tree_bench_hits(
+    batch: pulse.Batch<u64, u64>,
+) -> Vec<pulse.Replacement<u64>> from {} fails { pulse.Error, html.Error } {
+    let out = Vec.with_capacity<pulse.Replacement<u64>>(batch.len())
+    for i in 0..batch.len() {
+        let prior = batch.prior(i) ?? fail pulse.Error.MissingKey
+        let next = tree_bench_card(batch.assign(i).to_owned(), prior.state() + 1)?
+        out.push(batch.replace(i, move next))
+    }
+    out
+}
+
+priv fn tree_bench_fanout(mut b: std.perf.Bencher, count: u64, grouped: bool) -> u64 {
+    let page = pulse.Session.mount<pulse.ComponentTree<u64, u64>>(tree_bench_mount() ?? return 0, tree_bench_render) ?? return 0
+    let keys = Vec.with_capacity<str>(count)
+    for i in 0..count { keys.push("item-${10 + i}") }
+    let total = 0u64
+    while b.step() {
+        let before = page.version()
+        if grouped {
+            let bytes = page.dispatch_leaves_with(before, keys, tree_bench_hits, { _, patch =>
+                if patch.changes.write.len() != count { fail pulse.Error.InvalidPatch }
+                std.json.encode(patch).len()
+            }) ?? return 0
+            total = total.wrapping_add(bytes.black_box())
+            if page.version() != before + 1 { return 0 }
+        } else {
+            for key in keys {
+                let bytes = page.dispatch_leaf_with(page.version(), key, { code, n =>
+                    tree_bench_card(code, n + 1)?
+                }, { _, patch =>
+                    if patch.changes.write.len() != 1 { fail pulse.Error.InvalidPatch }
+                    std.json.encode(patch).len()
+                }) ?? return 0
+                total = total.wrapping_add(bytes.black_box())
+            }
+            if page.version() != before + count { return 0 }
+        }
+    }
+    total
+}
+
+pub fn bench_tree_leaves_two(mut b: std.perf.Bencher) -> u64 { tree_bench_fanout(mut b, 2, false) }
+pub fn bench_tree_leaves_two_batch(mut b: std.perf.Bencher) -> u64 { tree_bench_fanout(mut b, 2, true) }
+pub fn bench_tree_leaves_all(mut b: std.perf.Bencher) -> u64 { tree_bench_fanout(mut b, 40, false) }
+pub fn bench_tree_leaves_all_batch(mut b: std.perf.Bencher) -> u64 { tree_bench_fanout(mut b, 40, true) }
+
+@derive(Copy, Eq)
+priv enum TreeReply { Dispatch, Action, Policies }
+
+priv fn tree_action(
+    input: pulse.Message<u64>, code: u64, state: u64,
+) -> pulse.ComponentAction<u64, u64> from {} fails { html.Error } {
+    let next = state + input.payload
+    tree_bench_card(code, next)?.answer(next).send(pulse.Command.title("Counted"))
+}
+
+priv fn tree_callback(mut b: std.perf.Bencher, mode: TreeReply) -> u64 {
+    let page = pulse.Session.mount<pulse.ComponentTree<u64, u64>>(tree_bench_mount() ?? return 0, tree_bench_render) ?? return 0
+    let input = pulse.Message<u64> { stage: .Event, name: "increment", target: "item-31", payload: 1 }
+    let hooks = pulse.Hooks.new<str>() ?? return 0
+    hooks.attach(.Event, "allowed", "increment") ?? return 0
+    let total = 0u64
+    while b.step() {
+        let version = page.version()
+        let amount = if mode == .Dispatch {
+            page.dispatch_leaf_with(version, input.target, { code, state =>
+                tree_bench_card(code, state + input.payload)?
+            }, { _, patch =>
+                if patch.changes.write.len() != 1 { fail pulse.Error.InvalidPatch }
+                std.json.encode(patch).len()
+            }, [pulse.Command.title("Counted")]) ?? return 0
+        } else {
+            page.handle_leaf(version, input, { event, code, state =>
+                if mode == .Action { return tree_action(event, code, state)? }
+                hooks.component(event, state, { allow, request, _ =>
+                    if request.name != allow { fail pulse.Error.InvalidPatch }
+                    pulse.ComponentDecision<u64, u64>.Continue
+                }, { request, current => tree_action(request, code, current)? })?
+            }, { _, patch, reply =>
+                if patch.changes.write.len() != 1 || reply != version + 2 { fail pulse.Error.InvalidPatch }
+                std.json.encode(patch).len()
+            }) ?? return 0
+        }
+        total = total.wrapping_add(amount.black_box())
+    }
+    total
+}
+
+pub fn bench_tree_event_dispatch(mut b: std.perf.Bencher) -> u64 { tree_callback(mut b, .Dispatch) }
+pub fn bench_tree_event_action(mut b: std.perf.Bencher) -> u64 { tree_callback(mut b, .Action) }
+pub fn bench_tree_event_policies(mut b: std.perf.Bencher) -> u64 { tree_callback(mut b, .Policies) }
+
+/// Compare the explicit structural transition with the component action.
+/// Both encode the same nested reply through the same session and wire.
+priv fn tree_branch_cost(mut b: std.perf.Bencher, routed: bool) -> u64 {
+    let page = pulse.Session.mount<pulse.ComponentTree<u64, u64>>(tree_bench_mount() ?? return 0, tree_bench_render) ?? return 0
+    let tree = phxview.TreeProjection.mount("tree", page) ?? return 0
+    let input = pulse.Message<()> { stage: .Event, target: "section-3", name: "toggle", payload: () }
+    let total = 0u64
+    while b.step() {
+        let version = page.version()
+        let bytes = if routed {
+            let accepted = page.handle_node(version, input, { _, code, n =>
+                tree_bench_card(code, 1 - n)?.answer(())
+            }, tree_bench_level, tree_bench_expand, { next, patch, _ =>
+                tree.reply_payload(next, patch)?.size()
+            }) ?? return 0
+            if accepted.lifecycle.mounted.len() + accepted.lifecycle.removed.len() != 10 { return 0 }
+            accepted.output
+        } else {
+            page.dispatch_with(version, { model, _ =>
+                let edit = model.plan_event(input.target, { code, n =>
+                    tree_bench_card(code, 1 - n)?
+                }, tree_bench_level, tree_bench_expand)?
+                if edit.lifecycle.mounted.len() + edit.lifecycle.removed.len() != 10 { fail pulse.Error.InvalidPatch }
+                pulse.Transition.render<pulse.ComponentTree<u64, u64>>(move edit.next, tree_bench_render)?
+            }, { next, patch => tree.reply_payload(next, patch)?.size() }) ?? return 0
+        }
+        total = total.wrapping_add(bytes.black_box())
+    }
+    total
+}
+
+pub fn bench_forest_branch_event(mut b: std.perf.Bencher) -> u64 { tree_branch_cost(mut b, false) }
+pub fn bench_forest_branch_action(mut b: std.perf.Bencher) -> u64 { tree_branch_cost(mut b, true) }
+
+/// Explicitly resubmit a branch's existing assign. The loader toggles
+/// its own state, giving the same ten removals or mounts as a node event.
+priv fn tree_branch_loader(
+    level: u64, batch: pulse.Batch<u64, u64>,
+) -> Vec<pulse.Replacement<u64>> from {} fails { html.Error, pulse.Error } {
+    if level != 2 { return tree_bench_level(level, batch)? }
+    if batch.len() != 1 || batch.key(0) != "section-3" { fail pulse.Error.InvalidPatch }
+    let row = batch.prior(0) ?? fail pulse.Error.MissingKey
+    let replacement = tree_bench_card(batch.assign(0).to_owned(), 1 - row.state())?
+    [batch.replace(0, move replacement)]
+}
+
+pub fn bench_forest_branch_assign(mut b: std.perf.Bencher) -> u64 {
+    let page = pulse.Session.mount<pulse.ComponentTree<u64, u64>>(tree_bench_mount() ?? return 0, tree_bench_render) ?? return 0
+    let tree = phxview.TreeProjection.mount("tree", page) ?? return 0
+    let total = 0u64
+    while b.step() {
+        let version = page.version()
+        let assign = pulse.Assign<u64> { key: "section-3", value: 3 }
+        let accepted = page.assign_node(version, move assign, tree_branch_loader, tree_bench_expand, { next, patch =>
+            tree.reply_payload(next, patch)?.size()
+        }) ?? return 0
+        if accepted.lifecycle.mounted.len() + accepted.lifecycle.removed.len() != 10 { return 0 }
+        total = total.wrapping_add(accepted.output.black_box())
+    }
+    total
+}

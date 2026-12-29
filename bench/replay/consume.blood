@@ -1,0 +1,119 @@
+/// Receive the same 2 KiB files in admission order. Compare holding all
+/// bodies for one decision with releasing each after its final chunk.
+/// Keep the peak check outside timed runs. buffered() walks the entries.
+namespace replay
+
+priv struct Incoming {
+    files: Vec<(str, pulse.File)>
+    body: Vec<u8>
+}
+
+priv fn incoming(count: u64) -> Incoming {
+    let files = Vec.with_capacity<(str, pulse.File)>(count)
+    for i in 0..count {
+        let file = pulse.File { name: "log-$i.txt", media: "text/plain", size: 2048 }
+        files.push(("$i", move file))
+    }
+    Incoming { files, body: Vec.filled<u8>(2048, 'a') }
+}
+
+priv fn inbox(count: u64) -> pulse.Uploads fails { pulse.UploadError } {
+    pulse.Uploads.new(pulse.UploadLimits { files: count, file_bytes: 2048, total_bytes: count * 2048 })?
+}
+
+priv fn retire(
+    mut input: pulse.Uploads, key: str, now: u64,
+) -> u64 fails { pulse.UploadError } {
+    let result = input.consume_entry(key, now, { _, contents =>
+        let .Memory(bytes) = contents else { fail pulse.UploadError.WrongStorage }
+        pulse.UploadDecision<u64>.Consume(bytes.len())
+    })?
+    let .Consume(count) = result else { fail pulse.UploadError.Incomplete }
+    count
+}
+
+priv fn receive_files(
+    mut input: pulse.Uploads, data: Incoming, separate: bool, prefix: u64, track: bool,
+) -> (u64, u64) fails { pulse.UploadError } {
+    input.begin_many(data.files.clone(), 1)?
+    let peak = 0u64
+    let bytes = 0u64
+    // Interleave the first 1,536 bytes across every active transfer
+    // before delivering the tails. A zero prefix sends one whole file
+    // at a time, so the same fixture also captures sequential delivery.
+    let body = data.body.view_of()
+    if prefix > 0 {
+        for (key, _) in data.files { let _ = input.chunk(key, 0, body[0..prefix], 2)? }
+    }
+    for (key, _) in data.files {
+        let _ = input.chunk(key, prefix, body[prefix..body.len()], 3)?
+        if track { peak = std.num.max(peak, input.buffered()) }
+        if separate { bytes += retire(mut input, key, 3)? }
+    }
+    if !separate {
+        input.consume_all(3, { files =>
+            files.for_each { _, _, body => bytes += body.len() }
+        })?
+    }
+    (bytes, peak)
+}
+
+priv fn replay_consumption(mut b: std.perf.Bencher, count: u64, separate: bool, prefix: u64 = 0) -> u64 {
+    let data = incoming(count)
+    let input = inbox(count) ?? return 0
+    let total = 0u64
+    while b.step() {
+        let (bytes, _) = receive_files(mut input, data, separate, prefix, false) ?? return 0
+        if bytes != count * data.body.len() || input.reserved() != 0 { return 0 }
+        total = total.wrapping_add(bytes.black_box())
+    }
+    total
+}
+
+pub fn bench_consume_group_three(mut b: std.perf.Bencher) -> u64 {
+    replay_consumption(mut b, 3, false)
+}
+
+pub fn bench_consume_entry_three(mut b: std.perf.Bencher) -> u64 {
+    replay_consumption(mut b, 3, true)
+}
+
+pub fn bench_consume_group_thirty_two(mut b: std.perf.Bencher) -> u64 {
+    replay_consumption(mut b, 32, false)
+}
+
+pub fn bench_consume_entry_thirty_two(mut b: std.perf.Bencher) -> u64 {
+    replay_consumption(mut b, 32, true)
+}
+
+pub fn bench_consume_group_mixed_three(mut b: std.perf.Bencher) -> u64 {
+    replay_consumption(mut b, 3, false, 1536)
+}
+
+pub fn bench_consume_entry_mixed_three(mut b: std.perf.Bencher) -> u64 {
+    replay_consumption(mut b, 3, true, 1536)
+}
+
+pub fn bench_consume_group_mixed_thirty_two(mut b: std.perf.Bencher) -> u64 {
+    replay_consumption(mut b, 32, false, 1536)
+}
+
+pub fn bench_consume_entry_mixed_thirty_two(mut b: std.perf.Bencher) -> u64 {
+    replay_consumption(mut b, 32, true, 1536)
+}
+
+test "the per-entry memory saving depends on how much transfer overlaps" {
+    for count in [3u64, 32u64] {
+        let data = incoming(count)
+        let input = inbox(count)?
+        for prefix in [0u64, 1536u64] {
+            for separate in [true, false, true, false] {
+                let (bytes, peak) = receive_files(mut input, data, separate, prefix, true)?
+                assert bytes == count * 2048
+                let expected = if separate { 2048 + (count - 1) * prefix } else { bytes }
+                assert peak == expected
+                assert input.len() == 0 && input.reserved() == 0 && input.buffered() == 0
+            }
+        }
+    }
+}

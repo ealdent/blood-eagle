@@ -1,0 +1,302 @@
+/// Read the controls associated with one form in document order.
+/// Each region and stream row is a complete server-rendered fragment.
+namespace phxview
+
+@derive(Copy, Eq)
+priv enum InputKind { Hidden, Text, Check, Radio, Select, Multiple, Submit }
+
+priv struct FormChoice {
+    value: str
+    selected: bool
+    disabled: bool = false
+}
+
+priv struct FormControl {
+    name: str
+    kind: InputKind
+    tag: FormTag
+    choices: Vec<FormChoice>
+    // Keep a number for field-level event routing, including fields
+    // placed outside the form in a different component.
+    cid: u64 = 0
+}
+
+priv fn can_fill(input: FormControl) -> bool {
+    input.kind != .Hidden && input.kind != .Submit && !(input.kind == .Text && has_attr(input.tag, "readonly"))
+}
+
+// Neither marker is a valid Pulse region key. An empty owner is the
+// current root. Foreign IDs still count when checking duplicates.
+priv const OTHER_ROOT: str = "?"
+
+@derive(Copy, Eq)
+priv enum ScanFor { Form, Input, Reset, Control, Children, Element, Count, Position, Inspect, Source }
+
+priv fn index_only(lookup: ScanFor) -> bool {
+    lookup == .Position || lookup == .Count || lookup == .Inspect || lookup == .Source
+}
+
+// A form without an ID has no external controls. Its owning fragment
+// and opening tag position are valid for one immutable render only.
+priv struct FormPosition {
+    owner: str
+    row: str
+    after: u64
+}
+
+priv struct FormScan {
+    id: str
+    live: bool
+    lookup: ScanFor = .Form
+    matches: u64 = 0
+    current_cid: u64 = 0
+    origin: Option<u64> = .None
+    position: Option<FormPosition> = .None
+    roots: Vec<FormTag> = []
+    element: Option<TestElement> = .None
+    observed: Option<MatchedElement> = .None
+    source: str = ""
+    form: Option<FormTag> = .None
+    inputs: Vec<FormControl> = []
+    files: Vec<FormTag> = []
+    file_names: Set<str> = Set.new()
+    owners: Map<str, str> = Map.new()
+}
+
+/// A duplicate ID makes looking up that particular form or target
+/// ambiguous. Never guess its owning component.
+priv fn record_id(mut scan: FormScan, id: view str, owner: view str) {
+    if id.is_empty() || index_only(scan.lookup) { return }
+    if scan.owners.contains_str(id) { scan.owners.insert_str_view(id, "!") }
+    else { scan.owners.insert_str_view(id, owner.to_owned()) }
+}
+
+priv fn select_options(
+    text: view str, mut at: u64, select: FormTag,
+) -> Vec<FormChoice> fails { TestFormError } {
+    let options: Vec<FormChoice> = []
+    let multiple = has_attr(select, "multiple")
+    let large = (std.num.parse_u64(form_attr(select, "size")) ?? 0) > 1
+    let disabled = false
+    let chosen: Option<u64> = .None
+    loop {
+        let tag = form_tag(text, mut at)? ?? fail TestFormError.MalformedMarkup
+        if tag.name == "select" && tag.close { break }
+        if tag.name == "optgroup" {
+            disabled = !tag.close && has_attr(tag, "disabled")
+            continue
+        }
+        if tag.name != "option" { fail .UnsupportedControl }
+        if tag.close { continue }
+        let end = text.find_from("<", at) ?? fail .MalformedMarkup
+        let value = if has_attr(tag, "value") { form_attr(tag, "value").to_owned() } else { option_label(text[at..end]) }
+        let selected = has_attr(tag, "selected")
+        if !multiple && selected {
+            if chosen is .Some(previous) { options[previous].selected = false }
+            chosen = .Some(options.len())
+        }
+        options.push(FormChoice { value, selected, disabled: disabled || has_attr(tag, "disabled") })
+        at = end
+    }
+    if !multiple && !large && chosen.is_none() {
+        for i in 0..options.len() {
+            if !options[i].disabled {
+                options[i].selected = true
+                break
+            }
+        }
+    }
+    options
+}
+
+priv fn textarea_value(raw: view str) -> str {
+    let lines = form_lines(raw.to_owned())
+    let skip = if lines.starts_with("\n") { 1u64 } else { 0u64 }
+    control_text(lines, skip, lines.len(), .Data)
+}
+
+priv fn form_control(
+    mut scan: FormScan, move tag: FormTag, text: view str, mut at: u64, enabled: bool, submitter: bool,
+) fails { TestFormError } {
+    let value = if tag.name == "textarea" {
+        let raw = form_text(text, mut at, "textarea")?
+        if !enabled { return }
+        textarea_value(raw)
+    } else {
+        if !enabled { return }
+        form_attr(tag, "value").to_owned()
+    }
+    let kind = InputKind.Text
+    if tag.name == "select" {
+        kind = if has_attr(tag, "multiple") { .Multiple } else { .Select }
+    } else if tag.name != "textarea" {
+        let mode = std.text.lower(form_attr(tag, "type"))
+        if tag.name == "button" {
+            if mode == "reset" || mode == "button" { return }
+            kind = .Submit
+        } else {
+            match mode {
+                "hidden" => kind = .Hidden,
+                "checkbox" => kind = .Check,
+                "radio" => kind = .Radio,
+                "submit" => kind = .Submit,
+                "file" => {
+                    let name = form_attr(tag, "name")
+                    if !name.is_empty() && scan.live {
+                        let _ = scan.file_names.insert_str_view(name)
+                        scan.files.push(move tag)
+                    }
+                    return
+                },
+                "button" | "reset" | "image" => return,
+                _ => (),
+            }
+        }
+    }
+    let name = form_attr(tag, "name").to_owned()
+    if name.is_empty() && kind != .Submit { return }
+    let choices: Vec<FormChoice> = if kind == .Select || kind == .Multiple {
+        select_options(text, mut at, tag)?
+    } else {
+        let checked = kind == .Check || kind == .Radio
+        let selected = if checked { has_attr(tag, "checked") } else { kind != .Submit || submitter }
+        if checked && !has_attr(tag, "value") { value = "on" }
+        if selected && kind == .Radio {
+            for i in 0..scan.inputs.len() {
+                if scan.inputs[i].name == name && scan.inputs[i].kind == .Radio {
+                    scan.inputs[i].choices[0].selected = false
+                }
+            }
+        }
+        [FormChoice { value, selected }]
+    }
+    let cid = scan.current_cid
+    scan.inputs.push(FormControl { name, kind, tag, choices, cid })
+}
+
+@derive(Copy)
+priv struct FormGroup {
+    disabled: bool
+    seen_legend: bool = false
+    legend: bool = false
+}
+
+priv fn disabled_control(tag: FormTag, groups: [FormGroup]) -> bool {
+    has_attr(tag, "disabled") || disabled_group(groups)
+}
+
+priv fn disabled_group(groups: [FormGroup]) -> bool {
+    for group in groups { if group.disabled && !group.legend { return true } }
+    false
+}
+
+priv fn scan_form(
+    mut scan: FormScan, text: view str, owner: view str,
+    query: Option<view ElementQuery> = .None, row: view str = "",
+) fails { TestFormError } {
+    let at = 0u64
+    let fields = scan.lookup == .Form || scan.lookup == .Input || scan.lookup == .Reset
+    let form: Option<bool> = .None
+    let groups: Vec<FormGroup> = []
+    let inert = 0u64
+    let child_depth = 0u64
+    let start = 0u64
+    loop {
+        let .Some(tag) = positioned_tag(text, mut at, mut start)? else { break }
+        if !tag.close && (tag.name == "script" || tag.name == "style" || tag.name == "title" ||
+            (scan.live && tag.name == "noscript")) {
+            let _ = form_text(text, mut at, tag.name)?
+            continue
+        }
+        if tag.name == "template" {
+            if !tag.close && (inert > 0 || !scan.live || !has_attr(tag, "data-phx-portal")) { inert += 1 }
+            else if tag.close && inert > 0 { inert -= 1 }
+            continue
+        }
+        if inert > 0 {
+            if !tag.close && tag.name == "textarea" { let _ = form_text(text, mut at, tag.name)? }
+            continue
+        }
+        // This adapter wraps child roots in a div. Their contents are
+        // owned by independent channels, even when the initial document
+        // includes controls before the child has joined.
+        if child_depth > 0 {
+            if !tag.close { record_id(mut scan, form_attr(tag, "id"), OTHER_ROOT) }
+            if tag.name == "div" {
+                if tag.close { child_depth -= 1 } else { child_depth += 1 }
+            } else if !tag.close && tag.name == "textarea" { let _ = form_text(text, mut at, tag.name)? }
+            continue
+        }
+        if !tag.close {
+            if scan.live && tag.name == "div" && has_attr(tag, "data-phx-session") {
+                child_depth = 1
+                record_id(mut scan, form_attr(tag, "id"), OTHER_ROOT)
+                if scan.lookup == .Children &&
+                    (has_attr(tag, "data-phx-sticky") || form_attr(tag, "data-phx-parent-id") == scan.id) {
+                    scan.roots.push(move tag)
+                }
+                continue
+            }
+            record_id(mut scan, form_attr(tag, "id"), owner)
+            if !fields && query is .Some(filter) {
+                let _ = match_element(mut scan, filter, tag, text, start, at, groups.view_of(), owner, row)?
+            } else if scan.lookup == .Control && form_attr(tag, "id") == scan.id {
+                let disabled = disabled_control(tag, groups.view_of())
+                scan.element = .Some(test_element(tag, text, at, disabled)?)
+            }
+        }
+        if tag.name == "form" {
+            if tag.close {
+                if form.is_none() { fail .MalformedMarkup }
+                form = .None
+            } else {
+                if form.is_some() { fail .MalformedMarkup }
+                let found = fields && (if scan.position is .Some(pos) {
+                    pos.after == at && pos.owner == owner && pos.row == row
+                } else { form_attr(tag, "id") == scan.id })
+                form = .Some(found)
+                if found { scan.form = .Some(move tag) }
+            }
+        } else if tag.name == "fieldset" {
+            if tag.close { let _ = groups.pop() ?? fail TestFormError.MalformedMarkup }
+            else { groups.push(FormGroup { disabled: has_attr(tag, "disabled") }) }
+        } else if tag.name == "legend" && !groups.is_empty() {
+            let i = groups.len() - 1
+            groups[i].legend = !tag.close && !groups[i].seen_legend
+            groups[i].seen_legend = true
+        } else if !tag.close && (tag.name == "input" || tag.name == "textarea" ||
+            tag.name == "button" || tag.name == "select") {
+            let belongs = if has_attr(tag, "form") {
+                !scan.id.is_empty() && form_attr(tag, "form") == scan.id
+            } else { form == .Some(true) }
+            if scan.lookup == .Reset && belongs && scan.origin.is_none() &&
+                (tag.name == "input" || tag.name == "button") && form_attr(tag, "type").eq_ignore_ascii_case("reset") {
+                reset_origin(mut scan, move tag, groups.view_of())
+                continue
+            }
+            let enabled = fields && belongs && !disabled_control(tag, groups.view_of())
+            // Include external controls at their original document
+            // positions. A matching disabled or ordinary button is an
+            // error, even when its name and value match a valid submitter.
+            let submitter = false
+            if fields && belongs && query is .Some(filter) &&
+                match_element(mut scan, filter, tag, text, start, at, groups.view_of(), owner, row)? {
+                if scan.lookup == .Input {
+                    let index = scan.inputs.len()
+                    form_control(mut scan, move tag, text, mut at, enabled, false)?
+                    if index < scan.inputs.len() && can_fill(scan.inputs[index]) { scan.origin = .Some(index) }
+                    continue
+                } else {
+                    submitter = true
+                    let implicit = tag.name == "button" && !has_attr(tag, "type")
+                    if !enabled || scan.matches != 1 || form_attr(tag, "name").is_empty() ||
+                        (!implicit && !form_attr(tag, "type").eq_ignore_ascii_case("submit")) {
+                        fail .InvalidSubmitter
+                    }
+                }
+            }
+            form_control(mut scan, move tag, text, mut at, enabled, submitter)?
+        }
+    }
+    if form.is_some() || !groups.is_empty() || inert > 0 || child_depth != 0 { fail .MalformedMarkup }
+}

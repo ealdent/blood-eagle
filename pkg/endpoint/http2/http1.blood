@@ -1,0 +1,94 @@
+namespace http2
+
+/// A connection accepts one HTTP/1 request at a time. Retain any pipelined
+/// bytes until the preceding reply has drained, including pending TLS output.
+priv struct Http1 {
+    decoder: socket.RequestDecoder = socket.RequestDecoder.new()
+    requests: u32 = 0
+    busy: bool = false
+    watch: bool = false
+    keep: bool = false
+    until: u64 = std.u64.MAX
+}
+
+priv fn select_protocol(mut p: Peer, options: Options, now: http.Now) needs { socket.Wire } {
+    p.selected = true
+    match socket.Wire.protocol(p.slot) {
+        .Http2 => (),
+        .Fixed => { if options.negotiate { p.dead = true } },
+        .Http11 => {
+            if !options.negotiate { p.dead = true; return }
+            // HTTP/2 SETTINGS were prepared at accept, before wire negotiation.
+            // No bytes have reached the transport yet.
+            p.tx.clear()
+            p.http1 = true
+            p.next.until = now.ms + options.handshake_ms
+        },
+    }
+}
+
+priv fn reply_http1(mut p: Peer, move response: http.Response, head: bool, now: http.Now, options: Options) {
+    let mode: http.BodyMode = if head { .HeadOnly } else { .Full }
+    let close = !p.next.keep || p.draining
+    if !socket.append_response(mut p.tx, move response, now.date, close, mode, options.response_bytes) {
+        http.write_response(mut p.tx, http.Response.status(500), now.date, close, mode)
+    }
+    if p.draining || !p.next.keep { p.closing = true }
+    if p.tx.len() - p.offset > options.buffered_bytes { p.dead = true }
+    p.next.until = std.u64.MAX
+}
+
+priv fn decode_http1(mut p: Peer, mut tickets: Tickets, router: http.Router, now: http.Now, options: Options)
+    needs { http.WorkerLane, endpoint.Application, http.Exchange, http.SseHub } {
+    p.again = false
+    if p.next.until == std.u64.MAX { p.next.until = now.ms + options.handshake_ms }
+    match p.next.decoder.next_routed(mut p.rx, options.body_bytes, router) {
+        .More => (),
+        .Body { expect_continue } => {
+            p.next.until = now.ms + options.http1_body_ms
+            if expect_continue { p.tx.push_str("HTTP/1.1 100 Continue\r\n\r\n") }
+        },
+        .Refused { status } => {
+            p.next.keep = false
+            reply_http1(mut p, http.Response.status(status), false, now, options)
+        },
+        .Ready(req) => {
+            p.next.until = std.u64.MAX
+            p.next.busy = true
+            p.next.requests += 1
+            let head = req.method() == .Head
+            if req.head.is_upgrade() || req.method() == .Connect {
+                p.next.keep = false
+                reply_http1(mut p, http.Response.status(501), head, now, options)
+                return
+            }
+            p.next.keep = req.head.keep_alive && p.next.requests < options.http1_requests
+            match endpoint.buffered_request(router, move req) {
+                .Stream(request) => {
+                    begin_chunks(mut p.sources, mut tickets, p.token, mut p.tx, move request, p.next.keep, now, options)
+                    if p.sources.open.is_empty() && !p.next.keep { p.closing = true }
+                },
+                .Early(response) => reply_http1(mut p, move response, head, now, options),
+                .Inline(request) => {
+                    let answer = endpoint.Application.reply(request)
+                    reply_http1(mut p, move answer, head, now, options)
+                },
+                .Worker(request) => {
+                    // Each request gets a distinct number, even after a timeout.
+                    p.next.watch = endpoint.Application.watches(request.method())
+                    let index = p.next.requests
+                    submit(mut p, mut tickets, index, move request, now, options)
+                },
+            }
+        },
+    }
+}
+
+priv fn wants_input(p: Peer) -> bool {
+    if p.closing || p.pending_write { return false }
+    if !p.http1 { return true }
+    // Permit a disconnect notification or one read ahead during a long
+    // stream or a tracked read. Wait until write completion to parse it.
+    let busy = !p.sources.open.is_empty() || (p.next.watch && !p.pending.is_empty())
+    !p.draining && (!p.next.busy || (busy && p.rx.is_empty()))
+}

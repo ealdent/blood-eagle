@@ -1,0 +1,109 @@
+namespace phxview
+
+priv fn picker_form() -> FormFiles fails { pulse.UploadError } {
+    FormFiles.new("shelf", ["list", "proof"], pulse.UploadLimits {
+        files: 2, total_bytes: 5, file_bytes: 4, idle_ms: 50, chunk_bytes: 3,
+    })?
+}
+
+priv fn proof_offer() -> Event fails { std.json.Bad } {
+    let next = selected()?
+    next.uploads = std.json.Value.parse(r#"{"proof":[{"ref":"1","name":"a.txt","size":2,"type":"text/plain"}]}"#)?
+    move next
+}
+
+priv fn form_ready(mut form: FormFiles) fails { Error, pulse.UploadError, std.json.Bad } {
+    form.select(7, "list", selected()?, 0)?
+    form.select(7, "proof", proof_offer()?, 1)?
+    let _ = form.allow(7, preflight()?, "ticket", 2)?
+    let second = packet("allow_upload", r#"{"ref":"proof","entries":[{"name":"a.txt","ref":"1","size":2,"type":"text/plain"}]}"#)?
+    let _ = form.allow(7, second, "second", 2)?
+    form.join(7, file_join()?, 3)?
+    let join = packet("phx_join", r#"{"token":"second"}"#)?
+    join.topic = "lvu:1"
+    form.join(7, join, 3)?
+    let proof = bytes_message(b"45")
+    proof.topic = "lvu:1"
+    assert form.chunk(7, proof, 4)?.complete
+    assert form.chunk(7, bytes_message(b"abc"), 5)?.complete
+    form.progress(7, packet("progress", r#"{"ref":"list","entry_ref":"0","progress":100}"#)?, 6)?
+}
+
+test "a multi-field upload saves once after every acknowledgement and can retry a failed save" {
+    let form = picker_form()?
+    form_ready(mut form)?
+    assert form.reserved() == 5 && form.len() == 2
+    assert form.state("list")?.done && !form.state("proof")?.done
+    let premature = try { let _ = form.consume(7, 6, { _ => true })?; false }
+        catch { pulse.UploadError.Incomplete => true, _ => ? }
+    assert premature && form.reserved() == 5
+    form.progress(7, packet("progress", r#"{"ref":"proof","entry_ref":"1","progress":100}"#)?, 7)?
+    let refused = try {
+        form.consume(7, 8, { fields =>
+            fields.for_each { name, _, _ => if name == "proof" { fail Error.InvalidRoute } }?
+        })?
+        false
+    } catch { Error.InvalidRoute => true, _ => ? }
+    assert refused && form.len() == 2 && form.reserved() == 5
+    let text = form.consume(7, 9, { fields =>
+        let result = ""
+        fields.for_each { name, file, bytes =>
+            assert file.size == bytes.len()
+            result.push(name)
+            result.push(std.bytes.to_str(bytes)?)
+        }?
+        move result
+    })?
+    assert text == "listabcproof45" && form.reserved() == 0 && form.len() == 0
+    let replay = try { let _ = form.consume(7, 10, { _ => true })?; false }
+        catch { pulse.UploadError.Missing => true, _ => ? }
+    assert replay
+}
+
+test "a multi-field upload keeps each binary channel unique and enforces one reservation budget" {
+    let form = picker_form()?
+    form.select(7, "list", selected()?, 0)?
+    let other = proof_offer()?
+    let denied0 = try { form.select(8, "proof", other, 1)?; false }
+        catch { Error.InvalidMessage => true, _ => ? }
+    assert denied0
+    let denied1 = try { form.select(7, "missing", other, 1)?; false }
+        catch { Error.InvalidMessage => true, _ => ? }
+    assert denied1
+    other.uploads = std.json.Value.parse(r#"{"proof":[{"ref":"0","name":"a.txt","size":2,"type":"text/plain"}]}"#)?
+    let denied2 = try { form.select(7, "proof", other, 2)?; false }
+        catch { Error.InvalidMessage => true, _ => ? }
+    assert denied2
+    other.uploads = std.json.Value.parse(r#"{"proof":[{"ref":"1","name":"a.txt","size":3,"type":"text/plain"}]}"#)?
+    let over = try { form.select(7, "proof", other, 3)?; false }
+        catch { pulse.UploadError.TooLarge => true, _ => ? }
+    assert over && form.reserved() == 3 && form.len() == 1
+    assert !form.cancel(8, "list") && form.cancel(7, "list")
+    form.select(7, "proof", other, 4)?
+    // The old transfer can still report progress for entry 1. Changing
+    // the size requires a new entry even when only one control is active.
+    let reused = try { form.select(7, "proof", proof_offer()?, 5)?; false }
+        catch { Error.InvalidMessage => true, _ => ? }
+    assert reused && form.reserved() == 3 && form.state("proof")?.entry == "1"
+    other.uploads = std.json.Value.parse(r#"{"proof":[{"ref":"2","name":"a.txt","size":2,"type":"text/plain"}]}"#)?
+    form.select(7, "proof", other, 6)?
+    assert form.len() == 1 && form.reserved() == 2 && form.state("proof")?.entry == "2"
+    assert form.reset() && form.len() == 0
+}
+
+test "a multi-field upload expires as a group without admitting another connection" {
+    let form = picker_form()?
+    form_ready(mut form)?
+    assert !form.prune(53)
+    let denied3 = try { let _ = form.chunk(8, bytes_message(b"a"), 54)?; false }
+        catch { Error.InvalidMessage => true, _ => ? }
+    assert denied3
+    assert form.len() == 2 && form.reserved() == 5
+    let expired = try { let _ = form.consume(7, 54, { _ => true })?; false }
+        catch { pulse.UploadError.Expired => true, _ => ? }
+    assert expired && form.len() == 0 && form.reserved() == 0
+    let limits = pulse.UploadLimits { files: 2 }
+    assert (try FormFiles.new("shelf", ["a", "a"], limits)).is_err()
+    assert (try FormFiles.new("shelf", ["a", "b", "c"], limits)).is_err()
+    assert (try FormFiles.new("shelf", [], limits)).is_err()
+}

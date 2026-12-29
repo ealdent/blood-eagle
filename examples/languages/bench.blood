@@ -1,0 +1,312 @@
+namespace languages
+
+// Build once outside the measured path. Keep the requested ID and the
+// message length fixed across catalog sizes.
+priv fn corpus(rows: u64) -> str {
+    let po = ""
+    for i in 0..rows { po.push("msgid \"Book $i\"\nmsgstr \"Livre $i\"\n") }
+    po.push(r#"
+msgid "Welcome, %{name}"
+msgstr "Bienvenue, %{name}"
+msgid "%{count} book"
+msgid_plural "%{count} books"
+msgstr[0] "%{count} livre"
+msgstr[1] "%{count} livres"
+"#)
+    move po
+}
+
+priv fn sample(rows: u64) -> gettext.Catalog fails { gettext.Error } {
+    let messages = gettext.Catalog.new("fr")?
+    messages.add("default", corpus(rows))?
+    move messages
+}
+
+priv fn timed(mut b: std.perf.Bencher, rows: u64) -> u64 {
+    let messages = sample(rows) ?? return 0
+    let bindings = [("name", "Sam")]
+    let total = 0u64
+    while b.step() {
+        let value = messages.get("Welcome, %{name}", bindings) ?? return 0
+        total = total.wrapping_add(value.len().black_box())
+    }
+    total
+}
+
+pub fn bench_translate_10(mut b: std.perf.Bencher) -> u64 { timed(mut b, 10) }
+pub fn bench_translate_1000(mut b: std.perf.Bencher) -> u64 { timed(mut b, 1000) }
+
+pub fn bench_translate_plural(mut b: std.perf.Bencher) -> u64 {
+    let messages = sample(1000) ?? return 0
+    let total = 0u64
+    while b.step() {
+        let value = messages.plural("%{count} book", "%{count} books", 22) ?? return 0
+        total = total.wrapping_add(value.len().black_box())
+    }
+    total
+}
+
+pub fn bench_language_selection(mut b: std.perf.Bencher) -> u64 {
+    let offered = gettext.Languages.new(["en", "fr", "pl"]) ?? return 0
+    let total = 0u64
+    while b.step() {
+        let index = offered.negotiate("de, fr-CA;q=0.8, pl;q=0.5, *;q=0.1") ?? return 0
+        total = total.wrapping_add(index.black_box())
+    }
+    total
+}
+
+pub fn bench_translate_load(mut b: std.perf.Bencher) -> u64 {
+    let po = corpus(1000)
+    let total = 0u64
+    while b.step() {
+        let messages = gettext.Catalog.new("fr") ?? return 0
+        messages.add("default", po) ?? return 0
+        total = total.wrapping_add(messages.domains().len().black_box())
+    }
+    total
+}
+
+test "timed catalog contains all generated entries, the greeting and both plural forms" {
+    let messages = sample(1000)?
+    for i in 0..1000 { assert messages.get("Book $i")? == "Livre $i" }
+    assert messages.get("Welcome, %{name}", [("name", "Sam")])? == "Bienvenue, Sam"
+    assert messages.plural("%{count} book", "%{count} books", 1)? == "1 livre"
+    assert messages.plural("%{count} book", "%{count} books", 22)? == "22 livres"
+}
+
+// Exercise the same controller table and pipeline decision as the listener.
+// Parse and decode once, then alternate an article with a print document.
+priv fn preview_selection(mut b: std.perf.Bencher, exact: bool) -> u64 {
+    let pages = preview_views() ?? return 0
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("GET /fr/shelf?count=2 HTTP/1.1\r\nHost: example.org\r\nAccept: text/html\r\n\r\n")
+    let cursor = 0u64
+    let .Whole { req } = http.next_request(raw.view_of(), mut cursor, 1024) else { return 0 }
+    let request = http.Request.from_wire(req, move raw)
+    let params = controller.query(request) ?? return 0
+    let rows: Vec<str> = if exact { ["card.html", "print.html"] } else { ["card", "print"] }
+    let article = controller.ViewRule<Presentation, Frame> { format: .Html, layout: .Use(.Article) }
+    let id = 0u64
+    let total = 0u64
+    while b.step() {
+        let name: view str = rows[id.black_box()]
+        let target: controller.RenderTarget = if exact { .Named(name) } else { .Query(name, params) }
+        let chosen = pages.resolve(request, target) ?? return 0
+        let plan = decorated(chosen, article)
+        if plan.layout.is_some() != (id == 0) || plan.root.is_some() != (id == 1) { return 0 }
+        total = total.wrapping_add(chosen.name.len().black_box())
+        id = id ^ 1
+    }
+    total
+}
+
+pub fn bench_preview_action(mut b: std.perf.Bencher) -> u64 { preview_selection(mut b, false) }
+pub fn bench_preview_named(mut b: std.perf.Bencher) -> u64 { preview_selection(mut b, true) }
+
+@derive(Copy, Eq)
+priv enum SelectionPath { Offers, Action, Named }
+
+// All three selectors must choose the same export from the live table.
+// Keep request parsing, query decoding, translation and body creation out.
+priv fn edition_selection(mut b: std.perf.Bencher, path: SelectionPath) -> u64 {
+    let pages = edition_views() ?? return 0
+    let offers = edition_offers() ?? return 0
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("GET /fr/shelf?count=2 HTTP/1.1\r\nHost: example.org\r\nAccept: $SHELF_MEDIA\r\n\r\n")
+    let cursor = 0u64
+    let .Whole { req } = http.next_request(raw.view_of(), mut cursor, 1024) else { return 0 }
+    let request = http.Request.from_wire(req, move raw)
+    let params = controller.query(request) ?? return 0
+    let total = 0u64
+    while b.step() {
+        if path == .Offers {
+            let index = offers.accepts_query(request, params) ?? return 0
+            if !(offers.entries()[index].value is .Export) { return 0 }
+            total = total.wrapping_add(offers.entries()[index].media.len().black_box())
+        } else {
+            let target: controller.RenderTarget = if path == .Named {
+                .Named("Shelf.show.shelf-json")
+            } else { .Query("Shelf.show", params) }
+            let chosen = pages.resolve(request, target) ?? return 0
+            if !(chosen.plan is .Export) { return 0 }
+            total = total.wrapping_add(chosen.media.len().black_box())
+        }
+    }
+    total
+}
+
+pub fn bench_edition_offers(mut b: std.perf.Bencher) -> u64 { edition_selection(mut b, .Offers) }
+pub fn bench_edition_action(mut b: std.perf.Bencher) -> u64 { edition_selection(mut b, .Action) }
+pub fn bench_edition_named(mut b: std.perf.Bencher) -> u64 { edition_selection(mut b, .Named) }
+
+// Compare dispatch alone. Use the actual edition input and templates but
+// omit catalog reads, response bodies and file names in every case.
+@derive(Copy, Eq)
+priv enum DispatchPath { Direct, Typed, Named }
+
+priv fn count_ok(selected: controller.SelectedMedia<EditionView>, data: BookCount) -> http.Response {
+    let ok = selected.plan is .Export && data.count == 22
+    http.Response.empty(if ok { 204 } else { 500 })
+}
+
+priv fn count_fallback(selected: controller.SelectedMedia<EditionView>, issue: CountIssue) -> http.Response {
+    let ok = selected.plan is .Export && issue is .InvalidCount(_)
+    http.Response.empty(if ok { 422 } else { 500 })
+}
+
+priv fn measure_fallback(mut b: std.perf.Bencher, path: DispatchPath) -> u64 {
+    let pages = edition_views() ?? return 0
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("GET /fr/shelf HTTP/1.1\r\nHost: example.org\r\nAccept: $SHELF_MEDIA\r\n\r\n")
+    let cursor = 0u64
+    let .Whole { req } = http.next_request(raw.view_of(), mut cursor, 1024) else { return 0 }
+    let request = http.Request.from_wire(req, move raw)
+    let rows = [controller.parse("count=22") ?? return 0, controller.parse("count=oops") ?? return 0]
+    let i = 0u64
+    let total = 0u64
+    while b.step() {
+        let params: view controller.Params = rows[i.black_box()]
+        let target: controller.RenderTarget = if path == .Named {
+            .Named("Shelf.show.shelf-json")
+        } else { .Query("Shelf.show", params) }
+        let status = if path == .Direct {
+            pages.respond(request, target, { selected =>
+                match (try read_count(params)) {
+                    .Ok(data) => count_ok(selected, data),
+                    .Err(err) => count_fallback(selected, err),
+                }
+            }).status
+        } else {
+            let result = pages.run_action(request, target, { => try read_count(params) }, count_ok, count_fallback)
+            if (result.origin == .Fallback) != (i == 1) { return 0 }
+            result.response.status
+        }
+        if status != (if i == 0 { 204u16 } else { 422u16 }) { return 0 }
+        total = total.wrapping_add(status.to_u64().black_box())
+        i = i ^ 1
+    }
+    total
+}
+
+pub fn bench_fallback_direct(mut b: std.perf.Bencher) -> u64 { measure_fallback(mut b, .Direct) }
+pub fn bench_fallback_typed(mut b: std.perf.Bencher) -> u64 { measure_fallback(mut b, .Typed) }
+pub fn bench_fallback_named(mut b: std.perf.Bencher) -> u64 { measure_fallback(mut b, .Named) }
+
+// Keep payload preparation and request parsing outside the measured
+// operation. Inspect the response without copying its bytes to a string.
+@derive(Copy, Eq)
+priv enum LabelRequest { Full, Resume, Head, Validate }
+
+priv fn sheet_transfer(mut b: std.perf.Bencher, size: u64, kind: LabelRequest) -> u64 {
+    let data = std.bytes.Bytes.with_capacity(size)
+    for i in 0..size { data.push_byte((i % 251).to_u8()) }
+    let options = controller.Download { filename: .Some("labels.dat") }
+    let sheet = controller.BinaryDownload.new(std.bytes.Bytes.into_vec(move data), options) ?? return 0
+    let method = if kind == .Head { "HEAD" } else { "GET" }
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("$method /en/labels.txt HTTP/1.1\r\nHost: example.org\r\n")
+    if kind == .Resume { raw.push_str("Range: bytes=1024-2047\r\nIf-Range: ${sheet.etag()}\r\n") }
+    if kind == .Validate { raw.push_str("If-None-Match: ${sheet.etag()}\r\n") }
+    raw.push_str("\r\n")
+    let cursor = 0u64
+    let .Whole { req } = http.next_request(raw.view_of(), mut cursor, 4096) else { return 0 }
+    let request = http.Request.from_wire(req, move raw)
+    let total = 0u64
+    while b.step() {
+        let reply = sheet.reply(request)
+        let bytes = reply.body.as_bytes()
+        let correct = match kind {
+            .Full => reply.status == 200 && bytes.len == size && bytes[0] == 0,
+            .Resume => reply.status == 206 && bytes.len == 1024 && bytes[0] == 20,
+            .Head => reply.status == 200 && bytes.is_empty() && reply.body.len() == size,
+            .Validate => reply.status == 304 && bytes.is_empty(),
+        }
+        if !correct { return 0 }
+        total = total.wrapping_add(reply.status.to_u64().black_box() + bytes.len.black_box())
+    }
+    total
+}
+
+pub fn bench_sheet_full(mut b: std.perf.Bencher) -> u64 { sheet_transfer(mut b, 65536, .Full) }
+pub fn bench_sheet_resume(mut b: std.perf.Bencher) -> u64 { sheet_transfer(mut b, 65536, .Resume) }
+pub fn bench_sheet_larger(mut b: std.perf.Bencher) -> u64 { sheet_transfer(mut b, 1048576, .Resume) }
+pub fn bench_sheet_head(mut b: std.perf.Bencher) -> u64 { sheet_transfer(mut b, 65536, .Head) }
+pub fn bench_sheet_validate(mut b: std.perf.Bencher) -> u64 { sheet_transfer(mut b, 65536, .Validate) }
+
+// Parse a media list containing an application subtype, quoted comma,
+// HTML and a low-quality wildcard. Compare the same logical list split
+// across wire fields. Each action has an explicit expected representation.
+@derive(Copy, Eq)
+priv enum PolicyCase { Server, Client, Browser, Lines, Builtin }
+
+priv fn policy_selection(mut b: std.perf.Bencher, comparison: PolicyCase) -> u64 {
+    let pages = edition_views() ?? return 0
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("GET /fr/shelf?count=2 HTTP/1.1\r\nHost: example.org\r\nAccept: application/json")
+    raw.push_str(if comparison == .Lines { "\r\nAccept: " } else { ", " })
+    raw.push_str("$SHELF_MEDIA;q=0.8;note=\"translated document, client-side\", text/html, */*;q=0.1\r\n\r\n")
+    let cursor = 0u64
+    let .Whole { req } = http.next_request(raw.view_of(), mut cursor, 4096) else { return 0 }
+    let request = http.Request.from_wire(req, move raw)
+    let params = controller.query(request) ?? return 0
+    let formats: Vec<controller.Format> = [.Html, .Json]
+    let policy = controller.AcceptPolicy.ClientOrder
+    let action = match comparison {
+        .Server => "Shelf.show",
+        .Client | .Builtin => "Shelf.reader",
+        .Browser | .Lines => "Shelf.browser",
+    }
+    let expected = if comparison == .Client { "json" } else { "html" }
+    let total = 0u64
+    while b.step() {
+        if comparison == .Builtin {
+            let chosen = policy.accepts_query(request, formats, params) ?? return 0
+            if chosen != .Json { return 0 }
+            total = total.wrapping_add(chosen.media().len().black_box())
+        } else {
+            let chosen = pages.resolve(request, .Query(action, params)) ?? return 0
+            if chosen.format != expected { return 0 }
+            total = total.wrapping_add(chosen.name.len().black_box())
+        }
+    }
+    total
+}
+
+pub fn bench_policy_server(mut b: std.perf.Bencher) -> u64 { policy_selection(mut b, .Server) }
+pub fn bench_policy_client(mut b: std.perf.Bencher) -> u64 { policy_selection(mut b, .Client) }
+pub fn bench_policy_browser(mut b: std.perf.Bencher) -> u64 { policy_selection(mut b, .Browser) }
+pub fn bench_policy_lines(mut b: std.perf.Bencher) -> u64 { policy_selection(mut b, .Lines) }
+pub fn bench_policy_builtin(mut b: std.perf.Bencher) -> u64 { policy_selection(mut b, .Builtin) }
+
+// Keep the request, target, allowed origins and translated text outside
+// the loop. Include external URL normalization in both external cases.
+priv fn redirect_cost(mut b: std.perf.Bencher, external: bool, visible: bool) -> u64 {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("GET /start?count=22 HTTP/1.1\r\nHost: example.org\r\n\r\n")
+    let cursor = 0u64
+    let .Whole { req } = http.next_request(raw.view_of(), mut cursor, 2048) else { return 0 }
+    let request = http.Request.from_wire(req, move raw)
+    let page = controller.RedirectPage { title: "22 livres", label: "22 livres", lang: "fr" }
+    let path = "/fr/shelf?count=22&_format=html"
+    let url = "https://shelf.example$path"
+    let origins: Vec<str> = ["https://shelf.example"]
+    let total = 0u64
+    while b.step() {
+        let reply = if external {
+            if visible { page.external(request, url, origins) ?? return 0 }
+            else { controller.redirect_external(url, origins) ?? return 0 }
+        } else {
+            if visible { page.local(request, path) ?? return 0 }
+            else { controller.redirect(path) ?? return 0 }
+        }
+        if reply.status != 302 || (reply.body.len() > 0) != visible { return 0 }
+        total = total.wrapping_add(reply.headers.len().black_box() + reply.body.len().black_box())
+    }
+    total
+}
+
+pub fn bench_redirect_local(mut b: std.perf.Bencher) -> u64 { redirect_cost(mut b, false, false) }
+pub fn bench_redirect_page(mut b: std.perf.Bencher) -> u64 { redirect_cost(mut b, false, true) }
+pub fn bench_redirect_external(mut b: std.perf.Bencher) -> u64 { redirect_cost(mut b, true, false) }
+pub fn bench_redirect_external_page(mut b: std.perf.Bencher) -> u64 { redirect_cost(mut b, true, true) }

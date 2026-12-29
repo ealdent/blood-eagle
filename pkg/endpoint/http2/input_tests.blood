@@ -1,0 +1,263 @@
+namespace http2
+
+priv fn buffered_input(until: u64, limit: u64 = 16) -> Body {
+    Body { until, limit, head: false }
+}
+
+test "a larger receive needs both an admitted body and a full preceding read" {
+    let options = Options {}
+    let (_, peer) = turn_peer(options)?
+    peer.full_read = true
+    assert read_budget(peer, options) == 0
+    retain(mut peer.inputs, 1, buffered_input(50))
+    peer.full_read = false
+    assert read_budget(peer, options) == 0
+    peer.full_read = true
+    assert read_budget(peer, options) == 32768
+    peer.rx.push_str("tail")
+    assert read_budget(peer, options) == 32764
+    options.batch_bytes = 0
+    assert read_budget(peer, options) == 0
+    options.batch_bytes = 65536
+    options.buffered_bytes = 8192
+    assert read_budget(peer, options) == 8188
+    peer.http1 = true
+    assert read_budget(peer, options) == 0
+    options = Options { batch_bytes: 65537 }
+    assert (try validate(options)).is_err()
+}
+
+priv layer BurstWire(enabled: bool): socket.Wire {
+    fn open(_slot: u64, move stream: std.os.Fd) -> socket.Stage {
+        let _ = std.os.into_raw(move stream)
+        .Closed
+    }
+    fn negotiate(_slot: u64) -> socket.Stage { .Closed }
+    fn read(_slot: u64, _fd: i32, mut rx: std.bytes.Bytes) -> socket.Transfer {
+        rx.resize(rx.len() + 4096, 1)
+        socket.Transfer { flow: .Moved { n: 4096 } }
+    }
+    fn read_batch(_slot: u64, _fd: i32, mut rx: std.bytes.Bytes, limit: u64) -> Option<socket.Transfer> {
+        if !enabled { return .None }
+        assert rx.len() == 4 && limit == 32764
+        rx.resize(rx.len() + limit, 2)
+        .Some(socket.Transfer { flow: .Moved { n: limit } })
+    }
+    fn write(_slot: u64, _fd: i32, _tx: std.bytes.Bytes, _from: u64) -> socket.Transfer {
+        socket.Transfer { flow: .Failed }
+    }
+    fn flush(_slot: u64) -> socket.Drain { .Failed }
+    fn shutdown(_slot: u64, _fd: i32) -> socket.Drain { .Failed }
+    fn close(_slot: u64, _fd: i32) {}
+}
+
+test "one bounded read or fallback per turn and an idle connection releases burst storage" {
+    let options = Options {}
+    let now = http.Now { ms: 10, date: [0u8; 37] }
+    for enabled in [true, false] {
+        provide { BurstWire(enabled) } {
+            let (_, peer) = turn_peer(options)?
+            retain(mut peer.inputs, 1, buffered_input(50))
+            input(mut peer, now, options)
+            assert peer.rx.len() == 4096 && peer.full_read && peer.again
+            peer.rx.consume(4092)
+            input(mut peer, now, options)
+            if !enabled {
+                assert peer.rx.len() == 4100
+                continue
+            }
+            assert peer.rx.len() == 32768 && peer.rx.cap() >= 32768
+            peer.rx.clear()
+            trim_input(mut peer)
+            assert peer.rx.cap() >= 32768
+            peer.rx.push_str("next")
+            let _ = take_body(mut peer.inputs, 1) ?? fail std.NotFound {}
+            trim_input(mut peer)
+            assert peer.rx.len() == 4 && peer.rx.cap() >= 32768
+            peer.rx.consume(4)
+            trim_input(mut peer)
+            assert peer.rx.is_empty() && peer.rx.cap() == 0
+        }
+    }
+}
+
+test "buffered streams need a scan only at expiry or drain and cannot leave a stale worker timer" {
+    let (_, peer) = turn_peer(Options {})?
+    peer.pending.insert(5, Pending { ticket: 7, until: 100, head: false })
+    assert deadline(peer) == 100
+    retain(mut peer.inputs, 1, buffered_input(40))
+    retain(mut peer.inputs, 3, buffered_input(50))
+    assert deadline(peer) == 40
+    assert !needs_pump(peer.inputs, 39, false) && needs_pump(peer.inputs, 39, true)
+    assert needs_pump(peer.inputs, 40, false)
+    let _ = take_body(mut peer.inputs, 1) ?? fail std.NotFound {}
+    // The early wakeup must refresh the deadline without touching stream 3.
+    provide { socket.Ingress.Buffered } {
+        let now = http.Now { ms: 40, date: [0u8; 37] }
+        pump_inputs(mut peer, now, Options {})
+    }
+    assert deadline(peer) == 50 && !needs_pump(peer.inputs, 49, false)
+    let _ = take_body(mut peer.inputs, 3) ?? fail std.NotFound {}
+    assert deadline(peer) == 100 && !needs_pump(peer.inputs, 50, false)
+    peer.inputs.refusing.insert(7, 70)
+    peer.inputs.due = 70
+    assert deadline(peer) == 70 && needs_pump(peer.inputs, 51, false)
+    provide { socket.Ingress.Buffered } { reset_input(mut peer, 7) }
+    assert deadline(peer) == 100 && !needs_pump(peer.inputs, 71, false)
+}
+
+test "DATA updates one open stream in place and releases its exact share at dispatch" {
+    let inputs = Inputs {}
+    retain(mut inputs, 1, buffered_input(40))
+    retain(mut inputs, 3, buffered_input(30))
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("..abc..")
+    assert stage_data(mut inputs, 1, .Received { start: 2, stop: 5 }, false, rx, 4, 8) == .Grant(3)
+    assert inputs.open.keys_view()[0] == 1 && inputs.held == 3 && inputs.due == 30
+    rx.clear()
+    rx.push_str("xyz")
+    assert stage_data(mut inputs, 3, .Owned([65, 66]), false, rx, 5, 8) == .Grant(2)
+    assert stage_data(mut inputs, 1, .Owned([100, 101]), false, rx, 6, 8) == .Grant(2)
+    assert inputs.open.keys_view()[0] == 1 && inputs.open.keys_view()[1] == 3
+    assert inputs.held == 7 && inputs.due == 30
+    assert stage_data(mut inputs, 1, .Owned([]), true, rx, 7, 8) == .Dispatch(.Owned([]))
+    let first = take_body(mut inputs, 1) ?? fail std.NotFound {}
+    assert first.finished && first.seen == 5 && std.bytes.eq(first.data.bytes.view_of(), "abcde")
+    assert inputs.held == 2 && inputs.open.keys_view()[0] == 3
+    assert stage_data(mut inputs, 1, .Owned([1]), false, rx, 8, 8) == .Absent
+    let step = stage_data(mut inputs, 3, .Received { start: 0, stop: 3 }, true, rx, 8, 8)
+    assert step == .Dispatch(.Received { start: 0, stop: 3 })
+    assert inputs.held == 2
+    let second = take_body(mut inputs, 3) ?? fail std.NotFound {}
+    assert second.finished && second.seen == 5 && std.bytes.eq(second.data.bytes.view_of(), "AB")
+    assert inputs.held == 0 && inputs.open.is_empty()
+}
+
+test "an expired or oversized final block cannot displace another stream or charge its bytes" {
+    let inputs = Inputs {}
+    let rx = std.bytes.Bytes.new()
+    retain(mut inputs, 1, buffered_input(10))
+    retain(mut inputs, 3, buffered_input(20))
+    retain(mut inputs, 5, buffered_input(30))
+    for id in [1u32, 3u32, 5u32] {
+        assert stage_data(mut inputs, id, .Owned([42]), false, rx, 1, 4) == .Grant(1)
+    }
+    assert stage_data(mut inputs, 3, .Owned([1, 2]), true, rx, 2, 4) == .Refuse(413)
+    assert inputs.held == 3
+    let large = take_body(mut inputs, 3) ?? fail std.NotFound {}
+    assert large.seen == 1 && large.finished && inputs.held == 2
+    assert stage_data(mut inputs, 1, .Owned([2]), true, rx, 10, 4) == .Refuse(408)
+    let late = take_body(mut inputs, 1) ?? fail std.NotFound {}
+    assert late.finished && late.seen == 1 && inputs.held == 1
+    assert stage_data(mut inputs, 5, .Owned([1, 2, 3]), false, rx, 11, 4) == .Grant(3)
+    assert inputs.held == 4
+    // A peer reset drops the buffered stream. No new credit is earned.
+    let _ = take_body(mut inputs, 5)
+    assert stage_data(mut inputs, 5, .Owned([4]), true, rx, 12, 4) == .Absent
+    assert inputs.held == 0 && inputs.open.is_empty()
+}
+
+test "a sink keeps its cumulative limit after handing off an acknowledged block" {
+    let inputs = Inputs {}
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("abcdef")
+    let input = buffered_input(10, 5)
+    input.ticket = 7
+    retain(mut inputs, 1, move input)
+    assert inputs.sinks == 1 && needs_pump(inputs, 1, false)
+    assert stage_data(mut inputs, 1, .Received { start: 0, stop: 3 }, false, rx, 3, 4) == .Queued
+    let body = take_body(mut inputs, 1) ?? fail std.NotFound {}
+    assert body.seen == 3 && inputs.held == 0
+    assert inputs.sinks == 0 && !needs_pump(inputs, 4, false)
+    body.data.bytes = std.bytes.Bytes.new()
+    retain(mut inputs, 1, move body)
+    assert stage_data(mut inputs, 1, .Owned([4, 5]), false, rx, 4, 4) == .Queued
+    assert inputs.held == 2
+    assert stage_data(mut inputs, 1, .Owned([6]), false, rx, 5, 4) == .Refuse(413)
+    let blocked = take_body(mut inputs, 1) ?? fail std.NotFound {}
+    assert inputs.sinks == 0 && input_deadline(inputs) == std.u64.MAX
+    assert !blocked.finished && blocked.seen == 5 && blocked.data.bytes.len() == 2
+    assert inputs.held == 0
+}
+
+test "the final codec block reaches the parser once and skips the partial body buffer" {
+    let builder = http.RouterBuilder.new()
+    builder.add_with_plan(.Post, "/files/{id}", 34, .Worker { max_bytes: .Some(5) })?
+    let router = builder.compile()?
+    let rx = std.bytes.Bytes.new()
+    for prefix in [0u64, 1, 4, 5] {
+        let inputs = Inputs {}
+        let body = buffered_input(10, 5)
+        let msg = example("POST", "/files/66?type=data")
+        msg.headers.push(http.H2Field.new("cookie", "one=1"))
+        msg.headers.push(http.H2Field.new("cookie", "two=2"))
+        body.data = opened(msg)?
+        let bytes: Vec<u8> = [65, 0, 255, 13, 10]
+        retain(mut inputs, 1, move body)
+        if prefix > 0 {
+            let first = bytes.view_of()[0..prefix].to_vec()
+            assert stage_data(mut inputs, 1, .Owned(move first), false, rx, 1, 5) == .Grant(prefix)
+        }
+        let last = bytes.view_of()[prefix..bytes.len()].to_vec()
+        let step = stage_data(mut inputs, 1, .Owned(move last), true, rx, 2, 5)
+        let .Dispatch(.Owned(tail)) = move step else { assert false; return }
+        assert inputs.held == prefix && tail.len() == 5 - prefix
+        let current = take_body(mut inputs, 1) ?? fail std.NotFound {}
+        assert current.seen == 5 && held_bytes(current.data) == prefix && inputs.held == 0
+        let Body { data, .. } = move current
+        let action = route(router, move data, tail.view_of(), [], socket.Paths.empty())
+        let .Worker(req) = move action else { assert false; return }
+        assert req.route_id == 34 && req.param(0) == .Some("66")
+        assert req.header("cookie") == .Some("one=1; two=2")
+        assert req.header("Content-Length") == .Some("5")
+        assert std.bytes.eq(req.query(), "type=data")
+        assert std.bytes.eq(req.body_bytes(), bytes)
+    }
+}
+
+test "a sink owns even the final contiguous slice until the writer takes it" {
+    let inputs = Inputs {}
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("_tail_")
+    let body = buffered_input(10, 4)
+    body.ticket = 7
+    retain(mut inputs, 1, move body)
+    assert stage_data(mut inputs, 1, .Received { start: 1, stop: 5 }, true, rx, 9, 4) == .Queued
+    rx.clear()
+    rx.push_str("xxxxxx")
+    assert inputs.held == 4
+    let current = take_body(mut inputs, 1) ?? fail std.NotFound {}
+    assert current.finished && current.seen == 4 && inputs.held == 0
+    assert std.bytes.eq(current.data.bytes.view_of(), "tail")
+}
+
+test "a full final DATA frame does not grow the held body before request conversion" {
+    let bytes = Vec.filled<u8>(16_384, 42u8)
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(bytes.view_of())
+    let size = bytes.len() * 2
+    for owned in [true, false] {
+        let inputs = Inputs {}
+        let input = buffered_input(10, size)
+        input.data = opened(example("POST", "/echo"))?
+        retain(mut inputs, 1, move input)
+        assert stage_data(mut inputs, 1, .Owned(bytes.clone()), false, rx, 2, size) == .Grant(bytes.len())
+        let block = if owned { Block.Owned(bytes.clone()) } else { Block.Received { start: 0, stop: bytes.len() } }
+        let initial = std.perf.heap_bytes()
+        let step = stage_data(mut inputs, 1, move block, true, rx, 3, size)
+        let .Dispatch(last) = move step else { assert false; return }
+        let data = take_body(mut inputs, 1) ?? fail std.NotFound {}
+        let staged = std.perf.heap_bytes() - initial
+        assert inputs.held == 0 && data.seen == size
+        let Body { data: buffer, .. } = move data
+        let req = match move last {
+            .Owned(tail) => finish_buffer(move buffer, tail.view_of(), [])?,
+            .Received { start, stop } => finish_buffer(move buffer, rx.view_range(start, stop), [])?,
+        }
+        // The final block is consumed directly by one request allocation.
+        // Leave room for allocator rounding and short parser metadata.
+        let cost = std.perf.heap_bytes() - initial
+        assert staged < 1024 && cost <= size + 4096
+        assert req.body_bytes().len() == size && req.body_bytes()[size - 1] == 42
+    }
+}

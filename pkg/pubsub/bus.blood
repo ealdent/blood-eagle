@@ -1,0 +1,118 @@
+namespace pubsub
+
+/// Limits apply to a single, explicitly owned bus. Zero disables the
+/// corresponding resource. A subscriber is counted while it has any topics.
+@derive(Copy)
+pub struct Limits {
+    pub topic_bytes: u64 = 255
+    pub topics: u64 = 1024
+    pub subscribers: u64 = 4096
+    pub per_subscriber: u64 = 32
+    pub per_topic: u64 = 4096
+}
+
+@derive(Copy, Eq, Show)
+pub enum Subscribe { Added, AlreadyJoined, InvalidTopic, TopicLimit, SubscriberLimit, PerTopic, PerSubscriber }
+
+@derive(Copy, Eq, Show)
+pub struct Receipt {
+    pub delivered: u64 = 0
+    pub refused: u64 = 0
+    /// Deliberately suppressed by a higher-level delivery policy.
+    pub filtered: u64 = 0
+}
+
+pub struct Bus {
+    priv limits: Limits
+    priv by_topic: Map<str, Membership<u64>>
+    priv by_id: Map<u64, Membership<str>>
+}
+
+pub fn Bus.new(limits: Limits) -> Bus {
+    Bus { limits, by_topic: Map.new(), by_id: Map.new() }
+}
+
+pub fn Bus.topic_count(bus: Bus) -> u64 { bus.by_topic.len() }
+pub fn Bus.subscriber_count(bus: Bus) -> u64 { bus.by_id.len() }
+
+pub fn Bus.members(bus: Bus, topic: str) -> [u64] from { bus } {
+    if bus.by_topic.get_view(topic) is .Some(ids) { return current(ids) }
+    bus.by_id.keys_view()[0..0]
+}
+
+pub fn Bus.topics(bus: Bus, id: u64) -> [str] from { bus } {
+    if bus.by_id.get_view(id) is .Some(names) { return current(names) }
+    bus.by_topic.keys_view()[0..0]
+}
+
+pub fn Bus.joined(bus: Bus, topic: str, id: u64) -> bool {
+    let .Some(ids) = bus.by_topic.get_view(topic) else { return false }
+    contains_id(ids, id)
+}
+
+/// Check all limits before changing either index. An existing registration
+/// stays valid even on a full bus.
+pub fn Bus.check(bus: Bus, topic: str, id: u64) -> Subscribe {
+    admission(bus, topic, id).outcome
+}
+
+pub fn Bus.subscribe(mut bus: Bus, topic: str, id: u64) -> Subscribe {
+    let check = admission(bus, topic, id)
+    if check.outcome != .Added { return check.outcome }
+    if check.group is .Some(group) {
+        bus.by_topic.with_value_mut(group, { mut ids => extend(mut ids, id) })
+    } else {
+        bus.by_topic.insert(topic.clone(), one(id))
+    }
+    if check.member is .Some(member) {
+        bus.by_id.with_value_mut(member, { mut names => extend(mut names, topic.clone()) })
+    } else {
+        bus.by_id.insert(id, one(topic.clone()))
+    }
+    .Added
+}
+
+priv fn drop_member(mut groups: Map<str, Membership<u64>>, topic: str, id: u64) {
+    let .Some(slot) = groups.index_of_opt(topic) else { return }
+    if current(groups.values_view()[slot]).len() == 1 {
+        let _ = groups.remove(topic)
+    } else {
+        groups.with_value_mut(slot, { mut ids => drop_subscriber(mut ids, id) })
+    }
+}
+
+pub fn Bus.unsubscribe(mut bus: Bus, topic: str, id: u64) -> bool {
+    if !bus.joined(topic, id) { return false }
+    let .Some(slot) = bus.by_id.index_of_opt(id) else { return false }
+    if current(bus.by_id.values_view()[slot]).len() == 1 {
+        let _ = bus.by_id.remove(id)
+    } else {
+        bus.by_id.with_value_mut(slot, { mut names => let _ = names.many[0].remove(topic) })
+    }
+    drop_member(mut bus.by_topic, topic, id)
+    true
+}
+
+/// Release all memberships in work proportional to this subscriber's topics.
+pub fn Bus.disconnect(mut bus: Bus, id: u64) -> u64 {
+    let .Some(names) = bus.by_id.remove(id) else { return 0 }
+    let registered = current(names)
+    for topic in registered { drop_member(mut bus.by_topic, topic, id) }
+    registered.len()
+}
+
+/// Deliver once to each current member except `exclude`. A receiver that
+/// refuses the message does not prevent delivery to other receivers. The
+/// caller owns the mailbox, payload representation and overflow policy.
+pub fn Bus.broadcast<T: std.Storable, Q: std.Storable>(
+    bus: Bus, topic: str, exclude: Option<u64>, message: T, mut target: Q,
+    send: (mut Q, u64, T) -> bool,
+) -> Receipt {
+    let result = Receipt {}
+    for id in bus.members(topic) {
+        if exclude == .Some(id) { continue }
+        if send(mut target, id, message) { result.delivered += 1 }
+        else { result.refused += 1 }
+    }
+    result
+}

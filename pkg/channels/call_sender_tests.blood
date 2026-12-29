@@ -1,0 +1,79 @@
+namespace channels
+
+priv layer CallCapture(waiting: std.sync.Channel<CallSender>): Calls {
+    fn start_call(_id: u64, identity: str, m: Message, move port: CallSender) -> CallStart {
+        assert identity == "private" && m.reply_ref.is_none()
+        assert m.state.contains("color") && m.socket_assigns.read<str>() == .Some("private")
+        if m.event == "quick" { return .Inline(move port) }
+        match waiting.try_send(move port) {
+            .Ok(()) => .Deferred,
+            .Err(.Closed { item }) => .Busy(move item),
+            .Err(.Full { item }) => .Busy(move item),
+        }
+    }
+
+    fn handle_call(_id: u64, _identity: str, m: Message) -> Option<Answer> {
+        .Some(Answer { value: .Str { value: m.event.clone() } })
+    }
+}
+
+priv fn ask_channel(mut h: Hub, address: Message, queue: std.sync.Channel<CallSender>,
+    replies: std.sync.Channel<CallResponse>, stop: std.sync.Shared<std.sync.WaitFlag>, event: str) -> CallStatus
+    needs { SocketHandler, Guard } {
+    provide { CallCapture(queue) } {
+        let port = CallSender.new(replies.sink(), stop.share(), 12)
+        h.request_call(1, address, Push { event: event.clone() }, move port)
+    }
+}
+
+priv fn direct_answer(mut h: Hub, address: Message, queue: std.sync.Channel<CallSender>)
+    needs { SocketHandler, Guard } fails { CallError } {
+    provide { CallCapture(queue) } {
+        let value = h.call(1, address, Push { event: "slow" }, 12)?
+        assert value.as_str() == .Some("slow") && queue.len() == 0
+    }
+}
+
+test "private call ports preserve synchronous fallback, refusal, cancellation and membership generation" {
+    let queue = std.sync.Channel.new<CallSender>(1)
+    defer queue.close_drain(|move item: CallSender| { item.close() })
+    let replies = std.sync.Channel.new<CallResponse>(4)
+    defer replies.release()
+    // Keep this test queue open across several single-use reply handles.
+    let holder = replies.sink()
+    defer holder.release()
+    let stop = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer { std.sync.Shared.release<std.sync.WaitFlag>(move stop) }
+    provide { GroupViews, GroupAccess } {
+        let h = Hub.new(Limits {})
+        let id = h.connect(Connect { target: "private" })?
+        group_join(mut h, id, "one")
+        let .Some(address) = h.member_reference(id, "one") else { assert false; return }
+        direct_answer(mut h, address, queue)?
+        assert ask_channel(mut h, address, queue, replies, stop, "quick") == .Answered
+        assert replies.try_recv() is .Ok(.Answer(answer)) && answer.as_str() == .Some("quick")
+        assert ask_channel(mut h, address, queue, replies, stop, "first") == .Deferred
+        assert ask_channel(mut h, address, queue, replies, stop, "full") == .Failed(.Busy)
+        assert replies.try_recv() is .Ok(.Failed(.Busy)) && !h.full(id)
+        assert h.receive(id, r#"["one","3","one","phx_leave",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("phx_reply") && next_text(mut h, id).contains("phx_close")
+        group_join(mut h, id, "one")
+        let .Ok(first) = queue.try_recv() else { assert false; return }
+        let old = Answer { value: .Null, action: Action { close: true } }
+        assert h.complete_call(id, address, .Some(move old), move first) == .Failed(.Stale)
+        assert replies.try_recv() is .Ok(.Failed(.Stale)) && h.pop(id).is_none()
+        let .Some(fresh) = h.member_reference(id, "one") else { assert false; return }
+        assert fresh.generation != address.generation
+        assert ask_channel(mut h, fresh, queue, replies, stop, "current") == .Deferred
+        let .Ok(second) = queue.try_recv() else { assert false; return }
+        let visible = Answer { value: .Null, action: Action { pushes: [Push { event: "fresh" }] } }
+        assert h.complete_call(id, fresh, .Some(move visible), move second) == .Answered
+        assert replies.try_recv() is .Ok(.Answer(.Null)) && next_text(mut h, id).contains("fresh")
+        assert ask_channel(mut h, fresh, queue, replies, stop, "later") == .Deferred
+        stop.with({ flag => flag.notify_all() })
+        let .Ok(last) = queue.try_recv() else { assert false; return }
+        let cancelled = Answer { value: .Null, action: Action { close: true } }
+        assert h.complete_call(id, fresh, .Some(move cancelled), move last) == .Failed(.Stale)
+        assert h.current(id, fresh) && h.pop(id).is_none() && replies.try_recv().is_err()
+    }
+}

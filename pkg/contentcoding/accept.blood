@@ -1,0 +1,157 @@
+namespace contentcoding
+
+/// HTTP quality in thousandths. Malformed values grant no preference.
+@budget(max_heap_allocs: 0)
+pub fn quality(value: [u8]) -> u64 {
+    if value.len == 1 && value[0] == '1' { return 1000 }
+    if value.len < 2 || value.len > 5 || value[1] != '.' { return 0 }
+    let total: u64 = match value[0] { '0' => 0, '1' => 1000, _ => return 0 }
+    let scale = 100u64
+    for i in 2..value.len {
+        if value[i] < '0' || value[i] > '9' { return 0 }
+        total += (value[i] - '0').to_u64() * scale
+        scale /= 10
+    }
+    if total > 1000 { 0 } else { total }
+}
+
+pub const MAX_ALTERNATIVES: u64 = 7
+priv const UNSET: u16 = 1001
+
+/// Original, gzip and optionally up to seven caller-named alternatives.
+@derive(Copy)
+pub struct Preferences {
+    priv gzip: u16 = UNSET,
+    priv identity: u16 = UNSET,
+    priv wildcard: u16 = UNSET,
+    priv refused: bool = false,
+    priv count: u8 = 0,
+    priv qualities: [u16; 7] = [UNSET; 7],
+}
+
+priv fn space(c: u8) -> bool { c == ' ' || c == '\t' }
+
+priv fn trim(input: [u8]) -> [u8] {
+    let start = 0u64
+    let end = input.len
+    while start < end && space(input[start]) { start += 1 }
+    while start < end && space(input[end - 1]) { end -= 1 }
+    input[start..end]
+}
+
+priv fn add(mut value: Preferences, item: [u8], names: [str]) {
+    let end = 0u64
+    while end < item.len && item[end] != ';' { end += 1 }
+    let name = trim(item[0..end])
+    if name.len == 0 { return }
+    let q = 1000u64
+    if end < item.len {
+        let attr = trim(item[end + 1..])
+        q = if attr.len >= 2 && (attr[0] == 'q' || attr[0] == 'Q') && attr[1] == '=' {
+            quality(attr[2..])
+        } else { 0 }
+    }
+    // A repeated coding cannot undo an explicit veto on another line.
+    if std.bytes.eq_ignore_ascii_case(name, 0, name.len, "gzip") ||
+        std.bytes.eq_ignore_ascii_case(name, 0, name.len, "x-gzip") {
+        if q < value.gzip.to_u64() { value.gzip = q.to_u16() }
+    } else if std.bytes.eq_ignore_ascii_case(name, 0, name.len, "identity") {
+        if q < value.identity.to_u64() { value.identity = q.to_u16() }
+    } else if name.len == 1 && name[0] == '*' {
+        if q < value.wildcard.to_u64() { value.wildcard = q.to_u16() }
+    } else {
+        for i in 0..names.len {
+            if std.bytes.eq_ignore_ascii_case(name, 0, name.len, names[i]) {
+                if q < value.qualities[i].to_u64() { value.qualities[i] = q.to_u16() }
+            }
+        }
+    }
+}
+
+priv fn line(mut value: Preferences, bytes: [u8], names: [str]) {
+    let start = 0u64
+    while start < bytes.len {
+        let end = start
+        while end < bytes.len && bytes[end] != ',' { end += 1 }
+        add(mut value, bytes[start..end], names)
+        start = end + 1
+    }
+}
+
+/// Parse a single combined field. Treat missing or empty input as a request
+/// for the original body. Ignore unknown codings.
+@budget(max_heap_allocs: 0)
+pub fn parse(header: str) -> Preferences {
+    parse_with(header, [])
+}
+
+@budget(max_heap_allocs: 0)
+pub fn parse_with(header: str, names: [str]) -> Preferences {
+    if header.len() > 8192 || names.len > MAX_ALTERNATIVES { return Preferences { refused: true } }
+    let out = Preferences { count: names.len.to_u8() }
+    line(mut out, header, names)
+    out
+}
+
+/// Read the header span of a parsed HTTP request. The HTTP adapter owns
+/// syntax validation. Count a comma between repeated field values without
+/// allocating a combined string or depending on a network transport.
+@budget(max_heap_allocs: 0)
+pub fn headers(bytes: [u8], lines: std.bytes.Span) -> Preferences {
+    headers_with(bytes, lines, [])
+}
+
+/// Use distinct coding names other than gzip, x-gzip, identity and *.
+/// Results are indexed in the same order. Oversized sets fail closed.
+@budget(max_heap_allocs: 0)
+pub fn headers_with(bytes: [u8], lines: std.bytes.Span, names: [str]) -> Preferences {
+    if names.len > MAX_ALTERNATIVES { return Preferences { refused: true } }
+    let at = lines.off.to_u64()
+    let end = at + lines.len.to_u64()
+    if end > bytes.len { return Preferences { refused: true } }
+    let used = 0u64
+    let out = Preferences { count: names.len.to_u8() }
+    while at < end {
+        let next = std.bytes.find_byte(bytes, at, end, '\n')
+        if next == end || next == at || bytes[next - 1] != '\r' { return Preferences { refused: true } }
+        let colon = at + 15
+        if colon < next && bytes[colon] == ':' &&
+            std.bytes.eq_ignore_ascii_case(bytes, at, colon, "accept-encoding") {
+            let field = trim(bytes[colon + 1..next - 1])
+            if used + field.len > 8192 { return Preferences { refused: true } }
+            used += field.len + 1
+            line(mut out, field, names)
+        }
+        at = next + 1
+    }
+    out
+}
+
+/// The original is acceptable unless refused explicitly or through *;q=0.
+pub fn Preferences.accepts_identity(value: Preferences) -> bool {
+    if value.refused { return false }
+    if value.identity == UNSET { value.wildcard != 0 } else { value.identity != 0 }
+}
+
+/// Consider a compressed variant only when the client prefers it. A request
+/// for a byte range prefers the original unless identity was forbidden.
+pub fn Preferences.prefers_gzip(value: Preferences, range: bool = false) -> bool {
+    value.gzip_weight(range) > 0
+}
+
+priv fn eligible(value: Preferences, explicit: u16, range: bool) -> u64 {
+    if value.refused || (range && value.accepts_identity()) { return 0 }
+    let q = if explicit == UNSET { value.wildcard } else { explicit }
+    if q == UNSET || (value.identity != UNSET && q < value.identity) { 0 } else { q.to_u64() }
+}
+
+pub fn Preferences.gzip_weight(value: Preferences, range: bool = false) -> u64 {
+    eligible(value, value.gzip, range)
+}
+
+/// Return zero for an unknown index, an unacceptable representation,
+/// or a representation ranked below the original.
+pub fn Preferences.weight(value: Preferences, index: u64, range: bool = false) -> u64 {
+    if index >= value.count.to_u64() { return 0 }
+    eligible(value, value.qualities[index], range)
+}

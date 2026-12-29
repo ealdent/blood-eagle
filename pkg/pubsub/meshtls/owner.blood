@@ -1,0 +1,120 @@
+namespace meshtls
+
+/// Use a dedicated protocol identifier. Both ends require this ALPN value.
+pub const ALPN: str = "blood-eagle-mesh/1"
+
+/// Name is the certificate DNS name of a peer this node dials. Password
+/// must be the 32 unpadded base64url characters of 24 independent random
+/// bytes, generated once per pair. Supply bytes, never a display string.
+pub struct Peer {
+    pub node: u64
+    pub name: str
+    pub password: Vec<u8>
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error { LocalNode, Peers, Identity, Trust, Credential }
+
+priv enum Connection {
+    Empty,
+    Dial { remote: u64, hs: tls.TlsHandshake },
+    Accept(tls.ServerHandshake),
+    Authorize { session: tls.Session, auth: std.bytes.Bytes },
+    Active { remote: u64, session: tls.Session },
+}
+
+pub struct Owner {
+    priv node: u64
+    priv peers: Vec<Peer>
+    priv server: tls.TlsServer
+    priv roots: std.sync.Shared<tls.TrustStore>
+    priv slots: std.sync.Mutex<Vec<Connection>>
+}
+
+priv fn dispose(move peer: Connection) {
+    match move peer {
+        .Empty => (),
+        .Dial { hs, .. } => { let _ = hs.abort() },
+        .Accept(hs) => { let _ = hs.abort() },
+        .Authorize { session, auth } => { auth.zeroize(); session.abort() },
+        .Active { session, .. } => session.abort(),
+    }
+}
+
+priv fn wipe(mut peers: Vec<Peer>) {
+    for peer in mut peers { peer.password.zeroize() }
+}
+
+/// An owner is scoped to one mesh and one listener lifetime. Close after
+/// taking the mesh off its poller. This also wipes unfinished handshakes.
+pub fn Owner.close(move owner: Owner) {
+    let Owner { peers, server, roots, slots, .. } = move owner
+    for peer in move std.sync.Mutex.into_inner<Vec<Connection>>(move slots) { dispose(move peer) }
+    wipe(mut peers)
+    std.sync.Shared.release<tls.TrustStore>(move roots)
+    server.close()
+}
+
+priv fn validate(node: u64, roots: tls.TrustStore, peers: [Peer]) fails { Error } {
+    if node == 0 { fail .LocalNode }
+    if peers.is_empty() || peers.len() > 32 { fail .Peers }
+    if roots.len() == 0 || roots.skipped() != 0 { fail .Trust }
+    let names: Set<str> = Set.new()
+    for i in 0..peers.len() {
+        let peer = peers[i]
+        if peer.node == 0 || peer.node == node { fail .Peers }
+        let server = tls.ServerName.parse(peer.name) ?? fail .Identity
+        let .Dns { name } = move server else { fail .Identity }
+        if !names.insert(move name) { fail .Identity }
+        if peer.password.len() != 32 { fail .Credential }
+        for byte in peer.password {
+            if !(byte >= 'A' && byte <= 'Z') && !(byte >= 'a' && byte <= 'z') &&
+                !(byte >= '0' && byte <= '9') && byte != '-' && byte != '_' { fail .Credential }
+        }
+        for earlier in peers[0..i] {
+            if earlier.node == peer.node { fail .Peers }
+            if std.crypto.ct_eq(earlier.password, peer.password) { fail .Credential }
+        }
+    }
+}
+
+pub fn Owner.new(node: u64, move server: tls.TlsServer, move roots: tls.TrustStore,
+    move peers: Vec<Peer>) -> Owner fails { Error } {
+    try { validate(node, roots, peers)? } catch {
+        err => { server.close(); wipe(mut peers); fail err },
+    }
+    Owner {
+        node, server, peers, roots: std.sync.Shared.new<tls.TrustStore>(move roots),
+        slots: std.sync.Mutex.new<Vec<Connection>>(Vec.new_linear<Connection>()),
+    }
+}
+
+priv fn find(peers: [Peer], node: u64) -> Option<u64> {
+    for i in 0..peers.len() {
+        if peers[i].node == node { return .Some(i) }
+    }
+    .None
+}
+
+priv fn matches(owner: Owner, config: mesh.Config) -> bool {
+    if config.security != .Authenticated || owner.node != config.node ||
+        owner.peers.len() != config.peers.len() { return false }
+    for peer in config.peers {
+        if find(owner.peers, peer.node).is_none() { return false }
+    }
+    true
+}
+
+priv fn swap(owner: Owner, slot: u64, move next: Connection) -> Connection {
+    std.sync.Mutex.with<Vec<Connection>, Connection>(owner.slots, { mut entries =>
+        if slot >= entries.len_linear() {
+            entries.reserve(slot + 1 - entries.len_linear())
+            while entries.len_linear() <= slot { entries.push_linear(Connection.Empty) }
+        }
+        std.mem.replace<Connection>(mut entries[slot], move next)
+    })
+}
+
+priv fn store(owner: Owner, slot: u64, move connection: Connection) {
+    dispose(swap(owner, slot, move connection))
+}

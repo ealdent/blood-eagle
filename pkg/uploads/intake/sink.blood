@@ -1,0 +1,112 @@
+namespace intake
+
+/// The mutex protects a bounded slot table. Channel operations and waker
+/// invocation happen after release, as do every callback and filesystem call.
+pub layer Sink(pool: Pool): socket.Ingress {
+    fn attach(mut poll: std.sys.Poller) fails { std.sys.IoError } {
+        let wake = poll.waker(std.sys.WAKE_TOKEN)?
+        let prior = std.sync.Mutex.with<Table, Option<std.sys.Waker>>(pool.table, { mut t =>
+            if t.stopped || t.wake.is_some() { return .Some(move wake) }
+            std.mem.replace<Option<std.sys.Waker>>(mut t.wake, .Some(move wake))
+        })
+        if move prior is .Some(w) {
+            w.release()
+            fail std.sys.io(.Invalid, "upload pool unavailable")
+        }
+    }
+
+    fn detach() { pool.close() }
+
+    fn wake(mut tokens: Set<u64>) {
+        std.sync.Mutex.with<Table, ()>(pool.table, { t =>
+            for s in t.slots {
+                if s.phase == .Ready || s.phase == .Reply { let _ = tokens.insert(s.peer) }
+            }
+        })
+    }
+
+    fn begin(token: u64, peer: u64, move req: http.Request, plan: http.BodyPlan, limit: u64) -> socket.Receipt {
+        let size = std.num.min(limit, pool.options.max_bytes)
+        if req.head().content_length > size { return .Reply(http.Response.empty(413)) }
+        let job = Head { req, plan, limit: size }
+        let index = std.sync.Mutex.with<Table, Option<u64>>(pool.table, { mut t =>
+            if t.stopped || t.wake.is_none() { return .None }
+            let free: Option<u64> = .None
+            for i in 0..t.slots.len() {
+                if t.slots[i].phase == .Free { free = .Some(i); break }
+            }
+            let .Some(pos) = free else {
+                t.stats.full = t.stats.full.saturating_add(1)
+                return .None
+            }
+            t.slots[pos].token = token
+            t.slots[pos].peer = peer
+            t.slots[pos].phase = .Starting
+            t.slots[pos].head = .Some(move job)
+            t.stats.admitted = t.stats.admitted.saturating_add(1)
+            t.stats.active += 1
+            t.stats.high_water = std.num.max(t.stats.high_water, t.stats.active)
+            .Some(pos)
+        })
+        let .Some(i) = index else {
+            return .Reply(http.Response.empty(503).with_header("Retry-After", "1"))
+        }
+        signal(pool, i)
+        .Wait
+    }
+
+    fn push(token: u64, bytes: [u8], last: bool) -> socket.Receipt {
+        let index = std.sync.Mutex.with<Table, Option<u64>>(pool.table, { mut t =>
+            for i in 0..t.slots.len() {
+                if t.slots[i].token != token || t.slots[i].phase != .Reading { continue }
+                t.slots[i].block.clear()
+                t.slots[i].block.push_bytes(bytes)
+                t.slots[i].phase = if last { .Last } else { .Data }
+                t.stats.received_bytes = t.stats.received_bytes.saturating_add(bytes.len())
+                return .Some(i)
+            }
+            .None
+        })
+        let .Some(i) = index else { return .Reply(http.Response.empty(500)) }
+        signal(pool, i)
+        .Wait
+    }
+
+    fn poll(token: u64) -> socket.Receipt {
+        std.sync.Mutex.with<Table, socket.Receipt>(pool.table, { mut t =>
+            for i in 0..t.slots.len() {
+                if t.slots[i].token != token { continue }
+                match t.slots[i].phase {
+                    .Ready => {
+                        t.slots[i].phase = .Reading
+                        return .Ready
+                    },
+                    .Reply => {
+                        let result = std.mem.replace<Option<http.Response>>(mut t.slots[i].reply, .None)
+                        clear_slot(mut t, i)
+                        return .Reply(result ?? http.Response.empty(500))
+                    },
+                    _ => return .Wait,
+                }
+            }
+            .Reply(http.Response.empty(500))
+        })
+    }
+
+    fn cancel(token: u64) {
+        let index = std.sync.Mutex.with<Table, Option<u64>>(pool.table, { mut t =>
+            for i in 0..t.slots.len() {
+                if t.slots[i].token != token || t.slots[i].phase == .Cancelled { continue }
+                t.stats.cancelled = t.stats.cancelled.saturating_add(1)
+                if t.slots[i].phase == .Reply {
+                    clear_slot(mut t, i)
+                    return .None
+                }
+                t.slots[i].phase = .Cancelled
+                return .Some(i)
+            }
+            .None
+        })
+        if index is .Some(i) { signal(pool, i) }
+    }
+}

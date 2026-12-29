@@ -1,0 +1,89 @@
+namespace channelwork
+
+/// The owner passes the trusted source, destination topic and event
+/// name to this pure selector before copying an input.
+@derive(Copy)
+pub struct InboxRules {
+    pub choose: fn(channels.InboxKind, str, str) -> bool
+}
+
+/// Install alongside Dispatch(pool) and Attached(pool). Unselected
+/// messages continue through the ordinary inbox on the owner.
+pub layer DispatchInbox(pool: Pool, rules: InboxRules): channels.Inbox
+    needs { channels.Inbox, std.sys.Clock } {
+    fn start(peer: u64, identity: str, message: channels.Message, kind: channels.InboxKind) -> channels.InboxStart {
+        let choose = rules.choose
+        if !choose(kind, message.topic, message.event) {
+            return channels.Inbox.start(peer, identity, message, kind)
+        }
+        let now = std.sys.Clock.now() / 1_000_000
+        if offer(pool, peer, identity, message, now, 0, .Some(kind)) { .Deferred } else { .Busy }
+    }
+
+    fn prepare_notification(peer: u64, identity: str, message: channels.Message) -> Option<u64> {
+        let choose = rules.choose
+        if !choose(.Notify, message.topic, message.event) {
+            return channels.Inbox.prepare_notification(peer, identity, message)
+        }
+        if pool.config.max_input_bytes == 0 || message.binary.is_some() { return .None }
+        .Some(std.sys.Clock.now() / 1_000_000)
+    }
+
+    fn start_compact(peer: u64, identity: str, message: channels.Message, token: u64, text: str) -> bool {
+        let choose = rules.choose
+        if !choose(.Notify, message.topic, message.event) {
+            return channels.Inbox.start_compact(peer, identity, message, token, text)
+        }
+        if message.binary.is_some() || pool.config.max_input_bytes == 0 || text.is_empty() { return false }
+        offer(pool, peer, identity, message, token, 0, .Some(.Notify), text)
+    }
+
+    fn handle_info(peer: u64, identity: str, message: channels.Message) -> Option<channels.Action> {
+        channels.Inbox.handle_info(peer, identity, message)
+    }
+
+    fn handle_cast(peer: u64, identity: str, message: channels.Message) -> Option<channels.Action> {
+        channels.Inbox.handle_cast(peer, identity, message)
+    }
+
+    fn socket_id(identity: str) -> Option<str> { channels.Inbox.socket_id(identity) }
+
+    fn assigned_group(identity: str, values: channels.SocketAssigns) -> Option<str> {
+        channels.Inbox.assigned_group(identity, values)
+    }
+}
+
+/// A replacing action invalidates all notices for the previous selection.
+/// Keep the submitted head's credit until completion. Drop only waiting
+/// notices, retaining the relative order and deadlines of other messages.
+priv fn retire_notices(pool: Pool, peer: u64, generation: u64) {
+    pool.state.with_mutex { mut state =>
+        if state.active.index_of_opt(generation) is .Some(slot) {
+            let lanes = state.active.values_view_mut()
+            if !lanes[slot].cancelled && lanes[slot].head.peer == peer {
+                retire_selection(mut lanes[slot], mut state.stats, mut state.reserved)
+            }
+        }
+    }
+}
+
+priv fn retire_selection(mut lane: Lane, mut stats: Stats, mut reserved: Reservations) {
+    // A worker's own accepted action can replace its group list.
+    if !lane.applying && !lane.expired && lane.head.inbox == .Some(.Notify) {
+        lane.expired = true
+        stats.cancelled = stats.cancelled.saturating_add(1)
+    }
+    if !lane.queued_notices { return }
+    lane.queued_notices = false
+    let count = lane.waiting.len()
+    let bytes = 0u64
+    for _ in 0..count {
+        let .Some(job) = lane.waiting.pop_front() else { break }
+        if job.input.inbox == .Some(.Notify) { bytes += job.input.bytes }
+        else { lane.waiting.push_back(move job) }
+    }
+    let lost = count - lane.waiting.len()
+    lane.waiting_bytes -= bytes
+    release_jobs(mut reserved, mut stats, lane.head, lost, bytes)
+    stats.cancelled = stats.cancelled.saturating_add(lost)
+}

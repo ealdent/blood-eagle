@@ -1,0 +1,83 @@
+namespace socket
+
+priv fn demo_read(bytes: [u8], binary: bool, _limits: channels.CodecBudget, mut frame: channels.Incoming)
+    -> Result<(), channels.Invalid> {
+    if binary {
+        if !std.bytes.eq(bytes, b"\x00\xFF") { return .Err(.Payload) }
+    } else if !std.bytes.eq(bytes, b" read ") && !std.bytes.eq(bytes, b"{\"a\":[1,2,3,4]}") {
+        return .Err(.Payload)
+    }
+    let header = channels.Header { topic: "phoenix", event: "heartbeat", reply_ref: .Some("1") }
+    frame = channels.Incoming { header, payload: channels.Packet { binary: false, bytes: ['{', '}'] } }
+    .Ok(())
+}
+
+priv fn demo_write(_kind: channels.FrameKind, _head: channels.Header, _body: channels.Payload, _limit: u64,
+    mut packet: channels.Packet) -> Result<(), channels.Invalid> {
+    // Deliberately invalid as an unquoted object. A custom text packet
+    // cannot add messages or fields to the enclosing HTTP response.
+    packet = channels.Packet { binary: false, bytes: std.bytes.of_str("{\"raw\":\"🌱\"},\"two\"\n") }
+    .Ok(())
+}
+
+priv fn demo_options(poll: channels.PollFrames, json: bool = false) -> Options {
+    let codec = channels.Codec { version: "custom", poll, decode: demo_read, encode: demo_write, json_text: json }
+    Options { channels: channels.Limits { codec: .Some(codec) } }
+}
+
+test "application poll input preserves whitespace and admits only the configured line format" {
+    let disabled = demo_options(.Disabled)
+    assert (try decode_poll(" read ", disabled, false, .Custom)).err() == .Some(.Batch)
+    let options = demo_options(.Text)
+    assert decode_poll(" read \r\n read \n", options, true, .Custom)?.len() == 2
+    assert (try decode_poll(" read \n read", options, true, .Custom)).err() == .Some(.Batch)
+    assert (try decode_poll("AP8=", options, false, .Custom)).err() == .Some(.Batch)
+    let base64 = demo_options(.Binary)
+    assert decode_poll("AP8=\nAP8=", base64, true, .Custom)?.len() == 2
+    assert (try decode_poll("AP8=\n****", base64, true, .Custom)).err() == .Some(.Batch)
+    assert (try decode_poll(" read ", base64, false, .Custom)).err() == .Some(.Batch)
+    base64.channels.message_bytes = 1
+    assert (try decode_poll("AP8=", base64, false, .Custom)).err() == .Some(.MessageBytes)
+}
+
+test "custom JSON raw and normalized value counts both respect batch budgets" {
+    let json = demo_options(.Text, true)
+    let input = r#"{"a":[1,2,3,4]}"#
+    json.poll_json_values = 14
+    assert decode_poll("$input\n$input", json, true, .Custom)?.len() == 2
+    json.poll_json_values = 13
+    assert (try decode_poll("$input\n$input", json, true, .Custom)).err() == .Some(.JsonValues)
+    let text = demo_options(.Text)
+    text.poll_json_values = 11
+    assert (try decode_poll(" read \n read ", text, true, .Custom)).err() == .Some(.JsonValues)
+    text.poll_json_values = 12
+    assert decode_poll(" read \n read ", text, true, .Custom)?.len() == 2
+}
+
+test "only V1 may put literal objects inside poll pages" {
+    provide { Accepted } {
+        let options = demo_options(.Text)
+        let h = channels.Hub.new(options.channels)
+        let id = h.connect(channels.Connect { target: "/", transport: .LongPoll, serializer: .Custom })?
+        for _ in 0..2 { assert h.receive(id, " read ", false) == .Accepted }
+        let expected = drain_poll(mut h, id, "a")
+        let body = std.json.decode<PollBody>(std.bytes.to_str(expected)?)?
+        assert body.messages.len() == 2
+        for item in body.messages { assert item.as_str() == .Some("{\"raw\":\"🌱\"},\"two\"\n") }
+        for _ in 0..2 { assert h.receive(id, " read ", false) == .Accepted }
+        let exact = drain_poll_page(mut h, id, "a", PollOutput { bytes: expected.len() })
+        assert exact == .Some(expected.clone())
+        for _ in 0..2 { assert h.receive(id, " read ", false) == .Accepted }
+        let less = drain_poll_page(mut h, id, "a", PollOutput { bytes: expected.len() - 1 }) ?? []
+        assert less == drain_poll(mut h, id, "a")
+        assert std.json.decode<PollBody>(std.bytes.to_str(less)?)?.messages.len() == 1
+    }
+}
+
+test "serializer versions are validated along with the listener limits" {
+    let options = demo_options(.Text)
+    options.validate()?
+    let codec = channels.Codec { version: "2.0.0", decode: demo_read, encode: demo_write }
+    options.channels.codec = .Some(codec)
+    assert (try options.validate()).err() == .Some(.InvalidLimit)
+}

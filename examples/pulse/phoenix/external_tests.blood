@@ -1,0 +1,104 @@
+namespace phxboard
+
+priv fn file_packet_test(
+    mut board: Board, mut client: phxview.TestClient, message: channels.Message, now: u64, tickets: [str] = [],
+) -> std.json.Value fails { pulse.Error, phxview.Error } {
+    let offered = handle_packet(mut board, 9, message, "", now, tickets)?
+    let .Json(payload) = offered else { fail pulse.Error.InvalidPatch }
+    client.reply(channels.Payload.json(payload))?
+}
+
+priv fn direct_offer(
+    mut board: Board, mut client: phxview.TestClient, media: str = "text/plain",
+) -> phxview.TestUpload fails { pulse.Error, phxview.Error, phxview.TestFormError } {
+    let _ = client.accept(channels.Join { accept: true, response: board.wire.join_payload(board.log)? })?
+    let file = pulse.File { name: "birds.txt", media: media.clone(), size: 5 }
+    let (upload, selection) = client.select_files("import", "sightings", [(11, file)])?
+    let _ = file_packet_test(mut board, mut client, selection, 1)?
+    let request = upload.preflight(client)?
+    let response = file_packet_test(mut board, mut client, request, 2, ["permit"])?
+    upload.accept(client, response)?
+    move upload
+}
+
+test "direct file delivery verifies the selected object and keeps its permit and writer consistent" {
+    let board = mount("private", "csrf", "ticket", true, true, true)?
+    let client = phxview.TestClient.new("private")?
+    let upload = direct_offer(mut board, mut client)?
+    let (uploader, details) = upload.provider(client, 11)?
+    assert uploader == "FieldLog"
+    assert details.get("path")?.as_str() == .Some("/log/private/upload")
+    assert details.get("permit")?.as_str() == .Some("permit")
+    assert !stage_external(mut board.transfer, mut board.writer, board.wire, "11", "permit", "text/plain", "Kite", 3)
+    assert !stage_external(mut board.transfer, mut board.writer, board.wire, "11", "permit", "text/html", "Finch", 4)
+    assert board.writer.files.is_empty()
+    assert stage_external(mut board.transfer, mut board.writer, board.wire, "11", "permit", "text/plain", "Finch", 5)
+    assert !stage_external(mut board.transfer, mut board.writer, board.wire, "11", "permit", "text/plain", "Raven", 6)
+    let staged = board.writer.files.get_view_str("11") ?? fail pulse.Error.MissingKey
+    assert staged.names.len() == 1 && staged.names[0] == "Finch"
+    assert board.log.state().items.len() == 3
+    disconnect(mut board, 9, "lv:private")
+    assert board.transfer.reserved() == 0 && board.writer.files.is_empty()
+    assert !stage_external(mut board.transfer, mut board.writer, board.wire, "11", "permit", "text/plain", "Finch", 7)
+}
+
+test "the native LiveView client submits a verified external object and sees the saved sighting" {
+    let board = mount("private", "csrf", "ticket", true, true, true)?
+    let client = phxview.TestClient.new("private")?
+    let upload = direct_offer(mut board, mut client)?
+    let (_, details) = upload.provider(client, 11)?
+    let permit = details.get("permit")?.as_str() ?? fail pulse.Error.InvalidToken
+    assert stage_external(mut board.transfer, mut board.writer, board.wire, "11", permit, "text/plain", "Finch", 3)
+    let progress = upload.progress(client, 11)?
+    let _ = file_packet_test(mut board, mut client, progress, 4)?
+    assert board.log.state().items.len() == 3
+    let submit = client.submit_form("import")?
+    let _ = file_packet_test(mut board, mut client, submit, 5)?
+    let saved = client.markup("bird-4") ?? fail pulse.Error.MissingKey
+    assert saved.contains("Finch") && board.log.state().items.len() == 4
+    assert board.transfer.reserved() == 0 && board.writer.files.is_empty()
+}
+
+test "an external upload with an unknown browser type checks the HTTP default and validates on submit" {
+    let board = mount("private", "csrf", "ticket", true, true, true)?
+    let client = phxview.TestClient.new("private")?
+    let upload = direct_offer(mut board, mut client, "")?
+    assert !stage_external(mut board.transfer, mut board.writer, board.wire, "11", "permit", "text/plain", "Finch", 3)
+    assert board.writer.files.is_empty()
+    // An empty list can finish transfer but cannot publish a sighting.
+    assert stage_external(mut board.transfer, mut board.writer, board.wire,
+        "11", "permit", "application/octet-stream", "     ", 4)
+    let progress = upload.progress(client, 11)?
+    let _ = file_packet_test(mut board, mut client, progress, 5)?
+    let submit = client.submit_form("import")?
+    let _ = file_packet_test(mut board, mut client, submit, 6)?
+    assert board.log.state().items.len() == 3 && !board.log.state().model.import_box.issue.is_empty()
+    assert board.transfer.reserved() == 0 && board.writer.files.is_empty()
+}
+
+test "a browser error on the second upload discards a staged sibling and both permits" {
+    let board = mount("private", "csrf", "ticket", true, true, true)?
+    let client = phxview.TestClient.new("private")?
+    let _ = client.accept(channels.Join { accept: true, response: board.wire.join_payload(board.log)? })?
+    let a = pulse.File { name: "a.txt", media: "text/plain", size: 5 }
+    let b = pulse.File { name: "b.txt", media: "text/plain", size: 5 }
+    let (upload, first) = client.select_files("import", "sightings", [(11, a), (12, b)])?
+    let _ = file_packet_test(mut board, mut client, first, 1)?
+    assert (try upload.client_error(client, 12)) is .Err(.InvalidTicket)
+    let preflight = upload.preflight(client)?
+    let response = file_packet_test(mut board, mut client, preflight, 2, ["one", "two"])?
+    upload.accept(client, response)?
+    assert stage_external(mut board.transfer, mut board.writer, board.wire, "11", "one", "text/plain", "Finch", 3)
+    assert board.writer.files.len() == 1 && board.transfer.reserved() == 10
+    let error = upload.client_error(client, 12, "private provider detail")?
+    assert error.topic == "lv:private" && error.event == "progress"
+    assert error.payload.get("entry_ref")?.as_str() == .Some("12")
+    assert error.payload.get("cid")?.as_u64() == client.id("upload")
+    assert error.payload.get("progress")?.get("error")?.as_str() == .Some("private provider detail")
+    let _ = file_packet_test(mut board, mut client, error, 4)?
+    let current = client.markup("upload") ?? fail pulse.Error.MissingKey
+    assert current.contains("Storage unavailable") && !current.contains("private provider detail")
+    assert board.transfer.reserved() == 0 && board.writer.files.is_empty()
+    assert !stage_external(mut board.transfer, mut board.writer, board.wire, "12", "two", "text/plain", "Heron", 5)
+    assert board.log.state().items.len() == 3 && verified(board)?
+}

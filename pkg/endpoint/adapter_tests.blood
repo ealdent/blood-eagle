@@ -1,0 +1,128 @@
+namespace endpoint
+
+priv fn table() -> Vec<routes.Route> {
+    [routes.Route {
+        id: 30, method: .Get, pattern: "/test/{name}", handler: "echo",
+        middleware: ["mark", "block"],
+    }]
+}
+
+priv layer Example: Site {
+    fn enter(step: str, req: http.Request, mut tx: Exchange) -> bool {
+        if step == "block" && (req.param(0) ?? "") == "stop" {
+            tx.reject(http.Response.status(403))
+            return false
+        }
+        true
+    }
+    fn handle(_route: routes.Route, req: http.Request, mut tx: Exchange) {
+        tx.response = http.Response.ok(req.param(0) ?? "")
+    }
+    fn leave(step: str, mut tx: Exchange) {
+        tx.response = tx.response.with_added_header("X-Step", step)
+    }
+}
+
+test "adapter observes misses and unwinds an early response" {
+    provide { Example, Silent, Adapter(table()) } {
+        let first = http.call(.Get, "/test/river")
+        assert first.status == 200
+        assert (std.bytes.to_str(first.body.as_bytes()) ?? "") == "river"
+        assert first.header("X-Request-Id") == .Some("1")
+        let rejection = http.call(.Get, "/test/stop")
+        assert rejection.status == 403
+        assert rejection.headers.contains("X-Step: block\r\nX-Step: mark\r\n")
+        let missing = http.call(.Get, "/no")
+        assert missing.status == 404
+        assert missing.header("X-Step") == .None
+        assert missing.header("X-Request-Id") == .Some("3")
+    }
+}
+
+priv layer RouteErrors: Site {
+    fn handle(_route: routes.Route, _req: http.Request, mut tx: Exchange) {
+        tx.response = http.Response.no_content()
+    }
+    fn unmatched(_req: http.Request, mut tx: Exchange) {
+        tx.stage = "not_found"
+        tx.response = http.Response.status_json(tx.response.status)
+    }
+}
+
+test "custom unmatched replies keep the request ID and allowed methods" {
+    provide { RouteErrors, Silent, Adapter(table()) } {
+        let missing = http.call(.Get, "/unknown")
+        assert missing.status == 404 && missing.content_type.starts_with("application/json")
+        assert missing.header("X-Request-Id") == .Some("1")
+        let wrong = http.call(.Post, "/test/river")
+        assert wrong.status == 405 && wrong.content_type.starts_with("application/json")
+        assert (wrong.header("Allow") ?? "").contains("GET")
+        assert wrong.header("X-Request-Id") == .Some("2")
+    }
+}
+
+priv layer Clocked(expect: Option<u64>): Observer {
+    fn now_ns() -> u64 { 280550000 }
+    fn finish(event: Event) {
+        assert event.elapsed_ns == 0
+        assert event.worker_delay_ms == expect
+    }
+}
+
+priv fn timed_dispatch(stamp: u64) needs { Application } {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")
+    let scan: u64 = 0
+    let .Whole { req } = http.next_request(rx.view_of(), mut scan, 512) else { assert false; return }
+    let request = http.Request.from_wire(req, move rx)
+    let answer = dispatch_worker(request, stamp)
+    assert answer.header("X-Request-Id") == .Some("1")
+}
+
+test "worker delay keeps millisecond resolution and omits missing or reversed timestamps" {
+    provide { Example, Clocked(.Some(174)), SharedSite(table()) } { timed_dispatch(106000000) }
+    provide { Example, Clocked(.Some(0)), SharedSite(table()) } { timed_dispatch(280000000) }
+    provide { Example, Clocked(.None), SharedSite(table()) } { timed_dispatch(0) }
+    provide { Example, Clocked(.None), SharedSite(table()) } { timed_dispatch(281000000) }
+}
+
+priv layer Finalize: Site needs { Site } {
+    fn before_send(_req: http.Request, mut tx: Exchange) {
+        assert tx.stage != "sent"
+        assert tx.response.header("X-Request-Id").is_none()
+        if tx.response.status == 403 {
+            assert tx.response.headers.contains("X-Step: block\r\nX-Step: mark\r\n")
+            tx.response = http.Response.text(401, "denied")
+        } else {
+            assert tx.response.status == 405
+            tx.response = http.Response.text(405, "method")
+        }
+        tx.stage = "sent"
+        tx.response = tx.response.with_header("X-Request-Id", "overridden")
+    }
+    ..
+}
+
+priv layer FinalObserver: Observer {
+    fn finish(event: Event) {
+        assert event.stage == "sent" && event.response_bytes == 6
+        if event.request_id == 1 {
+            assert event.status == 401 && event.failure == .Some(.Rejected(403))
+        } else {
+            assert event.request_id == 2 && event.status == 405 && event.failure == .Some(.Routing(405))
+        }
+        let decoded = std.json.decode<Event>(std.json.encode(event)) ?? { assert false; return }
+        assert decoded.failure == event.failure && decoded.status == event.status
+    }
+}
+
+test "final hook runs once after unwind and before measurement, Allow and request ID" {
+    provide { Example, Finalize, FinalObserver, Adapter(table()) } {
+        let rejected = http.call(.Get, "/test/stop")
+        assert rejected.status == 401 && rejected.header("X-Request-Id") == .Some("1")
+        assert !rejected.headers.contains("overridden")
+        let wrong = http.call(.Post, "/test/river")
+        assert wrong.status == 405 && (wrong.header("Allow") ?? "").contains("GET")
+        assert wrong.header("X-Request-Id") == .Some("2") && !wrong.headers.contains("overridden")
+    }
+}

@@ -1,0 +1,119 @@
+namespace channels
+
+priv fn begin_task(name: str, ttl_ms: u64) -> LeaseRequest {
+    .Track { topic: "room:1", entry: Tracking { key: name.clone() }, ttl_ms }
+}
+
+priv fn task_fields(state: str) -> Map<str, std.json.Value> {
+    let fields: Map<str, std.json.Value> = Map.new()
+    fields.insert("state", .Str { value: state.clone() })
+    fields
+}
+
+test "task tracking shares public keys without changing socket membership or accepting a stale renewal" {
+    provide { Rooms } {
+        let h = Hub.new(Limits { peers: 1 })
+        let issuer = LeaseIssuer { first: 1, second: 2 }
+        assert h.enable_leases(issuer, LeaseLimits { entries: 1 })
+        assert !h.enable_leases(issuer, LeaseLimits { entries: 1 })
+        assert h.watch_presence(PresenceWatch { topics: ["room:1"] })
+        let id = h.connect(Connect { target: "alex" })?
+        assert h.receive(id, JOIN_ROOM, false) == .Accepted
+        let _ = h.pop(id)
+        let _ = h.pop(id)
+        let _ = observed(mut h)
+        let .Tracked(lease) = h.lease(begin_task("alex", 100), 10)? else { assert false; return }
+        assert h.count() == 1 && h.members("room:1").len() == 1 && !h.connected(lease.ticket())
+        assert h.presence_by_key("room:1", "alex").metas.len() == 2
+        assert h.until_expiry(10) == 100_000_000
+        assert next_text(mut h, id).contains("presence_diff")
+        let initial = observed(mut h)
+        assert initial.len() == 1 && initial[0].joins == 1 && initial[0].leaves == 0
+        assert h.lease(.Renew { lease, ttl_ms: 500 }, 109)? is .Renewed
+        assert h.pop(id).is_none() && !h.has_presence_events()
+        h.expire_leases(110)
+        assert h.lease_stats().active == 1 && h.lease_stats().renewed == 1
+        assert h.lease(.Update { lease, meta: task_fields("busy"), ttl_ms: 100 }, 200)? is .Updated
+        let update = next_text(mut h, id)
+        assert update.contains("busy") && update.contains("phx_ref_prev")
+        let changed = observed(mut h)
+        assert changed.len() == 1 && changed[0].joins == 1 && changed[0].leaves == 1
+        assert (try h.lease(.Renew { lease, ttl_ms: 1 }, 300)).err() == .Some(.Stale)
+        assert h.presence_by_key("room:1", "alex").metas.len() == 1
+        assert next_text(mut h, id).contains("busy")
+        let .Tracked(next) = h.lease(begin_task("alex", 10), 301)? else { assert false; return }
+        assert next.ticket() != lease.ticket()
+        assert (try h.lease(.Untrack(lease), 301)).err() == .Some(.Stale)
+        assert h.disconnect(id)
+        assert h.presence_by_key("room:1", "alex").metas.len() == 1
+        assert h.lease(.Untrack(next), 302)? is .Untracked
+        assert h.presence_state("room:1").is_empty()
+        let stats = h.lease_stats()
+        assert stats.released == 1 && stats.expired == 1 && stats.active == 0 && stats.bytes == 0
+    }
+}
+
+test "task leases reserve count and bytes atomically, refuse cross-owner handles and preserve earlier metadata" {
+    let h = Hub.new(Limits {})
+    let config = LeaseLimits { entries: 2, bytes: 24 }
+    let issuer = LeaseIssuer { first: 1, second: 2 }
+    assert (try h.lease(begin_task("alex", 1), 0)).err() == .Some(.Disabled)
+    assert !h.enable_leases(issuer, LeaseLimits {})
+    assert !h.enable_leases(issuer, LeaseLimits { entries: 4097 })
+    assert !h.enable_leases(issuer, LeaseLimits { entries: 1, bytes: 0 })
+    assert !h.enable_leases(issuer, LeaseLimits { entries: 1, batch: 0 })
+    assert !h.enable_leases(LeaseIssuer { first: 0, second: 0 }, config)
+    assert h.enable_leases(issuer, config)
+    assert (try h.lease(begin_task("alex", 0), 0)).err() == .Some(.Invalid)
+    assert (try h.lease(begin_task("alex", 86_400_001), 0)).err() == .Some(.Invalid)
+    assert (try h.lease(begin_task("alex", 10), std.u64.MAX)).err() == .Some(.Invalid)
+    let .Tracked(first) = h.lease(begin_task("alex", 100), 0)? else { assert false; return }
+    let .Tracked(second) = h.lease(begin_task("alex", 100), 0)? else { assert false; return }
+    assert h.lease_stats().bytes == 24
+    assert (try h.lease(begin_task("c", 30), 3)).err() == .Some(.Capacity)
+    let reserved = task_fields("x")
+    reserved.insert("phx_ref", .Null)
+    assert (try h.lease(.Update { lease: first, meta: move reserved, ttl_ms: 1 }, 4)).err() == .Some(.Invalid)
+    assert (try h.lease(.Update { lease: first, meta: task_fields("x"), ttl_ms: 1 }, 4)).err() == .Some(.Capacity)
+    assert (try h.lease(.Update { lease: first, meta: task_fields("huge"), ttl_ms: 1 }, 4)).err() == .Some(.TooLarge)
+    assert h.until_expiry(4) == 96_000_000 && h.lease_stats().bytes == 24
+    assert !std.json.encode(h.presence_state("room:1")).contains("state")
+    let other = Hub.new(Limits {})
+    assert other.enable_leases(LeaseIssuer { first: 2, second: 1 }, config)
+    let _ = other.lease(begin_task("amy", 100), 0)?
+    assert (try other.lease(.Untrack(first), 1)).err() == .Some(.Stale)
+    assert h.lease(.Untrack(second), 8)? is .Untracked
+    assert h.lease(.Update { lease: first, meta: task_fields("x"), ttl_ms: 1 }, 8)? is .Updated
+    assert h.lease_stats().bytes == 23
+    h.expire_leases(9)
+    assert h.lease_stats().active == 0 && h.lease_stats().bytes == 0
+}
+
+test "an owner snapshot includes tasks and timer batches propagate final departures to observers and replicas" {
+    let h = Hub.new(Limits {})
+    let peer = Hub.new(Limits {})
+    assert h.replicate(1, 11) && peer.replicate(2, 22)
+    assert h.enable_leases(LeaseIssuer { first: 1, second: 2 }, LeaseLimits { entries: 3, batch: 1 })
+    assert h.watch_presence(PresenceWatch { topics: ["room:1"] })
+    for _ in 0..2 { let _ = h.lease(begin_task("batch", 5), 10)? }
+    let _ = h.lease(begin_task("batch", 10), 10)?
+    assert h.attach(2, 22) && peer.attach(1, 11)
+    transfer(mut peer, 1, 11, h.local_snapshot() ?? [])
+    assert peer.presence_by_key("room:1", "batch").metas.len() == 3
+    assert h.count() == 0 && observed(mut h).len() == 3
+    h.expire_leases(15)
+    assert h.lease_stats().active == 2 && h.until_expiry(15) == 0
+    h.expire_leases(15)
+    assert h.lease_stats().active == 1 && h.until_expiry(15) == 5_000_000
+    transfer(mut peer, 1, 11, h.publications() ?? [])
+    assert peer.presence_by_key("room:1", "batch").metas.len() == 1
+    h.close_leases()
+    h.close_leases()
+    assert (try h.lease(begin_task("late", 100), 15)).err() == .Some(.Disabled)
+    transfer(mut peer, 1, 11, h.publications() ?? [])
+    assert peer.presence_state("room:1").is_empty()
+    let gone = observed(mut h)
+    assert gone.len() == 3 && gone[2].state == "{}"
+    assert h.lease_stats().expired == 2 && h.lease_stats().discarded == 1
+    assert h.until_expiry(20) == std.u64.MAX
+}

@@ -1,0 +1,189 @@
+/// Edits for named visible controls. Read defaults, hidden inputs,
+/// choices and submit buttons from the last server render.
+namespace phxview
+
+@derive(Eq, Show)
+pub enum TestFormError {
+    MissingForm, DuplicateId, MalformedMarkup, UnsupportedControl,
+    Unavailable { name: str }, InvalidChoice { name: str },
+    InvalidSubmitter, StaleDraft,
+}
+
+/// Edits use rendered names, including any brackets. Supply one pair per
+/// selected option or repeated input. Clear a checkbox or multi-select
+/// by name. Choose one submitter by name and value, HTML ID or query.
+/// An explicit touched list replaces the default focus history inferred
+/// from the edits. The field initiating a change still counts as used.
+pub struct FormFill {
+    pub values: Vec<(str, str)> = []
+    pub clear: Vec<str> = []
+    pub submitter: Option<(str, str)> = .None
+    pub submitter_id: str = ""
+    pub submitter_query: Option<ElementQuery> = .None
+    pub touched: Option<Vec<str>> = .None
+}
+
+priv fn has_submitter(edits: FormFill) -> bool {
+    edits.submitter.is_some() || !edits.submitter_id.is_empty() || edits.submitter_query.is_some()
+}
+
+priv fn submitter_query(edits: FormFill, live: bool) -> Option<view ElementQuery> from { edits } fails { TestFormError } {
+    let .Some(query) = edits.submitter_query else { return .None }
+    if edits.submitter.is_some() || !edits.submitter_id.is_empty() ||
+        (query.tag != "button" && query.tag != "input") ||
+        (!live && (!query.component.is_empty() || !query.row.is_empty())) { fail .InvalidSubmitter }
+    check_query(query) ?? fail TestFormError.InvalidSubmitter
+    .Some(query)
+}
+
+priv fn choose_values(
+    mut input: FormControl, values: [str], mut taken: [bool],
+) {
+    for i in 0..input.choices.len() {
+        input.choices[i].selected = false
+        if input.choices[i].disabled { continue }
+        for j in 0..values.len() {
+            if !taken[j] && input.choices[i].value == values[j] {
+                taken[j] = true
+                input.choices[i].selected = true
+                break
+            }
+        }
+    }
+}
+
+/// Repeated text inputs take values in document order. Checkboxes
+/// and selects emit the chosen options in their rendered order.
+priv fn fill_named(
+    mut scan: FormScan, name: str, values: [str],
+) fails { TestFormError } {
+    let taken = Vec.with_capacity<bool>(values.len())
+    for _ in 0..values.len() { taken.push(false) }
+    let count = 0u64
+    let previous: Option<InputKind> = .None
+    for i in 0..scan.inputs.len() {
+        if scan.inputs[i].name != name || !can_fill(scan.inputs[i]) { continue }
+        let kind = scan.inputs[i].kind
+        if previous.is_some() && (previous != .Some(kind) || kind == .Select || kind == .Multiple) {
+            fail .InvalidChoice { name: name.clone() }
+        }
+        previous = .Some(kind)
+        if kind == .Text {
+            if count >= values.len() { fail .InvalidChoice { name: name.clone() } }
+            scan.inputs[i].choices[0].value = values[count].clone()
+            taken[count] = true
+        } else {
+            if (kind == .Radio || kind == .Select) && values.len() != 1 {
+                fail .InvalidChoice { name: name.clone() }
+            }
+            choose_values(mut scan.inputs[i], values, mut taken.view_of_mut())
+        }
+        count += 1
+    }
+    if count == 0 { fail .Unavailable { name: name.clone() } }
+    for used in taken { if !used { fail .InvalidChoice { name: name.clone() } } }
+}
+
+priv fn touchable(scan: FormScan, name: str) -> u64 fails { TestFormError } {
+    for i in 0..scan.inputs.len() {
+        if scan.inputs[i].name == name && can_fill(scan.inputs[i]) { return i }
+    }
+    fail .Unavailable { name: name.clone() }
+}
+
+priv fn fill_controls(mut scan: FormScan, edits: FormFill) fails { TestFormError } {
+    if scan.form.is_none() { fail .MissingForm }
+    if edits.submitter_query.is_some() && scan.matches != 1 { fail .InvalidSubmitter }
+    if scan.owners.get_view_str(scan.id) == .Some("!") { fail .DuplicateId }
+    let updates = Map.new<str, Vec<str>>()
+    for (name, value) in edits.values {
+        let i = updates.ensure_str(name, [])
+        let values = updates.values_view_mut()
+        values[i].push(value.clone())
+    }
+    for name in edits.clear {
+        if updates.contains_str(name) { fail .InvalidChoice { name: name.clone() } }
+        updates.insert_str_view(name, [])
+    }
+    for i in 0..updates.len() {
+        fill_named(mut scan, updates.keys_view()[i], updates.values_view()[i].view_of())?
+    }
+    if edits.touched is .Some(names) {
+        for name in names { let _ = touchable(scan, name)? }
+    }
+    if edits.submitter.is_none() && edits.submitter_id.is_empty() { return }
+    if !edits.submitter_id.is_empty() {
+        if edits.submitter.is_some() { fail .InvalidSubmitter }
+        if scan.owners.get_view_str(edits.submitter_id) == .Some("!") { fail .DuplicateId }
+    }
+    let found = false
+    for i in 0..scan.inputs.len() {
+        if scan.inputs[i].kind != .Submit { continue }
+        if edits.submitter is .Some((name, value)) {
+            if name.is_empty() || scan.inputs[i].name != name || scan.inputs[i].choices[0].value != value { continue }
+        } else if form_attr(scan.inputs[i].tag, "id") != edits.submitter_id { continue }
+        if found { fail .InvalidSubmitter }
+        scan.inputs[i].choices[0].selected = true
+        found = true
+    }
+    if !found { fail .InvalidSubmitter }
+}
+
+/// LiveSocket inserts the marker immediately before the final named
+/// segment, retaining a trailing array suffix.
+priv fn unused_key(name: str) -> str {
+    let end = if name.ends_with("[]") { name.len() - 2 } else { name.len() }
+    if end > 0 && name.byte(end - 1) == ']' { end -= 1 }
+    let start = end
+    while start > 0 && name.byte(start - 1) != '[' && name.byte(start - 1) != ']' { start -= 1 }
+    if start == end { return name.clone() }
+    "${name[0..start]}_unused_${name[start..]}"
+}
+
+priv fn unused_controls(scan: FormScan, edits: FormFill, changed: str) -> Set<str> {
+    let unused = Set.new<str>()
+    if scan.form is .Some(form) && has_attr(form, "phx-no-unused-field") { return unused }
+    for input in scan.inputs {
+        if input.kind != .Hidden && input.kind != .Submit { let _ = unused.insert_str_view(input.name) }
+    }
+    for input in scan.inputs {
+        if has_attr(input.tag, "phx-no-unused-field") { let _ = unused.remove(input.name) }
+    }
+    if edits.touched is .Some(names) {
+        for name in names { let _ = unused.remove(name) }
+    } else {
+        for (name, _) in edits.values { let _ = unused.remove(name) }
+        for name in edits.clear { let _ = unused.remove(name) }
+    }
+    if !changed.is_empty() { let _ = unused.remove(changed) }
+    unused
+}
+
+@derive(Copy, Eq)
+priv enum FormTransport { Connected, Recovery, Native }
+
+priv fn successful(
+    scan: FormScan, unused: Set<str>, only: str = "", transport: FormTransport = .Connected,
+) -> Vec<(str, str)> {
+    let values: Vec<(str, str)> = []
+    // LiveSocket clones the old form and appends externally associated
+    // controls for recovery. Ordinary submissions use document order.
+    let recovery = transport == .Recovery
+    let passes = if recovery { 2u64 } else { 1u64 }
+    for pass in 0..passes {
+        for input in scan.inputs {
+            if recovery && has_attr(input.tag, "form") != (pass == 1) { continue }
+            if input.name.is_empty() || (!only.is_empty() && input.name != only) { continue }
+            // LiveSocket calls FormData.delete for every File entry.
+            // This also drops text controls sharing a file field's name.
+            if transport != .Native && scan.file_names.contains_str(input.name) { continue }
+            for choice in input.choices {
+                if choice.selected && !choice.disabled {
+                    if unused.contains_str(input.name) { values.push((unused_key(input.name), "")) }
+                    values.push((input.name.clone(), choice.value.clone()))
+                }
+            }
+        }
+    }
+    values
+}

@@ -1,0 +1,99 @@
+namespace channelwork
+
+priv fn stop_on_notice(_who: channels.Recipient, event: channels.Message) -> channels.Outgoing {
+    if event.event == "done" { .Close } else { .Rejoin }
+}
+
+priv layer Watching: channels.SocketHandler {
+    fn connect(req: channels.Connect) -> Option<str> { .Some(req.target.clone()) }
+    fn join(_peer: u64, _identity: str, _message: channels.Message) -> channels.Join {
+        let policy = channels.Intercept { events: ["done", "reset"], handle: stop_on_notice }
+        channels.Join { accept: true, intercept: .Some(move policy) }
+    }
+    fn handle(_peer: u64, _identity: str, _message: channels.Message) -> channels.Action { channels.Action {} }
+    fn leave(_peer: u64, _identity: str, _topic: str) {}
+}
+
+priv fn completed_event(pool: Pool, job: Job, move action: channels.Action) {
+    let outcome = Finished { generation: job_key(job), result: .Ready(move action) }
+    assert pool.done.try_send(move outcome).is_ok()
+}
+
+test "an outgoing stop cancels waiting jobs and fences the worker across reused join references" {
+    let pool = Pool.new(Config {
+        workers: 3, max_in_flight: 3, per_channel: 2, per_peer: 3,
+        max_input_bytes: 8192, events: ["lookup"],
+    })?
+    defer pool.release()
+    provide { std.sys.Clock.Test, Watching, channels.Guard.Allow } { cancel_on_stop(pool)? }
+}
+
+priv fn cancel_on_stop(pool: Pool) needs { channels.SocketHandler, channels.Guard, std.sys.Clock }
+    fails { channels.Access, channels.Invalid } {
+    let hub = channels.Hub.new(channels.Limits {})
+    provide { Dispatch(pool) } {
+        let id = hub.connect(channels.Connect { target: "user" })?
+        let first_join = r#"["1","1","room:local","phx_join",{}]"#
+        assert hub.receive(id, first_join, false) == .Accepted
+        assert hub.receive(id, r#"["2","2","side","phx_join",{}]"#, false) == .Accepted
+        assert hub.pop(id).is_some() && hub.pop(id).is_some()
+        let lookup = r#"["1","a","room:local","lookup",{}]"#
+        assert hub.receive(id, lookup, false) == .Accepted
+        assert hub.receive(id, r#"["1","b","room:local","lookup",{}]"#, false) == .Accepted
+        assert hub.receive(id, r#"["2","s","side","lookup",{}]"#, false) == .Accepted
+        let .Ok(.Channel(old)) = pool.ready.try_recv() else { assert false; return }
+        let .Ok(.Channel(side)) = pool.ready.try_recv() else { assert false; return }
+        let ctx = Context { peer: id, generation: job_key(old), deadline_ms: old.deadline_ms, state: pool.state.share() }
+        defer { release_registry(move ctx.state) }
+        let before = pool.stats()
+        assert !ctx.cancelled() && before.pending == 3 && before.input_bytes > 0
+        assert hub.publish("room:local", .None, channels.Push { event: "reset" })?.filtered == 1
+        assert ctx.cancelled() && pool.stats().cancelled == 2 && pool.stats().pending == 2
+        assert pool.stats().input_bytes < before.input_bytes && pool.ready.try_recv().is_err()
+        assert packet_text(mut hub, id).contains("phx_error") && hub.pop(id).is_none()
+        assert hub.receive(id, first_join, false) == .Accepted && hub.pop(id).is_some()
+        assert hub.receive(id, lookup, false) == .Accepted
+        let .Ok(.Channel(fresh)) = pool.ready.try_recv() else { assert false; return }
+        assert job_key(old) != job_key(fresh) && pool.stats().pending == 3
+        completed_event(pool, old, channels.Action {
+            reply: .Error(channels.Payload.empty()), close: true, broadcasts: [channels.Push { event: "done" }],
+        })
+        completed_event(pool, side, channels.Action { reply: .Ok(channels.Payload.empty()) })
+        completed_event(pool, fresh, channels.Action { reply: .Ok(channels.Payload.empty()) })
+        let _ = harvest(pool, mut hub, 1)
+        assert packet_text(mut hub, id) == r#"["2","s","side","phx_reply",{"status":"ok","response":{}}]"#
+        assert packet_text(mut hub, id) == r#"["1","a","room:local","phx_reply",{"status":"ok","response":{}}]"#
+        assert hub.pop(id).is_none() && hub.joined(id, "room:local") && hub.joined(id, "side")
+        let after = pool.stats()
+        assert after.pending == 0 && after.input_bytes == 0 && after.cancelled == 2 && after.completed == 2
+        assert pool.ready.try_recv().is_err() && hub.retire(id)
+    }
+}
+
+test "an outgoing stop inside a completing action keeps its reply and releases the waiting job once" {
+    let pool = Pool.new(Config { workers: 1, max_in_flight: 2, per_channel: 2 })?
+    defer pool.release()
+    provide { std.sys.Clock.Test, Watching, channels.Guard.Allow } { stop_on_result(pool)? }
+}
+
+priv fn stop_on_result(pool: Pool) needs { channels.SocketHandler, channels.Guard, std.sys.Clock }
+    fails { channels.Access } {
+    let hub = channels.Hub.new(channels.Limits {})
+    provide { Dispatch(pool) } {
+        let id = hub.connect(channels.Connect { target: "user" })?
+        assert hub.receive(id, r#"["1","1","room","phx_join",{}]"#, false) == .Accepted && hub.pop(id).is_some()
+        assert hub.receive(id, r#"["1","a","room","lookup",{}]"#, false) == .Accepted
+        assert hub.receive(id, r#"["1","b","room","lookup",{}]"#, false) == .Accepted
+        let .Ok(.Channel(job)) = pool.ready.try_recv() else { assert false; return }
+        completed_event(pool, job, channels.Action {
+            reply: .Ok(channels.Payload.empty()), broadcasts: [channels.Push { event: "done" }],
+        })
+        let _ = harvest(pool, mut hub, 1)
+        assert packet_text(mut hub, id) == r#"["1","a","room","phx_reply",{"status":"ok","response":{}}]"#
+        assert packet_text(mut hub, id).contains("phx_close") && hub.pop(id).is_none()
+        assert hub.connected(id) && !hub.joined(id, "room") && hub.departures() == 1
+        let after = pool.stats()
+        assert after.pending == 0 && after.completed == 1 && after.cancelled == 1
+        assert pool.ready.try_recv().is_err() && hub.retire(id)
+    }
+}

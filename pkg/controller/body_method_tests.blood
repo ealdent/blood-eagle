@@ -1,0 +1,146 @@
+namespace controller
+
+priv layer BodyOnly(limits: Limits): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/orders/{id}", 1)?
+        b.add(.Put, "/orders/{id}", 2)?
+        b.add(.Get, "/orders/{id}", 3)?
+        b.add(.Patch, "/orders/{id}", 4)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let body = try { body_params(req, limits)? } catch {
+            err => return http.Response.empty(err.status()),
+        }
+        if !body.query.pairs.is_empty() || !body.path.pairs.is_empty() { return http.Response.empty(500) }
+        let selected = try { body.body_method(req.method())? } catch {
+            err => return http.Response.empty(err.status()),
+        }
+        let field = body.csrf_field() ?? return http.Response.empty(400)
+        let has_field = if field.is_some() { "field" } else { "none" }
+        http.Response.text(200, "$has_field/${http.method_name(selected)}")
+    }
+}
+
+test "JSON method selection is opt-in and independent of query, path and headers" {
+    let json = "Content-Type: application/json"
+    let path = "/orders/put?_method=delete&_csrf_token=x&mode="
+    provide { BodyOnly(Limits {}) } {
+        let patch = http.call(.Post, path, "$json\r\nX-HTTP-Method-Override: DELETE",
+            r#"{"_method":"pAtCh","_csrf_token":"value","units":7}"#)
+        assert std.bytes.eq(patch.body.as_bytes(), "field/PATCH")
+        let native = http.call(.Put, path, json, r#"{"_method":"delete"}"#)
+        assert std.bytes.eq(native.body.as_bytes(), "none/PUT")
+        let empty = http.call(.Post, path)
+        assert std.bytes.eq(empty.body.as_bytes(), "none/POST")
+        let read = http.call(.Get, path)
+        assert std.bytes.eq(read.body.as_bytes(), "none/GET")
+        let local = http.call(.Post, path, json, r#"{"order":{"_method":"put"}}"#)
+        assert std.bytes.eq(local.body.as_bytes(), "none/POST")
+        for plain in ["[]", "false", r#"{"_method":"post"}"#] {
+            assert std.bytes.eq(http.call(.Post, path, json, plain).body.as_bytes(), "none/POST")
+        }
+        let vendor = http.call(.Post, path, "Content-Type: application/vnd.shelf+json",
+            r#"{"_method":"DELETE"}"#)
+        assert std.bytes.eq(vendor.body.as_bytes(), "none/DELETE")
+        for invalid in ["application/+json", "application/json,application/vendor+json", "application/bad +json"] {
+            assert http.call(.Post, path, "Content-Type: $invalid", "{}").status == 415
+        }
+        for bad in [r#"{"_method":null}"#, r#"{"_method":4}"#, r#"{"_method":["put"]}"#,
+            r#"{"_method":"GET"}"#, r#"{"_method":"put","_method":"delete"}"#,
+            r#"{"_method":"delete","_method[]":"patch"}"#, r#"{"_csrf_token":true}"#] {
+            assert http.call(.Post, path, json, bad).status == 400
+        }
+        assert http.call(.Post, path, "", "{}").status == 415
+        assert http.call(.Post, path, "$json\r\n$json", "{}").status == 400
+        assert http.call(.Post, path, "Content-Type: text/plain", "{}").status == 415
+    }
+    provide { BodyOnly(Limits { bytes: 18, fields: 1 }) } {
+        let ok = http.call(.Post, path, json, r#"{"_method":"put"}"#)
+        assert std.bytes.eq(ok.body.as_bytes(), "none/PUT")
+        assert http.call(.Post, path, json, r#"{"_method":"delete"}"#).status == 413
+    }
+    provide { BodyOnly(Limits { header_bytes: 10 }) } {
+        assert http.call(.Post, path, json, "{}").status == 413
+    }
+}
+
+test "decoded forms and body parameters obey the same method rules" {
+    let form = "Content-Type: application/x-www-form-urlencoded"
+    let part = "--x\r\nContent-Disposition: form-data; name=\"_method\""
+    let media = "Content-Type: multipart/form-data; boundary=x"
+    provide { BodyOnly(Limits {}) } {
+        let post = http.call(.Post, "/orders/1", form, "_method=PUT")
+        assert std.bytes.eq(post.body.as_bytes(), "none/PUT")
+        let multipart = http.call(.Post, "/orders/1", media, "$part\r\n\r\npatch\r\n--x--\r\n")
+        assert std.bytes.eq(multipart.body.as_bytes(), "none/PATCH")
+        assert http.call(.Post, "/orders/1", media, "$part; filename=\"f\"\r\n\r\nput\r\n--x--\r\n").status == 400
+        assert http.call(.Post, "/orders/1", form, "_method=patch&_method%5B%5D=put").status == 400
+    }
+    let compound = parse("_method=bad&_method=patch&_method%5B%5D=put")?
+    assert (try compound.form_method()) is .Err(.BadInput)
+    let duplicate = parse("_method=bad&_method=patch")?
+    assert (try duplicate.form_method()) is .Err(.Duplicate)
+    let data = ActionParams {
+        path: parse("_method=delete")?, query: parse("_method=patch")?,
+        form: parse("_method=put")?, limits: Limits {},
+    }
+    assert data.body_method(.Post)? == .Put
+    data.json = .Some(std.json.decode<std.json.Value>(r#"{"_method":"put"}"#)?)
+    assert (try data.body_method(.Post)) is .Err(.BadInput)
+    assert data.body_method(.Patch)? == .Patch
+}
+
+priv fn media_request(header: str, text: str) -> http.Request fails { std.NotFound } {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("POST / HTTP/1.1\r\nHost: desk.test\r\nContent-Type: $header\r\n")
+    raw.push_str("Content-Length: ${text.len()}\r\n\r\n$text")
+    let cursor = 0u64
+    let .Whole { req } = http.next_request(raw.view_of(), mut cursor, 4096) else { fail std.NotFound {} }
+    http.Request.from_wire(req, move raw)
+}
+
+// Keep the allocation assertion out of production request dispatch.
+@budget(max_heap_allocs: 0)
+priv fn wire_media(req: http.Request, strict: bool, expected: str) -> bool fails { Error } {
+    same_media(media_name(body_header(req, Limits {}, strict)?), expected)
+}
+
+test "checking a media type in place preserves the form and JSON reader contracts" {
+    let legacy = Limits { header_bytes: 1 }
+    let kind = "Application/X-Www-Form-Urlencoded ; charset=utf-8"
+    let request = media_request("$kind\r\nContent-Type: text/plain", "_method=patch")?
+    assert wire_media(request, false, "application/x-www-form-urlencoded")?
+    assert (try wire_media(request, true, "application/x-www-form-urlencoded")) is .Err(.Duplicate)
+    assert form(request, legacy)?.form_method()? == .Patch
+    assert ActionParams.new(request, Params {}, legacy)?.body_method(.Post)? == .Patch
+    assert (try body_params(request)) is .Err(.Duplicate)
+    assert (try form_data(request)) is .Err(.Duplicate)
+    assert (try form_method(request, legacy)) is .Err(.TooLarge)
+    let vendor = "APPLICATION/VND.DESK+JsOn ; charset=utf-8"
+    let json = media_request("$vendor\r\nContent-Type: application/json", "9")?
+    assert json_body<u64>(json)? == 9
+    assert ActionParams.new(json, Params {}, legacy)?.json.is_some()
+    assert (try body_params(json)) is .Err(.Duplicate)
+    let single = media_request(vendor, r#"{"_method":"put"}"#)?
+    assert wire_media(single, true, "application/vnd.desk+json")?
+    assert body_params(single)?.body_method(.Post)? == .Put
+    assert (try body_params(single, legacy)) is .Err(.TooLarge)
+    let payload = media_request("text/plain", "7")?
+    assert (try form(payload)) is .Err(.Unsupported)
+    assert (try json_body<u64>(payload)) is .Err(.Unsupported)
+}
+
+test "the entire Content-Type must be valid UTF-8, including ignored parameters" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("POST / HTTP/1.1\r\nHost: desk.test\r\nContent-Type: application/json;note=\"")
+    raw.push_byte(255)
+    raw.push_str("\"\r\nContent-Length: 1\r\n\r\n9")
+    let cursor = 0u64
+    let .Whole { req } = http.next_request(raw.view_of(), mut cursor, 4096) else { fail std.NotFound {} }
+    let request = http.Request.from_wire(req, move raw)
+    assert (try json_body<u64>(request)) is .Err(.Unsupported)
+    assert (try ActionParams.new(request, Params {})) is .Err(.Unsupported)
+    assert (try body_params(request)) is .Err(.BadInput)
+    assert (try form_data(request)) is .Err(.BadInput)
+}

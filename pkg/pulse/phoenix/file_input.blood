@@ -1,0 +1,314 @@
+/// One explicitly enabled LiveView file input. Keep transfer bytes in the
+/// owner, separate from immutable render state. Only FileState crosses into
+/// the renderer. Filenames and the browser's entry numbers are never paths.
+namespace phxview
+
+@derive(Eq, Show)
+pub struct FileState {
+    pub reference: str
+    pub entry: str = ""
+    pub file: Option<pulse.File> = .None
+    pub preflighted: bool = false
+    pub done: bool = false
+    pub received: u64 = 0
+}
+
+pub fn FileState.attrs(state: FileState, automatic: bool = false) -> html.Attrs {
+    let allowed = if state.preflighted { state.entry.clone() } else { "" }
+    let done = if state.done { state.entry.clone() } else { "" }
+    file_attrs(state.reference, FileRefs { active: state.entry.clone(), allowed, done }, automatic)
+}
+
+priv struct FileRefs {
+    active: str
+    allowed: str
+    done: str
+}
+
+priv fn file_attrs(reference: str, refs: FileRefs, automatic: bool) -> html.Attrs {
+    let attrs = html.Attrs.new().set("id", reference)
+        .data("phx-hook", "Phoenix.LiveFileUpload")
+        .data("phx-upload-ref", reference)
+        .data("phx-active-refs", refs.active)
+        .data("phx-preflighted-refs", refs.allowed)
+        .data("phx-done-refs", refs.done)
+    if automatic { attrs.data("phx-auto-upload", "true") } else { attrs }
+}
+
+pub struct FileInput {
+    priv root: str
+    priv state: FileState
+    priv data: pulse.Uploads
+    priv chunk_bytes: u64
+    priv timeout_ms: u64
+    priv peer: Option<u64> = .None
+    priv ticket: str = ""
+    priv joined: bool = false
+}
+
+pub fn FileInput.new(
+    root: str, reference: str, move limits: pulse.UploadLimits = pulse.UploadLimits {},
+) -> FileInput fails { pulse.UploadError } {
+    if !valid_root(root) || !valid_root(reference) || root == reference { fail .InvalidKey }
+    if limits.storage == .External { fail .InvalidLimits }
+    if limits.files != 1 || limits.chunk_bytes > 2147483647 || limits.idle_ms > 2147483647 { fail .InvalidLimits }
+    let chunk_bytes = limits.chunk_bytes
+    let timeout_ms = limits.idle_ms
+    FileInput {
+        root: root.clone(), state: FileState { reference: reference.clone() },
+        data: pulse.Uploads.new(move limits)?, chunk_bytes, timeout_ms,
+    }
+}
+
+pub fn FileInput.state(input: FileInput) -> view FileState { input.state }
+pub fn FileInput.reserved(input: FileInput) -> u64 { input.data.reserved() }
+
+priv fn clear_input(mut input: FileInput) {
+    input.peer = .None
+    input.ticket = ""
+    input.joined = false
+    input.state = FileState { reference: input.state.reference.clone() }
+}
+
+/// Bound an upload to the membership which selected it. A departed socket
+/// must not cancel a different connection's replacement.
+pub fn FileInput.cancel(mut input: FileInput, id: u64) -> bool {
+    if input.peer != .Some(id) { return false }
+    let _ = input.data.cancel(input.state.reference)
+    clear_input(mut input)
+    true
+}
+
+pub fn FileInput.prune(mut input: FileInput, now_ms: u64) -> bool {
+    if input.data.prune(now_ms) == 0 && (input.peer.is_none() || input.data.len() > 0) { return false }
+    clear_input(mut input)
+    true
+}
+
+priv fn file_metadata(entries: std.json.Value) -> (str, pulse.File) fails { Error } {
+    if !entries.is_array() || entries.len() != 1 { fail .InvalidMessage }
+    let entry = entries.at_view(0) ?? fail .InvalidMessage
+    entry_metadata(entry)?
+}
+
+priv fn check_entry_ref(raw: str) fails { Error } {
+    if raw.len() > 20 { fail .InvalidMessage }
+    let number = std.num.parse_u64(raw) ?? fail .InvalidMessage
+    if raw != "$number" { fail .InvalidMessage }
+}
+
+priv fn entry_metadata(entry: std.json.Value) -> (str, pulse.File) fails { Error } {
+    let raw = field(entry, "ref")?
+    check_entry_ref(raw)?
+    let size = entry.get_view("size") ?? fail .InvalidMessage
+    let count = size.as_u64() ?? fail .InvalidMessage
+    if count == 0 { fail .InvalidMessage }
+    let name = field(entry, "name")?
+    let media = field(entry, "type")?
+    (raw, pulse.File { name, media, size: count })
+}
+
+/// A browser change event reserves capacity before the upload channel opens.
+/// Authorize the event and form token before calling this method.
+pub fn FileInput.select(
+    mut input: FileInput, id: u64, event: Event, now_ms: u64,
+) fails { Error, pulse.UploadError } {
+    input.select_with(id, event, now_ms, { _ => () })?
+}
+
+/// Validate a replacement before reserving it. An existing selection by
+/// this peer is superseded, as for select. Repeated active entries are skips.
+pub fn FileInput.select_with(
+    mut input: FileInput, id: u64, event: Event, now_ms: u64,
+    validate: UploadEntry -> () from {} fails E,
+) fails { Error, pulse.UploadError, E } {
+    if event.kind != "form" || event.target.is_some() || event.uploads.len() != 1 { fail Error.InvalidMessage }
+    let entries = event.uploads.get_view(input.state.reference) ?? fail Error.InvalidMessage
+    let (entry, file) = file_metadata(entries)?
+    let _ = input.prune(now_ms)
+    if input.peer.is_some() {
+        if input.peer != .Some(id) { fail Error.InvalidMessage }
+        if input.state.entry == entry {
+            // Progress messages carry no file metadata. A replacement
+            // needs a fresh number or old reports would match it too.
+            let .Some(active) = input.state.file else { fail Error.InvalidMessage }
+            if active != file { fail Error.InvalidMessage }
+            return
+        }
+        let _ = input.cancel(id)
+    }
+    let raw = entries.at_view(0) ?? fail Error.InvalidMessage
+    let _ = input.data.begin_with(input.state.reference, file.clone(), now_ms, { reference, offered =>
+        validate(UploadEntry { reference, entry, file: offered, raw })?
+    })?
+    input.peer = .Some(id)
+    input.state.entry = move entry
+    input.state.file = .Some(move file)
+}
+
+priv fn owner_message(input: FileInput, id: u64, message: channels.Message, event: str) -> bool {
+    if input.peer != .Some(id) || message.topic != "lv:${input.root}" || message.event != event ||
+        message.binary.is_some() { return false }
+    if message.payload.get_view("cid") is .Some(cid) {
+        if !cid.is_null() { return false }
+    }
+    (field(message.payload, "ref") ?? "") == input.state.reference
+}
+
+pub struct UploadGrant {
+    priv reference: str
+    priv entry: str
+    priv ticket: str
+    priv chunk_bytes: u64
+    priv timeout_ms: u64
+}
+
+/// Issue a fresh, application-generated ticket for a matching preflight.
+/// Only the same authorized peer may present it on the upload topic.
+pub fn FileInput.allow(
+    mut input: FileInput, id: u64, message: channels.Message, ticket: str, now_ms: u64,
+) -> UploadGrant fails { Error, pulse.UploadError } {
+    if !owner_message(input, id, message, "allow_upload") || input.state.preflighted ||
+        ticket.is_empty() || ticket.len() > 256 { fail Error.InvalidMessage }
+    let entries = message.payload.get_view("entries") ?? fail Error.InvalidMessage
+    let (entry, file) = file_metadata(entries)?
+    if input.state.entry != entry || input.state.file != .Some(move file) { fail Error.InvalidMessage }
+    let _ = input.data.progress(input.state.reference, now_ms)?
+    input.ticket = ticket.clone()
+    input.state.preflighted = true
+    UploadGrant {
+        reference: input.state.reference.clone(), entry, ticket: ticket.clone(),
+        chunk_bytes: input.chunk_bytes, timeout_ms: input.timeout_ms,
+    }
+}
+
+priv fn with_diff(reply: std.json.Value) -> std.json.ObjectBuilder fails { Error } {
+    let diff = reply.get_view("diff") ?? fail .InvalidMessage
+    if !diff.is_object() || reply.len() != 1 { fail .InvalidMessage }
+    let out = std.json.object()
+    put(mut out, "diff", diff.to_owned())
+    out
+}
+
+/// Attach configuration and a single-use ticket to a rendered preflight.
+pub fn UploadGrant.reply(grant: UploadGrant, reply: std.json.Value) -> std.json.Value fails { Error } {
+    let entries = member(grant.entry, string(grant.ticket))
+    approved_uploads(reply, grant.reference, grant.chunk_bytes, grant.timeout_ms, move entries)?
+}
+
+priv fn approved_uploads(
+    reply: std.json.Value, reference: str, chunk_bytes: u64, timeout_ms: u64,
+    move entries: std.json.Value,
+) -> std.json.Value fails { Error } {
+    let out = with_diff(reply)?
+    let config = std.json.object()
+    put(mut config, "chunk_size", std.json.Value.from_u64(chunk_bytes))
+    put(mut config, "chunk_timeout", std.json.Value.from_u64(timeout_ms))
+    put(mut out, "ref", string(reference))
+    put(mut out, "config", config.finish())
+    put(mut out, "entries", move entries)
+    out.finish()
+}
+
+pub fn FileInput.reject(input: FileInput, reply: std.json.Value, reason: str) -> std.json.Value fails { Error } {
+    rejected_uploads(reply, input.state.reference, reason)?
+}
+
+priv fn rejected_uploads(reply: std.json.Value, reference: str, reason: str) -> std.json.Value fails { Error } {
+    let out = with_diff(reply)?
+    let errors = std.buf.new<std.json.Value>()
+    errors.push(pair(reference, string(reason)))
+    put(mut out, "entries", std.json.object().finish())
+    put(mut out, "error", .List { items: errors })
+    out.finish()
+}
+
+priv fn transfer_message(input: FileInput, id: u64, message: channels.Message) -> bool {
+    input.peer == .Some(id) && message.topic == "lvu:${input.state.entry}"
+}
+
+/// A join consumes the ticket. The caller must confirm that the same peer
+/// still holds the parent root membership before each channel operation.
+pub fn FileInput.join(
+    mut input: FileInput, id: u64, message: channels.Message, now_ms: u64,
+) fails { Error, pulse.UploadError } {
+    if !transfer_message(input, id, message) || message.event != "phx_join" || message.binary.is_some() ||
+        !input.state.preflighted || input.joined || input.ticket.is_empty() { fail Error.InvalidMessage }
+    let ticket = field(message.payload, "token")?
+    if ticket.len() != input.ticket.len() || !std.crypto.ct_eq(input.ticket, ticket) { fail Error.InvalidMessage }
+    let _ = input.data.progress(input.state.reference, now_ms)?
+    input.joined = true
+    input.ticket = ""
+}
+
+/// The stock channel sends binary chunks in order and waits for each
+/// acknowledgement. Calculate offsets from received bytes on the server.
+priv fn check_binary(
+    input: FileInput, id: u64, message: channels.Message,
+) fails { Error } {
+    if !transfer_message(input, id, message) || message.event != "chunk" || !input.joined {
+        fail .InvalidMessage
+    }
+}
+
+pub fn FileInput.chunk(
+    mut input: FileInput, id: u64, message: channels.Message, now_ms: u64,
+) -> pulse.Progress fails { Error, pulse.UploadError } {
+    check_binary(input, id, message)?
+    let .Some(bytes) = message.binary else { fail Error.InvalidMessage }
+    let progress = input.data.chunk(input.state.reference, input.state.received, bytes.view_of(), now_ms)?
+    input.state.received = progress.received
+    progress
+}
+
+/// Deliver a validated chunk to the application. The first argument
+/// identifies the browser entry within the active selection.
+pub fn FileInput.write_chunk(
+    mut input: FileInput, id: u64, message: channels.Message, now_ms: u64,
+    write: (str, pulse.File, u64, [u8]) -> () from {} fails E,
+) -> pulse.Progress fails { Error, pulse.UploadError, E } {
+    check_binary(input, id, message)?
+    let .Some(bytes) = message.binary else { fail Error.InvalidMessage }
+    let entry = input.state.entry
+    let progress = input.data.write_chunk(input.state.reference, input.state.received, bytes.view_of(), now_ms,
+        { _, file, offset, body => write(entry, file, offset, body)? })?
+    input.state.received = progress.received
+    progress
+}
+
+/// Client progress is a notification. Display only server-authoritative
+/// counts and never allow a forged completion report to release partial data.
+pub fn FileInput.progress(
+    mut input: FileInput, id: u64, message: channels.Message, now_ms: u64,
+) fails { Error, pulse.UploadError } {
+    let update = input.progress_event(id, message, now_ms)?
+    if !(update is .Update { .. }) { fail Error.InvalidMessage }
+}
+
+pub fn FileInput.consume<R>(
+    mut input: FileInput, id: u64, now_ms: u64, save: (pulse.File, [u8]) -> R fails E,
+) -> R fails { Error, pulse.UploadError, E } {
+    if input.peer != .Some(id) { fail Error.InvalidMessage }
+    if !input.state.done { fail pulse.UploadError.Incomplete }
+    let result = input.data.consume(input.state.reference, now_ms, save)?
+    clear_input(mut input)
+    result
+}
+
+pub fn FileInput.consume_written<R>(
+    mut input: FileInput, id: u64, now_ms: u64, commit: (str, pulse.File) -> R from {} fails E,
+) -> R fails { Error, pulse.UploadError, E } {
+    if input.peer != .Some(id) { fail Error.InvalidMessage }
+    if !input.state.done { fail pulse.UploadError.Incomplete }
+    let entry = input.state.entry
+    let result = input.data.consume_written(input.state.reference, now_ms, { _, file => commit(entry, file)? })?
+    clear_input(mut input)
+    result
+}
+
+/// Release a previous transfer when an authorized replacement connection
+/// takes sole ownership of the parent. Ordinary leaves must still use cancel.
+pub fn FileInput.reset(mut input: FileInput) -> bool {
+    let active = input.peer ?? return false
+    input.cancel(active)
+}

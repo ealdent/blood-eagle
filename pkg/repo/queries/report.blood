@@ -1,0 +1,146 @@
+namespace queries
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Aggregate { Count, CountDistinct, Minimum, Maximum, Sum, Average }
+
+/// Count with no field counts every visible row. Other operations require
+/// explicit permission on a named field. Names are result column aliases.
+@derive(Eq, Show, std.Json)
+pub struct Measure {
+    pub name: str,
+    pub function: Aggregate,
+    pub field: str = "",
+}
+
+/// An empty group_by produces one row, even if no records match. Grouped
+/// results are bounded and ordered by output names, with stable tie breaks.
+@derive(Eq, Show, std.Json)
+pub struct Report {
+    pub measures: Vec<Measure>,
+    pub group_by: Vec<str> = [],
+    pub order: Vec<Sort> = [],
+    pub take: Option<u64> = .None,
+}
+
+priv fn check_name(name: str) fails { Error } {
+    // PostgreSQL truncates longer identifiers. Two distinct output names
+    // must never become the same column after the statement is built.
+    if name.len() > 63 { fail Error.InvalidOutput }
+    sql.validate_ident(name) ?? fail Error.InvalidOutput
+}
+
+priv fn check_aggregates(field: Field) fails { Error } {
+    if field.groupable { check_name(field.name)? }
+    if field.aggregates.len() > 6 { fail Error.InvalidAggregate }
+    for i in 0..field.aggregates.len() {
+        let op = field.aggregates[i]
+        for prior in 0..i {
+            if field.aggregates[prior] == op { fail Error.InvalidAggregate }
+        }
+        match op {
+            .Count | .CountDistinct => (),
+            .Minimum | .Maximum => if field.kind == .Boolean { fail Error.InvalidAggregate },
+            .Sum | .Average => if field.kind != .Integer && field.kind != .Real { fail Error.InvalidAggregate },
+        }
+    }
+}
+
+priv fn output(mut names: Vec<str>, name: str) fails { Error } {
+    check_name(name)?
+    for prior in names {
+        if std.text.eq_ignore_ascii_case(prior, name) { fail Error.DuplicateField }
+    }
+    names.push(name.clone())
+}
+
+priv fn projection(mut b: sql.QueryBuilder, source: Source, measure: Measure) fails { Error } {
+    if measure.field.is_empty() {
+        if measure.function != .Count { fail Error.InvalidAggregate }
+        b.lit("COUNT(*)")
+        return
+    }
+    let slot = position(source, measure.field)?
+    let col = source.columns[slot]
+    if !col.rule.aggregates.contains(measure.function) { fail Error.Denied }
+    // Return the same scalar families on both adapters. PostgreSQL's
+    // AVG(bigint) and SUM(bigint) would otherwise return NUMERIC.
+    let integer_sum = measure.function == .Sum && col.rule.kind == .Integer
+    b.lit(match measure.function {
+        .Count => "COUNT(", .CountDistinct => "COUNT(DISTINCT ",
+        .Minimum => "MIN(", .Maximum => "MAX(",
+        .Sum => "CAST(SUM(", .Average => "CAST(AVG(",
+    })
+    b.push_ident(col.column)
+    if integer_sum { b.lit(") AS BIGINT)") }
+    else if measure.function == .Sum || measure.function == .Average { b.lit(") AS DOUBLE PRECISION)") }
+    else { b.lit(")") }
+}
+
+priv fn group_order(mut b: sql.QueryBuilder, names: Vec<str>, report: Report) fails { Error } {
+    b.lit(" ORDER BY ")
+    let ordered: Vec<str> = []
+    for term in report.order {
+        if !names.contains(term.field) || ordered.contains(term.field) { fail Error.InvalidOrder }
+        if !ordered.is_empty() { b.lit(", ") }
+        b.push_ident(term.field)
+        b.lit(if term.direction == .Asc { " ASC NULLS LAST" } else { " DESC NULLS LAST" })
+        ordered.push(term.field.clone())
+    }
+    let emitted = !ordered.is_empty()
+    for field in report.group_by {
+        if ordered.contains(field) { continue }
+        if emitted { b.lit(", ") }
+        b.push_ident(field)
+        b.lit(" ASC NULLS LAST")
+        emitted = true
+    }
+}
+
+/// Return one parameterized statement for typed decoding or inspection.
+/// The caller supplies the same mandatory visibility predicate as for page.
+pub fn Source.report(source: Source, scope_filter: sql.Query, filters: [Filter], report: Report)
+    -> sql.Query fails { Error } {
+    if report.measures.is_empty() || report.measures.len() > 16 { fail Error.InvalidAggregate }
+    let groups = report.group_by.len()
+    if groups > source.limits.keys || report.order.len() > source.limits.keys { fail Error.InvalidSize }
+    let cap = report.take ?? source.limits.rows
+    if cap == 0 || cap > source.limits.rows || (groups == 0 && report.take.is_some()) { fail Error.InvalidSize }
+    if groups == 0 && !report.order.is_empty() { fail Error.InvalidOrder }
+    let clause = sql.where_all(predicates(source, scope_filter, filters)?)
+    let b = sql.begin(groups * 4 + report.measures.len() * 2 + report.order.len() + 3, 192)
+    let names: Vec<str> = []
+    let slots: Vec<u64> = []
+    b.lit("SELECT ")
+    for group in report.group_by {
+        let slot = position(source, group)?
+        if !source.columns[slot].rule.groupable { fail Error.Denied }
+        if !names.is_empty() { b.lit(", ") }
+        output(mut names, group)?
+        b.push_ident(source.columns[slot].column)
+        b.lit(" AS ")
+        b.push_ident(group)
+        slots.push(slot)
+    }
+    for measure in report.measures {
+        if !names.is_empty() { b.lit(", ") }
+        output(mut names, measure.name)?
+        projection(mut b, source, measure)?
+        b.lit(" AS ")
+        b.push_ident(measure.name)
+    }
+    b.lit(" FROM ")
+    b.push_query(source.table)
+    b.lit(" ")
+    b.push_query(clause)
+    if groups > 0 {
+        b.lit(" GROUP BY ")
+        for i in 0..groups {
+            if i > 0 { b.lit(", ") }
+            b.push_ident(source.columns[slots[i]].column)
+        }
+        group_order(mut b, names, report)?
+        b.lit(" LIMIT ")
+        b.push_val(sql.int(cap.to_i64()))
+    }
+    b.finish()
+}

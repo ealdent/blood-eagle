@@ -1,0 +1,196 @@
+namespace diagnostics
+
+@derive(Copy)
+pub struct Config {
+    pub batch: u64 = 256
+    pub recent: u64 = 64
+    /// Shared bound on pending and completed peer and membership lookups.
+    pub peer_queries: u64 = 0
+    /// Keep an unclaimed result for at least this many milliseconds.
+    pub answer_ms: u64 = 1000
+    pub sample_ms: u64 = 250
+    pub inventory: channels.InventoryLimits = channels.InventoryLimits {}
+}
+
+@derive(Copy, Eq, Show)
+pub enum Invalid { Batch, Recent, Interval, Inventory }
+
+@derive(Copy, std.Json)
+pub struct Stamped {
+    pub at_ms: u64
+    pub event: channels.Observation
+}
+
+/// Counts and recent events are updated after each observed turn. The
+/// inventory is sampled separately, at most once per interval.
+@derive(std.Json)
+pub struct Snapshot {
+    pub counts: channels.Counts = channels.Counts {}
+    pub inventory: channels.Inventory = channels.Inventory {}
+    pub sampled_ms: u64 = 0
+    pub recent: Vec<Stamped> = []
+}
+
+priv struct Registry {
+    counts: channels.Counts = channels.Counts {}
+    inventory: channels.Inventory = channels.Inventory {}
+    sampled_ms: u64 = 0
+    recent: Vec<Stamped> = []
+    cursor: u64 = 0
+    drain: Option<socket.DrainProgress> = .None
+    queries: Vec<Query> = []
+}
+
+pub struct Meter {
+    priv config: Config
+    priv data: std.sync.Shared<std.sync.Mutex<Registry>>
+}
+
+pub fn Config.validate(config: Config) fails { Invalid } {
+    if config.batch == 0 || config.batch > 4096 { fail .Batch }
+    if config.recent > 1024 { fail .Recent }
+    if config.sample_ms == 0 || config.sample_ms > 60000 { fail .Interval }
+    if config.peer_queries > 16 || config.answer_ms == 0 || config.answer_ms > 60000 { fail .Inventory }
+    if config.inventory.sockets > 4096 || config.inventory.memberships > 16384 { fail .Inventory }
+}
+
+pub fn Meter.new(config: Config = Config {}) -> Meter fails { Invalid } {
+    config.validate()?
+    let registry = Registry {}
+    Meter { config, data: std.sync.Shared.new_mutex(move registry) }
+}
+
+pub fn Meter.release(move meter: Meter) {
+    let Meter { data, .. } = move meter
+    std.sync.Shared.release_mutex(move data)
+}
+
+/// Read only the most recent aggregate WebSocket shutdown report.
+pub fn Meter.drain_progress(meter: Meter) -> Option<socket.DrainProgress> {
+    meter.data.with_mutex { registry => registry.drain }
+}
+
+/// Copy bounded rows under the lock. Serialize and transmit after release.
+pub fn Meter.snapshot(meter: Meter) -> Snapshot {
+    meter.data.with_mutex { registry =>
+        let result = Snapshot {
+            counts: registry.counts,
+            inventory: registry.inventory.clone(),
+            sampled_ms: registry.sampled_ms,
+        }
+        result.recent.reserve(registry.recent.len())
+        for i in registry.cursor..registry.recent.len() { result.recent.push(registry.recent[i]) }
+        for i in 0..registry.cursor { result.recent.push(registry.recent[i]) }
+        result
+    }
+}
+
+priv fn record(mut registry: Registry, now_ms: u64, limit: u64, batch: channels.Batch) {
+    registry.counts = batch.counts
+    if limit == 0 { return }
+    for event in batch.events {
+        let entry = Stamped { at_ms: now_ms, event }
+        if registry.recent.len() < limit {
+            registry.recent.push(entry)
+        } else {
+            registry.recent[registry.cursor] = entry
+            registry.cursor += 1
+            if registry.cursor == limit { registry.cursor = 0 }
+        }
+    }
+}
+
+/// One read-only sample taken on the socket owner. The timestamp uses
+/// the same monotonic clock as the inventory.
+@derive(std.Json)
+pub struct PeerSample {
+    pub sampled_ms: u64
+    pub result: channels.PeerInspection
+}
+
+pub enum Lookup { Disabled, Busy, Pending, Ready(PeerSample) }
+
+/// Request one peer or take its most recent unclaimed answer. Calls
+/// for the same lookup share one slot. Only one caller takes each answer.
+pub fn Meter.inspect_peer(meter: Meter, id: u64) -> Lookup {
+    lookup(meter, .Peer(id))
+}
+
+/// Ask the socket owner for the peer holding a public membership number.
+/// A peer and a membership with the same number have independent answers.
+pub fn Meter.inspect_membership(meter: Meter, number: u64) -> Lookup {
+    lookup(meter, .Membership(number))
+}
+
+@derive(Copy, Eq)
+priv enum Target { Peer(u64), Membership(u64) }
+
+priv struct Query {
+    target: Target
+    answer: Option<PeerSample> = .None
+}
+
+// At most 16 slots, shared across both kinds and across pending and
+// ready results. Pending slots cannot be taken or expired during sampling.
+priv fn admit(mut slots: Vec<Query>, target: Target, capacity: u64) -> Lookup {
+    for i in 0..slots.len() {
+        if slots[i].target != target { continue }
+        if slots[i].answer.is_none() { return .Pending }
+        let query = slots.swap_remove(i) ?? return .Busy
+        let Query { answer, .. } = move query
+        let .Some(sample) = move answer else { return .Pending }
+        return .Ready(move sample)
+    }
+    if slots.len() >= capacity { return .Busy }
+    slots.push(Query { target })
+    .Pending
+}
+
+priv fn lookup(meter: Meter, target: Target) -> Lookup {
+    let capacity = meter.config.peer_queries
+    if capacity == 0 { return .Disabled }
+    meter.data.with_mutex { mut registry => admit(mut registry.queries, target, capacity) }
+}
+
+priv fn requested(meter: Meter, now_ms: u64) -> Vec<Target> {
+    let hold_ms = std.num.max(meter.config.answer_ms, 2 * meter.config.sample_ms)
+    meter.data.with_mutex { mut registry =>
+        let targets: Vec<Target> = []
+        let i = 0u64
+        while i < registry.queries.len() {
+            if registry.queries[i].answer is .Some(sample) {
+                if now_ms.saturating_sub(sample.sampled_ms) >= hold_ms {
+                    if (try registry.queries.swap_remove(i)).is_ok() { continue }
+                }
+            } else { targets.push(registry.queries[i].target) }
+            i += 1
+        }
+        targets
+    }
+}
+
+// Gather the requested rows outside the lock. Find the target again
+// under the lock since taking an unrelated answer can reorder the slots.
+priv fn sample_peers(meter: Meter, hub: channels.Hub, now_ms: u64) {
+    let targets = requested(meter, now_ms)
+    if targets.is_empty() { return }
+    let limit = std.num.min(64u64, meter.config.inventory.memberships)
+    let results: Vec<(Target, PeerSample)> = []
+    for target in targets {
+        let report = match target {
+            .Peer(id) => hub.inspect_peer(id, limit),
+            .Membership(number) => hub.inspect_membership(number, limit),
+        }
+        results.push((target, PeerSample { sampled_ms: now_ms, result: move report }))
+    }
+    meter.data.with_mutex { mut registry =>
+        for (target, sample) in move results {
+            for i in 0..registry.queries.len() {
+                if registry.queries[i].target == target {
+                    registry.queries[i].answer = .Some(move sample)
+                    break
+                }
+            }
+        }
+    }
+}

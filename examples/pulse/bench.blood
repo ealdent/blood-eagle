@@ -1,0 +1,168 @@
+namespace reading
+
+/// Toggle one book in a full 40-item window, including state transition,
+/// server rendering, diff and serialization. Keep the fixture outside timing.
+priv fn benchmark_shelf(mut b: std.perf.Bencher, incremental: bool) -> u64 {
+    let shelf = initial("example", .All) ?? return 0
+    for i in 4..41 { add(mut shelf, "Book $i") }
+    let session = mount(move shelf) ?? return 0
+    let total = 0u64
+    while b.step() {
+        let event = Event { name: "toggle", value: "6", version: session.version() }
+        let patch = if incremental {
+            dispatch(mut session, event) ?? return 0
+        } else {
+            session.dispatch(event.version, { before =>
+                let next = update(before, event)?
+                pulse.Transition.render<Shelf>(move next, { after => render(after)? })?
+            }) ?? return 0
+        }
+        total = total.wrapping_add(std.json.encode(patch).len().black_box())
+    }
+    total
+}
+
+pub fn bench_shelf_full(mut b: std.perf.Bencher) -> u64 { benchmark_shelf(mut b, false) }
+pub fn bench_shelf_reuse(mut b: std.perf.Bencher) -> u64 { benchmark_shelf(mut b, true) }
+
+/// The same note update on a small and full shelf. A second root should
+/// leave all book data and the shelf's cached markup untouched.
+priv fn benchmark_note(mut b: std.perf.Bencher, full: bool) -> u64 {
+    let shelf = initial("example", .All) ?? return 0
+    if full { for i in 4..41 { add(mut shelf, "Book $i") } }
+    let session = mount(move shelf) ?? return 0
+    let user = reader(move session) ?? return 0
+    let total = 0u64
+    while b.step() {
+        let version = user.memo.version()
+        let payload = if version % 2 == 0 { "Chapter 1" } else { "Chapter 2" }
+        let event = pulse.RootEvent<str> { root: "memo", version, payload }
+        let patch = save_memo(mut user.memo, event) ?? return 0
+        total = total.wrapping_add(std.json.encode(patch).len().black_box())
+    }
+    total.wrapping_add(user.shelf.state().books.len().black_box())
+}
+
+pub fn bench_note_small_shelf(mut b: std.perf.Bencher) -> u64 { benchmark_note(mut b, false) }
+pub fn bench_note_full_shelf(mut b: std.perf.Bencher) -> u64 { benchmark_note(mut b, true) }
+
+/// Update one visible component on a fixed page. Count the complete
+/// transition and encoded reply, including any unchanged siblings copied.
+priv fn benchmark_card(mut b: std.perf.Bencher, full: bool, rebuild: bool) -> u64 {
+    let shelf = initial("example", .All) ?? return 0
+    if full { for i in 4..41 { add(mut shelf, "Book $i") } }
+    let source = mount(move shelf) ?? return 0
+    let session = search_mount(source, "") ?? return 0
+    let total = 0u64
+    while b.step() {
+        let event = SearchEvent {
+            stream: "tab", csrf: "example", version: session.version(),
+            name: "details", target: "book-3", query: "",
+        }
+        let patch = if rebuild {
+            rebuild_search(mut session, source, event) ?? return 0
+        } else {
+            search_update(mut session, source, event) ?? return 0
+        }
+        total = total.wrapping_add(std.json.encode(patch).len().black_box())
+    }
+    total
+}
+
+pub fn bench_card_small(mut b: std.perf.Bencher) -> u64 { benchmark_card(mut b, false, false) }
+pub fn bench_card_full(mut b: std.perf.Bencher) -> u64 { benchmark_card(mut b, true, false) }
+pub fn bench_card_rebuild(mut b: std.perf.Bencher) -> u64 { benchmark_card(mut b, true, true) }
+
+/// Toggle every visible component on a full shelf. Each loop includes the
+/// encoded reply or all 40 replies for independent single-child dispatches.
+@derive(Copy)
+priv enum CardRefresh { Single, Batch, Encoded, Full }
+
+priv fn benchmark_cards(mut b: std.perf.Bencher, kind: CardRefresh) -> u64 {
+    let shelf = initial("example", .All) ?? return 0
+    for i in 4..41 { add(mut shelf, "Book $i") }
+    let source = mount(move shelf) ?? return 0
+    let session = search_mount(source, "") ?? return 0
+    let keys = session.state().components.keys().to_vec()
+    let total = 0u64
+    let expand = true
+    while b.step() {
+        if kind is .Single {
+            for key in keys {
+                let event = SearchEvent {
+                    stream: "tab", csrf: "example", version: session.version(),
+                    name: "details", target: key.clone(), query: "",
+                }
+                let patch = search_update(mut session, source, event) ?? return 0
+                total = total.wrapping_add(std.json.encode(patch).len().black_box())
+            }
+        } else if kind is .Encoded {
+            let targets = details_to_change(session.state(), expand)
+            let commands: Vec<pulse.Command> = [pulse.Command.announce(found(session.state()))]
+            let bytes = session.dispatch_children_with(session.version(), targets, { batch =>
+                detail_updates(batch, expand)?
+            }, { _, patch => std.json.encode(patch).len() }, move commands) ?? return 0
+            total = total.wrapping_add(bytes.black_box())
+        } else {
+            let event = SearchEvent {
+                stream: "tab", csrf: "example", version: session.version(),
+                name: if expand { "expand-all" } else { "collapse-all" }, target: "", query: "",
+            }
+            let patch = if kind is .Full {
+                rebuild_search(mut session, source, event) ?? return 0
+            } else {
+                search_update(mut session, source, event) ?? return 0
+            }
+            total = total.wrapping_add(std.json.encode(patch).len().black_box())
+        }
+        expand = !expand
+    }
+    total
+}
+
+pub fn bench_card_batch(mut b: std.perf.Bencher) -> u64 { benchmark_cards(mut b, .Batch) }
+pub fn bench_card_batch_encoded(mut b: std.perf.Bencher) -> u64 { benchmark_cards(mut b, .Encoded) }
+pub fn bench_card_batch_full(mut b: std.perf.Bencher) -> u64 { benchmark_cards(mut b, .Full) }
+pub fn bench_card_batch_single(mut b: std.perf.Bencher) -> u64 { benchmark_cards(mut b, .Single) }
+
+/// One keyed body changes on every event. Setup is outside timing.
+/// All three paths produce the same *n + 2* update and wire payload.
+@derive(Copy, Eq)
+priv enum PolicyRun { Direct, Continue, Assign }
+
+priv fn policy_frame(n: u64) -> pulse.Frame fails { pulse.Error } {
+    let frame = pulse.Frame.new()
+    frame.add("value", html.strict"<output>$n</output>" ?? fail pulse.Error.InvalidPatch)?
+    frame
+}
+
+priv fn policy_benchmark(mut b: std.perf.Bencher, kind: PolicyRun) -> u64 {
+    let hooks = pulse.Hooks.new<u64>() ?? return 0
+    hooks.attach(.Event, "first", 1u64) ?? return 0
+    hooks.attach(.Event, "second", 1u64) ?? return 0
+    let message = pulse.Message<u64> { stage: .Event, name: "add", target: "value", payload: 2 }
+    let session = pulse.Session.mount<u64>(0, { n => policy_frame(n)? }) ?? return 0
+    let total = 0u64
+    while b.step() {
+        let expected = session.version()
+        let patch = if kind == .Direct {
+            session.dispatch(expected, { n =>
+                pulse.Transition.render<u64>(n + message.payload, { next => policy_frame(next)? })?
+            }) ?? return 0
+        } else {
+            session.handle(expected, hooks, message, { amount, _, state =>
+                if kind == .Assign { return pulse.Decision<u64>.Assign(state + amount) }
+                .Continue
+            }, { input, state, _ =>
+                let next = if kind == .Assign { state } else { state + input.payload }
+                pulse.Transition.render<u64>(next, { n => policy_frame(n)? })?
+            }) ?? return 0
+        }
+        total = total.wrapping_add(std.json.encode(patch).len().black_box())
+    }
+    total
+}
+
+pub fn bench_lifecycle_direct(mut b: std.perf.Bencher) -> u64 { policy_benchmark(mut b, .Direct) }
+pub fn bench_lifecycle_continue(mut b: std.perf.Bencher) -> u64 { policy_benchmark(mut b, .Continue) }
+pub fn bench_lifecycle_assign(mut b: std.perf.Bencher) -> u64 { policy_benchmark(mut b, .Assign) }

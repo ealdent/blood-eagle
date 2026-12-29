@@ -1,0 +1,168 @@
+/// Synchronize an explicit application inventory with one translation
+/// file. No file I/O and no guessed matches or implicit locale rules.
+namespace gettext
+
+/// Only approved entries with every form filled count as complete.
+/// Changed plural IDs are new work, even if the singular ID still matches.
+@derive(Copy, std.Json, Eq)
+pub struct Review {
+    pub translated: u64 = 0,
+    pub fuzzy: u64 = 0,
+    pub incomplete: u64 = 0,
+    pub added: u64 = 0,
+    pub changed: u64 = 0,
+    pub unlisted: u64 = 0,
+    pub retired: u64 = 0,
+}
+
+pub fn Review.complete(report: Review) -> bool {
+    report.added == 0 && report.changed == 0 && report.fuzzy == 0 && report.incomplete == 0
+}
+
+pub struct Merge {
+    pub po: str,
+    pub review: Review,
+}
+
+/// Read a template previously exported by template(). Refuse populated
+/// translations so a target file cannot silently stand in for a source.
+pub fn read_template(po: str, domain: str = "default", limits: Limits = Limits {})
+    -> Vec<Message> fails { Error } {
+    if !valid_domain(domain) { fail .Invalid { line: 0, reason: .Domain } }
+    let file = Domain { rule: Plurals.parse("nplurals=2; plural=n != 1;")? }
+    let output: Vec<Message> = []
+    let cursor = PoReader {}
+    while read_entry(mut cursor, po, limits)? is .Some(item) {
+        install(mut file, item, "", limits, cursor.entries == 1)?
+        if item.single.is_empty() { continue }
+        if item.fuzzy { fail .Invalid { line: item.line, reason: .Syntax } }
+        for form in item.forms {
+            if !form.is_empty() { fail .Invalid { line: item.line, reason: .Syntax } }
+        }
+        let plural: Option<str> = if item.plural { .Some(item.multiple.clone()) } else { .None }
+        output.push(Message {
+            id: item.single.clone(), context: item.context.clone(), domain: domain.clone(), plural,
+        })
+    }
+    if cursor.entries == 0 { fail .Invalid { line: 0, reason: .Header } }
+    move output
+}
+
+/// Start a file with an explicit target language and plural rule. Use
+/// the same metadata on subsequent merges, including custom headers.
+pub fn header(language: str, plural: str = "nplurals=2; plural=n != 1;", limits: Limits = Limits {})
+    -> str fails { Error } {
+    let _ = tag_for(language, 0)?
+    let _ = Plurals.parse(plural)?
+    let content = "Language: $language\nContent-Type: text/plain; charset=UTF-8\nPlural-Forms: $plural\n"
+    if limits.entries == 0 || content.len() > limits.message_bytes { fail .Limit }
+    let output = ""
+    write_field(mut output, "msgid", "", limits.bytes)?
+    write_field(mut output, "msgstr", content, limits.bytes)?
+    move output
+}
+
+priv fn retire_lines(mut output: str, text: str, limit: u64) fails { Error } {
+    let at = 0u64
+    while at < text.len() {
+        let end = std.bytes.find_byte(text, at, text.len(), 10)
+        append(mut output, "#~ ", limit)?
+        append(mut output, text[at..end], limit)?
+        append(mut output, "\n", limit)?
+        at = end + 1
+    }
+    // Do not let a preceding fuzzy flag apply to the next active row.
+    append(mut output, "\n", limit)?
+}
+
+priv fn same_shape(m: Message, e: Entry) -> bool {
+    if m.plural is .Some(other) { return e.plural && e.multiple == other }
+    !e.plural
+}
+
+priv fn classify(mut report: Review, e: Entry) {
+    if e.fuzzy {
+        report.fuzzy += 1
+        return ()
+    }
+    for part in e.forms {
+        if part.is_empty() {
+            report.incomplete += 1
+            return ()
+        }
+    }
+    report.translated += 1
+}
+
+/// Retain unrelated messages unless retire_unlisted selects the whole
+/// domain. Obsolete lines remain in the returned file for manual review.
+pub fn merge(messages: [Message], existing: str, language: str, domain: str = "default",
+    retire_unlisted: bool = false, limits: Limits = Limits {}) -> Merge fails { Error } {
+    if !valid_domain(domain) { fail .Invalid { line: 0, reason: .Domain } }
+    let locale = tag_for(language, 0)?
+    let selected: Map<str, u64> = Map.new()
+    for i in 0..messages.len() {
+        let m = messages[i]
+        if m.domain != domain { continue }
+        valid_message(m, limits)?
+        let id = key(m.context, m.id)
+        if selected.index_of_str_opt(id).is_some() { fail .Invalid { line: 0, reason: .Duplicate } }
+        if selected.len() >= limits.entries { fail .Limit }
+        selected.insert(move id, i)
+    }
+    let file = Domain { rule: Plurals.parse("nplurals=2; plural=n != 1;")? }
+    let cursor = PoReader {}
+    let found: Set<str> = Set.new()
+    let result = Merge { po: "", review: Review {} }
+    let keep = 0u64
+    let rows = 0u64
+    while read_entry(mut cursor, existing, limits)? is .Some(entry) {
+        install(mut file, entry, locale, limits, cursor.entries == 1)?
+        if entry.single.is_empty() {
+            rows += 1
+            continue
+        }
+        let id = key(entry.context, entry.single)
+        // Reject collisions with fuzzy entries as well. A translator
+        // must decide which one to keep before any file can be edited.
+        let index = selected.get_cloned_str(id)
+        if !found.insert(move id) { fail .Invalid { line: entry.line, reason: .Duplicate } }
+        if index is .Some(i) {
+            if same_shape(messages[i], entry) {
+                classify(mut result.review, entry)
+                rows += 1
+                continue
+            }
+            result.review.changed += 1
+        } else {
+            result.review.unlisted += 1
+            if !retire_unlisted {
+                rows += 1
+                continue
+            }
+        }
+        result.review.retired += 1
+        append(mut result.po, existing[keep..entry.start_at], limits.bytes)?
+        retire_lines(mut result.po, existing[entry.start_at..cursor.at], limits.bytes)?
+        keep = cursor.at
+        if index is .Some(i) {
+            write_empty(mut result.po, messages[i], file.rule.forms(), limits.bytes)?
+            rows += 1
+        }
+    }
+    append(mut result.po, existing[keep..existing.len()], limits.bytes)?
+    if existing.is_empty() {
+        result.po = header(language, "nplurals=2; plural=n != 1;", limits)?
+        rows += 1
+    }
+    for i in 0..selected.len() {
+        if found.contains(selected.keys_view()[i]) { continue }
+        if rows >= limits.entries { fail .Limit }
+        if !result.po.ends_with("\n") { append(mut result.po, "\n", limits.bytes)? }
+        append(mut result.po, "\n", limits.bytes)?
+        write_empty(mut result.po, messages[selected.values_view()[i]], file.rule.forms(), limits.bytes)?
+        result.review.added += 1
+        rows += 1
+    }
+    move result
+}

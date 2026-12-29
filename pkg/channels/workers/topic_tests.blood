@@ -1,0 +1,121 @@
+namespace channelwork
+
+priv fn outstanding(pool: Pool, topic: str = "room:local") -> u64 {
+    pool.state.with_mutex { state => state.reserved.topics.lookup(topic) ?? 0 }
+}
+
+priv fn other_room(key: u64) -> channels.Message {
+    let value = message(key, "other")
+    value.topic = "room:local:2"
+    move value
+}
+
+test "exact topic limit shares one budget across sessions, waiting events and join lookups" {
+    assert (try Config.validate(Config { workers: 2, max_in_flight: 4, per_topic: 5 })).err() == .Some(.Capacity)
+    let pool = Pool.new(Config { max_in_flight: 8, per_channel: 2, per_peer: 2, per_topic: 2 })?
+    defer pool.release()
+    let hub = opened()?
+    assert offer(pool, 1, "author", message(1, "first"), 0)
+    // One generation must never spend the topic credit of another.
+    assert !offer(pool, 1, "author", other_room(1), 0)
+    assert offer(pool, 1, "author", message(1, "second"), 0)
+    assert !offer(pool, 1, "author", other_room(2), 0)
+    assert !offer(pool, 2, "second", message(3, "limited"), 0)
+    assert !offer(pool, 3, "third", message(0, "join"), 0, 7)
+    assert offer(pool, 2, "second", other_room(4), 0)
+    assert pool.stats().topic_rejected == 2 && pool.stats().peer_rejected == 1
+    assert outstanding(pool) == 2 && outstanding(pool, "room:local:2") == 1
+    cancel_generation(pool, 1)
+    assert outstanding(pool) == 1 && usage(pool, 1) == 1
+    assert offer(pool, 3, "third", message(0, "join"), 1, 7)
+    cancel_generation(pool, 7)
+    assert !offer(pool, 4, "fourth", message(5, "still occupied"), 1)
+    assert pool.stats().topic_rejected == 3 && pool.stats().joining == 1
+    pool.state.with_mutex { mut state =>
+        advance(mut state, pool.ready, 1, hub, false)
+        advance(mut state, pool.ready, 7, hub, false)
+    }
+    assert outstanding(pool) == 0 && usage(pool, 1) == 0 && usage(pool, 3) == 0
+    assert outstanding(pool, "room:local:2") == 1 && pool.stats().pending == 1
+    assert offer(pool, 4, "fourth", message(5, "recovered"), 2)
+    close(pool)
+    assert pool.state.with_mutex { state => state.reserved.topics.is_empty() && state.reserved.peers.is_empty() }
+}
+
+test "exact topic limit counts expired heads until handoff, including a stale promotion" {
+    let pool = Pool.new(Config { workers: 1, max_in_flight: 4, per_channel: 3, per_topic: 3,
+        timeout_ms: 10, max_input_bytes: 4096 })?
+    defer pool.release()
+    let hub = opened()?
+    for i in 1..4 { assert offer(pool, 1, "reader", message(1, "job$i"), i) }
+    assert outstanding(pool) == 3 && pool.stats().input_bytes > 0
+    pool.state.with_mutex { mut state => assert expire(mut state, 12).len() == 2 }
+    assert outstanding(pool) == 2
+    assert offer(pool, 2, "other", message(2, "next"), 12)
+    assert !offer(pool, 3, "too many", message(3, "full"), 12)
+    pool.state.with_mutex { mut state => advance(mut state, pool.ready, 1, hub, false) }
+    assert outstanding(pool) == 1 && pool.stats().cancelled == 1
+    pool.state.with_mutex { mut state => advance(mut state, pool.ready, 2, hub, true) }
+    assert pool.stats().input_bytes == 0 && outstanding(pool) == 0
+    assert pool.state.with_mutex { state => state.reserved.topics.is_empty() }
+}
+
+test "exact topic limit keeps one credit per promotion and discards the last key" {
+    let pool = Pool.new(Config { per_topic: 2 })?
+    defer pool.release()
+    let hub = opened()?
+    assert offer(pool, 1, "reader", message(1, "first"), 1)
+    assert offer(pool, 1, "reader", message(1, "waiting"), 2)
+    for i in 0..2 {
+        assert pool.ready.try_recv().is_ok()
+        pool.state.with_mutex { mut state => advance(mut state, pool.ready, 1, hub, true) }
+        assert outstanding(pool) == 1 - i
+    }
+    for i in 1..257 {
+        let msg = message(i, "short")
+        msg.topic = "room:rotating-long-private-topic-number-$i"
+        assert offer(pool, i, "reader", msg, i)
+        assert pool.ready.try_recv().is_ok()
+        pool.state.with_mutex { mut state => advance(mut state, pool.ready, i, hub, true) }
+        assert pool.state.with_mutex { state => state.reserved.topics.is_empty() }
+    }
+    assert pool.stats().pending == 0 && pool.stats().topic_rejected == 0
+}
+
+test "exact topic limit disabled or byte capacity exhausted creates no entry" {
+    let disabled = Pool.new(Config {})?
+    defer disabled.release()
+    let compact = Pool.new(Config { per_topic: 1, max_input_bytes: 1 })?
+    defer compact.release()
+    assert offer(disabled, 1, "reader", message(1, "first"), 1)
+    assert offer(disabled, 2, "reader", message(2, "second"), 1)
+    assert !offer(compact, 3, "reader", message(3, "third"), 1)
+    assert compact.stats().input_rejected == 1 && compact.stats().topic_rejected == 0
+    assert compact.state.with_mutex { state => state.reserved.topics.is_empty() }
+    assert disabled.state.with_mutex { state => state.reserved.topics.is_empty() }
+}
+
+priv fn extra_readers(pool: Pool) -> (u64, u64) {
+    let msg = message(1, "first")
+    msg.topic = "room:long-authorized-reading-list-name-private-to-the-handler"
+    assert offer(pool, 1, "reader", msg, 1)
+    let bytes = std.perf.heap_bytes()
+    let allocs = std.perf.heap_allocs()
+    for i in 2..17 {
+        msg.generation = i
+        assert offer(pool, i, "reader", msg, 2)
+    }
+    (std.perf.heap_bytes() - bytes, std.perf.heap_allocs() - allocs)
+}
+
+test "exact topic limit shares the active name across members without extra copies" {
+    let disabled = Pool.new(Config {})?
+    defer disabled.release()
+    let limited = Pool.new(Config { per_topic: 16 })?
+    defer limited.release()
+    let (bytes, allocs) = extra_readers(disabled)
+    let (held, calls) = extra_readers(limited)
+    assert held <= bytes && calls <= allocs
+    assert limited.state.with_mutex { state => state.reserved.topics.len() == 1 }
+    assert disabled.state.with_mutex { state => state.reserved.topics.is_empty() }
+}

@@ -1,0 +1,188 @@
+namespace auth
+
+/// The adapter owns one directory exclusively. Keys and values are opaque
+/// UTF-8. A missing value deletes the key. Commit all mutations in order as a
+/// single transaction. Never expose row contents in diagnostics.
+pub struct Mutation {
+    pub key: str
+    pub value: Option<str>
+}
+
+pub struct Row {
+    pub key: str
+    pub value: str
+}
+
+pub shareable service Storage {
+    /// Fail on excess rows. A truncated directory is never safe to load.
+    fn load(limit: u64) -> Vec<Row> fails { Error }
+    fn commit(batch: [Mutation]) fails { Error }
+}
+
+/// An ambiguous commit disables access until a fresh recovery.
+pub struct Durable {
+    priv directory: Directory
+    priv failed: bool = false
+}
+
+priv fn track(mut db: Directory, move key: str, move value: Option<str>) {
+    db.batch.push(Mutation { key, value })
+}
+
+priv fn record_user(mut db: Directory, id: u64) {
+    if !db.persistent { return }
+    let .Some(index) = db.users.index_of_opt(id) else { return }
+    let encoded = std.json.encode(db.users.values_view()[index])
+    track(mut db, "u/$id", .Some(move encoded))
+}
+
+priv fn remove_link(mut db: Directory, key: str) {
+    let _ = db.links.remove(key)
+    if db.persistent { track(mut db, "l/$key", .None) }
+}
+
+priv fn retain_links(mut db: Directory, keep: (Link) -> bool) {
+    if !db.persistent {
+        db.links.retain { _, link => keep(link) }
+        return
+    }
+    let expired: Vec<str> = []
+    db.links.retain { key, link =>
+        if keep(link) { return true }
+        expired.push(key.clone())
+        false
+    }
+    for key in expired { track(mut db, "l/$key", .None) }
+}
+
+priv fn valid_key(key: str) -> bool {
+    if key.len() != 43 { return false }
+    let bytes = std.enc.base64_decode_vec(key, .UrlNoPad) ?? return false
+    bytes.len() == 32 && std.enc.base64_str(bytes, .UrlNoPad) == key
+}
+
+// Only the exact original on-disk format qualifies for an upgrade.
+// Do not interpret an invalid modern subject as a missing old one.
+@derive(std.Json)
+priv struct PreviousUser {
+    id: u64
+    email: str
+}
+
+@derive(std.Json)
+priv struct PreviousEntry {
+    user: PreviousUser
+    password: Option<Password>
+    sessions: Vec<str>
+}
+
+priv fn legacy(value: str) -> Entry fails { Error } {
+    let old = std.json.decode<PreviousEntry>(value) ?? fail Error.Storage
+    if std.json.encode(old) != value { fail Error.Storage }
+    Entry {
+        user: User { id: old.user.id, email: old.user.email.clone(), subject: "" },
+        password: old.password.clone(), sessions: old.sessions.clone(),
+    }
+}
+
+priv fn load_user(mut d: Directory, key: str, value: str) fails { Error } {
+    let entry = std.json.decode<Entry>(value) ?? legacy(value)?
+    if entry.user.subject.is_empty() {
+        // A modern row with an explicitly empty subject is invalid.
+        let _ = legacy(value)?
+    } else {
+        if !valid_key(entry.user.subject) || d.subjects.contains_str(entry.user.subject) { fail Error.Storage }
+        d.subjects.insert(entry.user.subject.clone(), entry.user.id)
+    }
+    let id = entry.user.id
+    let email = entry.user.email.clone()
+    let normalized = normalize(email) ?? fail Error.Storage
+    if id == 0 || key != "$id" || email != normalized ||
+       d.users.contains(id) || d.emails.contains_str(email) { fail Error.Storage }
+    if entry.password is .Some(password) {
+        if password.salt.len() != 16 || password.digest.len() != 32 { fail Error.Storage }
+    }
+    if d.users.len() >= d.config.max_users || entry.sessions.len() > d.config.sessions_per_user { fail Error.Capacity }
+    if id > d.last_id { d.last_id = id }
+    d.emails.insert(move email, id)
+    d.users.insert(id, move entry)
+}
+
+priv fn load_row(mut d: Directory, row: Row) fails { Error } {
+    if row.key.starts_with("u/") {
+        load_user(mut d, row.key[2..], row.value)?
+        return
+    }
+    if row.key.len() != 45 || !valid_key(row.key[2..]) { fail Error.Storage }
+    let key = row.key[2..].clone()
+    if d.links.contains_str(key) || d.sessions.contains_str(key) { fail Error.Storage }
+    if row.key.starts_with("l/") {
+        if d.links.len() >= d.config.max_links { fail Error.Capacity }
+        let link = std.json.decode<Link>(row.value) ?? fail Error.Storage
+        let address = normalize(link.address) ?? fail Error.Storage
+        if link.address != address || link.issued_at >= link.expires_at || (link.change && link.owner == 0) {
+            fail Error.Storage
+        }
+        d.links.insert(move key, move link)
+    } else if row.key.starts_with("s/") {
+        if d.sessions.len() >= d.config.max_sessions { fail Error.Capacity }
+        let session = std.json.decode<Session>(row.value) ?? fail Error.Storage
+        if session.id == 0 || session.authenticated_at > session.issued_at || session.issued_at >= session.expires_at {
+            fail Error.Storage
+        }
+        d.sessions.insert(move key, session)
+    } else { fail Error.Storage }
+}
+
+priv fn check_references(d: Directory) fails { Error } {
+    let seen: Map<str, bool> = Map.new()
+    for entry in d.users.values_view() {
+        for key in entry.sessions {
+            let session = d.sessions.get_str(key) ?? fail Error.Storage
+            if session.id != entry.user.id || seen.contains_str(key) { fail Error.Storage }
+            seen.insert(key.clone(), true)
+        }
+    }
+    if seen.len() != d.sessions.len() { fail Error.Storage }
+    for link in d.links.values_view() {
+        if link.change {
+            if !d.users.contains(link.owner) { fail Error.Storage }
+        } else if (d.emails.get_str(link.address) ?? 0) != link.owner { fail Error.Storage }
+    }
+}
+
+priv fn assign_subjects(mut d: Directory) needs { std.sys.Random } fails { Error } {
+    let missing: Vec<u64> = []
+    for entry in d.users.values_view() {
+        if entry.user.subject.is_empty() { missing.push(entry.user.id) }
+        else {
+            let key = fingerprint(entry.user.subject)
+            if d.sessions.contains_str(key) || d.links.contains_str(key) { fail Error.Storage }
+        }
+    }
+    for id in missing {
+        let i = d.users.index_of_opt(id) ?? fail Error.Storage
+        let subject = random_token()?
+        let _ = fresh(d, subject)?
+        d.subjects.insert(subject.clone(), id)
+        let users = d.users.values_view_mut()
+        users[i].user.subject = move subject
+        record_user(mut d, id)
+    }
+}
+
+pub fn Durable.open(config: Config = Config {}) -> Durable needs { Storage, std.sys.Random } fails { Error } {
+    let d = Directory.new(config)?
+    if config.max_links > std.u64.MAX - config.max_users ||
+       config.max_sessions > std.u64.MAX - config.max_users - config.max_links { fail Error.Configuration }
+    let limit = config.max_users + config.max_links + config.max_sessions
+    let rows = Storage.load(limit)?
+    if rows.len() > limit { fail Error.Capacity }
+    for row in rows { load_row(mut d, row)? }
+    check_references(d)?
+    d.persistent = true
+    assign_subjects(mut d)?
+    let db = Durable { directory: move d }
+    flush(mut db)?
+    db
+}

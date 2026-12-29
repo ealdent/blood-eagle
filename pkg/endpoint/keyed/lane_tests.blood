@@ -1,0 +1,62 @@
+namespace keyed
+
+/// The queue always hands a connection back to the owner even if shutdown
+/// closes the worker pool before the next job can be submitted.
+test "refused promotions yield one completion per waiting connection" {
+    let s = Schedule {}
+    let policy = Policy { max_in_flight: 4 }
+    let .Ok(.Some(first)) = put(mut s, .Some(1), make(1)?, policy, 4) else { assert false; return }
+    for i in 2..5 {
+        assert put(mut s, .Some(1), make(i.to_u32())?, policy, 4) is .Ok(.None)
+    }
+    let out: Vec<http.OffloadResult<http.Outcome>> = []
+    let turn = Turn {}
+    provide { http.WorkerLane.None, ByRoute } { advance(mut s, 1, first.conn, mut out, mut turn) }
+    assert turn.skipped.is_empty()
+    assert out.len() == 3 && s.lines.is_empty() && used(s) == 0
+    for i in 0..out.len() {
+        assert out[i].conn.slot == (i + 2).to_u32()
+        let .Reply(response) = out[i].value else { assert false; return }
+        assert response.status == 503
+    }
+}
+
+priv fn offer(id: u64, move job: Job) -> Result<(), (http.Overloaded, http.Request)>
+    needs { http.WorkerLane } {
+    submit(id, move job)
+}
+
+test "overflow identifies the per-route limit and shutdown cancels all waiting work" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, ByRoute } {
+        let poll = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poll) ?? ()
+        let limits = endpoint.Limits { workers: 2, max_in_flight: 6, retry_after_secs: 9 }
+        let pool = endpoint.worker_pool(limits)?
+        defer pool.release()
+        provide { Lane(pool, limits, Policy {}) } {
+            assert offer(5, make(1)?).is_err()
+            assert http.WorkerLane.claim_reactor(5, http.OffloadWake.none())
+            let waker = poll.waker(std.sys.WAKE_TOKEN)?
+            assert !http.WorkerLane.claim_reactor(6, http.OffloadWake.from_waker(move waker))
+            assert offer(5, make(1)?).is_ok()
+            assert offer(5, make(2)?).is_ok()
+            assert offer(6, make(3)?).is_err()
+            let .Err((reason, back)) = offer(5, make(3)?) else { assert false; return }
+            assert reason.in_flight == 2 && reason.max_in_flight == 2 && reason.retry_after_secs == .Some(9)
+            assert back.header("Host") == .Some("3")
+            let other = make(3)?
+            other.meta.route_id = 33
+            assert offer(5, move other).is_ok()
+            assert pool.in_flight() == 2 && http.WorkerLane.in_flight() == 3
+            http.WorkerLane.release_reactor(6)
+            assert http.WorkerLane.in_flight() == 3
+            http.WorkerLane.release_reactor(5)
+            assert http.WorkerLane.in_flight() == 0
+            assert http.WorkerLane.claim_reactor(6, http.OffloadWake.none())
+            assert offer(6, make(1)?).is_ok()
+            http.WorkerLane.release_reactor(6)
+            assert http.WorkerLane.in_flight() == 0
+        }
+        pool.close()
+    }
+}

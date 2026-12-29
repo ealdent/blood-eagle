@@ -1,0 +1,83 @@
+namespace publisher
+
+/// Only query the hub's own generation index under the mailbox lock.
+/// Authorization and the inbox callback run later without that lock.
+priv fn retain_timer(mut agenda: Agenda, hub: channels.Hub, slot: u64) -> bool {
+    let .Some(entry) = agenda.entries.get_view(slot) else { return false }
+    if hub.current(entry.to.peer, entry.to.message) { return true }
+    let _ = remove_alarm(mut agenda, slot)
+    agenda.stats.stale += 1
+    false
+}
+
+/// Newly admitted addresses might already have expired. Revisit existing
+/// reservations only on a departure turn. Removing an entry swaps the
+/// final entry into its old position.
+priv fn reconcile_timers(mut agenda: Agenda, hub: channels.Hub) {
+    if agenda.departures != hub.departures() {
+        agenda.departures = hub.departures()
+        agenda.unverified.clear()
+        let i = 0u64
+        while i < agenda.entries.len() {
+            let slot = agenda.entries.keys_view()[i]
+            if retain_timer(mut agenda, hub, slot) { i += 1 }
+        }
+        return
+    }
+    while !agenda.unverified.is_empty() {
+        let slot = agenda.unverified.items_view()[agenda.unverified.len() - 1]
+        let _ = agenda.unverified.remove(slot)
+        let _ = retain_timer(mut agenda, hub, slot)
+    }
+}
+
+priv fn claim_timer(p: Publisher, now_ns: u64) -> Option<Alarm> {
+    std.sync.Mutex.with<Mailbox, Option<Alarm>>(p.queue, { mut box =>
+        let .Some(slot) = box.agenda.timers.pop_due(now_ns) else { return .None }
+        remove_alarm(mut box.agenda, slot)
+    })
+}
+
+priv fn deliver_timers(p: Publisher, mut hub: channels.Hub, now_ns: u64)
+    needs { channels.SocketHandler, channels.Guard, channels.Inbox } {
+    let due = std.sync.Mutex.with<Mailbox, bool>(p.queue, { mut box =>
+        reconcile_timers(mut box.agenda, hub)
+        let .Some(next) = box.agenda.timers.next() else { return false }
+        next <= now_ns
+    })
+    if !due { return }
+    let notified = 0u64
+    let stale = 0u64
+    let failed = 0u64
+    for _ in 0..p.config.timer_batch {
+        let .Some(entry) = claim_timer(p, now_ns) else { break }
+        match hub.info(entry.to.peer, entry.to.message, entry.event) {
+            .Accepted => { notified += 1 },
+            .Offline => { stale += 1 },
+            .Ignored => { stale += 1 },
+            _ => { failed += 1 },
+        }
+    }
+    std.sync.Mutex.with<Mailbox, ()>(p.queue, { mut box =>
+        box.agenda.stats.notified += notified
+        box.agenda.stats.stale += stale
+        box.agenda.stats.failed += failed
+    })
+}
+
+/// New addresses, new departures and due timers cause another immediate
+/// turn. A future timer alone never keeps the listener spinning.
+priv fn cleanup_due(p: Publisher, hub: channels.Hub) -> bool {
+    if p.config.timers == 0 { return false }
+    std.sync.Mutex.with<Mailbox, bool>(p.queue, { box =>
+        !box.agenda.unverified.is_empty() ||
+            (!box.agenda.entries.is_empty() && box.agenda.departures != hub.departures())
+    })
+}
+
+priv fn until_timer(p: Publisher, now_ns: u64) -> u64 {
+    std.sync.Mutex.with<Mailbox, u64>(p.queue, { box =>
+        let .Some(next) = box.agenda.timers.next() else { return std.u64.MAX }
+        next.saturating_sub(now_ns)
+    })
+}

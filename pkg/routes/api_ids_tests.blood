@@ -1,0 +1,208 @@
+namespace routes
+
+@derive(http.Api)
+@http.Api(prefix: "/books")
+pub service ReorderedLibrary {
+    @http.post(path: "/", status: 201, max_body: 128)
+    fn create(book: BookInput) -> str
+
+    @http.mount(path: "/reprints")
+    fn reprints(mut r: http.At<Editions.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/editions")
+    fn editions(mut r: http.At<Editions.Http.Routes>) -> http.Response
+
+    @http.get(path: "/{id}", description: "Read a book")
+    @http.query_params(language: "lang")
+    fn show(id: u64, language: Option<str>) -> str
+}
+
+priv layer ReorderedLibraryImpl: ReorderedLibrary {
+    fn create(book: BookInput) -> str { "created ${book.title}" }
+    fn editions(mut r: http.At<Editions.Http.Routes>) -> http.Response {
+        let response = provide { EditionsImpl } { Editions.Http.handle(mut r) }
+        response.with_header("X-Section", "editions")
+    }
+    fn reprints(mut r: http.At<Editions.Http.Routes>) -> http.Response {
+        let response = provide { EditionsImpl } { Editions.Http.handle(mut r) }
+        response.with_header("X-Section", "reprints")
+    }
+    fn show(id: u64, language: Option<str>) -> str {
+        let lang = language ?? "en"
+        "$id/$lang"
+    }
+}
+
+priv layer ReorderedBooks(move api: Api<ReorderedLibrary.Http.Routes>): http.App needs { ReorderedLibrary } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register_bounded(mut b, api.declarations)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(response) { return response }
+        let at = api.at(req.clone()) catch { http.Answered { answer } => return answer }
+        let reply = ReorderedLibrary.Http.handle(mut at)
+        reply.with_header("X-Route-Id", "${req.route_id}")
+    }
+}
+
+priv fn stable_operations() -> Vec<EndpointId> {
+    [
+        EndpointId { operation: "show", id: 50 },
+        EndpointId { operation: "read", id: 51, path: "/books/editions/{code}" },
+        EndpointId { operation: "create", id: 52, method: .Some(.Post) },
+    ]
+}
+
+test "automatic service IDs expose bindings that can be pinned before reordering" {
+    let contract = Library.Http.contract()
+    let rows = automatic_api_ids(contract, 50)?
+    assert rows.len() == 3
+    assert rows[0].operation == "show" && rows[0].id == 50 && rows[0].method == .Some(.Get)
+    assert rows[0].path == "/books/{id}"
+    assert rows[1] == EndpointId { id: 51, operation: "read", path: "/books/editions/{code}", method: .Some(.Get) }
+    assert rows[2].id == 52 && rows[2].operation == "create" && rows[2].method == .Some(.Post)
+    let review = "${rows[1]}"
+    assert review.contains("read") && review.contains("51") && review.contains("/books/editions/{code}")
+    let boundary = automatic_api_ids(contract, std.u32.MAX - 3)?
+    assert boundary[2].id == std.u32.MAX - 1
+    let .Err(overflow) = (try automatic_api_ids(contract, std.u32.MAX - 2)) else { return assert false }
+    assert overflow.path == "/books" && overflow.reason.contains("u32.MAX")
+    let scope = Scope { prefix: "/orgs/{org}" }
+    let mismatched: Option<Api<Library.Http.Routes>> = try scope.api_ids<Library.Http.Routes>(
+        Editions.Http.contract(), rows,
+    )
+    assert mismatched.is_none()
+    let pinned = scope.api_ids<Library.Http.Routes>(contract, rows, "library.blood")?
+    let original = scope.api<Library.Http.Routes>(contract, 50, "library.blood")?
+    assert pinned.slots.is_none() && original.slots.is_none()
+    assert inventory(pinned.declarations)? == inventory(original.declarations)?
+    assert pinned.declaration(49).is_none() && original.declaration(53).is_none()
+    let edition = pinned.declaration(51) ?? return assert false
+    assert edition.pattern == "/orgs/{org}/books/editions/{code}" && edition.source == "library.blood"
+    provide { LibraryImpl, BooksApi(move pinned) } {
+        assert http.call(.Get, "/orgs/4/books/7").status == 200
+    }
+}
+
+test "stable IDs follow operations across reordering, nested services and repeated mounts" {
+    let scope = Scope { prefix: "/orgs/{org}", handler_prefix: "Tenant", max_body: .Some(64) }
+    let ids = stable_operations()
+    ids.push(EndpointId { operation: "read", id: 4_000_000_000, path: "/books/reprints/{code}" })
+    let contract = ReorderedLibrary.Http.contract()
+    let automatic = automatic_api_ids(contract, 50)?
+    assert automatic[0].id == 50 && automatic[0].operation == "create"
+    let api = scope.api_ids<ReorderedLibrary.Http.Routes>(contract, ids, "routes.blood")?
+    let rows = std.json.decode<Vec<Inspection>>(inventory(api.declarations)?)?
+    assert rows.len() == 4 && rows[0].id == .Some(52) && rows[0].max_body == .Some(64)
+    assert rows[1].id == .Some(4_000_000_000) && rows[1].pattern == "/orgs/{org}/books/reprints/{code}"
+    assert rows[2].id == .Some(51) && rows[2].pattern == "/orgs/{org}/books/editions/{code}"
+    assert rows[3].id == .Some(50) && rows[3].handler == "Tenant.ReorderedLibrary.show"
+    assert rows[3].source == "routes.blood"
+    assert api.slots.is_some() && api.declaration(53).is_none() && api.declaration(http.NO_ROUTE).is_none()
+    let row = api.declaration(4_000_000_000) ?? return assert false
+    assert row.pattern == "/orgs/{org}/books/reprints/{code}" && row.encoding == .Encoded
+    let urls = links(api.declarations)?
+    let edition = urls.path(51, [("org", "west"), ("code", "A/B")])?
+    let reprint = urls.path(4_000_000_000, [("org", "west"), ("code", "C/D")])?
+    assert edition == "/orgs/west/books/editions/A%2FB"
+    assert reprint == "/orgs/west/books/reprints/C%2FD"
+    let book = ReorderedLibrary.Http.Url { prefix: "/orgs/a" }
+    let show = urls.verify(50, book.of(.Show { id: 7, language: .Some("fr") }))?
+    let press = Editions.Http.Url { prefix: "/orgs/west/books/reprints" }
+    assert urls.verify(4_000_000_000, press.of(.Read { code: "C/D" }))? == reprint
+    assert (try urls.verify(51, reprint.clone())).is_err()
+    let data = openapi_with(api.declarations, "Library", "2.0", [], [
+        Reply { route_id: 51, status: 410, description: "Edition withdrawn" },
+    ])?
+    let doc = std.json.decode<std.json.Value>(data)?
+    let paths = doc.get("paths")?
+    let read = paths.get(row.pattern)?.get("get")?
+    assert read.get("operationId")? == string_value("route_4000000000")
+    let original = paths.get(rows[2].pattern)?.get("get")?
+    assert original.get("operationId")? == string_value("route_51")
+    assert original.get("responses")?.get("410")?.get("description")? == string_value("Edition withdrawn")
+    let create = paths.get("/orgs/{org}/books")?.get("post")?
+    assert create.get("operationId")? == string_value("route_52")
+    assert create.get("responses")?.get("201")?.get("description")? == string_value("Created")
+    provide { ReorderedLibraryImpl, ReorderedBooks(move api) } {
+        let first = http.call(.Get, edition)
+        let second = http.call(.Get, reprint)
+        assert first.status == 200 && std.bytes.to_str(first.body.as_bytes())? == "edition A/B"
+        assert second.status == 200 && std.bytes.to_str(second.body.as_bytes())? == "edition C/D"
+        assert first.header("X-Section") == .Some("editions") && first.header("X-Route-Id") == .Some("51")
+        assert second.header("X-Section") == .Some("reprints") && second.header("X-Route-Id") == .Some("4000000000")
+        let by_id = http.call(.Get, show)
+        assert by_id.header("X-Route-Id") == .Some("50")
+        assert by_id.status == 200 && std.bytes.to_str(by_id.body.as_bytes())? == "7/fr"
+        let created = http.call(.Post, "/orgs/a/books", "Content-Type: application/json", r#"{"title":"Rain"}"#)
+        assert created.header("X-Route-Id") == .Some("52")
+        assert created.status == 201 && std.bytes.to_str(created.body.as_bytes())? == "created Rain"
+        assert http.call(.Post, "/orgs/a/books", "Content-Type: application/json", std.text.repeat("x", 65)).status == 413
+    }
+}
+
+priv fn binding_error(ids: [EndpointId]) -> DeclarationError fails { http.RouteConflict, std.NotFound } {
+    let scope = Scope { prefix: "/orgs/{org}" }
+    let _ = scope.api_ids<Library.Http.Routes>(Library.Http.contract(), ids) catch {
+        DeclarationError { path, reason } => return DeclarationError { path, reason },
+        err => fail err,
+    }
+    fail std.NotFound {}
+}
+
+test "service ID matching distinguishes stale names, path or method changes, duplicate and missing IDs" {
+    let rows = stable_operations()
+    let missing = binding_error(rows[0..2])?
+    assert missing.path == "/books" && missing.reason.contains("missing route ID for 'create'")
+    rows[0].operation = ""
+    assert binding_error(rows)?.reason.contains("nonempty")
+    rows[0].operation = "old_name"
+    assert binding_error(rows)?.reason.contains("unknown service operation 'old_name'")
+    rows[0].operation = "show"
+    rows[0].path = "/orgs/{org}/books/{id}"
+    let mismatch = binding_error(rows)?
+    assert mismatch.path == rows[0].path && mismatch.reason.contains("no matching contract")
+    rows[0].path = ""
+    // HTTP's HEAD fallback never changes the endpoint's declared verb.
+    rows[0].method = .Some(.Head)
+    assert binding_error(rows)?.reason.contains("no matching contract")
+    rows[0].method = .Some(.Get)
+    rows[0].id = 52
+    let duplicate = binding_error(rows)?
+    assert duplicate.path == "/books" && duplicate.reason.contains("duplicate route ID 52")
+    assert duplicate.reason.contains("/books/{id}")
+    rows[0].id = http.NO_ROUTE
+    assert binding_error(rows)?.reason.contains("reserved route ID")
+    rows[0].id = 50
+    rows.push(EndpointId { operation: "show", id: 9 })
+    assert binding_error(rows)?.reason.contains("duplicate assignment for 'show'")
+}
+
+test "service ID diagnostics list colliding paths even after a more specific binding" {
+    let contract = ReorderedLibrary.Http.contract()
+    let choices = stable_operations()
+    choices.push(EndpointId { operation: "read", id: 7 })
+    let .Err(problem) = (try bind_api_ids(contract.endpoints, choices)) else { return assert false }
+    assert problem.reason.contains("ambiguous operation 'read'") && !problem.path.is_empty()
+    assert problem.reason.contains("GET /books/editions/{code}") && problem.reason.contains("GET /books/reprints/{code}")
+    assert problem.reason.contains("specify its contract path and method")
+}
+
+test "service IDs distinguish methods for the same path and operation name" {
+    let endpoints = [
+        http.EndpointContract { operation: "review", method: .Get, path: "/articles/{id}" },
+        http.EndpointContract { operation: "review", method: .Post, path: "/articles/{id}" },
+    ]
+    let bindings = [
+        EndpointId { operation: "review", id: 91, method: .Some(.Post) },
+        EndpointId { operation: "review", id: 90, method: .Some(.Get) },
+    ]
+    assert bind_api_ids(endpoints, bindings)? == [90u32, 91]
+    bindings[1].id = 0
+    bindings[0].id = std.u32.MAX - 1
+    assert bind_api_ids(endpoints, bindings)? == [0u32, std.u32.MAX - 1]
+    bindings[1].method = .None
+    bindings[1].path = "/articles/{id}"
+    let .Err(problem) = (try bind_api_ids(endpoints, bindings)) else { return assert false }
+    assert problem.reason.contains("GET /articles/{id}") && problem.reason.contains("POST /articles/{id}")
+}

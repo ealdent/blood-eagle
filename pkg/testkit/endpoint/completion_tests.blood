@@ -1,0 +1,90 @@
+namespace endpointtest
+
+priv fn pages() -> Vec<routes.Route> {
+    [
+        routes.Route { id: 42, method: .Get, pattern: "/pages/{slug}", handler: "show" },
+        routes.Route { id: 0, method: .Get, pattern: "/pages/new", handler: "new", inline_handler: true },
+        routes.Route { id: 15, method: .Post, pattern: "/pages", handler: "create", max_body: .Some(4) },
+    ]
+}
+
+priv layer Pages: endpoint.Site {
+    fn handle(route: routes.Route, _req: http.Request, mut tx: endpoint.Exchange) {
+        if route.id == 15 {
+            tx.response = http.Response.empty(303).with_header("Location", "/pages/new")
+        } else {
+            tx.response = http.Response.text(200, "page")
+        }
+    }
+}
+
+test "match the declaration after worker and inline dispatch even for identical responses" {
+    let log = Errors.new()
+    defer log.release()
+    let compiled = routes.matcher(pages())?
+    provide { Pages, Record(log), endpoint.Silent, endpoint.SharedSite(pages()),
+              endpoint.Inline, endpoint.Worker, Dispatch } {
+        let client = testkit.Client.new()?
+        let early = client.send(http.TestReq.post("/pages").body_text("large"))?
+        assert early.status == 413
+        assert (try log.completion(early)) is .Err(.NoEvent)
+
+        let created = client.send(http.TestReq.post("/pages").body_text("ok"))?
+        let post = log.completion(created)?
+        assert post.method == .Post && post.route_id == .Some(15) && post.status == 303
+        assert post.failure.is_none()
+        let literal = client.follow(created)?
+        let selected = log.completion(literal)?
+        assert selected.request_id > post.request_id && selected.route_id == .Some(0)
+        let id = selected.route_id ?? fail Mismatch.OtherRequest
+        let route = compiled.declaration(id) ?? fail Mismatch.OtherRequest
+        assert route.handler == "new" && route.inline_handler
+
+        let dynamic = client.get("/pages/report?view=preview")?
+        assert testkit.text(literal, 200)? == testkit.text(dynamic, 200)?
+        let page = log.completion(dynamic)?
+        assert page.method == .Get && page.route_id == .Some(42)
+        let next = page.route_id ?? fail Mismatch.OtherRequest
+        let action = compiled.declaration(next) ?? fail Mismatch.OtherRequest
+        assert action.handler == "show"
+        let head = log.completion(client.send(http.TestReq.head("/pages/report"))?)?
+        assert head.method == .Head && head.route_id == .Some(42)
+        let wrong = log.completion(client.delete("/pages/new")?)?
+        assert wrong.route_id.is_none() && wrong.failure == .Some(.Routing(405))
+        let absent = log.completion(client.get("/other")?)?
+        assert absent.route_id.is_none() && absent.failure == .Some(.Routing(404))
+    }
+}
+
+test "request IDs accept exactly the decimal representation printed by the endpoint" {
+    assert same_id("0", 0) && same_id("18446744073709551615", std.u64.MAX)
+    assert !same_id("18446744073709551616", 0)
+    for text in ["", " 8", "+8", "08", "8 ", "8.0", "8,8", "8\r", "7"] {
+        assert !same_id(text, 8)
+    }
+}
+
+test "a completed reply must come from the last dispatch with one canonical request ID" {
+    let log = Errors.new()
+    defer log.release()
+    provide { Pages, Record(log), endpoint.Silent, endpoint.Adapter(pages()), http.Exchange.FromApp } {
+        let client = testkit.Client.new()?
+        let first = client.get("/pages/one")?
+        let second = client.get("/pages/two")?
+        assert (try log.completion(first)) is .Err(.OtherRequest)
+        assert (try log.completion(second)) is .Err(.NoEvent)
+
+        let repeated = client.get("/pages/new")?
+        repeated.headers.push(("x-Request-ID", "3"))
+        assert (try log.completion(repeated)) is .Err(.OtherRequest)
+        let missing = client.get("/pages/new")?
+        missing.headers.clear()
+        assert (try log.completion(missing)) is .Err(.OtherRequest)
+        let changed = client.get("/pages/new")?
+        changed.status = 201
+        assert (try log.completion(changed)) is .Err(.WrongResponse)
+        let incomplete = client.get("/pages/new")?
+        incomplete.error = .Some(.IncompleteResponse)
+        assert (try log.completion(incomplete)) is .Err(.WrongResponse)
+    }
+}

@@ -1,0 +1,76 @@
+namespace dispatch
+
+priv layer SharedLane(group: Group, port: std.sync.Shared<std.sync.Mutex<ReturnPath>>): http.WorkerLane {
+    fn is_active() -> bool { true }
+    fn is_closed() -> bool { group.stopping.load(.Acquire) || port.with_mutex { p => p.closed } }
+    fn max_response_bytes() -> u64 {
+        if group.limits.max_response_bytes != 0 { group.limits.max_response_bytes }
+        else { http.DEFAULT_WORKER_MAX_RESPONSE_BYTES }
+    }
+    fn claim_reactor(id: u64, move wake: http.OffloadWake) -> bool {
+        let (claimed, unused): (bool, http.OffloadWake) = port.with_mutex { mut p =>
+            if group.stopping.load(.Acquire) || p.closed || p.owner.is_some() {
+                return (false, move wake)
+            }
+            p.owner = .Some(id)
+            (true, std.mem.replace<http.OffloadWake>(mut p.wake, move wake))
+        }
+        unused.release()
+        claimed
+    }
+    fn release_reactor(id: u64) {
+        let late: Vec<http.OffloadResult<http.Outcome>> = port.with_mutex { mut p =>
+            if !active(p, id) { return [] }
+            p.closed = true
+            p.used -= p.pending.len()
+            std.mem.replace<Vec<http.OffloadResult<http.Outcome>>>(mut p.pending, [])
+        }
+        let _ = group.used.fetch_sub(late.len(), .Relaxed)
+        for item in move late { discard(move item) }
+    }
+    fn try_submit(id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request,
+        move body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        if group.stopping.load(.Acquire) || body is .Spooled { .. } || !reserve(group) {
+            return refuse(group, move req)
+        }
+        let accepted: bool = port.with_mutex { mut p =>
+            if !active(p, id) { return false }
+            p.used += 1
+            true
+        }
+        if !accepted {
+            let _ = group.used.fetch_sub(1, .Relaxed)
+            return refuse(group, move req)
+        }
+        let offer = Scheduled { request: Job { conn, req, received_ns: meta.start_ns }, target: port.share() }
+        let back = match group.jobs.try_send(move offer) {
+            .Ok(_) => return .Ok(()),
+            .Err(.Closed(job)) => move job,
+            .Err(.Full(job)) => move job,
+        }
+        let Scheduled { request, target } = move back
+        drop_target(move target)
+        port.with_mutex { mut p => p.used -= 1 }
+        let _ = group.used.fetch_sub(1, .Relaxed)
+        refuse(group, move request.req)
+    }
+    fn drain_into(id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        let n: u64 = port.with_mutex { mut p =>
+            if !active(p, id) { return 0 }
+            p.wake.drain()
+            if p.pending.is_empty() { return 0 }
+            let count = p.pending.len()
+            p.used -= count
+            if out.is_empty() {
+                std.mem.swap<Vec<http.OffloadResult<http.Outcome>>>(mut out, mut p.pending)
+            } else {
+                let pending = std.mem.replace<Vec<http.OffloadResult<http.Outcome>>>(mut p.pending, [])
+                for item in move pending { out.push(move item) }
+            }
+            count
+        }
+        if n > 0 { let _ = group.used.fetch_sub(n, .Relaxed) }
+        n
+    }
+    fn in_flight() -> u64 { port.with_mutex { p => p.used } }
+}

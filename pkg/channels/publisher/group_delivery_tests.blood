@@ -1,0 +1,157 @@
+namespace publisher
+
+test "private delivery shares one recipient budget across notifications and keeps credits and FIFO" {
+    provide { PrivateGroup, channels.Guard.Allow, PrivateRefresh, channels.Calls.Ignore } {
+        let p = Publisher.new(Config { messages: 3, notify_batch: 4 })?
+        defer p.release()
+        let h = channels.Hub.new(channels.Limits {})
+        assert start(p, Owner { first: 1 }, false, .None)
+        let a = room(mut h)
+        let b = room(mut h)
+        let c = room(mut h)
+        let .Some(to) = p.target(a, call_target()) else { fail std.Malformed { at: 1 } }
+        assert p.notify("local", event("go")) == .Queued(1)
+        let bytes = p.stats().bytes
+        assert p.notify("local", event("go")) == .Queued(2)
+        assert p.push(to, event("after")) == .Queued(3)
+        let expected = p.stats().bytes - bytes
+        drain(p, mut h)
+        let first = p.stats()
+        assert first.applied == 1 && first.pending == 2 && first.notified == 4
+        assert first.bytes == expected && first.accepted == 3
+        for id in [a, b, c, a] { assert text(mut h, id).contains("refresh") }
+        assert h.pop(a).is_none() && h.pop(b).is_none() && h.pop(c).is_none()
+        assert h.receive(b, r#"[null,"7","phoenix","heartbeat",{}]"#, false) == .Accepted
+        assert text(mut h, b).contains("ok")
+        assert p.notify("empty", event("go")) == .Queued(4)
+        assert p.notify("empty", event("go")) == .Full
+        drain(p, mut h)
+        let last = p.stats()
+        assert last.applied == 4 && last.notified == 6 && last.pending == 0 && last.bytes == 0
+        assert text(mut h, b).contains("refresh") && text(mut h, c).contains("refresh")
+        assert text(mut h, a).contains("after") && h.pop(a).is_none()
+    }
+}
+
+test "private delivery charges stale revoked and full recipients and frees rejected payloads" {
+    provide { PrivateGroup, PrivateRefresh, channels.Calls.Ignore } {
+        let p = Publisher.new(Config { notify_batch: 1 })?
+        defer p.release()
+        let h = channels.Hub.new(channels.Limits { queue_packets: 1, message_bytes: 128 })
+        assert start(p, Owner { first: 1 }, false, .None)
+        let a = room(mut h)
+        let b = room(mut h)
+        let c = room(mut h)
+        let d = room(mut h)
+        let big = channels.Push { event: "big", payload: channels.Payload.binary([1u8; 128].to_vec()) }
+        assert p.notify("local", move big) == .Queued(1)
+        assert p.notify("local", event("go")) == .Queued(2)
+        provide { Revoked } { drain(p, mut h) }
+        assert p.stats().failed == 1 && p.stats().filtered == 1 && p.pending() == 1
+        assert h.pop(a).is_none() && h.disconnect(b)
+        assert h.push(c, "room", event("waiting"))? && !h.push(c, "room", event("overload"))?
+        provide { channels.Guard.Allow } {
+            drain(p, mut h)
+            assert p.stats().filtered == 2 && p.pending() == 1
+            drain(p, mut h)
+            assert p.stats().refused == 1 && h.pop(d).is_none()
+            drain(p, mut h)
+        }
+        assert p.stats().applied == 1 && p.stats().notified == 1 && p.stats().bytes == 0
+        assert text(mut h, d).contains("refresh") && p.pending() == 0
+    }
+}
+
+priv layer ReentrantGroup(p: Publisher): channels.Inbox {
+    fn socket_id(_name: str) -> Option<str> { .None }
+    fn handle_info(_id: u64, _name: str, m: channels.Message) -> Option<channels.Action> {
+        assert p.pending() == 1 && p.notify("local", event("nested")) == .Full
+        if m.event == "stop" { p.close() }
+        else { assert m.binary is .Some(body) && body.len() == 60000 }
+        .Some(channels.Action {})
+    }
+}
+
+test "private delivery retains one binary between turns and cannot requeue after close" {
+    let p = Publisher.new(Config { messages: 1, notify_batch: 1 })?
+    defer p.release()
+    reentrant_delivery(p)
+}
+
+priv fn reentrant_delivery(p: Publisher) {
+    provide { PrivateGroup, channels.Guard.Allow, ReentrantGroup(p), channels.Calls.Ignore } {
+        let h = channels.Hub.new(channels.Limits {})
+        assert start(p, Owner { first: 1 }, false, .None)
+        for _ in 0..8 { assert room(mut h) != 0 }
+        let big = channels.Push { event: "big", payload: channels.Payload.binary(Vec.filled<u8>(60000, 42)) }
+        assert p.notify("local", move big) == .Queued(1)
+        let before = std.perf.heap_bytes()
+        for n in 1..9 {
+            drain(p, mut h)
+            assert p.stats().notified == n
+            if n < 8 { assert p.stats().bytes == 60008 && p.pending() == 1 }
+        }
+        assert std.perf.heap_bytes() - before < 60000
+        assert p.stats().bytes == 0 && p.stats().applied == 1 && p.stats().rejected == 8
+        assert p.notify("local", event("stop")) == .Queued(2)
+        drain(p, mut h)
+        drain(p, mut h)
+        assert p.stats().applied == 1 && p.stats().discarded == 1 && p.stats().notified == 9
+        assert p.pending() == 0 && p.stats().bytes == 0 && p.notify("local", event("late")) == .Closed
+    }
+}
+
+test "private delivery bounds a full default prefix without dropping recipients" {
+    provide { PrivateGroup, channels.Guard.Allow, PrivateRefresh, channels.Calls.Ignore } {
+        try {
+            let invalid = Publisher.new(Config { notify_batch: 4097 })?
+            invalid.release()
+            assert false
+        } catch { err => { assert err == .Batch } }
+        for batch in [0u64, 8u64] {
+            let p = Publisher.new(Config { notify_batch: batch })?
+            defer p.release()
+            let h = channels.Hub.new(channels.Limits {})
+            assert start(p, Owner { first: 1 }, false, .None)
+            for _ in 0..64 { assert room(mut h) != 0 }
+            for ticket in 1..17 { assert p.notify("local", event("go")) == .Queued(ticket) }
+            let turns = if batch == 0 { 1u64 } else { 128u64 }
+            for turn in 1..turns + 1 {
+                drain(p, mut h)
+                assert p.stats().notified == turn * (1024 / turns)
+                assert p.stats().applied == turn * 16 / turns
+            }
+            assert p.pending() == 0 && p.stats().bytes == 0 && p.stats().failed == 0
+        }
+    }
+}
+
+test "private delivery gives timers a turn while keeping each later call attached to its reply port" {
+    provide { std.tasks.PoolTasks, PrivateGroup, channels.Guard.Allow, PrivateRefresh, Questions } {
+        let p = Publisher.new(Config { notify_batch: 1, timers: 1 })?
+        defer p.release()
+        let h = channels.Hub.new(channels.Limits {})
+        assert start(p, Owner { first: 1 }, false, .None)
+        let a = room(mut h)
+        let b = room(mut h)
+        let .Some(to) = p.target(a, call_target()) else { fail std.Malformed { at: 1 } }
+        assert schedule(p, to, event("timer"), 1, 0) is .Armed(_)
+        assert p.notify("local", event("go")) == .Queued(1)
+        assert p.call(to, event("late"), 2) is .Timeout
+        scope {
+            let job = fork { ask(p, to, "live") }
+            wait_for(p, 3)
+            drain(p, mut h)
+            assert text(mut h, a).contains("refresh") && h.pop(b).is_none()
+            deliver_timers(p, mut h, 1_000_000)
+            assert text(mut h, a).contains("refresh") && p.answers.len() == 2
+            drain(p, mut h)
+            assert text(mut h, b).contains("refresh") && h.pop(a).is_none()
+            assert p.pending() == 2 && p.answers.len() == 2
+            drain(p, mut h)
+            assert std.tasks.Task.join_ok<str>(move job) == "live"
+        }
+        assert p.answers.len() == 0 && p.stats().stale == 1 && p.stats().answered == 1
+        assert text(mut h, a).contains("live") && h.pop(a).is_none()
+    }
+}

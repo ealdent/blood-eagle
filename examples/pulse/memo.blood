@@ -1,0 +1,114 @@
+/// A second root owns a private reading note. Its events never need a shelf
+/// render or shelf revision, even during an upload or Pulse page change.
+namespace reading
+
+priv struct Reader {
+    shelf: pulse.Session<Shelf>
+    memo: pulse.Root<Memo>
+    searches: pulse.Store<pulse.ComponentPage<Search, Book, bool>>
+}
+
+priv struct Memo {
+    saved: str = ""
+    draft: str = ""
+    issue: str = ""
+    feedback: str = ""
+}
+
+priv fn render_memo(memo: Memo) -> pulse.Frame fails { pulse.Error, views.Error, html.Error } {
+    let frame = pulse.Frame.new(pulse.Limits { max_regions: 2, max_bytes: 32768 })
+    let errors: Vec<str> = []
+    if !memo.issue.is_empty() { errors.push(memo.issue.clone()) }
+    let field = views.Field { path: views.Path.root("memo")?, label: "Reading note", errors }
+    let value = if memo.issue.is_empty() { memo.saved } else { memo.draft }
+    let attrs = field.attributes().set("value", value)
+        .set("placeholder", "Page, chapter or thought").set("autocomplete", "off")
+    let input = field.wrap(html.strict"<input type=\"text\" $attrs>"?)?
+    let hook = pulse.hook("note-entry", "Note")?
+    frame.add("field", html.strict"""
+        <div class="memo-entry" $hook>
+          <span class="memo-length" data-length="note" aria-hidden="true" hidden></span>
+          $input
+          <button type="submit">Save note</button>
+        </div>
+        """?)?
+    frame.add("saved", html.strict"""
+        <p id="memo-feedback" role="status">${memo.feedback}</p>
+        <p id="memo-saved">${memo.saved}</p>
+        """?)?
+    frame
+}
+
+priv fn reader(move shelf: pulse.Session<Shelf>) -> Reader fails { pulse.Error, views.Error, html.Error } {
+    let session = pulse.Session.mount<Memo>(Memo {}, { memo => render_memo(memo)? })?
+    let memo = pulse.Root.new("memo", move session)?
+    let searches = pulse.Store.new<pulse.ComponentPage<Search, Book, bool>>(8, 300000, .ExpireOldest)?
+    Reader { shelf, memo, searches }
+}
+
+priv fn save_memo(
+    mut root: pulse.Root<Memo>, event: pulse.RootEvent<str>,
+) -> pulse.RootPatch fails { pulse.Error, views.Error, html.Error } {
+    root.dispatch(event, { previous, value, _ =>
+        let text = value.trim()
+        let next = if !plain_text(text) || !within_limit(text, 160) {
+            Memo {
+                saved: previous.saved.clone(), draft: value.clone(),
+                issue: "Use up to 160 characters on one line.",
+            }
+        } else {
+            let feedback = if text.is_empty() { "Note cleared." } else { "Note saved." }
+            Memo { saved: text, feedback }
+        }
+        let change = pulse.Transition.render<Memo>(move next, { after => render_memo(after)? })?
+        // Snapshots reuse the frame, including any invalid value for editing.
+        // Keep the saved text and the issue used to choose HTTP 422.
+        change.after_render({ mut keep, _ =>
+            keep.draft = ""
+            keep.feedback = ""
+        })
+    })?
+}
+
+priv fn memo_form(user: Reader, path: str, stale: bool) -> html.Html fails { html.Error, views.Error } {
+    let root = user.memo.html()?
+    let warning = if stale {
+        views.notice(.Warning, "The note changed. Review it before saving again.")?
+    } else { html.Html.empty() }
+    let contents = html.strict"""
+        <input type="hidden" id="memo-version" name="version" value="${user.memo.version()}">
+        <input type="hidden" id="memo-return" name="return_to" value="$path">
+        $warning$root
+        """?
+    views.form(views.Form {
+        action: "/note", method: .Post, id: "notes", csrf: user.shelf.state().csrf.clone(),
+    }, contents)?
+}
+
+priv fn post_memo(store: view pulse.Owners<Reader>, req: http.Request) -> http.Response needs { std.sys.Clock } {
+    let token = session_token(req.header("cookie") ?? "") ?? return expired()
+    let form = try {
+        controller.form(req, controller.Limits { bytes: 4096, fields: 4, name_bytes: 32 })?
+    } catch {
+        reason => return http.Response.text(reason.status(), "Invalid note form"),
+    }
+    let csrf = form.require("_csrf_token") ?? return bad_request()
+    let version = std.num.parse_u64(form.require("version") ?? return bad_request()) ?? return bad_request()
+    let path = form.require("return_to") ?? return bad_request()
+    let screen = screen_at(path) ?? return bad_request()
+    let value = form.require("memo") ?? return bad_request()
+    let event = pulse.RootEvent<str> { root: "memo", version, payload: value }
+    let now = now_ms()
+    try {
+        store.with(token, now, { mut user =>
+            if !token_matches(user.shelf.state(), csrf) { fail pulse.Error.InvalidToken }
+            let reply = save_memo(mut user.memo, event) ?? return unavailable()
+            let progress = screen == .Progress
+            if reply.patch.reset { return response(user, 409, progress, true) }
+            if !user.memo.state().issue.is_empty() { return response(user, 422, progress) }
+            http.Response.empty(303).with_header("Location", screen_path(screen))
+        })?
+    } catch {
+        reason => registry_error(reason),
+    }
+}

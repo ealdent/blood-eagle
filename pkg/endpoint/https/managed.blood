@@ -1,0 +1,67 @@
+/// Managed HTTP/1.1 on top of the existing experimental TLS adapter.
+/// Use a test identity and a TCP listener bound by endpoint.bind.
+namespace https
+
+/// Each linear resource has one owner. The task receives the listener
+/// from the manager and the already loaded identity from this one slot.
+priv layer Secure(slot: std.sync.Channel<tls.TlsServer>): endpoint.ListenerTask needs {
+    endpoint.Site, endpoint.Observer, std.sys.Net, std.sys.Poll,
+    std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+} {
+    fn run(move server: endpoint.Bound) fails { std.sys.IoError, http.RouteConflict } {
+        let identity = slot.recv() ?? {
+            server.close()
+            fail std.sys.io(.Invalid, "missing listener identity")
+        }
+        serve(move server, move identity)?
+    }
+}
+
+priv fn serve(move bound: endpoint.Bound, move identity: tls.TlsServer) needs {
+    endpoint.Site, endpoint.Observer, std.sys.Net, std.sys.Poll,
+    std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict } {
+    let (server, engine) = bound.into_parts()
+    defer engine.release()
+    provide {
+        endpoint.SwitchingSite(engine.table), endpoint.Inline,
+        endpoint.CheckedWorker(engine.limits), http.WorkerLane.FromPool(engine.pool),
+        http.Ticker.None, http.SseHub.None, http.PipeLane.None,
+    } {
+        run_listener(move server, engine.pool, move identity)?
+    }
+}
+
+priv fn run_listener(move server: http.BoundServer, pool: http.WorkerPool, move identity: tls.TlsServer)
+    needs { http.Exchange, http.WorkerHandler, http.WorkerLane, http.Ticker, http.SseHub, http.PipeLane,
+            std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { std.sys.IoError, http.RouteConflict } {
+    scope {
+        let workers = fork { pool.run() }
+        defer {
+            pool.close()
+            std.tasks.Task.join_ok<()>(move workers)
+        }
+        server.run_tls(move identity)?
+    }
+}
+
+/// Start a scoped HTTPS listener and supervise it on the calling task.
+/// Profile switches do not replace the certificate or renegotiate TLS.
+pub fn run_managed(move server: endpoint.Bound, move identity: tls.TlsServer) needs {
+    endpoint.Manager, endpoint.Site, endpoint.Observer, std.sys.Net, std.sys.Poll,
+    std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict, endpoint.ProfileError } {
+    let slot = std.sync.Channel.new<tls.TlsServer>(1)
+    defer slot.close_drain(|move unused: tls.TlsServer| { unused.close() })
+    match slot.try_send(move identity) {
+        .Ok(_) => (),
+        .Err(.Full(unused)) | .Err(.Closed(unused)) => {
+            unused.close()
+            server.close()
+            fail std.sys.io(.Invalid, "cannot initialize listener identity")
+        },
+    }
+    slot.close()
+    provide { Secure(slot) } { server.supervise()? }
+}

@@ -1,0 +1,263 @@
+namespace pulse
+
+test "one session cannot stall unrelated visits or be replaced in flight" {
+    let pool = Registry.new<u64>(2, 10)?
+    defer pool.release()
+    pool.open("a", 0, counter(5)?)?
+    pool.open("b", 1, counter(6)?)?
+    let other_owner = pool.share()
+    defer other_owner.release()
+    let patch = pool.with("a", 8, { mut session =>
+        assert other_owner.metrics().in_flight == 1
+        let read = try other_owner.with("a", 9, { mut s => s.version() })
+        assert read == .Err(.Busy)
+        assert (try other_owner.close("a")) == .Err(.Busy)
+        let value = other_owner.with("b", 9, { mut s => s.state().clone() })?
+        assert value == 6
+        assert other_owner.prune(10) == 0
+        session.dispatch(0, { current =>
+            Transition.render<u64>(current + value, { next => count(next)? })?
+        })?
+    })?
+    assert patch.version == 1
+    assert pool.with("a", 10, { mut s => s.state().clone() })? == 11
+    assert pool.prune(19) == 1
+    assert pool.metrics().busy == 1 && pool.metrics().visits == 3
+    assert pool.metrics().in_flight == 0 && pool.metrics().sessions == 1
+    assert other_owner.close("a")?
+    assert !pool.close("a")?
+    assert pool.metrics().closed == 1 && pool.metrics().sessions == 0
+}
+
+test "connect, reconnect and leave distinguish overlapping tabs from a resumed browser" {
+    let pool = Registry.new<u64>(1, 20, 2)?
+    defer pool.release()
+    pool.open("user", 0, counter(0)?)?
+    assert (try pool.handle("user", 4, 1, { mut s => s.version() })) == .Err(.NotJoined)
+    let first = pool.join("user", 4, 2, { _, connection => connection })?
+    assert first == Connection { id: 4, peers: 0, phase: .First }
+    assert (try pool.join("user", 4, 3, { _, _ => () })) == .Err(.AlreadyJoined)
+    let tab = pool.join("user", 7, 4, { _, connection => connection })?
+    assert tab == Connection { id: 7, peers: 1, phase: .Additional }
+    assert (try pool.join("user", 8, 5, { _, _ => () })) == .Err(.Full)
+    assert pool.metrics().clients == 2
+    assert pool.leave("user", 4) == .Some(1)
+    assert pool.leave("user", 4).is_none()
+    assert (try pool.handle("user", 4, 6, { mut s => s.version() })) == .Err(.NotJoined)
+    assert pool.handle("user", 7, 7, { mut s => s.version() })? == 0
+    assert pool.leave("user", 7) == .Some(0)
+    let resumed = pool.join("user", 11, 8, { _, connection => connection.phase })?
+    assert resumed == .Reconnect
+    assert pool.metrics().joined == 3 && pool.metrics().left == 2
+    assert pool.metrics().clients == 1 && pool.metrics().sessions == 1
+    assert pool.prune(28) == 1
+    assert pool.metrics().clients == 0 && pool.metrics().expired == 1
+    assert (try pool.handle("user", 11, 29, { mut s => s.version() })) == .Err(.Gone)
+}
+
+test "failed authorization or handler releases its lease and never renews the token" {
+    let pool = Registry.new<u64>(1, 10)?
+    defer pool.release()
+    pool.open("x", 0, counter(3)?)?
+    let denied = try pool.join("x", 1, 5, { s, _ =>
+        if s.state() != 4 { fail Error.InvalidToken }
+        s.version()
+    })
+    assert denied == .Err(.InvalidToken)
+    assert pool.metrics().clients == 0
+    let failed = try pool.with("x", 6, { mut s =>
+        if s.version() == 0 { fail Error.InvalidKey }
+        s.version()
+    })
+    assert failed == .Err(.InvalidKey)
+    assert pool.metrics().rejected == 2 && pool.metrics().in_flight == 0
+    assert (try pool.with("x", 10, { mut s => s.version() })) == .Err(.Gone)
+    assert pool.metrics().expired == 1 && pool.metrics().sessions == 0
+    pool.open("new", 11, counter(1)?)?
+    assert pool.metrics().opened == 2
+}
+
+test "a reconnect can safely clear an old peer after a leave races an in-flight HTTP callback" {
+    let pool = Owners.new<u64>(1, 100, 1)?
+    defer pool.release()
+    pool.open("browser", 0, 0)?
+    let first = pool.join_with("browser", 9, 1, { _, _ => () }, { mut value, peer =>
+        value = peer.id
+        peer.phase
+    })?
+    assert first == .First
+    let side = pool.share()
+    defer side.release()
+    pool.with("browser", 2, { mut value =>
+        let busy = try side.handle("browser", 9, 2, { mut active => active })
+        assert busy == .Err(.Busy) && value == 9
+        assert side.leave("browser", 9) == .Some(0)
+    })?
+    let attempts = 0u64
+    let denied = try pool.join_with("browser", 10, 3, { _, _ => fail Error.InvalidToken }, { mut value, _ =>
+        attempts += 1
+        value = 99
+    })
+    assert denied == .Err(.InvalidToken) && attempts == 0 && pool.metrics().clients == 0
+    let failed = try pool.join_with("browser", 10, 4, { _, _ => () }, { mut state, _ =>
+        if state == 9 { fail Error.InvalidPatch }
+        state
+    })
+    assert failed is .Err(.InvalidPatch)
+    assert pool.metrics().clients == 0 && pool.metrics().in_flight == 0
+    let connected = pool.join_with("browser", 10, 5, { state, peer =>
+        assert state == 9 && peer.phase == .Reconnect
+    }, { mut state, peer =>
+        state = peer.id
+        state
+    })?
+    assert connected == 10 && pool.metrics().clients == 1
+    assert pool.handle("browser", 10, 6, { mut value => value })? == 10
+}
+
+test "a single-view connected mount can prepare the first frame before the reply" {
+    let pool = Registry.new<u64>(1, 50)?
+    defer pool.release()
+    pool.open("tab", 0, counter(0)?)?
+    let patch = pool.join_with("tab", 2, 1, { initial, _ =>
+        if initial.version() != 0 { fail Error.InvalidToken }
+    }, { mut session, peer =>
+        session.dispatch(0, { _ =>
+            Transition.render<u64>(peer.id, { value => count(value)? })?
+        })?
+    })?
+    assert patch.version == 1
+    assert pool.handle("tab", 2, 2, { mut active => active.state().clone() })? == 2
+}
+
+test "a replacement is opt-in and the old peer remains until successful preparation" {
+    let pool = Registry.new<u64>(1, 100, 1)?
+    defer pool.release()
+    pool.open("browser", 0, counter(3)?)?
+    pool.join("browser", 5, 1, { _, _ => () })?
+    let denied = try pool.join_with("browser", 6, 2, { _, _ => () }, { mut s, _ => s.version() })
+    assert denied == .Err(.Full)
+    let duplicate = try pool.join_with("browser", 5, 2, { _, _ => () }, { mut s, _ => s.version() }, .Resume)
+    assert duplicate == .Err(.AlreadyJoined)
+    let unverified = try pool.join_with("browser", 6, 3, { _, connection =>
+        assert connection == Connection { id: 6, peers: 1, phase: .Reconnect }
+        fail Error.InvalidToken
+    }, { mut s, _ => s.version() }, .Resume)
+    assert unverified == .Err(.InvalidToken)
+    let failed = try pool.join_with("browser", 6, 4, { _, _ => () }, { mut s, _ =>
+        if s.version() == 0 { fail Error.InvalidPatch }
+        s.version()
+    }, .Resume)
+    assert failed == .Err(.InvalidPatch)
+    assert pool.metrics().clients == 1 && pool.metrics().left == 0 && pool.metrics().rejected == 2
+    assert pool.handle("browser", 5, 5, { mut s => s.version() })? == 0
+    assert (try pool.handle("browser", 6, 5, { mut s => s.version() })) == .Err(.NotJoined)
+    let state = pool.join_with("browser", 6, 6, { _, _ => () }, { mut s, connection =>
+        assert connection.peers == 1 && connection.phase == .Reconnect
+        s.state().clone()
+    }, .Resume)?
+    assert state == 3
+    assert pool.leave("browser", 5).is_none()
+    assert (try pool.handle("browser", 5, 7, { mut s => s.version() })) == .Err(.NotJoined)
+    assert pool.handle("browser", 6, 7, { mut s => s.version() })? == 0
+    assert pool.metrics().clients == 1 && pool.metrics().left == 1 && pool.metrics().joined == 2
+}
+
+test "a late leave racing resume cannot detach the new peer or count twice" {
+    let pool = Owners.new<u64>(1, 100, 1)?
+    defer pool.release()
+    pool.open("browser", 0, 9)?
+    let first = pool.join_with("browser", 1, 1, { _, _ => () }, { mut _value, c => c.phase }, .Resume)?
+    assert first == .First
+    let other = pool.share()
+    defer other.release()
+    pool.join_with("browser", 2, 2, { _, _ => () }, { mut value, _ =>
+        assert other.leave("browser", 1) == .Some(0)
+        assert other.metrics().clients == 0
+        value = 10
+    }, .Resume)?
+    assert pool.metrics().clients == 1 && pool.metrics().left == 1 && pool.metrics().joined == 2
+    assert pool.handle("browser", 2, 3, { mut value => value })? == 10
+    let shared = Owners.new<u64>(1, 100, 2)?
+    defer shared.release()
+    shared.open("browser", 0, 9)?
+    let refused = try shared.join_with("browser", 3, 1, { _, _ => () }, { mut v, _ => v }, .Resume)
+    assert refused == .Err(.InvalidLimits)
+}
+
+test "HTTP visits observe only peers attached to the selected owner at checkout" {
+    let pool = Registry.new<u64>(2, 10, 2)?
+    defer pool.release()
+    let other = pool.share()
+    defer other.release()
+    pool.open("a", 0, counter(3)?)?
+    pool.open("b", 0, counter(5)?)?
+    pool.join("a", 1, 1, { _, _ => () })?
+    assert pool.with_peers("b", 2, { mut s, peers => s.state().clone() + peers })? == 5
+    let present = pool.with_peers("a", 3, { mut session, peers =>
+        assert session.version() == 0 && peers == 1
+        assert other.leave("a", 1) == .Some(0)
+        assert (try other.join("a", 2, 3, { _, _ => () })) == .Err(.Busy)
+        other.join("b", 3, 3, { _, _ => () })?
+        peers
+    })?
+    assert present == 1
+    assert pool.with_peers("a", 4, { mut _s, peers => peers })? == 0
+    pool.join("b", 4, 4, { _, _ => () })?
+    assert pool.with_peers("b", 5, { mut _s, peers => peers })? == 2
+    assert pool.metrics().clients == 2 && pool.metrics().visits == 4
+    assert (try pool.with_peers("a", 14, { mut _s, peers => peers })) == .Err(.Gone)
+}
+
+test "retire checks authority and returns ownership while unrelated sessions stay responsive" {
+    let pool = Owners.new<str>(2, 10, 3)?
+    defer pool.release()
+    let other = pool.share()
+    defer other.release()
+    pool.open("a", 0, "draft")?
+    pool.open("b", 0, "unrelated")?
+    pool.join("a", 1, 1, { _, _ => () })?
+    pool.join("a", 2, 2, { _, _ => () })?
+    let final_value = pool.retire("a", 5, { value, peers =>
+        assert value == "draft" && peers == 2
+        assert other.metrics().in_flight == 1
+        assert other.leave("a", 1) == .Some(1)
+        assert (try other.join("a", 3, 6, { _, _ => () })) == .Err(.Busy)
+        assert (try other.retire("a", 6, { _, _ => () })) == .Err(.Busy)
+        assert (try other.close("a")) == .Err(.Busy)
+        assert other.with("b", 9, { mut state => state.len() })? == 9
+        assert (try other.open("c", 12, "fresh")) == .Err(.Full)
+        assert other.prune(12) == 0
+    })?
+    assert final_value == "draft"
+    assert pool.metrics() == Metrics {
+        sessions: 1, clients: 0, in_flight: 0, opened: 2, closed: 1,
+        joined: 2, left: 1, busy: 2, visits: 1,
+    }
+    assert (try pool.handle("a", 2, 13, { mut state => state.len() })) == .Err(.Gone)
+    assert pool.leave("a", 2).is_none()
+    pool.open("c", 13, "fresh")?
+    assert pool.prune(19) == 1
+    assert pool.retire("c", 20, { _, peers => assert peers == 0 })? == "fresh"
+}
+
+test "a failed retirement leaves membership, state and idle deadline unchanged" {
+    let pool = Registry.new<u64>(1, 10)?
+    defer pool.release()
+    pool.open("first", 1, counter(17)?)?
+    pool.join("first", 1, 2, { _, _ => () })?
+    let rejected = try pool.retire("first", 9, { session, peers =>
+        assert peers == 1
+        if session.state() != 18 { fail Error.InvalidToken }
+    })
+    assert rejected is .Err(.InvalidToken)
+    assert pool.metrics().clients == 1 && pool.metrics().in_flight == 0
+    assert pool.metrics().rejected == 1 && pool.metrics().closed == 0
+    assert pool.prune(12) == 1
+    assert (try pool.retire("first", 14, { _, _ => () })) is .Err(.Gone)
+    pool.open("second", 14, counter(18)?)?
+    let saved = pool.retire("second", 15, { session, _ =>
+        if session.state() != 18 { fail Error.InvalidToken }
+    })?
+    assert saved.state() == 18 && pool.metrics().sessions == 0 && pool.metrics().closed == 1
+}

@@ -1,0 +1,103 @@
+namespace endpointtest
+
+/// The selected declaration, original method and application outcome.
+/// A route match does not imply that its middleware allowed the action.
+/// The final status can differ from the original failure's status.
+@derive(Copy, Eq, Show)
+pub struct Completion {
+    pub request_id: u64,
+    pub method: http.Method,
+    pub route_id: Option<u32>,
+    pub status: u16,
+    pub failure: Option<endpoint.Failure>,
+}
+
+/// A recorder for serial, in-process requests. It keeps only the last
+/// completion, never the target, headers, body or original error value.
+pub struct Errors {
+    priv last: std.sync.Shared<std.sync.Mutex<Option<Completion>>>
+}
+
+pub fn Errors.new() -> Errors {
+    Errors { last: std.sync.Shared.new_mutex<Option<Completion>>(.None) }
+}
+
+pub fn Errors.release(move errors: Errors) {
+    let Errors { last } = move errors
+    std.sync.Shared.release_mutex(move last)
+}
+
+/// Wrap the site's final hook so an ordinary observer is still usable.
+pub layer Record(errors: Errors): endpoint.Site needs { endpoint.Site } {
+    fn before_send(req: http.Request, mut tx: endpoint.Exchange) {
+        endpoint.Site.before_send(req, mut tx)
+        let item = Completion {
+            request_id: tx.request_id,
+            method: req.method(),
+            route_id: if req.match_status == 200 && req.route_id != http.NO_ROUTE { .Some(req.route_id) } else { .None },
+            status: tx.response.status,
+            failure: tx.failure,
+        }
+        errors.last.with_mutex { mut slot => slot = .Some(item) }
+    }
+    ..
+}
+
+@derive(Copy, Eq, Show)
+pub enum Mismatch { InvalidStatus, NoEvent, OtherRequest, NoFailure, WrongFailure, WrongResponse }
+
+priv fn pop(errors: Errors) -> Option<Completion> {
+    errors.last.with_mutex { mut slot =>
+        std.mem.replace<Option<Completion>>(mut slot, .None)
+    }
+}
+
+// Request IDs are emitted as canonical decimal. Compare the capture
+// in place, without cloning the header list or formatting the ID again.
+@budget(max_heap_allocs: 0)
+priv fn same_id(line: str, expected: u64) -> bool {
+    if line.is_empty() || line.len() > 20 || (line.len() > 1 && line.byte(0) == '0') { return false }
+    let digits: [u8] = line
+    for digit in digits {
+        if digit < '0' || digit > '9' { return false }
+    }
+    let actual = std.num.parse_u64(line) ?? return false
+    actual == expected
+}
+
+@budget(max_heap_allocs: 0)
+priv fn correlate(previous: Option<Completion>, reply: http.TestRes) -> Completion fails { Mismatch } {
+    let item = previous ?? fail Mismatch.NoEvent
+    if reply.error.is_some() { fail Mismatch.WrongResponse }
+    let found = false
+    for (name, value) in reply.headers {
+        if !std.text.eq_ignore_ascii_case(name, "X-Request-Id") { continue }
+        if found || !same_id(value, item.request_id) { fail Mismatch.OtherRequest }
+        found = true
+    }
+    if !found { fail Mismatch.OtherRequest }
+    item
+}
+
+/// Consume the completion for a captured reply, including successes and
+/// redirects. An incomplete reply, changed status or missing, duplicated
+/// or stale request ID fails the check and still consumes the event.
+pub fn Errors.completion(errors: Errors, reply: http.TestRes) -> Completion fails { Mismatch } {
+    let item = correlate(pop(errors), reply)?
+    if item.status != reply.status { fail Mismatch.WrongResponse }
+    item
+}
+
+/// Consume the completion even on mismatch. Require a real failure and
+/// the same status after the final application hook and the HTTP capture.
+pub fn Errors.error_sent(errors: Errors, reply: http.TestRes, expected: endpoint.Failure)
+    -> [u8] from { reply } fails { Mismatch } {
+    let previous = pop(errors)
+    let status = expected.status()
+    if status < 400 || status > 599 { fail Mismatch.InvalidStatus }
+    let seen = correlate(previous, reply)?
+    let cause = seen.failure ?? fail Mismatch.NoFailure
+    if cause != expected { fail Mismatch.WrongFailure }
+    if seen.status != status || reply.status != status { fail Mismatch.WrongResponse }
+    reply.body.view_of()
+}

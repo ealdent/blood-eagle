@@ -1,0 +1,366 @@
+namespace phxboard
+
+priv fn identified(request: channels.Connect, port: u16, mode: Mode) -> Option<str> {
+    if mode == .Native { return .None }
+    let host = request.headers.get_str("host") ?? return .None
+    if host != "127.0.0.1:$port" && host != "localhost:$port" { return .None }
+    if request.transport == .LongPoll && request.origin.is_empty() {
+        if mode != .Polling || request.headers.lookup_str("sec-fetch-site") != .Some("same-origin") { return .None }
+    } else if request.origin != "http://$host" { return .None }
+    let token = visitor(request.headers.get_str("cookie") ?? "")?
+    let pieces = request.target.split("?")
+    if pieces.len() != 2 { return .None }
+    let query = controller.parse(pieces[1], controller.Limits { bytes: 4096, fields: 16 }) ?? return .None
+    let root = query.require("root") ?? return .None
+    if root.len() != 36 || !root.starts_with("log-") || !std.enc.is_lower_hex(root[4..root.len()]) { return .None }
+    .Some("$host|$token|$root")
+}
+
+priv fn tab_token(request: phxview.JoinRequest) -> str {
+    let token = request.params.get_view("_resume") ?? return ""
+    let value = token.as_str() ?? return ""
+    if value.len() != 32 || !std.enc.is_lower_hex(value) { return "" }
+    value
+}
+
+priv fn authorize_root(board: Board, request: phxview.JoinRequest, occupied: bool = false) fails { pulse.Error } {
+    let csrf = request.params.get_view("_csrf_token") ?? fail .InvalidToken
+    let log = board.log.state().model
+    if !equal_token(board.ticket, request.token) || !equal_token(log.csrf, csrf.as_str() ?? "") {
+        fail .InvalidToken
+    }
+    let destination = route(log.root, request.location()) ?? fail .InvalidToken
+    // A survey owns a separate weather channel. Leave it with an ordinary
+    // document visit before entering the index, which has no child view.
+    if request.navigating && destination is .Outline && board.station.is_some() { fail .InvalidToken }
+    if occupied && (board.tab.is_empty() || !equal_token(board.tab, tab_token(request))) {
+        fail .InvalidToken
+    }
+}
+
+priv fn connected(
+    mut board: Board, request: phxview.JoinRequest, connection: pulse.Connection, now: u64 = 0,
+    origin: str = "",
+) -> channels.Join fails { pulse.Error } {
+    let destination = route(board.log.state().model.root, request.location()) ?? fail .InvalidToken
+    let stale = if board.script == "/log.js" { false } else {
+        // Asset hints are advisory. A malformed hint can only show a warning.
+        request.static_changed(origin, { path => path == board.script }) ?? true
+    }
+    // A leave can race another visit to the same owner. A successful
+    // reconnect is authoritative in this single-connection example.
+    if connection.phase == .Reconnect {
+        if board.transfer.reset() {
+            let _ = show_file(mut board, "Upload interrupted. Choose the file again.")?
+        }
+        reset_weather(mut board, .Some(connection.id))
+    }
+    if destination is .Outline {
+        let joined = outline_join(mut board, stale)?
+        board.tab = tab_token(request)
+        return joined
+    }
+    if destination is .Summary {
+        let joined = if stale {
+            summary_join(mut board, request.rejoining(), [pulse.Command.event("field:assets", true)])?
+        } else { summary_join(mut board, request.rejoining())? }
+        board.tab = tab_token(request)
+        board.outline = .None
+        board.document_notice = .None
+        return joined
+    }
+    let .Listing(filter) = destination else { fail .InvalidToken }
+    // A fresh document may have been previewed while the previous
+    // connection was active. Only accepted mounts change its filter.
+    // Rejoins recover the committed route, even with a stale URL.
+    if !request.rejoining() && board.log.state().model.stars != filter {
+        apply_detached(mut board, .Filter(filter)) ?? fail .InvalidPatch
+    }
+    if request.navigating || request.rejoining() {
+        let notice = board.flash.take_join(request, now) ?? ""
+        install_notice(mut board, notice)?
+    } else if board.document_notice is .Some(pending) && pending.stars == filter {
+        let notice = pending.text.clone()
+        install_notice(mut board, notice)?
+    }
+    let log = board.log.state().model
+    // An interrupted server-side history update must recover at the current
+    // URL without replaying the write that initiated the navigation.
+    let recover = if filter == log.stars { "" } else { path(log.root, log.stars) }
+    let count = pulse.Command.event("field:count", board.log.state().items.len())
+    let result = if stale {
+        let events = [count, pulse.Command.event("field:assets", true)]
+        board.wire.join_payload(board.log, title(log.stars), recover, events) ?? fail .InvalidPatch
+    } else {
+        board.wire.join_payload(board.log, title(log.stars), recover, [count]) ?? fail .InvalidPatch
+    }
+    board.summary = .None
+    board.outline = .None
+    board.document_notice = .None
+    board.tab = tab_token(request)
+    channels.Join { accept: true, response: result }
+}
+
+priv fn form_event(log: pulse.StreamPage<Log, Bird>, event: phxview.Event) -> Option<Intent> {
+    let form = controller.parse(event.value.as_str()?, text_limits()) ?? return .None
+    if event.name == "change" {
+        let cid_key = event.target ?? return .None
+        let submitted = form.require("key") ?? return .None
+        if submitted != cid_key || (form.require("action") ?? "") == "record" { return .None }
+    } else {
+        if event.target.is_some() || (event.name != "check" && event.name != "record") { return .None }
+        if (form.require("action") ?? "") != "record" { return .None }
+        if event.name == "check" {
+            let field = event.meta.get_view("_target")?
+            if field.as_str() != .Some("species") { return .None }
+        }
+    }
+    submission(log, form, event.name == "check")
+}
+
+/// LiveSocket waits for form recovery replies before installing a rejoin.
+/// An earlier sequence may already be saved despite a lost reply. Acknowledge
+/// it without resubmission, and revalidate only a current unsent draft.
+priv fn recover_draft(mut board: Board, event: phxview.Event) -> std.json.Value fails { pulse.Error } {
+    if event.target.is_some() { fail .InvalidPatch }
+    let form = controller.parse(event.value.as_str() ?? "", text_limits()) ?? fail .InvalidPatch
+    let token = form.require("_csrf_token") ?? fail .InvalidToken
+    let log = board.log.state().model
+    if !equal_token(log.csrf, token) { fail .InvalidToken }
+    if (form.require("action") ?? "") != "record" { fail .InvalidPatch }
+    let sequence = std.num.parse_u64(form.require("next") ?? "") ?? fail .InvalidPatch
+    if sequence == 0 || sequence > log.next { fail .InvalidPatch }
+    let value = form.require("species") ?? fail .InvalidPatch
+    if sequence == log.next && value != log.draft {
+        return apply(mut board, .Check(value)) ?? fail .InvalidPatch
+    }
+    let same = board.log.sync(board.log.version())
+    board.wire.reply(board.log, same) ?? fail .InvalidPatch
+}
+
+/// Produce the reply inside the owner lease. Rejected encoding rolls back
+/// the candidate and leaves the saved state addressable at its old revision.
+priv enum Outcome { Json(std.json.Value), Encoded(channels.Payload) }
+
+priv fn channel_payload(move outcome: Outcome) -> channels.Payload {
+    match move outcome {
+        .Json(value) => channels.Payload.json(value),
+        .Encoded(payload) => move payload,
+    }
+}
+
+priv fn receive(mut board: Board, request: phxview.Request) -> Outcome fails { pulse.Error } {
+    let intent = match request {
+        .Acknowledge(answer) => return .Json(answer.clone()),
+        .Patch(url) => {
+            let root = board.log.state().model.root
+            let destination = route(root, phxview.split_location(url)) ?? fail pulse.Error.InvalidPatch
+            match destination {
+                .Summary | .Outline => return .Json(phxview.link_redirect()),
+                .Listing(stars) => Intent.Filter(stars),
+            }
+        },
+        .Event(event) => {
+            if event.kind == "click" && event.name == "lv:clear-flash" {
+                let key = event.value.get_view("key") ?? fail .InvalidPatch
+                if event.target != .Some("navigation") || key.as_str() != .Some("review") { fail .InvalidPatch }
+                Intent.Notice { text: "", dismiss: true }
+            } else if event.name == "dismiss-review" {
+                let control = dismiss_shortcut(board.log.state().model.root)
+                let _ = control.read(event, "navigation") ?? fail pulse.Error.InvalidPatch
+                Intent.Notice { text: "", dismiss: true }
+            } else if event.kind == "click" && (event.name == "star" || event.name == "unstar") {
+                let key = event.target ?? fail .MissingKey
+                target(board.log.state(), key, event.name) ?? fail .MissingKey
+            } else if event.kind == "form" {
+                if event.name == "recover-draft" { return .Json(recover_draft(mut board, event)?) }
+                form_event(board.log.state(), event) ?? fail .InvalidPatch
+            } else {
+                fail .InvalidPatch
+            }
+        },
+    }
+    .Encoded(update_board(mut board, intent, { mut wire, next, patch =>
+        wire.reply_payload(next, patch)?
+    }) ?? fail .InvalidPatch)
+}
+
+priv fn refused() -> channels.Action {
+    channels.Action { reply: .Error(channels.Payload.empty()) }
+}
+
+priv fn expired_join() -> channels.Join {
+    let events = [pulse.Command.announce("Log expired")]
+    phxview.redirect_join("/expired", .Redirect, events) ?? phxview.page_fallback(.Stale)
+}
+
+/// The owner may have expired since the last event. Return a successful
+/// navigation so the stock client releases any locked controls and loads
+/// the ordinary HTTP page. Other authorization failures stay rejected.
+priv fn event_response(move result: Result<channels.Action, pulse.Error>) -> channels.Action {
+    match move result {
+        .Ok(response) => move response,
+        .Err(reason) => {
+            if reason != pulse.Error.Gone { return refused() }
+            let navigation = phxview.document_redirect("/expired") ?? return refused()
+            channels.Action { reply: .Ok(channels.Payload.json(navigation)) }
+        },
+    }
+}
+
+priv layer Room(
+    store: pulse.Owners<Board>, port: u16, mode: Mode, bus: publisher.Publisher,
+    jobs: pulse.Jobs<SurveyWork, SurveyAnswer>, census: Census,
+): channels.SocketHandler needs { std.sys.Clock, std.sys.Random } {
+    fn connect(request: channels.Connect) -> Option<str> {
+        identified(request, port, mode)
+    }
+
+    fn join(id: u64, identity: str, message: channels.Message) -> channels.Join {
+        let denied = channels.Join { accept: false }
+        let parts = identity.split("|")
+        if parts.len() != 3 { return denied }
+        let now = now_ms()
+        let owner = "${parts[1]}-${parts[2]}"
+        if message.topic.starts_with("lvu:") {
+            return store.handle(owner, id, now, { mut board =>
+                if board.summary.is_some() || board.outline.is_some() { fail pulse.Error.InvalidToken }
+                board.transfer.join(board.wire, id, message, now) ?? fail pulse.Error.InvalidToken
+                channels.Join { accept: true }
+            }) ?? denied
+        }
+        if message.topic.starts_with("lv:weather-") {
+            return join_weather(store, owner, parts[2], id, message, now) ?? denied
+        }
+        let origin = "http://${parts[0]}"
+        let request = phxview.join_request(message, origin, true) ?? return denied
+        if request.root != parts[2] { return denied }
+        // Closing a long poll aborts the browser's outstanding request.
+        // The old peer can stay registered until the server's idle timer.
+        let overlap = if mode == .Polling { pulse.Overlap.Resume } else { pulse.Overlap.Reject }
+        let navigating = request.navigating
+        let attempt = try store.join_with(owner, id, now, { board, connection =>
+            authorize_root(board, request, connection.peers > 0)?
+        }, { mut board, connection =>
+            let previous = pending_count(board)
+            let result = connected(mut board, request, connection, now, origin)?
+            assign_control(mut board, .None)
+            stop_unbound_guide(mut board, id, jobs)
+            cancel_count(jobs, previous)
+            result
+        }, overlap)
+        if attempt is .Err(.Gone) { return expired_join() }
+        if move attempt is .Ok(joined) { return move joined }
+        if navigating { return phxview.page_fallback() }
+        denied
+    }
+
+    // A committed channel generation is already a private return address.
+    // A sticky child can rejoin before its new parent, so check its own gate.
+    fn after_join(id: u64, identity: str, message: channels.Message) {
+        if !message.topic.starts_with("lv:") { return }
+        let parts = identity.split("|")
+        if parts.len() != 3 { return }
+        let owner = "${parts[1]}-${parts[2]}"
+        let now = now_ms()
+        if message.topic == "lv:${parts[2]}" {
+            store.handle(owner, id, now, { mut board =>
+                assign_control(mut board, bus.target(id, message))
+            }) ?? ()
+        } else if message.topic.starts_with("lv:weather-") {
+            store.with(owner, now, { mut board =>
+                let station = board.station.take() ?? return
+                if station.gate.bound(id) && message.topic == "lv:${station.projection.root()}" {
+                    // Timers belong to the previous membership. The publisher
+                    // discards stale notifications even when a peer ID is reused.
+                    let _ = station.pending.clear()
+                    station.target = bus.target(id, message)
+                    // A publication may have raced the join. Read again
+                    // after this membership is in the private group.
+                    if station.session.state().team.is_some() && station.target is .Some(target) {
+                        let _ = bus.info(target, channels.Push { event: "swifts-published" })
+                    }
+                }
+                restore(mut board, move station)
+            }) ?? ()
+        }
+    }
+
+    fn handle(id: u64, identity: str, message: channels.Message) -> channels.Action {
+        let parts = identity.split("|")
+        if parts.len() != 3 { return refused() }
+        let now = now_ms()
+        let owner = "${parts[1]}-${parts[2]}"
+        if message.topic.starts_with("lvu:") {
+            return store.handle(owner, id, now, { mut board => file_chunk(mut board, id, message, now) }) ?? refused()
+        }
+        if message.topic.starts_with("lv:weather-") {
+            let received = try store.handle(owner, id, now, { mut board =>
+                if census_request(message) {
+                    return census_submit(mut board, id, parts[2], message, census, bus)?
+                }
+                if guide_event(message) {
+                    return guide_submit(mut board, id, parts[2], jobs, message, bus.target(id, message), now)?
+                }
+                let outcome = weather_event(mut board, id, parts[2], message)?
+                retire_stale_report(mut board, bus)
+                move outcome
+            })
+            return event_response(move received)
+        }
+        if message.topic != "lv:${parts[2]}" { return refused() }
+        let tickets: Vec<str> = []
+        if message.event == "allow_upload" {
+            let entries = message.payload.get_view("entries") ?? return refused()
+            if !entries.is_array() || entries.len() == 0 || entries.len() > IMPORT_FILES { return refused() }
+            for _ in 0..entries.len() { tickets.push(secret() ?? return refused()) }
+        }
+        let receipt = ""
+        let counting = false
+        if message.event == "event" {
+            if message.payload.get_view("event") is .Some(name) {
+                if name.as_str() == .Some("summary-return") { receipt = secret() ?? return refused() }
+                counting = name.as_str() == .Some("count-species")
+            }
+        }
+        let response = try store.handle(owner, id, now, { mut board =>
+            if board.outline.is_some() {
+                let reply = outline_event(mut board, message, "http://${parts[0]}")?
+                return channels.Action { reply: .Ok(move reply) }
+            }
+            if counting {
+                let reply = count_submit(mut board, jobs, message, bus.target(id, message), now)?
+                return channels.Action { reply: .Ok(move reply) }
+            }
+            if board.summary.is_some() {
+                let reply = summary_event(mut board, message, "http://${parts[0]}", now, receipt)?
+                return channels.Action { reply: .Ok(move reply) }
+            }
+            let result = handle_packet(mut board, id, message, "http://${parts[0]}", now, tickets.view_of())?
+            channels.Action { reply: .Ok(channel_payload(move result)) }
+        })
+        event_response(move response)
+    }
+
+    fn leave(id: u64, identity: str, topic: str) {
+        let parts = identity.split("|")
+        if parts.len() != 3 { return }
+        let owner = "${parts[1]}-${parts[2]}"
+        let now = now_ms()
+        // A sticky root can leave after the main membership has gone.
+        // The child gate checks both its own channel and the exact peer.
+        if topic.starts_with("lv:weather-") {
+            store.with(owner, now, { mut board => leave_survey(mut board, id, topic, jobs) }) ?? ()
+            return
+        }
+        store.handle(owner, id, now, { mut board =>
+            leave_survey(mut board, id, topic, jobs)
+            if topic == "lv:${parts[2]}" {
+                assign_control(mut board, .None)
+                cancel_count(jobs, pending_count(board))
+            }
+            if topic == "lv:${parts[2]}" || topic.starts_with("lvu:") { disconnect(mut board, id, topic) }
+        }) ?? ()
+        if topic == "lv:${parts[2]}" { let _ = store.leave(owner, id) }
+    }
+}

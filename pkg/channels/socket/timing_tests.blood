@@ -1,0 +1,93 @@
+namespace socket
+
+priv layer Accepted: channels.SocketHandler {
+    fn connect(_req: channels.Connect) -> Option<str> { .Some("reader") }
+    fn join(_id: u64, _identity: str, _message: channels.Message) -> channels.Join {
+        channels.Join { accept: true }
+    }
+    fn handle(_id: u64, _identity: str, _message: channels.Message) -> channels.Action {
+        channels.Action {}
+    }
+    fn leave(_id: u64, _identity: str, _topic: str) {}
+}
+
+priv fn tick(ms: u64) -> http.Now { http.Now { ms, date: [0; 37] } }
+
+test "long-poll expiration releases the peer and wakes exactly the matching waiting request" {
+    provide { Accepted } {
+        let server = start(Options {})
+        let first = server.hub.connect(channels.Connect { target: "/" })?
+        let second = server.hub.connect(channels.Connect { target: "/" })?
+        add_session(mut server, "one", Session { peer: first, until_ms: 30, waiting: .Some(7) })
+        add_session(mut server, "two", Session { peer: second, until_ms: 45, waiting: .Some(8) })
+        let awake: Set<u64> = Set.new()
+        expire_due(mut server, mut awake, tick(29), false)
+        assert session_deadline(server) == 30 && awake.is_empty()
+        expire_due(mut server, mut awake, tick(30), false)
+        assert session_deadline(server) == 45
+        assert !server.hub.connected(first) && server.hub.connected(second)
+        assert awake.contains(7) && !awake.contains(8)
+        assert server.sessions.len() == 1 && server.destinations.is_empty()
+        let c = Client { fd: 1, token: 7, timer: 0, until_ms: 21, session: "two" }
+        end_wait(mut server, c)
+        assert server.sessions.get("two")?.waiting == .Some(8)
+        expire_due(mut server, mut awake, tick(31), true)
+        assert session_deadline(server) == std.u64.MAX
+        assert server.hub.count() == 0 && server.destinations.is_empty()
+        assert awake.contains(8)
+    }
+}
+
+test "lagging long-poll sessions are released without waiting for their deadline" {
+    provide { Accepted } {
+        let server = start(Options { channels: channels.Limits { queue_packets: 1 } })
+        let id = server.hub.connect(channels.Connect { target: "/" })?
+        add_session(mut server, "session", Session { peer: id, until_ms: 60_000 })
+        let beat = r#"[null,"1","phoenix","heartbeat",{}]"#
+        assert server.hub.receive(id, beat, false) == .Accepted
+        assert server.hub.receive(id, beat, false) == .Full
+        let awake: Set<u64> = Set.new()
+        schedule_changes(mut server, mut awake)
+        assert server.hub.count() == 0
+        assert server.sessions.is_empty()
+        assert awake.is_empty()
+    }
+}
+
+test "a retired poll waiter cannot reissue a token or drain a replacement on the same connection" {
+    provide { Accepted, Access(true), std.sys.Random.Fixed } {
+        for replace in [false, true] {
+            let server = start(Options {})
+            let first = server.hub.connect(channels.Connect { target: "/", transport: .LongPoll })?
+            add_session(mut server, "t", Session { peer: first, audience: "localhost", until_ms: 100 })
+            let request = poll_request("GET", "session=reader", "")?
+            let .Waiting(wait) = server.begin_poll(7, request, tick(1)) else { fail std.Malformed { at: 1 } }
+            assert wait.client.poll_peer == first && wait.client.guard_peer == 0
+            let awake: Set<u64> = Set.new()
+            expire_due(mut server, mut awake, tick(2), true)
+            assert awake.contains(7) && !server.hub.connected(first)
+            if replace {
+                let second = server.hub.connect(channels.Connect { target: "/", transport: .LongPoll })?
+                add_session(mut server, "t", Session { peer: second, audience: "localhost", until_ms: 100 })
+                let .Waiting(current) = server.begin_poll(7, request, tick(3)) else { fail std.Malformed { at: 3 } }
+                let beat = r#"[null,"new","phoenix","heartbeat",{}]"#
+                assert server.hub.receive(second, beat, false) == .Accepted
+                awake.clear()
+                end_wait(mut server, wait.client)
+                assert server.sessions.get("t")?.waiting == .Some(7)
+                let .Some(gone) = server.take_poll(mut wait, tick(4)) else { fail std.Malformed { at: 4 } }
+                let old = std.json.decode<PollBody>(std.bytes.to_str(gone.body.as_bytes())?)?
+                assert old.status == 410 && old.token.is_empty() && old.messages.is_empty()
+                schedule_changes(mut server, mut awake)
+                assert awake.len() == 1 && awake.contains(7)
+                let .Some(reply) = server.take_poll(mut current, tick(5)) else { fail std.Malformed { at: 5 } }
+                let exact = std.json.decode<PollBody>(std.bytes.to_str(reply.body.as_bytes())?)?
+                assert exact.status == 200 && exact.token == "t" && exact.messages.len() == 1
+            } else {
+                let .Some(gone) = server.take_poll(mut wait, tick(3)) else { fail std.Malformed { at: 3 } }
+                let old = std.json.decode<PollBody>(std.bytes.to_str(gone.body.as_bytes())?)?
+                assert old.status == 410 && old.token.is_empty() && old.messages.is_empty()
+            }
+        }
+    }
+}

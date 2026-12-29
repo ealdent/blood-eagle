@@ -1,0 +1,61 @@
+namespace jobs
+
+priv fn workers(s: supervision.Supervisor, offline: std.tasks.CancelSource)
+    needs { supervision.Child, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+    let result = s.run()
+    offline.cancel()
+    if result.reason != .Shutdown {
+        std.sys.Stdio.eprintln("Worker group stopped: ${result.reason}")
+    }
+}
+
+priv fn serve(config: Config, signals: std.sys.SignalWatcher) needs {
+    durable.Journal, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net,
+    std.sys.Stdio, std.sys.Signals
+} fails {
+    durable.Error, supervision.Invalid, std.sys.IoError, http.RouteConflict,
+    http.WorkerLimitExceeded, endpoint.InvalidLimits
+} {
+    let owner = durable.Owner.open(4096)?
+    defer owner.release()
+    let specs: Vec<supervision.Spec> = []
+    for id in 0..config.workers { specs.push(supervision.Spec { id }) }
+    let s = supervision.Supervisor.new(specs.view_of(), supervision.Options {})?
+    defer s.release()
+    let offline = std.tasks.CancelSource.new()
+    defer offline.close()
+    provide {
+        Files(config.directory, config.duration), Consumers(owner, config.lease),
+        Site(owner, config.directory, offline), endpoint.Silent
+    } {
+        scope {
+            let task = fork { workers(s, offline) }
+            defer { owner.close(); s.stop(); std.tasks.Task.join_ok<()>(move task) }
+            endpoint.serve_on_signals(config.port, table(), endpoint.Limits { workers: 4, max_in_flight: 16 }, signals)?
+        }
+    }
+}
+
+pub fn main() -> u8 fails {
+    durable.Error, supervision.Invalid, std.sys.IoError, http.RouteConflict,
+    http.WorkerLimitExceeded, endpoint.InvalidLimits
+} {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let config = try { options()? } catch {
+            err => { std.sys.Stdio.eprintln("Invalid setting ${err.key}: ${err.reason}"); return 2 },
+        }
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "config" {
+            std.sys.Stdio.write_out(std.json.encode(config.report))?
+            return 0
+        }
+        if !args.is_empty() { std.sys.Stdio.eprintln("usage: jobs [config]"); return 2 }
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        std.sys.Fs.make_dir_all("${config.directory}/files")?
+        let store = jobstore.Store.open("${config.directory}/queue")?
+        defer store.release()
+        provide { jobstore.Disk(store) } { serve(config, signals)? }
+        0
+    }
+}

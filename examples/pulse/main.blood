@@ -1,0 +1,73 @@
+namespace reading
+
+@derive(Copy, std.Json)
+priv struct Settings {
+    port: u16
+    max_in_flight: u64 = 32
+    capacity: u64 = 128
+    idle_ms: u64 = 1200000
+}
+
+priv fn settings() -> Option<Settings> needs { std.sys.Env } {
+    let port = std.num.parse_u64(std.sys.Env.var("BLOOD_PORT") ?? "4100") ?? return .None
+    if port == 0 || port > 65535 { return .None }
+    .Some(Settings { port: port.to_u16() })
+}
+
+pub fn main() -> u8 fails {
+    std.sys.IoError, std.Malformed, pulse.Error, pulse.TaskError, http.RouteConflict, socket.Configuration, http.WorkerLimitExceeded,
+} {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(config) = settings() else {
+            std.sys.Stdio.eprintln("BLOOD_PORT must be a port from 1 to 65535")
+            return 2
+        }
+        let args = std.os.args()
+        if args.len() == 1 && args[0] == "config" {
+            std.sys.Stdio.write_out("${std.json.encode(config)}\n")?
+            return 0
+        }
+        if !args.is_empty() {
+            std.sys.Stdio.eprintln("usage: reading [config]")
+            return 2
+        }
+        let css = std.sys.Fs.read_text("examples/pulse/reading.css")?
+        let scripts = Scripts {
+            folio: std.sys.Fs.read_text("examples/pulse/reading.js")?,
+            client: std.sys.Fs.read_text("examples/pulse/pulse-client.js")?,
+            search: std.sys.Fs.read_text("examples/pulse/search.js")?,
+        }
+        let store = pulse.Owners.new<Reader>(config.capacity, config.idle_ms)?
+        defer store.release()
+        let options = socket.Options {
+            channels: channels.Limits { message_bytes: 4096, queue_bytes: 524288 },
+            require_origin: true, longpoll: "", http_body_bytes: 131072,
+        }
+        let workers = http.WorkerConfig {
+            offload: http.OffloadOptions { max_in_flight: config.max_in_flight },
+        }
+        let owner = std.sync.Shared.new_mutex(store.share())
+        defer std.sync.Shared.release_mutex_with(move owner, |move handle: pulse.Owners<Reader>| { handle.release() })
+        // Install the signal mask before the first fork creates worker
+        // threads. Each thread must inherit it for graceful shutdown.
+        let listener = http.listen(config.port)?
+        defer { std.sys.Net.close(move listener) ?? () }
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        let imports = new_imports()?
+        defer release_imports(move imports)
+        let readers = imports.jobs.workers()
+        defer pulse.release_workers(move readers)
+        provide { Pages(owner, css, scripts), Room(store, config.port, imports) } {
+            scope {
+                let worker = fork { pulse.run_worker(readers, { _, bytes => validate_titles(bytes) }) }
+                defer {
+                    imports.jobs.close()
+                    std.tasks.Task.join_ok<()>(move worker)
+                }
+                socket.serve_bounded_on(listener, signals, options, workers)?
+            }
+        }
+        0
+    }
+}

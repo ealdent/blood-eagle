@@ -1,0 +1,235 @@
+namespace generator
+
+/// File controls bind only to explicitly named binary fields. Four
+/// maximum-sized files fit within the existing 64 KiB route limit,
+/// leaving room for fields, headers and multipart boundaries.
+pub fn upload_fields(text: str) -> Vec<str> fails { Error } {
+    let fields: Vec<str> = []
+    if text.is_empty() || text.starts_with(",") || text.ends_with(",") || text.contains(",,") {
+        fail reject("expected comma-separated binary field names")
+    }
+    for part in text.split(",") {
+        let name = part.trim()
+        if fields.len() == 4 || !identifier(name) || fields.contains(name) {
+            fail reject("expected one to four distinct binary field names")
+        }
+        fields.push(name.clone())
+    }
+    if fields.is_empty() { fail reject("expected a binary field name") }
+    fields
+}
+
+priv fn validate_preview_options(f: Feature) fails { Error } {
+    if f.image_previews.is_empty() { return }
+    if !phoenix_page(f) || !f.options.contains("forms") || !f.options.contains("javascript") {
+        fail reject("--image-previews requires --javascript --phoenix --forms")
+    }
+    let seen: Set<str> = Set.new()
+    for name in f.image_previews {
+        if !seen.insert(name.clone()) { fail reject("repeated image preview") }
+    }
+}
+
+priv fn validate_uploads(schema: Feature, f: Feature) fails { Error } {
+    if !writes_body(f) { fail reject("file controls require a create or update form") }
+    if f.uploads.len() > 4 { fail reject("choose at most four binary file inputs") }
+    let seen: Set<str> = Set.new()
+    for key in f.uploads {
+        if !seen.insert(key.clone()) { fail reject("repeated file control") }
+        let found = false
+        for field in schema.fields {
+            if field.name == key && field_type(field) == "binary" { found = true }
+        }
+        if !found { fail reject("a file control must select a binary field in this schema") }
+    }
+}
+
+/// Accept the empty file part browsers send for an unchanged control.
+/// Never use a filename or a submitted media type to choose a storage
+/// path or carry those strings into an application record.
+priv fn upload_handler(f: Feature, schema: Feature) -> str {
+    let names: Vec<str> = []
+    let checks = ""
+    for field in schema.fields {
+        let name = field.name
+        if !f.uploads.contains(name) { continue }
+        names.push("\"@key@[$name]\"")
+        if optional_field(field) && exposes(f, "update") {
+            let opt = r#"    if form.optional("_clear_@name@")? is .Some(clear) {
+        if clear != "true" || creating || form.optional("@key@[@name@]")?.is_some() {
+            fail controller.Error.BadInput
+        }
+    }
+"#
+            checks.push(opt.replace("@name@", name))
+        }
+    }
+    let source = r#"/// Convert browser file parts into the same validated Base64 strings
+/// used by the typed context. Filename and media type are never stored.
+/// This request is already bounded by the route's 65536-byte body cap.
+priv fn @key@_form(req: http.Request, @creating@: bool) -> controller.Params fails { controller.Error } {
+    let controller.MultipartIndex { fields: form, files } = controller.multipart_index(req, controller.Limits { files: 4, file_bytes: 12288 }) catch {
+        controller.Error.Unsupported => controller.MultipartIndex { fields: controller.form(req)? },
+        err => fail err,
+    }
+    let wanted: Vec<str> = [@names@]
+    for name in wanted { if form.optional(name)?.is_some() { fail controller.Error.BadInput } }
+    let seen: Set<str> = Set.new()
+    for part in files {
+        if !wanted.contains(part.field) || !seen.insert(part.field.clone()) { fail controller.Error.BadInput }
+        if part.size() == 0 && part.filename.is_empty() { continue }
+        if part.size() == 0 || part.filename.is_empty() { fail controller.Error.BadInput }
+        let encoded = std.enc.base64_str(part.bytes(req.body_bytes())?, .Standard)
+        form.pairs.push((part.field.clone(), encoded))
+    }
+@checks@    form
+}
+
+"#
+    source.replace("@names@", std.text.join(names, ", ")).replace("@checks@", checks)
+        .replace("@creating@", if checks.is_empty() { "_creating" } else { "creating" })
+}
+
+/// The HTML decoder has already checked file size, duplicate parts and
+/// replacement conflicts. On a Pulse endpoint the posted event selects
+/// the operation, so authorize the specific clear controls after decoding.
+priv fn pulse_upload_guard(schema: Feature, uploads: Vec<str>) -> str {
+    let remove: Vec<str> = []
+    let names: Vec<str> = []
+    for field in schema.fields {
+        if !uploads.contains(field.name) { continue }
+        names.push("@key@[${field.name}]")
+        if optional_field(field) { remove.push("_clear_${field.name}") }
+    }
+    let guard = r#"    let files: Vec<str> = @files@
+    let clear: Vec<str> = @remove@
+    for (name, _) in params.pairs {
+        if name.starts_with("_clear_") && (event != "update" || !clear.contains(name)) { fail controller.Error.BadInput }
+        if event != "create" && event != "update" && files.contains(name) { fail controller.Error.BadInput }
+    }
+"#
+    guard.replace("@files@", std.json.encode(names)).replace("@remove@", std.json.encode(remove))
+}
+
+/// Pulse uses one endpoint for reads and writes. A required file on
+/// create is still optional for other events on this route.
+priv fn pulse_upload_contract(schema: Feature, uploads: Vec<str>, page: Feature) -> str {
+    let fields = ""
+    let names: Vec<str> = ["stream", "version", "record_version", "value", "after"]
+    if pulse_pages(page) {
+        names.push("return_to")
+        names.push("shown")
+    }
+    if checks_drafts(page) { names.push("field") }
+    for name in names {
+        let part = r#"                    routes.FormPart { name: "@name@" },
+"#
+        fields.push(part.replace("@name@", name))
+    }
+    for field in schema.fields {
+        let file = uploads.contains(field.name)
+        let value = if file { r#", file: true, min_bytes: 1, max_bytes: .Some(12288)"# } else { "" }
+        let part = r#"                    routes.FormPart { name: "@key@[@name@]"@file@ },
+"#
+        fields.push(part.replace("@name@", field.name).replace("@file@", value))
+        if file && optional_field(field) {
+            let clear = r#"                    routes.FormPart { name: "_clear_@name@", description: "Set to true on update to remove this file." },
+"#
+            fields.push(clear.replace("@name@", field.name))
+        }
+    }
+    let source = r#"            operation: routes.Operation {
+                summary: "Handle a Pulse event. Attach files only on create and update.",
+                params: [http.ParamContract {
+                    name: "fields", wire_name: "fields", location: .Form, type_name: "controller.Params", required: true,
+                }],
+                multipart: [
+                    routes.FormPart { name: "event", required: true },
+                    routes.FormPart { name: "_csrf_token", description: "Required unless supplied in the X-CSRF-Token header." },
+@fields@                ],
+            },
+"#
+    source.replace("@fields@", fields)
+}
+
+priv fn file_control(field: Field) -> (str, str) {
+    let extra = r#"    field_@field@.value = ""
+    field_@field@.required = @required@
+    field_@field@.label.push(" (1 to 12288 bytes)")
+    if id.is_some() { field_@field@.label.push(" (leave blank to keep the current file)") }
+"#
+    if !optional_field(field) {
+        return (extra.replace("@required@", "id.is_none()"), "")
+    }
+    extra.push("    field_@field@.label.push(\" (optional)\")\n")
+    let clear = r#"    let clear_@field@ = if id.is_some() {
+        html.strict"""
+          <label><input type="checkbox" name="_clear_@field@" value="true"> Remove @label@</label>
+          """?
+    } else { html.Html.empty() }
+"#
+    extra.push(clear.replace("@label@", label(field.name)))
+    (extra.replace("@required@", "false"), r#"      ${clear_@field@}
+"#)
+}
+
+priv fn html_uploads(p: Project, model: str) -> Vec<str> {
+    for f in p.features {
+        if f.kind == "html" && f.model == model { return f.uploads.clone() }
+    }
+    []
+}
+
+/// The multipart descriptor follows the same action selection and
+/// submitted field names as the editor. Delete via method override is
+/// valid without an editor, so its mutation endpoint accepts either set.
+priv fn upload_contract(f: Feature, schema: Feature) -> str {
+    if f.uploads.is_empty() { return "" }
+    let fields = ""
+    let required_file = false
+    for field in schema.fields {
+        let name = field.name
+        let selected = f.uploads.contains(name)
+        let optional = optional_field(field)
+        if selected && !optional { required_file = true }
+        let needed = if optional { "false" } else if selected || redacted(field) { "creating" }
+            else if exposes(f, "delete") { "!overriding" } else { "true" }
+        let part = if selected {
+            r#"                routes.FormPart { name: "@key@[@name@]", file: true, required: @needed@, min_bytes: 1, max_bytes: .Some(12288) },
+"#
+        } else {
+            r#"                routes.FormPart { name: "@key@[@name@]", required: @needed@ },
+"#
+        }
+        fields.push(part.replace("@name@", name).replace("@needed@", needed))
+    }
+    let clear = ""
+    if exposes(f, "update") {
+        for field in schema.fields {
+            if optional_field(field) && f.uploads.contains(field.name) {
+                let line = r#"            if !creating { operation.multipart.push(routes.FormPart { name: "_clear_@name@", description: "Set to true to remove the stored file." }) }
+"#
+                clear.push(line.replace("@name@", field.name))
+            }
+        }
+    }
+    let source = r#"        let creating = item.handler == "@table@.create"
+        let overriding = item.handler == "@table@.mutate"
+        if item.method != .Get@allow_form@ {
+            operation.params.push(http.ParamContract {
+                name: "fields", wire_name: "fields", location: .Form, type_name: "controller.Params", required: true,
+            })
+        }
+        if creating || item.handler == "@table@.update"@allow_override@ {
+            item.sources.push(routes.Source { stage: "uploads", file: "@file@", symbol: "@key@_form" })
+            operation.multipart = [
+                routes.FormPart { name: "_csrf_token", description: "Required unless supplied in the X-CSRF-Token header." },
+@fields@            ]
+            if !creating { operation.multipart.push(routes.FormPart { name: "version", required: true }) }
+            if overriding { operation.multipart.push(routes.FormPart { name: "_method", required: true }) }
+@clear@        }
+"#
+    source.replace("@allow_form@", if required_file { " && !creating" } else { "" })
+        .replace("@allow_override@", if exposes(f, "update") { " || overriding" } else { "" })
+        .replace("@fields@", fields).replace("@clear@", clear)
+}

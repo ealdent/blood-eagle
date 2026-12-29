@@ -1,0 +1,63 @@
+/// The same targeted stock-client event, counter and response. Build
+/// the channel packet once. Only request handling and encoding are timed.
+namespace phxboard
+
+@derive(Copy, Eq)
+priv enum CounterRoute { Manual, Dispatch, Policies }
+
+priv fn tally_frame(n: u64) -> pulse.Frame from {} fails { pulse.Error, html.Error } {
+    let frame = pulse.Frame.new()
+    frame.add_rendered("value", pulse.rendered"<output>$n</output>"?)?
+    frame
+}
+
+priv fn tally_step(event: phxview.Event, n: u64) -> pulse.Transition<u64>
+    from {} fails { pulse.Error, html.Error } {
+    if event.kind != "click" || event.name != "inc" || event.target != .Some("value") {
+        fail pulse.Error.InvalidPatch
+    }
+    pulse.Transition.render<u64>(n + 1, tally_frame)?
+}
+
+priv fn tally_event(
+    input: pulse.Message<phxview.Interaction>, n: u64, _old: pulse.Frame,
+) -> pulse.Transition<u64> from {} fails { pulse.Error, html.Error } {
+    let .Event(event) = input.payload else { fail pulse.Error.InvalidPatch }
+    tally_step(event, n)?
+}
+
+priv fn tally_read(
+    mut wire: phxview.Projection, mut page: pulse.Session<u64>, packet: channels.Message,
+) -> channels.Payload fails { phxview.Error, pulse.Error, html.Error } {
+    if wire.version() != page.version() { fail phxview.Error.OutOfSync }
+    let .Event(event) = wire.read(packet, "")? else { fail pulse.Error.InvalidPatch }
+    page.dispatch_with(page.version(), { n, _ => tally_step(event, n)? },
+        { candidate, patch => wire.reply_payload(candidate, patch)? })?
+}
+
+priv fn tally_route(mut b: std.perf.Bencher, mode: CounterRoute) -> u64 {
+    let page = pulse.Session.mount<u64>(0, tally_frame) ?? return 0
+    let wire = phxview.Projection.mount("counter", page) ?? return 0
+    let payload = std.json.Value.parse(r#"{"type":"click","event":"inc","cid":1,"value":{}}"#) ?? return 0
+    let packet = channels.Message { topic: "lv:counter", event: "event", payload }
+    let hooks = pulse.Hooks.new<str>() ?? return 0
+    hooks.attach(.Event, "guard", "value") ?? return 0
+    let total = 0u64
+    while b.step() {
+        let reply = match mode {
+            .Manual => tally_read(mut wire, mut page, packet) ?? return 0,
+            .Dispatch => wire.dispatch(mut page, packet, "", tally_event) ?? return 0,
+            .Policies => wire.handle(mut page, packet, "", hooks, { key, input, _ =>
+                if input.target != key { fail pulse.Error.MissingKey }
+                pulse.Decision<u64>.Continue
+            }, tally_event) ?? return 0,
+        }
+        total = total.wrapping_add(reply.size().black_box())
+    }
+    if page.state() != wire.version() || wire.version() == 0 { return 0 }
+    total
+}
+
+pub fn bench_lifecycle_wire_manual(mut b: std.perf.Bencher) -> u64 { tally_route(mut b, .Manual) }
+pub fn bench_lifecycle_wire_dispatch(mut b: std.perf.Bencher) -> u64 { tally_route(mut b, .Dispatch) }
+pub fn bench_lifecycle_wire_hooks(mut b: std.perf.Bencher) -> u64 { tally_route(mut b, .Policies) }

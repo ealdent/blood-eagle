@@ -1,0 +1,144 @@
+namespace socket
+
+@derive(std.Json)
+priv struct PollBody {
+    status: u16
+    token: str
+    messages: Vec<std.json.Value>
+}
+
+test "the poll codec validates every input frame within explicit limits" {
+    let options = Options { poll_batch: 2, channels: channels.Limits { message_bytes: 64 } }
+    let beat = r#"[null,"1","phoenix","heartbeat",{}]"#
+    let bytes: Vec<u8> = [0,1,1,1,1,'1','2','r','e',0,255]
+    let binary = std.enc.base64_str(bytes, .Standard)
+    assert decode_poll(beat, options)?.len() == 1
+    assert decode_poll(binary, options)?.len() == 1
+    assert decode_poll("$beat\r\n$binary\n", options, true)?.len() == 2
+    assert (try decode_poll("$beat\n$binary", options)).err() == .Some(.Batch)
+    assert (try decode_poll("$beat\n$binary\n$beat", options, true)).err() == .Some(.Batch)
+    assert (try decode_poll("$beat\n[", options, true)).err() == .Some(.Batch)
+    assert (try decode_poll(beat, Options { http_body_bytes: 5 })).err() == .Some(.MessageBytes)
+    let oversized = std.enc.base64_str(Vec.filled<u8>(65, 5), .Standard)
+    assert (try decode_poll(oversized, options)).err() == .Some(.MessageBytes)
+}
+
+test "base64 inputs respect exact decoded byte limits for every padding length" {
+    for i in 0..16 {
+        let bytes = Vec.filled<u8>(i, 255)
+        let text = std.enc.base64_str(bytes, .Standard)
+        let token = std.enc.base64_str(bytes, .StandardNoPad)
+        assert fits_decoded(text, i, true) && fits_decoded(token, i, false)
+        assert fits_decoded(text, std.u64.MAX, true) && fits_decoded(token, std.u64.MAX, false)
+        if i == 0 { continue }
+        assert !fits_decoded(text, i - 1, true) && !fits_decoded(token, i - 1, false)
+    }
+    let options = Options { channels: channels.Limits { message_bytes: 1 } }
+    assert (try decode_poll("?!", options)).err() == .Some(.Batch)
+    // A line too large even with padding fails before strict decoding.
+    assert (try decode_poll("????????", options)).err() == .Some(.MessageBytes)
+}
+
+test "a poll envelope preserves escaped text, UTF-8 and base64 tails in FIFO order" {
+    provide { Accepted } {
+        let hub = channels.Hub.new(channels.Limits {})
+        let id = hub.connect(channels.Connect { target: "/", transport: .LongPoll })?
+        let token = "session\"\\🌱"
+        let join = r#"["1","1","r","phx_join",{}]"#
+        assert hub.receive(id, join, false) == .Accepted
+        let text = channels.Push { event: "quoted \"🌱\"\n" }
+        assert hub.push(id, "r", text)?
+        let sizes: Vec<u64> = [0, 1, 2, 3, 17, 8192]
+        let expected: Vec<str> = []
+        for size in sizes {
+            let bytes = Vec.filled<u8>(size, 254)
+            let event = channels.Push { event: "binary", payload: channels.Payload.binary(move bytes) }
+            let packet = channels.encode_push("r", .Some("1"), event)?
+            expected.push(std.enc.base64_str(packet.bytes, .Standard))
+            assert hub.push(id, "r", event)?
+        }
+        let response = drain_poll(mut hub, id, token)
+        let reply = std.json.decode<PollBody>(std.bytes.to_str(response)?)?
+        assert reply.status == 200 && reply.token == token && reply.messages.len() == sizes.len() + 2
+        let joined = reply.messages[0].as_str() ?? ""
+        assert joined.contains("phx_reply") && joined.contains("ok")
+        let event = channels.decode(reply.messages[1].as_str() ?? "", false, 512)?
+        assert event.event == text.event
+        for i in 0..sizes.len() {
+            assert (reply.messages[i + 2].get("binary") ?? std.json.Value.Null).as_str() == .Some(expected[i].clone())
+        }
+        let empty = std.json.decode<PollBody>(std.bytes.to_str(drain_poll(mut hub, id, token))?)?
+        assert empty.status == 204 && empty.token == token && empty.messages.is_empty()
+        assert hub.disconnect(id)
+        let gone = std.json.decode<PollBody>(std.bytes.to_str(drain_poll(mut hub, id, token))?)?
+        assert gone.status == 410 && gone.token.is_empty() && gone.messages.is_empty()
+    }
+}
+
+test "a full poll mailbox cannot leak partial data or a resumable token" {
+    provide { Accepted } {
+        let hub = channels.Hub.new(channels.Limits { queue_packets: 1 })
+        let id = hub.connect(channels.Connect { target: "/", transport: .LongPoll })?
+        let beat = r#"[null,"1","phoenix","heartbeat",{}]"#
+        assert hub.receive(id, beat, false) == .Accepted
+        assert hub.receive(id, beat, false) == .Full
+        let full = std.json.decode<PollBody>(std.bytes.to_str(drain_poll(mut hub, id, "reader"))?)?
+        assert full.status == 500 && full.token.is_empty() && full.messages.is_empty()
+        assert hub.full(id)
+    }
+}
+
+test "legacy long-poll preserves objects and rejects a mixed batch atomically" {
+    provide { Accepted } {
+        let options = Options { legacy_json: true }
+        let hub = channels.Hub.new(channels.Limits {})
+        let id = hub.connect(channels.Connect { target: "/", transport: .LongPoll, serializer: .V1 })?
+        let beat = r#"{"topic":"phoenix","event":"heartbeat","payload":{},"ref":"2"}"#
+        let modern = r#"[null,"3","phoenix","heartbeat",{}]"#
+        assert (try decode_poll(beat, Options {}, false, .V1)).err() == .Some(.Batch)
+        assert (try decode_poll(beat, options)).err() == .Some(.Batch)
+        assert (try decode_poll("$beat\n$modern", options, true, .V1)).err() == .Some(.Batch)
+        assert (try decode_poll("AAECAwQ=", options, false, .V1)).err() == .Some(.Batch)
+        let batch = decode_poll("$beat\n$beat", options, true, .V1)?
+        for item in move batch { assert hub.receive_prepared(id, move item) == .Accepted }
+        let reply = std.json.decode<PollBody>(std.bytes.to_str(drain_poll(mut hub, id, "legacy"))?)?
+        assert reply.messages.len() == 2 && reply.status == 200
+        for frame in reply.messages {
+            assert frame.is_object() && frame.get("ref")?.as_str() == .Some("2")
+            assert frame.get("event")?.as_str() == .Some("phx_reply")
+        }
+    }
+}
+
+test "a batch shares one structural budget and keeps individual JSON limits" {
+    let limits = channels.Limits { json_values: 6 }
+    let options = Options { channels: limits, poll_json_values: 12 }
+    let beat = r#"[null,"1","phoenix","heartbeat",{}]"#
+    let bytes: Vec<u8> = [0,1,1,1,1,'1','2','r','e',0,255]
+    let binary = std.enc.base64_str(bytes, .Standard)
+    let batch = decode_poll("$beat\n$binary\n$beat\n$binary", options, true)?
+    assert batch.len() == 4
+    assert batch[0].json_value_bound() == 6 && batch[1].json_value_bound() == 0
+    assert (try decode_poll("$beat\n$beat\n$beat", options, true)).err() == .Some(.JsonValues)
+    let bigger = r#"[null,"1","phoenix","heartbeat",{"foo":0}]"#
+    assert (try decode_poll(bigger, options)).err() == .Some(.JsonValues)
+    assert decode_poll(bigger, Options { poll_json_values: 8 })?.len() == 1
+    let legacy = r#"{"topic":"phoenix","event":"heartbeat","ref":"1","payload":{}}"#
+    let old = Options { legacy_json: true, poll_json_values: 17 }
+    assert decode_poll(legacy, old, false, .V1)?.len() == 1
+    assert (try decode_poll("$legacy\n$legacy", old, true, .V1)).err() == .Some(.JsonValues)
+}
+
+test "reservation for a large batch preserves line endings, validation order and the last line" {
+    let beat = r#"[null,"7","phoenix","heartbeat",{}]"#
+    let data = std.text.join(Vec.filled<str>(100, beat.clone()), "\r\n")
+    let options = Options { poll_batch: 100 }
+    assert decode_poll(data, options, true)?.len() == 100
+    assert decode_poll("$data\r\n", options, true)?.len() == 100
+    assert (try decode_poll("$data\n\n", options, true)).err() == .Some(.Batch)
+    assert (try decode_poll("$data\n$beat", options, true)).err() == .Some(.Batch)
+    let prefix = std.text.join(Vec.filled<str>(4, beat.clone()), "\n")
+    let large = std.text.repeat("x", 96)
+    let limited = Options { poll_batch: 5, channels: channels.Limits { message_bytes: 80 } }
+    assert (try decode_poll("$prefix\n[$large]\n$beat", limited, true)).err() == .Some(.MessageBytes)
+}

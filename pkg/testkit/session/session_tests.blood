@@ -1,0 +1,129 @@
+namespace sessiontest
+
+priv layer Preview(config: session.Config, keys: session.Keys): http.App needs { std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/demo/next", 1)?
+        b.add(.Get, "/demo/home", 2)?
+        b.add(.Get, "/demo/end", 3)?
+        b.add(.Get, "/demo/start", 4)?
+        b.add(.Get, "/demo/redirect", 5)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let state = session.load(req, config, keys, 100) ?? return http.Response.status(500)
+        let body = match req.route_id {
+            1 => {
+                state.put_flash("notice", "Saved")
+                http.Response.status(303).with_header("Location", "/demo/home")
+            },
+            2 => {
+                let name = state.get("user") ?? "guest"
+                let message = state.flash("notice") ?? "no notice"
+                http.Response.text(200, "$name, $message")
+            },
+            4 => {
+                state.put_flash("notice", "Forwarded")
+                http.Response.status(303).with_header("Location", "/demo/redirect")
+            },
+            5 => http.Response.status(302).with_header("Location", "/demo/home"),
+            _ => {
+                state.discard()
+                http.Response.no_content()
+            },
+        }
+        state.commit(config, keys, 100, move body, .Redirects) ?? http.Response.status(500)
+    }
+}
+
+test "a notice survives a second redirect and is consumed by the first rendered page" {
+    provide { std.sys.Random.Live } {
+        let keys = session.Keys.fresh()?
+        defer keys.wipe()
+        let cfg = session.Config { path: "/demo" }
+        provide { Preview(cfg, keys), http.Exchange.FromApp } {
+            let client = testkit.Client.new("localhost", true, 100)?
+            let first = client.get("/demo/start")?
+            assert testkit.redirected_to(first, 303)? == "/demo/redirect"
+            let second = client.follow(first)?
+            assert testkit.redirected_to(second)? == "/demo/home"
+            let snapshot = peek(client, cfg, keys)? ?? fail session.Error.Unavailable
+            assert snapshot.flash("notice") == .Some("Forwarded")
+            assert testkit.text(client.follow(second)?, 200)? == "guest, Forwarded"
+            assert testkit.text(client.get("/demo/home")?, 200)? == "guest, no notice"
+        }
+    }
+}
+
+test "inspect a flash twice then consume it on the next real request" {
+    provide { std.sys.Random.Live } {
+        let keys = session.Keys.fresh()?
+        defer keys.wipe()
+        let cfg = session.Config { path: "/demo", max_age_secs: 10 }
+        provide { Preview(cfg, keys), http.Exchange.FromApp } {
+            let client = testkit.Client.new("localhost", true, 100)?
+            assert peek(client, cfg, keys)?.is_none()
+            client.set_cookie("other=keep; Path=/; Secure")?
+            init(mut client, cfg, keys, [("user", "Eva")], [("notice", "Welcome")])?
+            assert peek(client, cfg, keys, "/other")?.is_none()
+            let target = peek(client, cfg, keys)? ?? fail session.Error.Unavailable
+            assert target.get("user") == .Some("Eva") && target.flash("notice") == .Some("Welcome")
+            let first = client.get("/demo/home")?
+            assert testkit.text(first, 200)? == "Eva, Welcome"
+            let redirect = client.get("/demo/next")?
+            for _ in 0..2 {
+                let pending = peek(client, cfg, keys, "/demo/home")? ?? fail session.Error.Unavailable
+                assert pending.flash("notice") == .Some("Saved")
+                assert pending.csrf() == target.csrf()
+            }
+            assert testkit.text(client.follow(redirect)?, 200)? == "Eva, Saved"
+            let consumed = peek(client, cfg, keys)? ?? fail session.Error.Unavailable
+            assert consumed.flash("notice").is_none()
+            assert testkit.text(client.get("/demo/home")?, 200)? == "Eva, no notice"
+            let _ = client.get("/demo/end")?
+            assert peek(client, cfg, keys)?.is_none()
+            assert client.cookie("other") == .Some("keep")
+            init(mut client, cfg, keys)?
+            client.now_secs = 111
+            assert peek(client, cfg, keys)?.is_none()
+            let invalid = try { let _ = peek(client, cfg, keys, "//other")?; false } catch {
+                testkit.Error.InvalidTarget => true, _ => ?,
+            }
+            assert invalid
+            client.now_secs = -1
+            let negative = try { init(mut client, cfg, keys)?; false } catch {
+                session.Error.Configuration => true, _ => ?,
+            }
+            assert negative
+        }
+    }
+}
+
+test "seeding a stored session twice rotates its ID and replaces its values" {
+    provide { std.sys.Random.Live } {
+        let keys = session.Keys.fresh()?
+        defer keys.wipe()
+        let cfg = session.Config {}
+        let table = std.sync.Shared.new_mutex(session.Table.new(session.Limits { sessions: 1 })?)
+        defer std.sync.Shared.release_mutex(move table)
+        provide { session.Memory(table), Preview(cfg, keys), http.Exchange.FromApp } {
+            let client = testkit.Client.new("localhost", true, 100)?
+            let insecure = testkit.Client.new("localhost", false, 100)?
+            let refused = try { init_stored(mut insecure, cfg, keys)?; false } catch {
+                testkit.Error.InvalidCookie => true, _ => ?,
+            }
+            assert refused && insecure.cookie(cfg.name).is_none()
+            // The only record slot must still be available.
+            init_stored(mut client, cfg, keys, [("user", "Lin")], [("info", "Joined")])?
+            let before = peek_stored(client, cfg, keys)? ?? fail session.Error.Unavailable
+            assert before.get("user") == .Some("Lin") && before.flash("info") == .Some("Joined")
+            let previous = client.cookie(cfg.name) ?? fail session.Error.Unavailable
+            init_stored(mut client, cfg, keys, [("user", "Eva")])?
+            assert client.cookie(cfg.name) != .Some(previous.clone())
+            let next = peek_stored(client, cfg, keys)? ?? fail session.Error.Unavailable
+            assert next.get("user") == .Some("Eva") && next.flash("info").is_none()
+            assert next.csrf() != before.csrf()
+            let revoked = session.open_stored(cfg, keys, "${cfg.name}=$previous", 100)?
+            assert revoked.get("user").is_none()
+        }
+    }
+}

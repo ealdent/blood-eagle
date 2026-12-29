@@ -1,0 +1,59 @@
+namespace keyed
+
+priv layer ByMember: Partition {
+    fn key(id: u32, _req: http.Request) -> Option<u64> {
+        // The common side must bypass this callback altogether.
+        assert id >= 10
+        if id == 99 { .None } else { .Some((id % 10).to_u64()) }
+    }
+}
+
+priv fn request(slot: u32, route: u32) -> Job fails { endpoint.InvalidLimits } {
+    let job = make(slot)?
+    job.meta.route_id = route
+    move job
+}
+
+test "a keyed reservation counts waiting requests and leaves the entire common lane available" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.SseHub.None, endpoint.ByRoute([10, 20, 11, 99]), ByMember } {
+        let limits = endpoint.Limits { workers: 4, max_in_flight: 6, retry_after_secs: 8, max_response_bytes: 4096 }
+        let budget = endpoint.Reservation { workers: 2, max_in_flight: 3 }
+        let (_, isolated) = budget.split(limits)?
+        assert (try Policy { parallel: 3, max_in_flight: 3 }.validate(isolated)).is_err()
+        assert (try Policy { max_in_flight: 4 }.validate(isolated)).is_err()
+        let (common, separate) = endpoint.reserved_pools(limits, budget)?
+        defer common.release()
+        defer separate.release()
+        provide { Reserved(common, separate, isolated, Policy {}) } {
+            assert http.WorkerLane.is_active() && !http.WorkerLane.is_closed()
+            assert http.WorkerLane.max_response_bytes() == 4096
+            assert offer(1, request(1, 10)?).is_err()
+            assert offer(1, request(1, 0)?).is_err()
+            assert http.WorkerLane.claim_reactor(1, http.OffloadWake.none())
+            assert !http.WorkerLane.claim_reactor(2, http.OffloadWake.none())
+            assert offer(1, request(1, 10)?).is_ok()
+            assert offer(1, request(2, 20)?).is_ok()
+            let .Err((key, back)) = offer(1, request(3, 10)?) else { assert false; return }
+            assert key.in_flight == 2 && key.max_in_flight == 2 && back.header("Host") == .Some("3")
+            assert offer(1, request(3, 99)?).is_ok()
+            let .Err((class, _)) = offer(1, request(4, 11)?) else { assert false; return }
+            assert class.in_flight == 3 && class.max_in_flight == 3 && class.retry_after_secs == .Some(8)
+            assert separate.in_flight() == 2 && common.in_flight() == 0 && http.WorkerLane.in_flight() == 3
+            for i in 4..7 { assert offer(1, request(i.to_u32(), 0)?).is_ok() }
+            assert offer(1, request(7, 0)?).is_err()
+            assert common.in_flight() == 3 && http.WorkerLane.in_flight() == 6
+            http.WorkerLane.release_reactor(2)
+            assert http.WorkerLane.in_flight() == 6
+            http.WorkerLane.release_reactor(1)
+            assert http.WorkerLane.in_flight() == 0
+            assert http.WorkerLane.claim_reactor(2, http.OffloadWake.none())
+            assert offer(2, request(1, 10)?).is_ok()
+            assert offer(2, request(2, 11)?).is_ok()
+            assert separate.in_flight() == 2
+            http.WorkerLane.release_reactor(2)
+            common.close()
+            assert http.WorkerLane.is_closed()
+        }
+        separate.close()
+    }
+}

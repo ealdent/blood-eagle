@@ -1,0 +1,109 @@
+namespace durable
+
+@derive(Copy, Eq, Show)
+pub enum State { Pending, Running, Delivering, Review, Completed, Cancelled, Expired, Exhausted }
+
+@derive(Copy, Eq, Show)
+pub enum Outcome { Complete, Retry, Discard, Unconfirmed }
+
+/// Only a human or application reconciliation policy can resolve an
+/// uncertain external handoff. Retrying still observes attempts and expiry.
+@derive(Copy, Eq, Show)
+pub enum Resolution { Delivered, Retry, Discard }
+
+/// Immutable identity of one uncertain attempt. Resolving a second time,
+/// even after a later attempt enters review, must fail as stale.
+@derive(std.Json, Copy, Eq, Ord, Show)
+pub struct Review { pub id: u64, pub attempt: u64 }
+
+@derive(Copy, Eq, Show)
+pub enum Error { Invalid, Full, Closed, Missing, Conflict, Stale, Storage, Exhausted }
+
+/// All timestamps and intervals are milliseconds. A deadline of zero
+/// means no deadline. Each lost lease consumes one attempt.
+@derive(std.Json, Eq)
+pub struct Request {
+    pub key: str
+    pub payload: str
+    pub available: u64 = 0
+    pub deadline: u64 = 0
+    pub max_attempts: u64 = 3
+    pub retry_ms: u64 = 1000
+    pub max_retry_ms: u64 = 60000
+}
+
+/// Pending stores the scheduled time. Running and Delivering store the
+/// exclusive lease end. Review records the first uncertainty. Terminal
+/// records store their completion time, including a later resolution.
+@derive(Eq)
+pub struct Job {
+    pub id: u64
+    pub request: Request
+    pub state: State = .Pending
+    pub attempts: u64 = 0
+    pub started: u64 = 0
+    pub at: u64
+}
+
+@derive(Copy, Eq, Show)
+pub struct Lease {
+    pub id: u64
+    pub attempt: u64
+    pub until: u64
+}
+
+@derive(Eq)
+pub struct Delivery {
+    pub lease: Lease
+    pub key: str
+    pub payload: str
+}
+
+pub struct Image {
+    pub last_id: u64
+    pub jobs: Vec<Job>
+}
+
+/// Own a namespace exclusively. Each write is a stable atomic transaction.
+/// An error may mean the commit succeeded. Disable the owner on any error.
+pub shareable service Journal {
+    fn load(limit: u64) -> Image fails { Error }
+    fn save(job: Job, fresh: bool) fails { Error }
+    fn remove(ids: [u64]) fails { Error }
+}
+
+/// Explicitly opt into process-local operation for tests and transient work.
+pub layer Volatile: Journal {
+    fn load(_limit: u64) -> Image { Image { last_id: 0, jobs: [] } }
+    fn save(_job: Job, _fresh: bool) {}
+    fn remove(_ids: [u64]) {}
+}
+
+pub const MAX_KEY: u64 = 256
+pub const MAX_PAYLOAD: u64 = 65536
+pub const MAX_INTERVAL: u64 = 86400000
+
+priv fn valid(r: Request) -> bool {
+    !r.key.is_empty() && r.key.len() <= MAX_KEY && r.payload.len() <= MAX_PAYLOAD &&
+    r.max_attempts >= 1 && r.max_attempts <= 1000000 &&
+    r.retry_ms <= r.max_retry_ms && r.max_retry_ms <= MAX_INTERVAL &&
+    r.available < std.u64.MAX && (r.deadline == 0 || r.available < r.deadline)
+}
+
+priv fn valid_job(job: Job) -> bool {
+    let r = job.request
+    if (job.attempts == 0 && job.started != 0) || (job.attempts > 0 && job.started < r.available) { return false }
+    if r.deadline != 0 && job.attempts > 0 && job.started >= r.deadline { return false }
+    if !valid(r) || job.id == 0 || job.attempts > r.max_attempts { return false }
+    match job.state {
+        .Pending => job.attempts < r.max_attempts && job.at >= r.available &&
+            (r.deadline == 0 || job.at < r.deadline) && job.at < std.u64.MAX,
+        .Running | .Delivering => job.attempts > 0 && job.at > job.started && (r.deadline == 0 || job.at <= r.deadline),
+        .Review | .Completed => job.attempts > 0 && job.at >= job.started,
+        .Expired => r.deadline != 0,
+        .Exhausted => job.attempts > 0,
+        .Cancelled => true,
+    }
+}
+
+priv fn active(state: State) -> bool { state == .Pending || state == .Running || state == .Delivering }

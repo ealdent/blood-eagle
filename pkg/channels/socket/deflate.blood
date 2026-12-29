@@ -1,0 +1,139 @@
+namespace socket
+
+/// RFC 7692 without a history shared between messages. A positive
+/// outbound limit explicitly enables encoding eligible server replies.
+/// Set outbound_bytes to zero for receive-only compression.
+@derive(Copy)
+pub struct Deflate {
+    pub min_bytes: u64 = 512
+    pub outbound_bytes: u64 = 65_536
+    pub wire_bytes: u64 = 65_536
+    pub decoded_bytes: u64 = 65_536
+    pub max_blocks: u64 = 128
+    /// Encoded broadcast frames retained only for the current poll turn.
+    /// Set to zero to compress once per eligible recipient instead.
+    pub shared_bytes: u64 = 65_536
+}
+
+priv fn valid_deflate(settings: Deflate) -> bool {
+    settings.wire_bytes != 0 && settings.wire_bytes <= 16_777_216
+        && settings.decoded_bytes != 0 && settings.decoded_bytes <= 16_777_216
+        && settings.outbound_bytes <= 1_048_576 && settings.shared_bytes <= 1_048_576
+        && (settings.outbound_bytes == 0 || settings.min_bytes <= settings.outbound_bytes)
+        && settings.max_blocks != 0 && settings.max_blocks <= 4096
+}
+
+priv const RESPONSE_EXTENSION: str = "Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover"
+
+priv fn window_bits(text: str) -> Option<u64> {
+    let value = text.trim()
+    if value.len() >= 2 && value.starts_with("\"") && value.ends_with("\"") {
+        return window_value(value[1..value.len() - 1])
+    }
+    window_value(value)
+}
+
+priv fn window_value(value: str) -> Option<u64> {
+    if value == "8" || value == "9" || value == "10" || value == "11"
+        || value == "12" || value == "13" || value == "14" || value == "15" {
+        return .Some(std.num.parse_u64(value) ?? return .None)
+    }
+    .None
+}
+
+/// Accept only the 32 KiB server window. A client's window parameter
+/// is optional and advisory, so omit it from the response.
+priv fn deflate_offer(offer: str) -> Option<bool> {
+    let first = true
+    let client_reset = false
+    let server_reset = false
+    let client_window = false
+    let server_window = false
+    for raw in offer.split(";") {
+        let part = raw.trim()
+        if first {
+            if part != "permessage-deflate" { return .None }
+            first = false
+            continue
+        }
+        let eq = part.find("=") ?? part.len()
+        let name = part[0..eq].trim()
+        let assigned = eq < part.len()
+        if name == "server_no_context_takeover" && !server_reset && !assigned {
+            server_reset = true
+        } else if name == "client_no_context_takeover" && !client_reset && !assigned {
+            client_reset = true
+        } else if name == "client_max_window_bits" && !client_window {
+            if assigned && window_bits(part[eq + 1..part.len()]).is_none() { return .None }
+            client_window = true
+        } else if name == "server_max_window_bits" && !server_window && assigned {
+            if window_bits(part[eq + 1..part.len()]) != .Some(15) { return .None }
+            server_window = true
+        } else { return .None }
+    }
+    if first { .None } else { .Some(server_window) }
+}
+
+/// Select an RFC 7692 offer. Returns a complete response header including
+/// its trailing CRLF, or None for unsupported offers or invalid settings.
+/// Pass exactly one extension header's value. Keep these settings for the
+/// lifetime of any connection on which the response header was sent.
+pub fn Deflate.accept(settings: Deflate, offers: str) -> Option<str> {
+    if !valid_deflate(settings) || offers.is_empty() || offers.len() > 2048 { return .None }
+    let quoted = false
+    for i in 0..offers.len() {
+        let ch = offers.byte(i)
+        if ch == '"' { quoted = !quoted }
+        if ch == '\\' || (quoted && (ch == ',' || ch == ';')) { return .None }
+    }
+    if quoted { return .None }
+    for offer in offers.split(",") {
+        if deflate_offer(offer) is .Some(window) {
+            if window { return .Some("$RESPONSE_EXTENSION; server_max_window_bits=15\r\n") }
+            return .Some("$RESPONSE_EXTENSION\r\n")
+        }
+    }
+    .None
+}
+
+/// Restore the removed sync-flush suffix and terminate the unfinalized
+/// stream with an empty final stored block. RFC 7692 §7.2.3.4 also allows
+/// compressors to finish a stream early, followed by another block.
+priv fn inflate_message(move input: Vec<u8>, limit: u64, config: Deflate) -> Vec<u8>
+    fails { std.compress.deflate.Error } {
+    let end = input.len()
+    if end == 0 { fail .Malformed }
+    if end > config.wire_bytes { fail .OutputTooLarge }
+    input.push_bytes(b"\x00\x00\xff\xff\x01\x00\x00\xff\xff")
+    let max_out = std.num.min(limit, config.decoded_bytes)
+    let out: Vec<u8> = []
+    let offset = 0u64
+    for _ in 0..8 {
+        let options = std.compress.deflate.Options {
+            max_out: max_out - out.len(), max_blocks: config.max_blocks + 2,
+        }
+        let part = std.compress.deflate.inflate_consumed_into(
+            input.view_of()[offset..input.len()], options, std.compress.deflate.WINDOW, mut out,
+        )?
+        if part.consumed == 0 { fail .Malformed }
+        offset += part.consumed
+        if offset == input.len() { return move out }
+        // A final block preceding the sync-flush trailer must leave the
+        // header of an additional empty stored block in the wire payload.
+        if offset >= end { fail .Malformed }
+    }
+    fail .BlockLimit
+}
+
+priv fn inflate_event(move packet: channels.Packet, binary: bool, limit: u64, config: Deflate) -> Event {
+    let bytes = try { inflate_message(move packet.bytes, limit, config)? } catch {
+        std.compress.deflate.Error.OutputTooLarge => return .Reject(1009),
+        std.compress.deflate.Error.BlockLimit => return .Reject(1008),
+        std.compress.deflate.Error.Malformed => return .Reject(1007),
+        std.compress.deflate.Error.Truncated => return .Reject(1007),
+        std.compress.deflate.Error.ChecksumMismatch => return .Reject(1007),
+        std.compress.deflate.Error.UnsupportedDictionary => return .Reject(1007),
+    }
+    if !binary && !std.bytes.is_valid_utf8(bytes) { return .Reject(1007) }
+    .Data(channels.Packet { binary, bytes: move bytes })
+}

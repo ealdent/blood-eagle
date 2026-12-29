@@ -1,0 +1,138 @@
+namespace routes
+
+priv fn fixtures() -> Vec<Route> {
+    [
+        Route {
+            id: 90, method: .Get, pattern: "/books/{id}", handler: "by_id",
+            middleware: ["trace", "access"], services: ["Catalog"],
+            presentation: "json", source: "app.blood", focused_test: "lookup",
+        },
+        Route { id: 7, method: .Get, pattern: "/books/featured", handler: "featured" },
+        Route { id: 5, method: .Get, pattern: "/a/{x}/{y}", handler: "pair" },
+    ]
+}
+
+priv layer ThroughHttp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register(mut b, fixtures())?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(answer) { return answer }
+        let params: Vec<str> = []
+        for i in 0..req.param_count.to_u64() { params.push(req.param(i) ?? "") }
+        http.Response.text(200, std.json.encode(params)).with_header("X-Route", "${req.route_id}")
+    }
+}
+
+priv struct Case {
+    method: http.Method,
+    target: str,
+    expected: Resolution,
+}
+
+test "standalone and http.App agree on matching, captures and rejection" {
+    let router = compile(fixtures())?
+    let cases: Vec<Case> = [
+        Case { method: .Get, target: "/books/42?lang=fr", expected: .Matched { id: 90, params: ["42"] } },
+        Case { method: .Get, target: "/books/featured", expected: .Matched { id: 7, params: [] } },
+        Case { method: .Head, target: "/books/7", expected: .Matched { id: 90, params: ["7"] } },
+        Case { method: .Get, target: "/a/a%20b/c", expected: .Matched { id: 5, params: ["a%20b", "c"] } },
+        Case { method: .Get, target: "/books/42/", expected: .Missing },
+        Case { method: .Post, target: "/books/42", expected: .WrongMethod { allow: "GET, HEAD" } },
+        Case { method: .Get, target: "/other", expected: .Missing },
+    ]
+    provide { ThroughHttp } {
+        for c in cases {
+            assert resolve(router, c.method, c.target) == c.expected
+            let response = http.call(c.method, c.target)
+            match c.expected {
+                .Matched { id, params } => {
+                    assert response.status == 200
+                    assert (response.header("X-Route") ?? "") == "$id"
+                    assert std.bytes.to_str(response.body.as_bytes())? == std.json.encode(params)
+                },
+                .WrongMethod { allow } => {
+                    assert response.status == 405
+                    assert (response.header("Allow") ?? "") == allow
+                },
+                .Missing => { assert response.status == 404 },
+            }
+        }
+    }
+}
+
+test "inspector shows only declared metadata, no query or captured values" {
+    let data = inspect(fixtures(), .Get, "/books/private?token=secret")?
+    let info = std.json.decode<Inspection>(data)?
+    assert info.status == 200 && info.method == "GET"
+    assert info.id == .Some(90) && info.pattern == "/books/{id}" && info.handler == "by_id"
+    assert info.middleware == ["trace", "access"] && info.services == ["Catalog"]
+    assert info.source == "app.blood" && info.focused_test == "lookup" && info.presentation == "json"
+    assert !data.contains("secret") && !data.contains("private")
+    let miss = std.json.decode<Inspection>(inspect(fixtures(), .Get, "/unknown")?)?
+    assert miss.status == 404 && miss.id == .None
+    let wrong = std.json.decode<Inspection>(inspect(fixtures(), .Post, "/books/1")?)?
+    assert wrong.status == 405 && wrong.allow == "GET, HEAD"
+}
+
+test "route compiler rejects conflicts before serving" {
+    let dup_id = fixtures()
+    dup_id.push(Route { id: 90, method: .Get, pattern: "/new", handler: "conflict" })
+    let duplicate = try {
+        let _ = compile(dup_id)?
+        false
+    } catch {
+        err => err is .DuplicateRouteId { id: 90 },
+    }
+    assert duplicate
+    let dup_path = fixtures()
+    dup_path.push(Route { id: 6, method: .Get, pattern: "/books/{id}", handler: "other" })
+    let conflict = try {
+        let _ = compile(dup_path)?
+        false
+    } catch {
+        err => err is .Duplicate { .. },
+    }
+    assert conflict
+}
+
+test "route ID index preserves sparse and dense table order" {
+    let empty = index([])
+    assert empty.find(0) == .None
+    let dense = index([
+        Route { id: 2, method: .Get, pattern: "/a", handler: "a" },
+        Route { id: 0, method: .Get, pattern: "/b", handler: "b" },
+    ])
+    assert dense.find(0) == .Some(1) && dense.find(2) == .Some(0)
+    assert dense.find(1) == .None && dense.find(3) == .None
+    let sparse = index([
+        Route { id: 4_000_000_000, method: .Get, pattern: "/a", handler: "a" },
+        Route { id: 0, method: .Get, pattern: "/b", handler: "b" },
+    ])
+    assert sparse.find(0) == .Some(1) && sparse.find(4_000_000_000) == .Some(0)
+    assert sparse.find(1) == .None && sparse.find(std.u32.MAX) == .None
+}
+
+test "worker dispatch is opt out and both registration paths preserve body limits" {
+    let table: Vec<Route> = [
+        Route { id: 1, method: .Post, pattern: "/", handler: "create", max_body: .Some(1024) },
+        Route { id: 2, method: .Get, pattern: "/up", handler: "up", inline_handler: true, max_body: .Some(0) },
+        Route { id: 3, method: .Get, pattern: "/default", handler: "default" },
+    ]
+    let builder = http.RouterBuilder.new()
+    register_bounded(mut builder, table)?
+    let bounded = builder.compile()?
+    let plain = compile(table)?
+    for route in table {
+        let policy = bounded.policy(route.id) ?? return assert false
+        let original = plain.policy(route.id) ?? return assert false
+        assert policy.effective_max_body() == route.max_body
+        assert original.effective_max_body() == route.max_body
+        assert (policy.body_plan is .Buffer { .. }) == route.inline_handler
+        assert (policy.body_plan is .Worker { .. }) == !route.inline_handler
+        let info = std.json.decode<Inspection>(inspect(table, route.method, route.pattern)?)?
+        assert info.inline_handler == route.inline_handler
+        assert info.max_body == route.max_body
+    }
+}

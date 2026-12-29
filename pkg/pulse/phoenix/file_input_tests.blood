@@ -1,0 +1,108 @@
+namespace phxview
+
+priv fn slot() -> FileInput fails { pulse.UploadError } {
+    FileInput.new("shelf", "list", pulse.UploadLimits {
+        chunk_bytes: 2, file_bytes: 4, total_bytes: 4, idle_ms: 50, accepted: ["text/plain"],
+    })?
+}
+
+priv fn selected() -> Event fails { std.json.Bad } {
+    Event {
+        name: "select", kind: "form", target: .None, value: .Str { value: "next=3" }, meta: .Null,
+        uploads: std.json.Value.parse(r#"{"list":[{"ref":"0","name":"list.txt","size":3,"type":"text/plain"}]}"#)?,
+    }
+}
+
+priv fn preflight() -> channels.Message fails { std.json.Bad } {
+    packet("allow_upload", r#"{"ref":"list","entries":[{"name":"list.txt","ref":"0","size":3,"type":"text/plain"}]}"#)?
+}
+
+priv fn file_join() -> channels.Message fails { std.json.Bad } {
+    let message = packet("phx_join", r#"{"token":"ticket"}"#)?
+    message.topic = "lvu:0"
+    message
+}
+
+priv fn bytes_message(bytes: [u8]) -> channels.Message {
+    channels.Message { topic: "lvu:0", event: "chunk", binary: .Some(bytes.to_vec()) }
+}
+
+test "one selected file crosses a dedicated binary channel and is consumed exactly once" {
+    let input = slot()?
+    input.select(7, selected()?, 0)?
+    assert input.reserved() == 3 && input.state().entry == "0"
+    let grant = input.allow(7, preflight()?, "ticket", 1)?
+    let allowed = grant.reply(std.json.Value.parse(r#"{"diff":{}}"#)?)?
+    assert allowed.get("entries")?.get("0")?.as_str() == .Some("ticket")
+    assert allowed.get("config")?.get("chunk_size")?.as_u64() == .Some(2)
+    let attrs = input.state().attrs()
+    let rendered = html.strict"<input type=\"file\" $attrs>"?
+    assert rendered.as_str().contains("data-phx-active-refs=\"0\"")
+    assert rendered.as_str().contains("data-phx-preflighted-refs=\"0\"")
+    assert !rendered.as_str().contains("ticket")
+    input.join(7, file_join()?, 2)?
+    let part = input.chunk(7, bytes_message(b"ab"), 3)?
+    assert !part.complete && part.received == 2
+    let done = packet("progress", r#"{"ref":"list","entry_ref":"0","progress":100}"#)?
+    let premature = try { input.progress(7, done, 4)?; false }
+        catch { pulse.UploadError.Incomplete => true, _ => ? }
+    assert premature && !input.state().done
+    assert input.chunk(7, bytes_message(b"c"), 5)?.complete
+    input.progress(7, done, 6)?
+    assert input.state().done && input.state().received == 3
+    let text = input.consume(7, 7, { file, bytes =>
+        assert file.size == bytes.len()
+        std.bytes.to_str(bytes)?
+    })?
+    assert text == "abc"
+    assert input.reserved() == 0 && input.state().file.is_none()
+    let replay = try { let _ = input.consume(7, 8, { _, raw => raw.len() })?; false }
+        catch { Error.InvalidMessage => true, _ => ? }
+    assert replay
+}
+
+test "authorization ties the selected metadata, ticket and upload topic to one peer" {
+    let input = slot()?
+    input.select(7, selected()?, 0)?
+    let mismatch = packet("allow_upload", r#"{"ref":"list","entries":[{"name":"other.txt","ref":"0","size":3,"type":"text/plain"}]}"#)?
+    let rejected = try { let _ = input.allow(7, mismatch, "ticket", 1)?; false }
+        catch { Error.InvalidMessage => true, _ => ? }
+    assert rejected && !input.state().preflighted
+    let _ = input.allow(7, preflight()?, "ticket", 2)?
+    let other = try { input.join(8, file_join()?, 3)?; false }
+        catch { Error.InvalidMessage => true, _ => ? }
+    assert other && !input.cancel(8)
+    let wrong = file_join()?
+    wrong.payload = std.json.Value.parse(r#"{"token":"figure"}"#)?
+    let invalid = try { input.join(7, wrong, 4)?; false }
+        catch { Error.InvalidMessage => true, _ => ? }
+    assert invalid
+    input.join(7, file_join()?, 5)?
+    let again = try { input.join(7, file_join()?, 6)?; false }
+        catch { Error.InvalidMessage => true, _ => ? }
+    assert again
+    let over = try { let _ = input.chunk(7, bytes_message(b"abc"), 7)?; false }
+        catch { pulse.UploadError.InvalidChunk => true, _ => ? }
+    assert over && input.state().received == 0
+    let swapped = bytes_message(b"a")
+    swapped.topic = "lvu:1"
+    let elsewhere = try { let _ = input.chunk(7, swapped, 8)?; false }
+        catch { Error.InvalidMessage => true, _ => ? }
+    assert elsewhere
+    assert input.cancel(7) && input.reserved() == 0
+}
+
+test "reserved metadata expires, replacements release capacity and oversize files never open" {
+    let input = slot()?
+    input.select(7, selected()?, 0)?
+    assert !input.prune(49) && input.prune(50)
+    assert input.state().entry.is_empty() && input.reserved() == 0
+    input.select(8, selected()?, 53)?
+    let larger = selected()?
+    larger.uploads = std.json.Value.parse(r#"{"list":[{"ref":"1","name":"x","size":5,"type":"text/plain"}]}"#)?
+    let too_large = try { input.select(8, larger, 54)?; false }
+        catch { pulse.UploadError.TooLarge => true, _ => ? }
+    assert too_large && input.reserved() == 0
+    let no = input.reject(std.json.Value.parse(r#"{"diff":{}}"#)?, "invalid")?
+    assert no.get("entries")?.len() == 0 && no.get("error")?.encode() == r#"[["list","invalid"]]"#
+}

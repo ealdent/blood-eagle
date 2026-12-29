@@ -1,0 +1,221 @@
+namespace publisher
+
+priv layer Public: channels.SocketHandler {
+    fn connect(req: channels.Connect) -> Option<str> { .Some(req.target.clone()) }
+    fn join(_peer: u64, _identity: str, _message: channels.Message) -> channels.Join {
+        channels.Join { accept: true }
+    }
+    fn handle(_peer: u64, _identity: str, _message: channels.Message) -> channels.Action {
+        channels.Action {}
+    }
+    fn leave(_peer: u64, _identity: str, _topic: str) {}
+}
+
+priv layer Revoked: channels.Guard {
+    fn active(_identity: str) -> bool { false }
+    fn resume(_identity: str, _request: channels.Connect) -> bool { false }
+}
+
+priv fn event(name: str) -> channels.Push { channels.Push { event: name.clone() } }
+
+priv fn room(mut hub: channels.Hub) -> u64 needs { channels.SocketHandler } {
+    let id = hub.connect(channels.Connect { target: "reader" }) ?? return 0
+    assert hub.receive(id, r#"["1","1","room","phx_join",{}]"#, false) == .Accepted
+    let _ = hub.pop(id)
+    id
+}
+
+priv fn text(mut hub: channels.Hub, id: u64) -> str {
+    let .Some(p) = hub.pop(id) else { return "" }
+    std.bytes.to_str(p.bytes) ?? ""
+}
+
+test "admission is bounded by messages and bytes and shutdown cannot reopen an old publisher" {
+    let p = Publisher.new(Config { messages: 2, bytes: 14 })?
+    defer p.release()
+    assert p.broadcast(.Local, "room", event("a")) == .Closed
+    assert start(p, Owner { first: 1 }, false, .None)
+    assert !start(p, Owner { first: 1 }, false, .None)
+    assert p.broadcast(.Local, "", event("a")) == .Invalid
+    assert p.broadcast(.Local, "room", event("phx_close")) == .Invalid
+    assert p.broadcast(.Cluster, "room", event("a")) == .Unavailable
+    assert p.broadcast(.Local, "room", event("way too big")) == .TooLarge
+    assert p.broadcast(.Local, "room", event("a")) == .Queued(1)
+    assert p.broadcast(.Local, "room", event("ab")) == .Full
+    assert p.broadcast(.Local, "room", event("b")) == .Queued(2)
+    assert p.broadcast(.Local, "room", event("a")) == .Full
+    assert p.pending() == 2 && p.stats().bytes == 14
+    p.close()
+    p.close()
+    let stats = p.stats()
+    assert stats.pending == 0 && stats.bytes == 0 && stats.discarded == 2 && stats.peak == 2
+    assert p.broadcast(.Local, "room", event("a")) == .Closed && !start(p, Owner { first: 1 }, false, .None)
+}
+
+test "local and cluster commands preserve order and only the requested public event crosses a link" {
+    provide { Public, channels.Guard.Allow, channels.Inbox.Ignore, channels.Calls.Ignore } {
+        let p = Publisher.new(Config { batch: 2 })?
+        defer p.release()
+        let h = channels.Hub.new(channels.Limits {})
+        assert h.replicate(1, 11) && h.attach(2, 22)
+        assert start(p, Owner { first: 1 }, h.replicating(), .None)
+        let a = room(mut h)
+        let b = room(mut h)
+        assert p.broadcast(.Local, "room", event("near")) == .Queued(1)
+        assert p.broadcast(.Cluster, "room", event("all"), .Some(a)) == .Queued(2)
+        assert p.broadcast(.Local, "room", event("last")) == .Queued(3)
+        drain(p, mut h)
+        assert p.pending() == 1 && p.stats().applied == 2
+        assert text(mut h, a).contains("near") && h.pop(a).is_none()
+        assert text(mut h, b).contains("near") && text(mut h, b).contains("all")
+        let batch = h.publications() ?? []
+        assert batch.len() == 1 && batch[0].event == "all"
+        drain(p, mut h)
+        assert text(mut h, a).contains("last") && text(mut h, b).contains("last")
+        assert p.stats().delivered == 5 && !h.has_publications()
+    }
+}
+
+test "private pushes and replies recheck authorization and generation even after reference reuse" {
+    provide { Public, channels.Inbox.Ignore, channels.Calls.Ignore } {
+        let p = Publisher.new()?
+        defer p.release()
+        assert start(p, Owner { first: 1 }, false, .None)
+        let h = channels.Hub.new(channels.Limits {})
+        let id = room(mut h)
+        let message = channels.Message {
+            generation: 1, topic: "room", event: "fetch", join_ref: .Some("1"), reply_ref: .Some("7"),
+        }
+        let .Some(to) = p.target(id, message) else { assert false; return }
+        assert p.push(to, event("notice")) == .Queued(1)
+        assert p.reply(to, true, channels.Payload.empty()) == .Queued(2)
+        provide { channels.Guard.Allow } { drain(p, mut h) }
+        assert text(mut h, id) == r#"["1",null,"room","notice",{}]"#
+        assert text(mut h, id) == r#"["1","7","room","phx_reply",{"status":"ok","response":{}}]"#
+        assert p.push(to, event("hidden")) == .Queued(3)
+        provide { Revoked } { drain(p, mut h) }
+        assert h.pop(id).is_none() && p.stats().stale == 1
+        assert p.push(to, event("late")) == .Queued(4)
+        assert h.receive(id, r#"["1","1","room","phx_join",{}]"#, false) == .Accepted
+        let _ = h.pop(id)
+        let _ = h.pop(id)
+        provide { channels.Guard.Allow } { drain(p, mut h) }
+        assert h.pop(id).is_none() && p.stats().stale == 2
+    }
+}
+
+priv layer Receiver: channels.Inbox {
+    fn socket_id(identity: str) -> Option<str> { .Some("group:$identity") }
+    fn handle_cast(_id: u64, _identity: str, m: channels.Message) -> Option<channels.Action> {
+        if m.event == "note" { return .Some(channels.Action { pushes: [event("casted")] }) }
+        .None
+    }
+    fn handle_info(_id: u64, _identity: str, m: channels.Message) -> Option<channels.Action> {
+        if m.event == "note" { return .Some(channels.Action { pushes: [event("delivered")] }) }
+        .None
+    }
+}
+
+test "local info, local disconnect and explicit authenticated remote disconnect stay distinct" {
+    provide { Public, channels.Guard.Allow, Receiver, channels.Calls.Ignore } {
+        let p = Publisher.new()?
+        defer p.release()
+        let h = channels.Hub.new(channels.Limits {})
+        assert h.replicate(1, 11, channels.Replication { allow_disconnect: true })
+        assert h.attach(2, 22) && start(p, Owner { first: 1 }, true, .None, h.enable_disconnects())
+        let id = room(mut h)
+        let message = channels.Message {
+            generation: 1, topic: "room", event: "read", join_ref: .Some("1"), reply_ref: .Some("9"),
+        }
+        let .Some(to) = p.target(id, message) else { assert false; return }
+        assert p.info(to, event("phx_join")) == .Invalid
+        assert p.info(to, event("note")) == .Queued(1)
+        assert p.info(to, event("ignored")) == .Queued(2)
+        drain(p, mut h)
+        assert p.stats().stale == 1 && p.stats().notified == 1
+        assert text(mut h, id).contains("delivered") && !h.has_publications()
+        let b = room(mut h)
+        assert p.disconnect(.Local, "group:reader") == .Queued(3)
+        assert p.info(to, event("note")) == .Queued(4)
+        drain(p, mut h)
+        assert !h.connected(id) && !h.connected(b) && !h.has_publications()
+        assert p.stats().disconnected == 2 && p.stats().stale == 2
+        assert p.disconnect(.Cluster, "group:reader") == .Queued(5)
+        drain(p, mut h)
+        assert h.has_publications() && p.stats().applied == 3
+        let fallback = Publisher.new()?
+        defer fallback.release()
+        assert start(fallback, Owner { first: 2 }, true, .None)
+        assert fallback.reply(to, true, channels.Payload.empty()) == .Invalid
+        assert fallback.push(to, event("wrong")) == .Invalid
+        assert fallback.info(to, event("wrong")) == .Invalid
+        assert fallback.cast(to, event("wrong")) == .Invalid
+        assert fallback.pending() == 0
+        assert fallback.disconnect(.Cluster, "group:reader") == .Unavailable
+        assert fallback.disconnect(.Local, "") == .Invalid
+        assert fallback.disconnect(.Local, "a") == .Queued(1)
+    }
+}
+
+priv fn send_many(p: Publisher, name: str) -> u64 {
+    let accepted: u64 = 0
+    for _ in 0..64 {
+        if p.broadcast(.Local, "room", event(name)) is .Queued(_) { accepted += 1 }
+    }
+    accepted
+}
+
+test "concurrent producers share a strict capacity and shutdown discards only pending entries" {
+    provide { std.tasks.PoolTasks } {
+        let p = Publisher.new(Config { messages: 64, batch: 32 })?
+        defer p.release()
+        assert start(p, Owner { first: 1 }, false, .None)
+        scope {
+            let a = fork { send_many(p, "a") }
+            let b = fork { send_many(p, "b") }
+            let c = fork { send_many(p, "c") }
+            let d = fork { send_many(p, "d") }
+            let n = std.tasks.Task.join_ok<u64>(move a) + std.tasks.Task.join_ok<u64>(move b)
+            let m = std.tasks.Task.join_ok<u64>(move c) + std.tasks.Task.join_ok<u64>(move d)
+            assert n + m == 64
+        }
+        assert p.stats().peak == 64 && p.stats().rejected == 192
+        provide { Public, channels.Guard.Allow, channels.Inbox.Ignore, channels.Calls.Ignore } {
+            let h = channels.Hub.new(channels.Limits {})
+            drain(p, mut h)
+        }
+        scope {
+            let runner = fork { send_many(p, "after") }
+            p.close()
+            let n = std.tasks.Task.join_ok<u64>(move runner)
+            assert n <= 32 && p.stats().discarded == 32 + n && p.stats().rejected == 256 - n
+        }
+        assert p.stats().applied == 32 && p.pending() == 0 && p.stats().bytes == 0
+    }
+}
+
+test "one-way casts respect owner order, admission, revocation and shutdown" {
+    provide { Public, Receiver, channels.Calls.Ignore } {
+        let p = Publisher.new(Config { messages: 2, batch: 2 })?
+        defer p.release()
+        let hub = channels.Hub.new(channels.Limits {})
+        assert hub.replicate(1, 11) && hub.attach(2, 22)
+        assert start(p, Owner { first: 1 }, true, .None)
+        let id = room(mut hub)
+        let address = channels.Message { generation: 1, topic: "room", event: "notice", join_ref: .Some("1") }
+        let .Some(to) = p.target(id, address) else { assert false; return }
+        assert p.cast(to, event("phx_close")) == .Invalid
+        assert p.info(to, event("note")) == .Queued(1)
+        assert p.cast(to, event("note")) == .Queued(2)
+        assert p.cast(to, event("note")) == .Full
+        provide { channels.Guard.Allow } { drain(p, mut hub) }
+        assert text(mut hub, id).contains("delivered") && text(mut hub, id).contains("casted")
+        assert p.stats().notified == 2 && !hub.has_publications()
+        assert p.cast(to, event("note")) == .Queued(3)
+        provide { Revoked } { drain(p, mut hub) }
+        assert p.stats().stale == 1 && hub.pop(id).is_none()
+        assert p.cast(to, event("note")) == .Queued(4)
+        p.close()
+        assert p.stats().discarded == 1 && p.cast(to, event("note")) == .Closed
+    }
+}

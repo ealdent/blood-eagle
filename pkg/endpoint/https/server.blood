@@ -1,0 +1,47 @@
+/// HTTP/1.1 with TLS 1.3 using Blood's experimental, unaudited TLS library.
+/// Use only for local experiments with test keys and test data.
+namespace https
+
+@derive(Copy, Eq)
+pub enum Protocol { Http11, Http2, Negotiate }
+
+/// Read the identity before accepting clients. Only the configured DNS name
+/// is eligible for selection. Keep the original private key out of logs.
+pub fn load(name: str, certificate_path: str, key_path: str, protocol: Protocol = .Http11) -> tls.TlsServer
+    needs { std.sys.Fs } fails { std.sys.IoError, tls.ServerConfigError } {
+    let chain = std.sys.Fs.read(certificate_path)?
+    let key = std.sys.Fs.read(key_path)?
+    defer std.mem.volatile_zero(mut key)
+    let identity = tls.ServerIdentity.from_pem(chain, key, [name.clone()])?
+    let alpn: Vec<str> = match protocol {
+        .Http11 => ["http/1.1"], .Http2 => ["h2"], .Negotiate => ["h2", "http/1.1"],
+    }
+    tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], alpn })?
+}
+
+/// Supply a configured TLS server. Identities, SNI and the application's
+/// certificate source can be replaced independently of route handling.
+pub fn run(move config: http.ServerConfig, limits: endpoint.Limits, signals: std.sys.SignalWatcher, move identity: tls.TlsServer)
+    needs { http.Exchange, http.WorkerHandler, http.Ticker, http.SseHub, http.PipeLane,
+            std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks }
+    fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, endpoint.InvalidLimits } {
+    let pool = try { endpoint.worker_pool(limits)? } catch {
+        endpoint.InvalidLimits { .. } => { identity.close(); fail endpoint.InvalidLimits {} },
+        http.WorkerLimitExceeded { requested, limit } => { identity.close(); fail http.WorkerLimitExceeded { requested, limit } },
+    }
+    defer pool.release()
+    provide { endpoint.CheckAge(limits), http.WorkerLane.FromPool(pool) } {
+        let (server, handle) = try { http.BoundServer.bind(move config)? } catch {
+            err => { identity.close(); fail err },
+        }
+        defer handle.release()
+        scope {
+            let workers = fork { pool.run() }
+            defer {
+                pool.close()
+                std.tasks.Task.join_ok<()>(move workers)
+            }
+            server.run_tls_on_signals(move identity, signals)?
+        }
+    }
+}

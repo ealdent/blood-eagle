@@ -1,0 +1,142 @@
+namespace eagle
+
+priv const LOCK: str = "package.lock"
+
+priv fn lock_document(text: str) -> bool {
+    text.starts_with("Lock {\n  deps: [") && text.ends_with("]\n}\n")
+}
+
+/// Verify the requested origins made it into the new lock. The package
+/// resolver owns parsing and dependency verification.
+priv fn check_lock(text: str, staging: generator.Plan, revision: str) fails { generator.Error } {
+    if !lock_document(text) { fail error("compiler produced an unrecognized package.lock") }
+    for file in staging.edits {
+        if file.text.contains("source: .Git") && !text.contains("commit: \"$revision\"") {
+            fail error("new lock is missing the requested framework revision")
+        }
+        if file.text.contains("source: .Blood") && !text.contains("ref: \"refs/tags/v${generator.TOOLCHAIN}\"") {
+            fail error("new lock is missing the requested Blood release")
+        }
+    }
+}
+
+priv struct UpgradeOptions {
+    revision: str = generator.REVISION,
+    preview: bool = false,
+    member: bool = false,
+}
+
+priv fn upgrade_options(args: Vec<str>) -> UpgradeOptions fails { generator.Error } {
+    let options = UpgradeOptions {}
+    let provided = false
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if arg == "--dry-run" && !options.preview {
+            options.preview = true
+        } else if arg == "--member" && !options.member {
+            options.member = true
+        } else if arg == "--rev" && !provided {
+            let value = args.get(i) ?? fail error("missing commit ID for --rev")
+            if value.starts_with("--") { fail error("missing commit ID for --rev") }
+            options.revision = value.clone()
+            provided = true
+            i += 1
+        } else { fail error("usage: eagle upgrade [--rev COMMIT|--member] [--dry-run]") }
+    }
+    if options.member && provided { fail error("--member uses local dependencies and cannot take --rev") }
+    options
+}
+
+/// Never run the package resolver over an application's source tree or its
+/// old lock. Supply only the checked dependency declarations in a private
+/// directory. The child selects the new toolchain before touching the app.
+priv fn resolve_lock(staging: generator.Plan, offline: bool = false) -> str needs {
+    std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process
+} fails { generator.Error, std.sys.IoError } {
+    let nonce = std.sys.Random.bytes(16) ?? fail error("system random source unavailable")
+    if nonce.len() != 16 { fail error("system random source returned too few bytes") }
+    let suffix = std.enc.base64_str(nonce, .UrlNoPad)
+    let root = std.path.join(std.sys.temp_dir(), "eagle-lock-$suffix")
+    std.sys.Fs.create_dir_mode(root, 448)?
+    defer std.sys.Fs.remove_tree(root) ?? ()
+    // Blood checks enclosing workspace manifests even for a standalone
+    // package. Stop that walk inside our private directory, including when
+    // TMPDIR is in a source checkout or its workspace file is malformed.
+    create(std.path.join(root, "workspace.blood"), "Workspace { members: [] }\n")?
+    let dir = std.path.join(root, "declarations")
+    std.sys.Fs.create_dir_mode(dir, 448)?
+    apply(dir, staging)?
+    let cmd = std.sys.command("blood")
+    cmd.cwd = dir.clone()
+    cmd.args = ["--version"]
+    if offline { cmd.args.push("--offline") }
+    let version = std.sys.Process.run_status(cmd)?
+    let wanted = "blood ${generator.TOOLCHAIN}"
+    let first = std.text.trim(version.stdout)
+    if !(version.status is .Code { code: 0 }) || !(first == wanted || first.starts_with("$wanted ")) {
+        fail error("resolving a lock needs $wanted. Check the installed compiler and BLOOD_TOOLCHAIN")
+    }
+    cmd.args = lock_args(offline)
+    cmd.stdout = .Null
+    cmd.stderr = .Inherit
+    let result = std.sys.Process.run_status(cmd)?
+    if !(result.status is .Code { code: 0 }) { fail error("cannot resolve dependencies. No project files changed") }
+    read_file(std.path.join(dir, LOCK))?
+}
+
+priv fn upgrade(args: Vec<str>) needs {
+    std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Stdio
+} fails { generator.Error, std.sys.IoError } {
+    let options = upgrade_options(args)?
+    let project = generator.read(read_file(generator.MANIFEST)?)?
+    let preview = options.preview
+    if options.member { return upgrade_ui_member(project, preview)? }
+    let revision = move options.revision
+    let pin = generator.upgrade_file(project)?
+    let migrating_ui = generator.needs_ui_upgrade(project)
+    let from_version = generator.previous_toolchain(read_file(pin)?, migrating_ui)?
+    let u = if migrating_ui {
+        generator.ui_upgrade(project, revision, from_version)?
+    } else {
+        generator.upgrade(project, revision, from_version)?
+    }
+    preflight(".", u.checks)?
+    if migrating_ui { include_ui_files(project, mut u.checks, mut u.changes)? }
+    // A README belongs to the user as soon as it differs from the template.
+    let guide: Option<str> = try read_file(u.guide.path)
+    if guide is .Some(current) {
+        if guide == u.guide.previous && current != u.guide.text { u.changes.edits.push(u.guide.clone()) }
+    }
+    let previous: Option<str> = if std.sys.Fs.exists(LOCK)? { .Some(read_file(LOCK)?) } else { .None }
+    if previous is .Some(lock) {
+        if !lock_document(lock) {
+            fail error("unrecognized package.lock. Review it before upgrading")
+        }
+        let backup = if from_version == generator.TOOLCHAIN { "$LOCK.pre-pulse" } else { "$LOCK.$from_version" }
+        u.changes.create(backup, lock.clone())
+    }
+    preflight(".", u.changes)?
+    std.sys.Stdio.write_out("Blood $from_version to ${generator.TOOLCHAIN}, framework $revision\n")?
+    if migrating_ui {
+        std.sys.Stdio.write_out("Rename generated live API references to pulse. Keep /live URLs, filenames and symbols.\n")?
+    }
+    if preview {
+        install(".", u.changes, true)?
+        std.sys.Stdio.write_out("resolve $LOCK in isolation before applying changes\n")?
+        return ()
+    }
+    let resolved = resolve_lock(u.staging)?
+    // Recheck even unchanged input files in case of edits during the fetch.
+    preflight(".", u.checks)?
+    check_lock(resolved, u.staging, revision)?
+    if migrating_ui { check_ui_lock(resolved, revision)? }
+    u.changes.edits.push(generator.Edit { path: LOCK.clone(), text: resolved, previous })
+    install(".", u.changes, false)?
+    if migrating_ui {
+        std.sys.Stdio.write_out("Review the lock and source edits. Update custom live imports outside generated files and run eagle test.\n")?
+    } else {
+        std.sys.Stdio.write_out("Review the lock and run eagle test. Application source files were left unchanged.\n")?
+    }
+}

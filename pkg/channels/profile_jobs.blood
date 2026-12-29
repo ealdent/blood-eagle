@@ -1,0 +1,118 @@
+namespace channels
+
+/// Optional background projection for the exact topics of a PresenceWatch.
+/// Each public key can have one prepared profile. The cache shares one
+/// logical byte ceiling across all watched topics on this owner.
+@derive(Copy, Eq, Show)
+pub struct ProfileLimits {
+    pub keys: u64 = 256
+    pub profile_bytes: u64 = 2048
+    pub cache_bytes: u64 = 262_144
+    /// Let an outstanding lookup survive local edits to existing devices.
+    /// Only use this for profiles derived from public keys alone.
+    pub follow_metadata: bool = false
+    /// Follow device changes from any owner while each committed diff
+    /// preserves the set of public names. This includes local edits.
+    /// Use only for directory rows independent of devices and metadata.
+    pub follow_public_keys: bool = false
+}
+
+priv fn valid_profiles(limits: ProfileLimits) -> bool {
+    limits.keys != 0 && limits.keys <= 4096 &&
+        limits.profile_bytes != 0 && limits.profile_bytes <= 65_536 &&
+        limits.cache_bytes >= limits.profile_bytes && limits.cache_bytes <= 4_194_304
+}
+
+@derive(Copy, Eq)
+priv enum ProfileChanges { Clean, KeepRows, Membership }
+
+@derive(Copy)
+priv struct ProfileSlot {
+    ticket: u64 = 0
+    bytes: u64 = 0
+    changes: ProfileChanges = .Clean
+}
+
+priv struct ProfileStore {
+    limits: ProfileLimits
+    rooms: Map<str, ProfileSlot> = Map.new()
+    issued: u64 = 0
+    used: u64 = 0
+}
+
+/// A one-use request for the public names known to a single hub. This
+/// never contains a socket ID, a reference or device metadata. Direct
+/// users must return it to its issuer. Publisher verifies the owner.
+pub struct ProfileTicket {
+    priv topic: str
+    priv version: u64
+    priv names: Vec<str>
+    priv profile_bytes: u64
+    priv cache_bytes: u64
+}
+
+pub fn ProfileTicket.topic(job: ProfileTicket) -> view str { job.topic }
+pub fn ProfileTicket.keys(job: ProfileTicket) -> [str] from { job } { job.names }
+
+/// Claim the latest complete projection after the observer has flushed.
+/// A newer request or resync always invalidates this request. By default
+/// each metadata or membership change also supersedes it. Never return
+/// an incomplete key list on overflow.
+pub fn Hub.profile_ticket(mut h: Hub, topic: str, maximum: u64 = 65_536) -> ProfileTicket fails { CallError } {
+    if h.metadata.profiles.is_empty() { fail .Unhandled }
+    let .Some(room) = h.metadata.rooms.get_view(topic) else { fail .Unhandled }
+    let store = h.metadata.profiles[0]
+    let .Some(slot) = store.rooms.index_of_opt(topic) else { fail .Unhandled }
+    if store.rooms.values_view()[slot].changes != .Clean || store.issued == std.u64.MAX { fail .Busy }
+    let limits = store.limits
+    if room.unavailable || room.groups.len() > limits.keys || topic.len() > maximum { fail .TooLarge }
+    let remaining = maximum - topic.len()
+    for key in room.groups.keys_view() {
+        if key.len() > remaining { fail .TooLarge }
+        remaining -= key.len()
+    }
+    let names = Vec.with_capacity<str>(room.groups.len())
+    for key in room.groups.keys_view() { names.push(key.clone()) }
+    let version = store.issued + 1
+    h.metadata.profiles[0].issued = version
+    let slots = h.metadata.profiles[0].rooms.values_view_mut()
+    slots[slot].ticket = version
+    ProfileTicket {
+        version, topic: topic.clone(), names,
+        profile_bytes: limits.profile_bytes, cache_bytes: limits.cache_bytes,
+    }
+}
+
+/// The worker validates the entire replacement before queue admission.
+/// Omitted public keys lose their previous fields. A failed lookup must
+/// drop its ticket instead of returning an accidental empty directory.
+pub struct ProfileUpdate {
+    priv topic: str
+    priv version: u64
+    priv rows: Map<str, presence.Profile>
+    priv weight: u64
+    priv additional: u64
+}
+
+pub fn ProfileUpdate.bytes(change: ProfileUpdate) -> u64 { change.topic.len() + change.weight }
+
+pub fn ProfileTicket.resolve(move job: ProfileTicket, move profiles: Map<str, presence.Profile>)
+    -> ProfileUpdate fails { CallError } {
+    if profiles.len() > job.names.len() { fail .Invalid }
+    let matched = 0u64
+    let weight = 0u64
+    let additional = 0u64
+    for key in job.names {
+        let .Some(profile) = profiles.get_view(key) else { continue }
+        matched += 1
+        if profile.fields.is_empty() || profile.fields.contains("metas") { fail .Invalid }
+        let .Some(size) = profile.bytes(job.profile_bytes) else { fail .TooLarge }
+        weight = weight.saturating_add(key.len()).saturating_add(size)
+        if weight > job.cache_bytes { fail .TooLarge }
+        // The profile object shares a closing brace with the device
+        // group and replaces its opening brace with a comma.
+        additional += size - 1
+    }
+    if matched != profiles.len() { fail .Invalid }
+    ProfileUpdate { topic: job.topic, version: job.version, rows: move profiles, weight, additional }
+}

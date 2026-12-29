@@ -1,0 +1,77 @@
+namespace channels
+
+priv fn take_reset(box: PresenceInbox, move topic: str) -> PresenceDelivery {
+    let item = std.sync.Mutex.with<PresenceQueue, Option<TrackedRoom>>(box.queue, { mut queue =>
+        let record = queue.snapshots.remove(topic)
+        if record is .Some(room) {
+            queue.stats.resets -= 1
+            queue.stats.reset_bytes -= room.used
+            if room.unavailable { let _ = queue.unavailable.insert(topic.clone()) }
+            else { let _ = queue.unavailable.remove(topic) }
+        }
+        move record
+    })
+    let .Some(room) = move item else { return .Invalid }
+    let current: Option<Map<str, presence.Group>> = if room.unavailable { .None } else { .Some(move room.groups) }
+    .Resync { topic, current }
+}
+
+priv fn unpack_presence(box: PresenceInbox, move item: PresenceItem) -> PresenceDelivery {
+    match move item {
+        .Change { event, bytes } => {
+            std.sync.Mutex.with<PresenceQueue, ()>(box.queue, { mut queue =>
+                queue.stats.pending -= 1
+                queue.stats.bytes -= bytes
+            })
+            .Change(move event)
+        },
+        .Reset(topic) => take_reset(box, move topic),
+    }
+}
+
+priv fn next_presence(box: PresenceInbox, timeout_ms: u64) -> PresenceDelivery {
+    if timeout_ms == 0 {
+        let ready = box.order.try_recv()
+        if ready is .Err(.Closed) { return .Closed }
+        let item = ready.ok() ?? return .Empty
+        return unpack_presence(box, move item)
+    }
+    let ready = box.order.recv_timeout(timeout_ms * 1_000_000)
+    if ready is .Err(.Closed) { return .Closed }
+    let item = ready.ok() ?? return .Empty
+    unpack_presence(box, move item)
+}
+
+/// Zero checks once. A positive timeout up to 30 seconds belongs on a
+/// background task. A simultaneous receive returns Busy immediately.
+pub fn PresenceInbox.receive(box: PresenceInbox, timeout_ms: u64 = 0) -> PresenceDelivery {
+    if timeout_ms > 30_000 { return .Invalid }
+    let ready = std.sync.Mutex.with<PresenceQueue, bool>(box.queue, { mut queue =>
+        let idle = !queue.stats.reading
+        queue.stats.reading = true
+        idle
+    })
+    if !ready { return .Busy }
+    let delivery = next_presence(box, timeout_ms)
+    std.sync.Mutex.with<PresenceQueue, ()>(box.queue, { mut queue => queue.stats.reading = false })
+    move delivery
+}
+
+/// Wake an idle reader and reject later writes. Already queued changes
+/// and snapshots remain available before Closed.
+pub fn PresenceInbox.close(box: PresenceInbox) {
+    std.sync.Mutex.with<PresenceQueue, ()>(box.queue, { mut queue =>
+        if !queue.stats.closed {
+            queue.stats.closed = true
+            box.order.close()
+        }
+    })
+}
+
+/// Release after all tasks and the producer have returned.
+pub fn PresenceInbox.release(move box: PresenceInbox) {
+    box.close()
+    let PresenceInbox { queue, order, .. } = move box
+    order.close_drain({ move _ => () })
+    let _ = std.sync.Mutex.into_inner<PresenceQueue>(move queue)
+}

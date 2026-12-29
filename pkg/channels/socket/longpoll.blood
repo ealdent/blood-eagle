@@ -1,0 +1,214 @@
+namespace socket
+
+priv const POLL_TOKEN_BYTES: u64 = 24
+
+priv fn poll_headers(origin: str, move response: http.Response) -> http.Response {
+    let res = response.with_header("Cache-Control", "no-store").with_header("Vary", "Origin")
+    if origin.is_empty() { return move res }
+    res.with_header("Access-Control-Allow-Origin", origin)
+}
+
+priv fn write_poll(mut c: Client, move body: Vec<u8>, now: http.Now) {
+    let res = http.Response.bytes(200, move body).with_content_type("application/json")
+    let response = poll_headers(c.origin, move res)
+    answer(mut c, move response, now, .Full)
+}
+
+priv fn poll_reply(mut c: Client, status: u16, now: http.Now) {
+    let body = if c.posting { empty_poll("", status) } else { empty_poll(c.session, status) }
+    write_poll(mut c, move body, now)
+}
+
+priv fn new_session(mut server: Server, mut c: Client, req: http.Request, now: http.Now,
+    route: PathMatch, serializer: channels.Serializer)
+    needs { channels.SocketHandler, std.sys.Random }
+{
+    if server.sessions.len() + server.verifying_polls >= std.num.min(server.options.poll_sessions, std.sys.TIMER_SLOTS) {
+        server.hub.refusal(.LongPoll, .Capacity, 0, true)
+        poll_reply(mut c, 500, now)
+        return
+    }
+    let .Some(info) = connect_info(req, route, server.options, serializer, server.routes) else {
+        server.hub.refusal(.LongPoll, .Invalid)
+        reject(mut c, 400, now)
+        return
+    }
+    // Keep the exact path, including case and escapes, only when the
+    // listener can serve more than one long-poll target.
+    let path = if info.mount.is_empty() { "" } else {
+        std.bytes.to_str(req.path()) ?? { reject(mut c, 400, now); return }
+    }
+    let bytes = std.sys.Random.bytes(POLL_TOKEN_BYTES) ?? { reject(mut c, 503, now); return }
+    let owner = poll_owner(server)
+    let token = if owner == 0 { "" } else { "$owner." }
+    std.enc.push_base64(mut token, bytes, bytes.len(), .UrlNoPad)
+    if server.sessions.contains(token) { reject(mut c, 503, now); return }
+    let result = try { server.hub.begin_connect(move info)? } catch {
+        channels.Access.Denied => { poll_reply(mut c, 403, now); return },
+        channels.Access.Capacity => { poll_reply(mut c, 500, now); return },
+    }
+    let scope = audience(req, origin_required(server, route))
+    match result {
+        .Ready(peer) => accept_poll(mut server, mut c, now, peer, move token, move scope, move path),
+        .Pending(ticket) => {
+            hold_handshake(mut server, mut c, now, ticket, .LongPoll { session: move token, audience: move scope, path: move path })
+        },
+    }
+}
+
+priv fn accept_poll(mut server: Server, mut c: Client, now: http.Now, peer: u64, move token: str,
+    move audience: str, move path: str) {
+    let idle_ms = server.options.poll_receive_idle_ms ?? server.options.idle_ms
+    add_session(mut server, token.clone(), Session {
+        peer, audience: move audience, path: move path, until_ms: now.ms + idle_ms,
+    })
+    c.session = move token
+    if server.guarded { c.guard_peer = peer }
+    poll_reply(mut c, 410, now)
+}
+
+priv fn longpoll(mut server: Server, mut c: Client, req: http.Request, query: [(str, str)], now: http.Now,
+    route: PathMatch, serializer: channels.Serializer = .V2, response_bytes: u64 = std.u64.MAX)
+    needs { channels.SocketHandler, channels.Guard, std.sys.Random }
+{
+    c.origin = req.header("origin") ?? ""
+    if req.method() == .Options {
+        let response = poll_headers(c.origin, http.Response.empty(204))
+            .with_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            .with_header("Access-Control-Allow-Headers", allowed_poll_headers(server.options))
+        answer(mut c, move response, now, .Full)
+        return
+    }
+    if req.method() != .Get && req.method() != .Post {
+        server.hub.refusal(.LongPoll, .Invalid)
+        reject(mut c, 405, now)
+        return
+    }
+    let param = http.Form.get_cloned(query, "token") ?? ""
+    let token = req.header("x-phoenix-longpoll-token") ?? param.clone()
+    if !param.is_empty() && param != "null" && token != param {
+        server.hub.refusal(.LongPoll, .Invalid)
+        reject(mut c, 400, now)
+        return
+    }
+    let opening = req.method() == .Get && (token.is_empty() || token == "null")
+    if response_bytes != std.u64.MAX && (opening || req.method() == .Post) {
+        if !can_reply_poll(mut server, mut c, now, response_bytes, opening) { return }
+    }
+    if opening {
+        new_session(mut server, mut c, req, now, route, serializer)
+        return
+    }
+    let .Some(index) = server.sessions.index_of_opt(token) else {
+        if forward_session(mut server, mut c, req, route, serializer, token, now, response_bytes) { return }
+        server.hub.refusal(.LongPoll, .Session)
+        poll_reply(mut c, 410, now)
+        return
+    }
+    let required = origin_required(server, route)
+    let sessions = server.sessions.values_view_mut()
+    if sessions[index].until_ms <= now.ms { poll_reply(mut c, 410, now); return }
+    if !sessions[index].path.is_empty() && !std.bytes.eq(req.path(), sessions[index].path) {
+        server.hub.refusal(.LongPoll, .Session)
+        poll_reply(mut c, 403, now)
+        return
+    }
+    if !std.text.eq_ignore_ascii_case(sessions[index].audience, audience(req, required)) {
+        server.hub.refusal(.LongPoll, .Origin)
+        poll_reply(mut c, 403, now)
+        return
+    }
+    let peer = sessions[index].peer
+    if server.hub.serializer(peer) != serializer {
+        server.hub.refusal(.LongPoll, .Invalid, peer)
+        reject(mut c, 400, now)
+        return
+    }
+    if server.guarded {
+        if !server.hub.active(peer) {
+            revoke_session(mut server, token, peer)
+            poll_reply(mut c, 403, now)
+            return
+        }
+        let .Some(info) = connect_info(req, route, server.options, serializer, server.routes) else {
+            server.hub.refusal(.LongPoll, .Invalid, peer)
+            reject(mut c, 400, now)
+            return
+        }
+        if !server.hub.resume(peer, info) {
+            server.hub.refusal(.LongPoll, .Denied, peer)
+            poll_reply(mut c, 403, now)
+            return
+        }
+    }
+    if req.method() == .Post {
+        let .Some(status) = submit(mut server, mut c, now, peer, req) else {
+            c.session = move token
+            return
+        }
+        finish_post(mut server, mut c, token, index, status, now)
+        return
+    }
+    if sessions[index].waiting.is_some() {
+        server.hub.refusal(.LongPoll, .Session, peer, true)
+        poll_reply(mut c, 500, now)
+        return
+    }
+    sessions[index].until_ms = now.ms + (server.options.poll_receive_idle_ms ?? server.options.idle_ms)
+    sessions[index].waiting = .Some(c.token)
+    if server.guarded { c.guard_peer = peer }
+    c.mode = .Pending
+    c.poll_peer = peer
+    c.session = move token
+    c.until_ms = now.ms + server.options.poll_ms
+}
+
+priv fn owns_waiter(s: Session, c: Client) -> bool {
+    s.peer == c.poll_peer && s.waiting == .Some(c.token)
+}
+
+priv fn end_wait(mut server: Server, c: Client) {
+    if c.posting { cancel_post(mut server, c.poll_peer); return }
+    if c.forwarding {
+        if !server.relay.is_empty() { cancel_relay(mut server.relay[0], c.poll_peer) }
+        return
+    }
+    let .Some(i) = server.sessions.index_of_opt(c.session) else { return }
+    let sessions = server.sessions.values_view_mut()
+    if owns_waiter(sessions[i], c) {
+        sessions[i].waiting = .None
+    }
+}
+
+priv fn flush_waiter(mut server: Server, mut c: Client, now: http.Now, response_bytes: u64 = std.u64.MAX)
+    needs { channels.SocketHandler, channels.Guard } {
+    if c.posting { continue_post(mut server, mut c, now); return }
+    if c.forwarding { flush_forward(mut server, mut c, now, response_bytes); return }
+    if !(server.sessions.get_view(c.session) is .Some(s) && owns_waiter(s, c)) {
+        // Only a successful new session can issue a token with status
+        // 410. A parked GET can survive shutdown or peer replacement.
+        c.session = ""
+        poll_reply(mut c, 410, now)
+        return
+    }
+    let peer = c.poll_peer
+    if server.hub.queued_bytes(peer) == 0 && c.until_ms > now.ms { return }
+    end_wait(mut server, c)
+    let limit = server.options.poll_output
+    if response_bytes != std.u64.MAX {
+        let available = stream_poll_budget(mut server.poll_heads, c.origin, now.date, response_bytes)
+        limit.bytes = std.num.min(limit.bytes, available)
+    }
+    let .Some(body) = listener_page(mut server, peer, c.session, limit) else {
+        // A first packet that cannot fit would strand the session forever.
+        // Remove the admitted peer once and return no token or partial data.
+        server.hub.refusal(.LongPoll, .MessageBytes, peer, true)
+        if server.poll_slots.lookup(peer) is .Some(slot) { remove_session(mut server, slot) }
+        let _ = server.hub.disconnect(peer, .Overload)
+        c.guard_peer = 0
+        c.session = ""
+        poll_reply(mut c, 500, now)
+        return
+    }
+    write_poll(mut c, move body, now)
+}

@@ -1,0 +1,196 @@
+namespace phxview
+
+test "the action client collects join patches, hook replies and repeated events in wire order" {
+    let session = mounted()?
+    let p = Projection.mount("shelf", session)?
+    let client = TestClient.new("shelf")?
+    assert (try client.action(channels.Action {})) is .Err(.NotJoined)
+    let initial = p.join_payload(session, "Books", "/books")?
+    let change = step_forward(mut session)?
+    change.commands.push(pulse.Command.event("count", 1u64))
+    let first = p.push(session, change)?
+    let receipt = client.joined(channels.Join { accept: true, response: move initial, pushes: [first] })?
+    assert receipt.reply is .Ok(_)
+    let path = receipt.visit ?? fail Error.InvalidRoute
+    assert path.kind == .Patch(.Replace) && path.path == "/books"
+    assert (try client.follow(path, "token", "https://books.test")) is .Err(.Unsupported)
+    let count = receipt.event("count") ?? fail Error.InvalidMessage
+    assert count.as_u64() == .Some(1)
+    assert client.title() == "Books" && client.markup("first") == .Some("<p>Two</p>")
+
+    let remove = step_forward(mut session)?
+    remove.commands.push(pulse.Command.event("count", 2u64))
+    let reply = p.reply_payload(session, remove, .Some(member("saved", .Bool { value: true })))?
+    let back = step_forward(mut session)?
+    back.commands.push(pulse.Command.event("count", 3u64))
+    back.commands.push(pulse.Command.title("More"))
+    let later = p.push(session, back)?
+    let effects = client.action(channels.Action { reply: .Ok(move reply), pushes: [later] })?
+    assert effects.reply is .Ok(_) && !effects.closed && effects.visit.is_none()
+    let body = effects.hook ?? fail Error.InvalidMessage
+    assert body.get("saved")?.as_bool() == .Some(true)
+    assert effects.events.len() == 2 && effects.events[1].value.as_u64() == .Some(3)
+    let first_count = effects.event("count") ?? fail Error.InvalidMessage
+    assert first_count.as_u64() == .Some(2) && effects.event("absent").is_none()
+    assert client.title() == "More" && client.id("first") == .Some(4)
+}
+
+test "a malformed private push or conflicting navigation leaves the prior client and upload intact" {
+    let session = mounted()?
+    let p = Projection.mount("shelf", session)?
+    let client = TestClient.new("shelf")?
+    let join = channels.Join { accept: true, response: p.join_payload(session, "Original")? }
+    let _ = client.joined(join)?
+    let file = pulse.File { name: "read.txt", media: "text/plain", size: 1 }
+    let upload = client.files("cover", [(1, file)], "first")?
+    let bad = channels.Push { event: "diff", payload: channels.Payload.json(member("e", string("invalid"))) }
+    let broken = channels.Join { accept: true, response: p.join_payload(session, "Second")?, pushes: [bad.clone()] }
+    assert (try client.joined(broken)) is .Err(.InvalidMessage)
+    assert client.title() == "Original" && upload.preflight(client)?.event == "allow_upload"
+    let change = step_forward(mut session)?
+    let reply = p.reply_payload(session, change)?
+    let action = channels.Action { reply: .Ok(reply.clone()), pushes: [move bad] }
+    assert (try client.action(action)) is .Err(.InvalidMessage)
+    assert client.markup("first") == .Some("<p>&lt;One&gt;</p>")
+    let conflict = channels.Action { pushes: [push_patch("/books")?, push_redirect("/leave")?] }
+    assert (try client.action(conflict)) is .Err(.InvalidMessage)
+    let late = channels.Action { pushes: [push_navigate("/books")?, push_patch("/late")?] }
+    assert (try client.action(late)) is .Err(.InvalidMessage)
+    let broadcast = channels.Action { broadcasts: [push_redirect("/leave")?] }
+    assert (try client.action(broadcast)) is .Err(.Unsupported)
+    let tracked = channels.Join { accept: true, presence: .Some(channels.Tracking { key: "reader" }) }
+    assert (try client.joined(tracked)) is .Err(.Unsupported)
+    let accepted = client.action(channels.Action { reply: .Ok(move reply), close: true })?
+    assert accepted.closed && client.markup("first") == .Some("<p>Two</p>")
+    assert (try client.event("click", "read")) is .Err(.NotJoined)
+    assert (try upload.preflight(client)) is .Err(.NotJoined)
+    let _ = client.joined(join)?
+    assert (try upload.preflight(client)) is .Err(.OutOfSync)
+}
+
+test "an error reply never acts as a diff, but its private pushes still apply" {
+    let session = mounted()?
+    let p = Projection.mount("shelf", session)?
+    let client = TestClient.new("shelf")?
+    let join = channels.Join { accept: true, response: p.join_payload(session)? }
+    let _ = client.joined(join)?
+    let patch = step_forward(mut session)?
+    let bad = p.reply_payload(session, patch)?
+    let notice = channels.Push { event: "diff", payload: channels.Payload.json(member("t", string("Try again"))) }
+    let result = client.action(channels.Action { reply: .Error(move bad), pushes: [notice] })?
+    let .Error(details) = result.reply else { fail Error.InvalidMessage }
+    assert details.get_view("diff").is_some()
+    assert client.title() == "Try again" && client.markup("first") == .Some("<p>&lt;One&gt;</p>")
+    let fallback = client.denied(page_fallback())?
+    assert fallback.page_fallback && fallback.reply is .Error(_)
+    assert (try client.denied(join)) is .Err(.InvalidMessage)
+    assert (try client.joined(page_fallback())) is .Err(.NotJoined)
+    let denied = channels.Join { accept: false, response: channels.Payload.json(live_redirect("/books")?) }
+    let redirect = client.denied(denied)?
+    let destination = redirect.visit ?? fail Error.InvalidRoute
+    assert destination.kind == .Navigate(.Push) && destination.path == "/books"
+    let other = client.action(channels.Action { reply: .Ok(channels.Payload.json(link_redirect())) })?
+    assert other.link_redirect && other.visit.is_none()
+    assert (try client.patch("https://books.test/list")) is .Err(.NotJoined)
+}
+
+test "server navigation carries a one-use receipt to another authorized join and invalidates old events" {
+    let session = mounted()?
+    let p = Projection.mount("shelf", session)?
+    let client = TestClient.new("shelf")?
+    let join = channels.Join { accept: true, response: p.join_payload(session)? }
+    let _ = client.joined(join)?
+    let flash = Flash.new<u64>()
+    let notice = flash.push(receipt_a(), 7, "/done?from=books#first", 88, .Replace)?
+    let result = client.action(channels.Action { pushes: [notice] })?
+    assert result.reply is .None && !result.closed
+    let visit = result.visit ?? fail Error.InvalidRoute
+    assert visit.kind == .Navigate(.Replace)
+    let origin = "https://books.test"
+    assert (try client.form("save", [])) is .Err(.NotJoined)
+    assert (try client.follow(visit, "session", "$origin/")) is .Err(.InvalidRoute)
+    let message = client.follow(visit, "session", origin)?
+    assert (try join_request(message, origin)) is .Err(.Unsupported)
+    let request = join_request(message, origin, true)?
+    assert request.path == "/done?from=books#first" && request.token == "session"
+    assert flash.take_join(request, 89) == .Some(7) && flash.take_join(request, 90).is_none()
+    let _ = client.joined(join)?
+    let http = client.action(channels.Action { pushes: [push_redirect("/print")?] })?
+    let full = http.visit ?? fail Error.InvalidRoute
+    assert full.kind == .Redirect && (try client.follow(full, "session", origin)) is .Err(.Unsupported)
+}
+
+test "private pushes and replies carry explicit before events and ordinary after events" {
+    let session = mounted()?
+    let p = Projection.mount("shelf", session)?
+    let client = TestClient.new("shelf")?
+    let _ = client.joined(channels.Join { accept: true, response: p.join_payload(session)? })?
+    let change = step_forward(mut session)?
+    change.commands.push(pulse.Command.event("title", "Two"))
+    change.commands.push(pulse.Command.event("title", "<One>", .Before))
+    let result = client.action(channels.Action { reply: .Ok(p.reply_payload(session, change)?) })?
+    let .Ok(reply) = result.reply else { fail Error.InvalidMessage }
+    assert reply.get("diff")?.get("e")?.encode() == r#"[["title","Two"],["title","<One>",true]]"#
+    let old = result.event("title", .Some(.Before)) ?? fail Error.InvalidMessage
+    let next = result.event("title", .Some(.After)) ?? fail Error.InvalidMessage
+    assert old.as_str() == .Some("<One>") && next.as_str() == .Some("Two")
+    assert result.events[0].phase == .After && result.events[1].phase == .Before
+
+    let remove = step_forward(mut session)?
+    remove.commands.push(pulse.Command.event("removing", "first", .Before))
+    let notification = p.push(session, remove)?
+    let invalid = std.json.Value.parse(r#"{"e":[["bad",{},false]]}"#)?
+    let bad = channels.Push { event: "diff", payload: channels.Payload.json(invalid) }
+    let refused = channels.Action { pushes: [notification.clone(), move bad] }
+    assert (try client.action(refused)) is .Err(.InvalidMessage)
+    assert client.id("first").is_some()
+    let sent = client.action(channels.Action { pushes: [notification] })?
+    assert sent.event("removing", .Some(.Before)).is_some()
+    assert sent.event("removing", .Some(.After)).is_none()
+    assert client.id("first").is_none()
+    let again = client.joined(channels.Join { accept: true, response: p.join_payload(session)? })?
+    assert again.events.is_empty()
+}
+
+test "a redirected join dispatches pending events without accepting the rejected view" {
+    let session = mounted()?
+    let projection = Projection.mount("shelf", session)?
+    let client = TestClient.new("shelf")?
+    let _ = client.joined(channels.Join { accept: true, response: projection.join_payload(session)? })?
+    let events = [pulse.Command.announce("Log expired"), pulse.Command.event("ended", true)]
+    let denied = redirect_join("/expired", .Redirect, events)?
+    assert !denied.accept
+    let notice = client.denied(denied)?
+    let action = notice.visit ?? fail Error.InvalidRoute
+    assert action.kind == .Redirect && action.path == "/expired"
+    assert notice.events.len() == 2 && notice.events[0].name == "eagle:announce"
+    assert notice.events[1].name == "ended" && notice.events[1].value.as_bool() == .Some(true)
+    assert (try client.joined(denied)) is .Err(.NotJoined)
+    assert client.markup("first") == .Some("<p>&lt;One&gt;</p>")
+    let fallback = client.denied(page_fallback(.Stale))?
+    let .Error(payload) = fallback.reply else { fail Error.InvalidMessage }
+    assert fallback.page_fallback && payload.get("reason")?.as_str() == .Some("stale")
+    assert (try redirect_join("//outside.test")) is .Err(.InvalidRoute)
+    let malformed = std.json.Value.parse(r#"{"redirect":{"to":"/"},"events":[[true,null]]}"#)?
+    let forged = channels.Join { accept: false, response: channels.Payload.json(malformed) }
+    assert (try client.denied(forged)) is .Err(.InvalidMessage)
+}
+
+test "a failed redirect leaves the previous flash intact and an authorized follow consumes the next one" {
+    let client = TestClient.new("shelf")?
+    let flash = Flash.new<u64>()
+    flash.stage(receipt_a(), 42, "/prior", 2)?
+    let invalid = [pulse.Command.title("extra")]
+    let bad = try flash.redirect_join(receipt_b(), 7, "/books", 3, .Replace, invalid)
+    assert bad is .Err(.InvalidCommand)
+    assert (try flash.redirect_join(receipt_b(), 7, "//bad", 4)) is .Err(.InvalidRoute)
+    assert flash.take(receipt_a(), "/prior", 5) == .Some(42)
+    let events = [pulse.Command.event("review", 7u64)]
+    let outcome = client.denied(flash.redirect_join(receipt_b(), 7, "/books", 6, .Replace, events)?)?
+    let visit = outcome.visit ?? fail Error.InvalidRoute
+    assert visit.kind == .Navigate(.Replace) && visit.path == "/books"
+    assert outcome.events.len() == 1 && outcome.events[0].name == "review"
+    let origin = "https://books.test"
+    let request = join_request(client.follow(visit, "ticket", origin)?, origin, true)?
+    assert flash.take_join(request, 7) == .Some(7) && flash.take_join(request, 8).is_none()
+}

@@ -1,0 +1,150 @@
+namespace socket
+
+/// Opt into peer routing explicitly on each listener. Separate waiting
+/// and transfer budgets apply to each direction. The time limit for a
+/// forwarded GET is the ordinary poll duration plus this grace period.
+@derive(Copy, Eq, Show)
+pub struct PollRelay {
+    pub pending: u64 = 64
+    pub per_peer: u64 = 16
+    pub frames: u64 = 64
+    pub frame_bytes: u64 = 65_536
+    pub queue_bytes: u64 = 524_288
+    pub grace_ms: u64 = 3000
+}
+
+priv fn relay_valid(limits: PollRelay) -> bool {
+    limits.pending != 0 && limits.pending <= 1024 && limits.frames != 0 && limits.frames <= 1024 && limits.per_peer != 0 &&
+        limits.per_peer <= limits.pending && limits.frame_bytes >= 512 && limits.frame_bytes <= 1_048_576 &&
+        limits.queue_bytes >= limits.frame_bytes && limits.queue_bytes <= 8_388_608 &&
+        limits.grace_ms != 0 && limits.grace_ms <= 60_000
+}
+
+@derive(Copy, Eq)
+pub struct PollPeer {
+    pub node: u64
+    pub epoch: u64
+}
+
+/// Opaque private data. Send only to the named authenticated link and
+/// never publish, cache, inspect in application logs or retry.
+pub struct PollFrame {
+    pub peer: PollPeer
+    pub bytes: Vec<u8>
+}
+
+priv struct PollQueue {
+    size: u64 = 0
+    items: std.VecDeque<PollFrame> = std.VecDeque.new()
+}
+
+priv fn admit_frame(mut queue: PollQueue, limits: PollRelay, peer: PollPeer, move bytes: Vec<u8>) -> bool {
+    if bytes.is_empty() || bytes.len() > limits.frame_bytes ||
+        queue.items.len() >= limits.frames || bytes.len() > limits.queue_bytes - queue.size { return false }
+    queue.size += bytes.len()
+    queue.items.push_back(PollFrame { peer, bytes })
+    true
+}
+
+priv fn take_frame(mut queue: PollQueue) -> Option<PollFrame> {
+    let .Some(item) = queue.items.pop_front() else { return .None }
+    queue.size -= item.bytes.len()
+    .Some(move item)
+}
+
+/// Temporary transfer boundary for the listener's Attachment. Implementors
+/// bind once and refresh the epoch of each connected peer before transfer.
+/// Zero marks a missing peer. A reconnect must use a new nonzero epoch.
+pub struct PollExchange {
+    priv owner: u64 = 0
+    priv links: Map<u64, u64> = Map.new()
+    priv limits: PollRelay
+    priv incoming: PollQueue = PollQueue {}
+    priv outgoing: PollQueue = PollQueue {}
+    priv refused: Vec<u64> = []
+    priv cancelled: Set<u64> = Set.new()
+    priv more: bool = false
+    priv examined: u64 = 0
+    priv cursor: u64 = 0
+}
+
+pub fn PollExchange.bound(x: PollExchange) -> bool { x.owner != 0 }
+
+/// Call only when the transport verifies peer identity and encrypts each
+/// connection. Supply only the peers explicitly trusted for polling.
+pub fn PollExchange.bind(mut x: PollExchange, owner: u64, peers: [u64], frame_bytes: u64) -> bool {
+    if x.bound() || owner == 0 || peers.is_empty() || peers.len() > 32 || frame_bytes < x.limits.frame_bytes {
+        return false
+    }
+    let links: Map<u64, u64> = Map.new()
+    for node in peers {
+        if node == 0 || node == owner || links.contains(node) { return false }
+        links.insert(node, 0)
+    }
+    x.links = move links
+    x.owner = owner
+    true
+}
+
+pub fn PollExchange.peers(x: PollExchange) -> [u64] { x.links.keys_view() }
+
+/// Rotate the first peer every round so a busy peer cannot always take
+/// the first slot. Use after binding the nonempty list.
+pub fn PollExchange.first(mut x: PollExchange) -> u64 {
+    if x.links.is_empty() { return 0 }
+    let start = x.cursor
+    x.cursor = (start + 1) % x.links.len()
+    start
+}
+
+/// A frame larger than our negotiated ceiling must leave the transport
+/// and will be rejected by accept. Other frames can wait for a fresh turn.
+pub fn PollExchange.ready(mut x: PollExchange, bytes: u64) -> bool {
+    // Invalid frames also consume the per-turn work budget. Otherwise
+    // a peer with a larger ceiling could monopolize this listener.
+    if x.examined >= x.limits.frames { x.more = true; return false }
+    if bytes > x.limits.frame_bytes { return true }
+    if x.incoming.items.len() >= x.limits.frames || bytes > x.limits.queue_bytes - x.incoming.size {
+        x.more = true
+        return false
+    }
+    true
+}
+
+pub fn PollExchange.link(mut x: PollExchange, node: u64, epoch: u64) -> bool {
+    let previous = x.links.lookup(node) ?? return false
+    if previous != epoch { x.links.insert(node, epoch) }
+    true
+}
+
+priv fn live_route(x: PollExchange, peer: PollPeer) -> bool {
+    peer.epoch != 0 && x.links.lookup(peer.node) == .Some(peer.epoch)
+}
+
+/// Pull until empty after updating epochs. A client can cancel work that
+/// is still waiting to enter the transport.
+pub fn PollExchange.take(mut x: PollExchange) -> Option<PollFrame> {
+    while take_frame(mut x.outgoing) is .Some(frame) {
+        if frame.bytes[0] == POLL_REQUEST && x.cancelled.remove(std.bytes.load_u64_be(frame.bytes, 1)) {
+            continue
+        }
+        if !live_route(x, frame.peer) { continue }
+        return .Some(move frame)
+    }
+    x.cancelled.clear()
+    .None
+}
+
+/// A congested link can refuse admission without tearing down the peer.
+pub fn PollExchange.refuse(mut x: PollExchange, frame: PollFrame) {
+    if frame.bytes.len() >= 9 && frame.bytes[0] == POLL_REQUEST && x.refused.len() < x.limits.frames {
+        x.refused.push(std.bytes.load_u64_be(frame.bytes, 1))
+    }
+}
+
+pub fn PollExchange.accept(mut x: PollExchange, peer: PollPeer, move data: Vec<u8>) -> bool {
+    if x.examined >= x.limits.frames { return false }
+    x.examined += 1
+    if !live_route(x, peer) { return false }
+    admit_frame(mut x.incoming, x.limits, peer, move data)
+}

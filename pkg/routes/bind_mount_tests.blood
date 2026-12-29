@@ -1,0 +1,107 @@
+namespace routes
+
+test "a portal can prepare a sibling app's whole navigation before any request" {
+    let prefix = Scope { prefix: "/{lang}" }
+    let table = prefix.forward(Forward {
+        first_id: 20, path: "/org/{tenant}", handler: "team", methods: [.Get, .Post],
+    })?
+    let parent = links(table)?
+    let pages = links(child_table())?
+    let east = parent.typed_mount<TeamPath>(20, TeamPath { lang: "fr", tenant: "A+B" })?
+    let west = parent.bind_mount(20, [("tenant", "Café"), ("lang", "es")])?
+    let prepared = Script.root()
+    let a = prepared.enter(east)
+    let b = prepared.enter(west)
+    assert a.forward(pages.destination(44)?)?.path() == "/fr/org/A%2BB"
+    let href = b.forward(pages.from_target(45, "/logs/a%2Bb?x=%3B&x=%26")?)?.path()
+    assert href == "/es/org/Caf%C3%A9/logs/a%2Bb?x=%3B&x=%26"
+    // The request is made only after the links were rendered.
+    provide { Parent(move table, compile(child_table())?) } {
+        let reply = http.call(.Post, href, "X-Marker: arrived", "test")
+        assert reply.status == 200
+        assert std.bytes.to_str(reply.body.as_bytes())? == "45|/logs/a%2Bb|x=%3B&x=%26|arrived|a%2Bb|test"
+    }
+}
+
+test "prepared mounts reject undeclared pairs, invalid values, bare and descendant collisions" {
+    let table = Scope {}.forward(Forward {
+        first_id: 20, path: pattern<TeamPath>(), handler: "team", methods: [.Get],
+    })?
+    table.push(Route { id: 80, method: .Get, pattern: "/fr/org/staff", handler: "admin" })
+    table.push(Route { id: 81, method: .Get, pattern: "/fr/org/east/books/7", handler: "special" })
+    let urls = links(table)?
+    let bad = TeamPath { lang: "fr", tenant: "staff" }
+    assert (try urls.typed_mount<TeamPath>(20, bad)) is .Err(.Shadowed { id: 20, by: 80 })
+    assert (try urls.bind_mount(20, [("tenant", "staff"), ("lang", "fr")])) is .Err(.Shadowed { id: 20, by: 80 })
+    assert (try urls.bind_mount(20, [("lang", "fr")])) is .Err(.MissingParam { id: 20, name: "tenant" })
+    assert (try urls.bind_mount(20, [("lang", "fr"), ("lang", "es")])) is .Err(.DuplicateParam { .. })
+    assert (try urls.bind_mount(20, [("lang", "fr"), ("tenant", "east"), ("rest", "x")])) is .Err(.ExtraParam { .. })
+    assert (try urls.typed_mount<ScopeRoot>(20, ScopeRoot {})) is .Err(.UnknownRoute { id: 20 })
+    assert (try urls.bind_mount(80, [])) is .Err(.UnknownRoute { id: 80 })
+    assert (try urls.bind_mount(21, [])) is .Err(.UnknownRoute { id: 21 })
+    assert (try urls.bind_mount(std.u32.MAX, [])) is .Err(.UnknownRoute { .. })
+    for text in ["", "/", "..", "bad.", "x/y", "x\\y", "x\ny"] {
+        assert (try urls.typed_mount<TeamPath>(20, TeamPath { lang: "fr", tenant: text.clone() })).is_err()
+        assert (try urls.bind_mount(20, [("lang", "fr"), ("tenant", text.clone())])).is_err()
+    }
+    let east = urls.typed_mount<TeamPath>(20, TeamPath { lang: "fr", tenant: "east" })?
+    let leaf = links(fixtures())?
+    let taken = leaf.from_target(90, "/books/7")?
+    assert (try east.forward(move taken)) is .Err(.Shadowed { id: 21, by: 81 })
+    let blocked = links(child_table())?.from_target(45, "/logs/x")?
+    assert (try east.forward(move blocked)) is .Err(.UnknownRoute { id: 20 })
+}
+
+test "binding honours sparse methods, a bare root, HEAD fallback and an explicit HEAD shadow" {
+    let writes = links(Scope {}.forward(Forward {
+        first_id: 10, path: "/", handler: "writer", methods: [.Post],
+    })?)?
+    assert (try writes.bind_mount(10, [])) is .Err(.UnknownRoute { id: 10 })
+    let writer = writes.typed_mount<ScopeRoot>(10, ScopeRoot {}, .Post)?
+    assert writer.prefix() == "/"
+    let child = links(child_table())?
+    assert writer.forward(child.from_target(45, "/logs/ok?")?)?.path() == "/logs/ok?"
+    let table = Scope {}.forward(Forward {
+        first_id: 20, path: "/books/{id}", handler: "book", methods: [.Get],
+    })?
+    table.push(Route { id: 63, method: .Head, pattern: "/books/7", handler: "override" })
+    let book = links(table)?
+    assert book.bind_mount(20, [("id", "8")], .Head)?.prefix() == "/books/8"
+    let key = TitlePath { id: "7" }
+    // An exact literal wins before method selection. Only HEAD exists
+    // on that literal, so GET cannot reach the dynamic prefix either.
+    assert (try book.typed_mount<TitlePath>(20, key)) is .Err(.Unroutable { id: 20 })
+    assert (try book.bind_mount(20, [("id", "7")])) is .Err(.Unroutable { id: 20 })
+    assert (try book.typed_mount<TitlePath>(20, key, .Head)) is .Err(.Shadowed { id: 20, by: 63 })
+    assert (try book.bind_mount(20, [("id", "7")], .Head)) is .Err(.Shadowed { id: 20, by: 63 })
+}
+
+test "a named public binding verifies links in its own router and never inherits the received host" {
+    let table = Scope {}.forward(Forward {
+        first_id: 20, path: pattern<TeamPath>(), handler: "team", methods: [.Get],
+    })?
+    let sites = hosts([
+        Host { pattern: "reader.test", aliases: ["*.preview.test"], table },
+        Host { pattern: "other.test", table: fixtures() },
+    ])?
+    let published = sites.links([
+        Base.parse("https://reader.test/reader")?.site("reader", "reader.test"),
+        Base.parse("https://dev.preview.test/check")?.site("preview", "*.preview.test"),
+        Base.parse("https://other.test")?.site("other", "other.test"),
+    ])?
+    assert (try published.bind("unlisted.preview.test")) is .Err(.UnknownName)
+    let team = TeamPath { lang: "fr", tenant: "A+B" }
+    let other = published.bind("other")?
+    assert (try other.links.typed_mount<TeamPath>(20, team)) is .Err(.UnknownRoute { id: 20 })
+    let main = published.bind("reader")?
+    let preview = published.bind("preview")?
+    let response = current_request(preview.links, "/fr/org/A+B/books/5?untrusted=yes")?
+    let current = main.links.mount(20, response)?
+    let prepared = preview.links.typed_mount<TeamPath>(20, team)?
+    assert current.prefix() == prepared.prefix()
+    let child = links(fixtures())?
+    let a = current.forward(child.from_target(90, "/books/7")?)?
+    let b = prepared.forward(child.from_target(90, "/books/7")?)?
+    assert a.path([], "", .Url(main.base)) == "https://reader.test/reader/fr/org/A%2BB/books/7"
+    assert b.path([], "", .Path(preview.base)) == "/check/fr/org/A%2BB/books/7"
+}

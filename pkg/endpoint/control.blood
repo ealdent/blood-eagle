@@ -1,0 +1,110 @@
+namespace endpoint
+
+/// A read-only view suitable for a health route. It starts closed, even
+/// when the underlying reactor has started accepting connections.
+pub struct Probe {
+    priv handle: http.ServerHandle,
+    priv enabled: std.sync.Shared<std.sync.Atomic<bool>>,
+}
+
+/// Resolved bind address, available before serving and retained after
+/// shutdown. Check ready() separately. This is not the public page URL.
+pub fn Probe.server_info(probe: Probe) -> http.BoundAddr { probe.handle.addr() }
+
+pub fn Probe.ready(probe: Probe) -> bool {
+    probe.handle.is_ready() && std.sync.Shared.with<std.sync.Atomic<bool>, bool>(probe.enabled, { cell => cell.load(.Acquire) })
+}
+
+pub fn Probe.release(move probe: Probe) {
+    let Probe { handle, enabled } = move probe
+    handle.release()
+    std.sync.Shared.release_atomic(move enabled)
+}
+
+@derive(Copy)
+priv struct Intent {
+    current: u64 = 0,
+    requested: u64 = 0,
+    changing: bool = false,
+}
+
+/// Application tasks can borrow a control concurrently. One change at a time
+/// may be published. Never hold the mutex while waking the reactor.
+pub struct Control {
+    priv health: Probe,
+    priv selected: std.sync.Shared<std.sync.Mutex<Intent>>,
+    priv names: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct Status {
+    pub port: u16,
+    pub ready: bool,
+    pub listening: bool,
+    pub stopping: bool,
+    pub done: bool,
+    pub profile: str,
+    pub requested: u64,
+    pub applied: u64,
+    pub changing: bool,
+}
+
+/// Returns the bound IPv4 address and resolved port, or the local path.
+pub fn Control.server_info(c: Control) -> http.BoundAddr { c.health.server_info() }
+
+pub fn Control.probe(c: Control) -> Probe {
+    Probe { handle: c.health.handle.share(), enabled: c.health.enabled.share() }
+}
+
+/// Snapshots are for inspection. A concurrent drain can start at any time.
+/// Profile is the requested choice. Wait for !changing and applied >= requested before
+/// assuming new matches use that choice.
+pub fn Control.status(c: Control) -> Status {
+    let state = c.selected.with_mutex { state => state }
+    Status {
+        port: c.health.handle.port(), ready: c.health.ready(), listening: c.health.handle.is_ready(),
+        stopping: c.health.handle.is_stopping(), done: c.health.handle.is_done(),
+        profile: c.names[state.current].clone(), requested: state.requested, changing: state.changing, applied: c.health.handle.applied_generation(),
+    }
+}
+
+/// Readiness is a signal to a load balancer. Closing it does not stop
+/// serving traffic. The application can switch routes or shut down separately.
+pub fn Control.set_ready(c: Control, enabled: bool) {
+    std.sync.Shared.with<std.sync.Atomic<bool>, ()>(c.health.enabled, { cell => cell.store(enabled, .Release) })
+}
+
+pub fn Control.activate(c: Control, name: str) -> u64 fails { ProfileError } {
+    if c.health.handle.is_stopping() || c.health.handle.is_done() { fail ProfileError.Stopped }
+    for i in 0..c.names.len() {
+        if c.names[i] != name { continue }
+        let unchanged: Option<u64> = c.selected.with_mutex { mut state =>
+            if state.changing { fail ProfileError.Busy }
+            if state.current == i { .Some(state.requested) } else {
+                state.current = i
+                state.changing = true
+                .None
+            }
+        }
+        if unchanged is .Some(previous) { return previous }
+        let generation = c.health.handle.reload()
+        c.selected.with_mutex { mut state =>
+            state.requested = generation
+            state.changing = false
+        }
+        return generation
+    }
+    fail ProfileError.UnknownProfile(name.clone())
+}
+
+pub fn Control.shutdown(c: Control) { c.health.handle.shutdown() }
+
+/// This waits for the network reactor. Join the serving task separately
+/// before releasing any services used by running workers.
+pub fn Control.wait_timeout(c: Control, timeout_ns: u64) -> bool { c.health.handle.wait_timeout(timeout_ns) }
+
+pub fn Control.release(move c: Control) {
+    let Control { health, selected, names: _ } = move c
+    health.release()
+    std.sync.Shared.release_mutex(move selected)
+}

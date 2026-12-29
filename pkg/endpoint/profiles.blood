@@ -1,0 +1,95 @@
+namespace endpoint
+
+/// An ordered selection from a single table of stable application route IDs.
+/// Different profiles may put different handlers at the same method and path.
+pub struct Profile {
+    pub name: str,
+    pub ids: Vec<u32>,
+}
+
+@derive(Eq, Show)
+pub enum ProfileError {
+    Empty,
+    InvalidName,
+    DuplicateName(str),
+    DuplicateId(u32),
+    UnknownId(u32),
+    UnusedId(u32),
+    UnknownProfile(str),
+    Busy,
+    Stopped,
+}
+
+priv struct Selection {
+    slots: Vec<u64>,
+}
+
+priv struct Profiles {
+    names: Vec<str>,
+    choices: Vec<Selection>,
+}
+
+priv fn register_profile(mut builder: http.RouterBuilder, records: [routes.Route], choice: Selection)
+    fails { http.RouteConflict } {
+    for i in choice.slots { routes.register_bounded(mut builder, records[i..i + 1])? }
+}
+
+/// Check every variant before opening a listener. Matching and dispatch are
+/// deliberately separate. Old matches retain their handler after a reload.
+priv fn prepare(records: [routes.Route], index: routes.Index, variants: [Profile]) -> Profiles
+    fails { ProfileError, http.RouteConflict } {
+    if variants.is_empty() { fail ProfileError.Empty }
+    let profiles = Profiles { names: [], choices: [] }
+    let used: Vec<bool> = Vec.filled(records.len(), false)
+    for i in 0..records.len() {
+        if index.find(records[i].id) != .Some(i) { fail ProfileError.DuplicateId(records[i].id) }
+    }
+    for variant in variants {
+        if variant.name.is_empty() { fail ProfileError.InvalidName }
+        for name in profiles.names {
+            if name == variant.name { fail ProfileError.DuplicateName(name.clone()) }
+        }
+        let builder = http.RouterBuilder.new()
+        let selection = Selection { slots: [] }
+        for id in variant.ids {
+            let slot = index.find(id) ?? fail ProfileError.UnknownId(id)
+            used[slot] = true
+            selection.slots.push(slot)
+        }
+        register_profile(mut builder, records, selection)?
+        let _ = builder.compile()?
+        profiles.names.push(variant.name.clone())
+        profiles.choices.push(move selection)
+    }
+    for i in 0..used.len() {
+        if !used[i] { fail ProfileError.UnusedId(records[i].id) }
+    }
+    profiles
+}
+
+pub fn validate_profiles(records: [routes.Route], variants: [Profile]) fails { ProfileError, http.RouteConflict } {
+    let _ = prepare(records, routes.index(records), variants)?
+}
+
+/// Register the selected profile on each reload. Dispatch uses the ID
+/// already matched on the wire, including for work queued before reload.
+pub layer SwitchingSite(table: ProfileTable): Application needs { Site, Observer } {
+    let serial: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let i = table.selected.with_mutex { state => state.current }
+        register_profile(mut b, table.records, table.choices[i])?
+    }
+
+    fn closed(reason: http.StreamCloseReason) { Observer.closed(reason) }
+    fn pending_refused(event: PendingBodyRefusal) { Observer.pending_refused(event) }
+    fn expired(method: str, route: str, age: Expiry) { Observer.expired(method, route, age) }
+
+    fn worker_reply(req: http.Request, received_ns: u64) -> Option<http.Response> {
+        .Some(respond(table.records, table.index, serial.fetch_add(1, .Relaxed), req, received_ns))
+    }
+
+    fn reply(req: http.Request) -> http.Response {
+        respond(table.records, table.index, serial.fetch_add(1, .Relaxed), req)
+    }
+}

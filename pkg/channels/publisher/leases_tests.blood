@@ -1,0 +1,129 @@
+namespace publisher
+
+test "bounded lease calls are scoped to a publisher and preserve ordering with public snapshots" {
+    provide { std.tasks.PoolTasks, Public, channels.Guard.Allow, channels.Inbox.Ignore, channels.Calls.Ignore } {
+        let limits = channels.LeaseLimits { entries: 2 }
+        let p = Publisher.new(Config { messages: 3 }, limits)?
+        defer p.release()
+        let hub = channels.Hub.new(channels.Limits {})
+        let owner = Owner { first: 41, second: 1 }
+        assert hub.enable_leases(issuer(owner), limits)
+        assert start(p, owner, false, .None)
+        let entry = channels.Tracking { key: "task" }
+        assert p.track("room", entry.clone(), 0) is .Rejected(.Invalid)
+        assert p.track("room", entry.clone(), 1000, 2) is .Timeout
+        scope {
+            let claim = fork { p.track("room", entry.clone(), 1000, 5000) }
+            wait_for(p, 2)
+            let snapshot = fork { p.presence("room", .None, 5000) }
+            wait_for(p, 3)
+            assert p.track("room", entry.clone(), 1000) is .Rejected(.Full)
+            drain(p, mut hub, 20)
+            let registration = std.tasks.Task.join_ok<LeaseResult>(move claim)
+            let state = std.tasks.Task.join_ok<PresenceResult>(move snapshot)
+            assert state is .State(text) && text.contains("task") && text.contains("phx_ref")
+            let .Done(.Tracked(lease)) = registration else { assert false; return }
+            assert hub.lease_stats().issued == 1 && p.stats().stale == 1
+            assert hub.until_expiry(20) == 1_000_000_000
+            let other = Publisher.new(Config {}, limits)?
+            defer other.release()
+            assert start(other, Owner { first: 41, second: 2 }, false, .None)
+            assert other.renew(lease, 1) is .Rejected(.Invalid)
+            assert other.untrack(lease) is .Rejected(.Invalid)
+            let keep = fork { p.renew(lease, 200, 5000) }
+            wait_for(p, 1)
+            let expire = fork { p.update_presence(lease, Map.new(), 10, 5000) }
+            wait_for(p, 2)
+            let status = fork { p.lease(.Status, 5000) }
+            wait_for(p, 3)
+            drain(p, mut hub, 100)
+            let renewed = std.tasks.Task.join_ok<LeaseResult>(move keep)
+            let updated = std.tasks.Task.join_ok<LeaseResult>(move expire)
+            let recorded = std.tasks.Task.join_ok<LeaseResult>(move status)
+            assert renewed is .Done(.Renewed) && updated is .Done(.Updated)
+            assert recorded is .Done(.Stats(count)) && count.active == 1 && count.updated == 1 && count.renewed == 1
+            assert hub.until_expiry(100) == 10_000_000
+            let late = fork { p.untrack(lease, 5000) }
+            wait_for(p, 1)
+            drain(p, mut hub, 110)
+            assert std.tasks.Task.join_ok<LeaseResult>(move late) is .Failed(.Stale)
+            assert p.stats().stale == 2 && hub.lease_stats().expired == 1
+        }
+        assert p.answers.len() == 0 && p.pending() == 0 && p.stats().bytes == 0
+    }
+}
+
+test "disabled tracking has no active queue and owner shutdown always closes waiting producers" {
+    provide { std.tasks.PoolTasks } {
+        let disabled = Publisher.new()?
+        defer disabled.release()
+        assert start(disabled, Owner { first: 12 }, false, .None)
+        assert disabled.track("room", channels.Tracking { key: "test" }, 500) is .Rejected(.Unavailable)
+        assert disabled.pending() == 0
+        let p = Publisher.new(Config {}, channels.LeaseLimits { entries: 1 })?
+        defer p.release()
+        assert start(p, Owner { first: 42 }, false, .None)
+        scope {
+            let caller = fork { p.track("room", channels.Tracking { key: "test" }, 1000, 5000) }
+            wait_for(p, 1)
+            p.close()
+            assert std.tasks.Task.join_ok<LeaseResult>(move caller) is .Closed
+        }
+        assert p.stats().discarded == 1 && p.answers.len() == 0
+    }
+}
+
+priv fn patch_field(name: str, expected_ref: Option<str> = .None) -> channels.PresencePatch {
+    let patch = channels.PresencePatch { expected_ref: expected_ref.clone() }
+    patch.put.insert(name.clone(), .Bool { value: true })
+    patch
+}
+
+test "overlapping task edits preserve unrelated fields and a compare-and-update has only one winner" {
+    provide { std.tasks.PoolTasks, Public, channels.Guard.Allow, channels.Inbox.Ignore, channels.Calls.Ignore } {
+        let limits = channels.LeaseLimits { entries: 1 }
+        let p = Publisher.new(Config { messages: 3 }, limits)?
+        defer p.release()
+        let hub = channels.Hub.new(channels.Limits {})
+        let owner = Owner { first: 4, second: 9 }
+        assert hub.enable_leases(issuer(owner), limits)
+        assert start(p, owner, false, .None)
+        let request = channels.LeaseRequest.Track {
+            topic: "room", entry: channels.Tracking { key: "task" }, ttl_ms: 100,
+        }
+        let .Tracked(lease) = hub.lease(move request, 0)? else { assert false; return }
+        assert p.patch_presence(lease, patch_field("phx_ref"), 100) is .Rejected(.Invalid)
+        scope {
+            let a = fork { p.patch_presence(lease, patch_field("first"), 200, 5000) }
+            let b = fork { p.patch_presence(lease, patch_field("second"), 200, 5000) }
+            wait_for(p, 2)
+            let after = fork { p.presence("room", .None, 5000) }
+            wait_for(p, 3)
+            assert p.patch_presence(lease, patch_field("overflow"), 200) is .Rejected(.Full)
+            drain(p, mut hub, 1)
+            assert std.tasks.Task.join_ok<LeaseResult>(move a) is .Done(.Updated)
+            assert std.tasks.Task.join_ok<LeaseResult>(move b) is .Done(.Updated)
+            let snapshot = std.tasks.Task.join_ok<PresenceResult>(move after)
+            assert snapshot is .State(text) && text.contains("first") && text.contains("second") &&
+                !text.contains("overflow")
+            let left = fork { p.patch_presence(lease, patch_field("left", .Some("3")), 300, 5000) }
+            let right = fork { p.patch_presence(lease, patch_field("right", .Some("3")), 300, 5000) }
+            wait_for(p, 2)
+            drain(p, mut hub, 20)
+            let x = std.tasks.Task.join_ok<LeaseResult>(move left)
+            let y = std.tasks.Task.join_ok<LeaseResult>(move right)
+            assert (x is .Done(.Updated) && y is .Failed(.Conflict)) ||
+                (y is .Done(.Updated) && x is .Failed(.Conflict))
+            let state = hub.presence_json("room", 1000) ?? ""
+            assert state.contains("left") != state.contains("right")
+            assert state.contains("first") && state.contains("second")
+            assert hub.lease_stats().updated == 3 && hub.until_expiry(20) == 300_000_000
+            let pending = fork { p.patch_presence(lease, patch_field("late"), 100, 5000) }
+            wait_for(p, 1)
+            p.close()
+            assert std.tasks.Task.join_ok<LeaseResult>(move pending) is .Closed
+        }
+        assert p.answers.len() == 0 && p.pending() == 0 && p.stats().bytes == 0
+        assert hub.lease_stats().updated == 3
+    }
+}

@@ -1,0 +1,186 @@
+/// One route table for HTTP registration, standalone matching and local inspection.
+namespace routes
+
+/// Public navigation hints for a route. Keep paths relative to the project
+/// root so inspection works in any checkout.
+@derive(std.Json)
+pub struct Source {
+    pub stage: str,
+    pub file: str,
+    pub symbol: str,
+}
+
+/// IDs are application-assigned and unique, independent of registration order.
+pub struct Route {
+    pub id: u32,
+    pub method: http.Method,
+    pub pattern: str,
+    pub handler: str,
+    pub operation: Operation = Operation {},
+    /// Public labels for handlers and route inspection. See METADATA.md.
+    pub metadata: Metadata = Metadata {},
+    pub encoding: http.ParamEncoding = .Strict,
+    pub middleware: Vec<str> = [],
+    /// Ordered pipeline names. The expanded steps live in middleware.
+    pub pipelines: Vec<str> = [],
+    /// Empty for normal routes. Scope.forward uses this mount for a child app.
+    pub forward_prefix: str = "",
+    pub services: Vec<str> = [],
+    pub presentation: str = "",
+    pub source: str = "",
+    pub sources: Vec<Source> = [],
+    pub focused_test: str = "",
+    /// Keep a fallback dispatchable but report it when checking literal links.
+    pub warn_on_verify: bool = false,
+    /// Run on the reactor only for work known to be short and nonblocking.
+    pub inline_handler: bool = false,
+    /// Optional tighter limit in bytes. The transport may impose a lower cap.
+    pub max_body: Option<u64> = .None,
+}
+
+/// Register in http.App.routes. The HTTP server owns compilation and matching.
+pub fn register(mut builder: http.RouterBuilder, table: [Route]) fails { http.RouteConflict } {
+    for route in table {
+        builder.add(route.method, route.pattern, route.id, http.RoutePolicy { max_body: route.max_body, encoding: route.encoding })?
+    }
+}
+
+/// Use the bounded worker lane unless the application explicitly selects inline dispatch.
+pub fn register_bounded(mut builder: http.RouterBuilder, table: [Route]) fails { http.RouteConflict } {
+    for route in table {
+        let plan: http.BodyPlan = if route.inline_handler {
+            .Buffer { max_bytes: route.max_body }
+        } else {
+            .Worker { max_bytes: route.max_body }
+        }
+        builder.add(route.method, route.pattern, route.id, http.RoutePolicy {
+            body_plan: plan, encoding: route.encoding,
+        })?
+    }
+}
+
+/// Compile once when a consumer supplies its own requests.
+pub fn compile(table: [Route]) -> http.Router fails { http.RouteConflict } {
+    let builder = http.RouterBuilder.new()
+    register(mut builder, table)?
+    builder.compile()?
+}
+
+/// A match owns its captures, in declaration order, still percent-encoded.
+@derive(Eq, Show)
+pub enum Resolution {
+    Matched { id: u32, params: Vec<str> },
+    WrongMethod { allow: str },
+    Missing,
+}
+
+/// Resolve an origin-form path with an optional query. http.App already does this
+/// on the server, so use this function only outside App.handle.
+pub fn resolve(router: http.Router, method: http.Method, target: str) -> Resolution {
+    let stop = target.find("?") ?? target.len()
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0, len: 0 }; 16]
+    match router.match_bytes(method, target[0..stop], mut spans) {
+        .Found { index, param_count } => {
+            let params: Vec<str> = Vec.with_capacity(param_count.to_u64())
+            for i in 0..param_count.to_u64() {
+                let span = spans[i]
+                let start = span.off.to_u64()
+                let capture: view str = target[start..start + span.len.to_u64()]
+                params.push(capture.to_owned())
+            }
+            .Matched { id: index.to_u32(), params }
+        },
+        .WrongMethod { allow } => .WrongMethod { allow: allow.to_owned() },
+        .NotFound => .Missing,
+    }
+}
+
+@derive(std.Json)
+priv struct Inspection {
+    status: u16,
+    method: str,
+    allow: str = "",
+    host_pattern: str = "",
+    @std.Json(omit_empty: true) host_aliases: Vec<str> = [],
+    id: Option<u32> = .None,
+    pattern: str = "",
+    handler: str = "",
+    summary: str = "",
+    success_status: Option<u16> = .None,
+    @std.Json(omit_empty: true) multipart: Vec<FormPart> = [],
+    @std.Json(omit_empty: true) metadata: Map<str, str> = Map.new(),
+    encoded_params: bool = false,
+    middleware: Vec<str> = [],
+    pipelines: Vec<str> = [],
+    forward_prefix: str = "",
+    services: Vec<str> = [],
+    presentation: str = "",
+    source: str = "",
+    sources: Vec<Source> = [],
+    focused_test: str = "",
+    @std.Json(omit_empty: true) warn_on_verify: Option<bool> = .None,
+    inline_handler: bool = false,
+    max_body: Option<u64> = .None,
+}
+
+priv fn info(route: Route, method: http.Method, host: str) -> Inspection {
+    Inspection {
+        status: 200, method: http.method_name(method), id: .Some(route.id),
+        host_pattern: host.clone(), pattern: route.pattern.clone(), handler: route.handler.clone(),
+        summary: route.operation.summary.clone(), success_status: route.operation.status,
+        multipart: route.operation.multipart.clone(), encoded_params: route.encoding == .Encoded,
+        metadata: inspection_metadata(route.metadata),
+        middleware: route.middleware.clone(), pipelines: route.pipelines.clone(),
+        services: route.services.clone(), forward_prefix: route.forward_prefix.clone(),
+        presentation: route.presentation.clone(), source: route.source.clone(),
+        sources: route.sources.clone(), focused_test: route.focused_test.clone(),
+        warn_on_verify: if route.warn_on_verify { .Some(true) } else { .None },
+        inline_handler: route.inline_handler, max_body: route.max_body,
+    }
+}
+
+priv fn describe(
+    table: [Route], router: http.Router, method: http.Method, target: str, host: str,
+    slots: Option<view Index> = .None,
+) -> str {
+    // Inspection needs the declaration only. Avoid materializing untrusted
+    // captures, and reuse the slot index when a compiled table owns it.
+    let verb = http.method_name(method)
+    let end = target.find("?") ?? target.len()
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0, len: 0 }; 16]
+    match router.match_bytes(method, target[0..end], mut spans) {
+        .Found { index, .. } => {
+            let id = index.to_u32()
+            if slots is .Some(lookup) {
+                if lookup.find(id) is .Some(i) { return std.json.encode(info(table[i], method, host)) }
+            } else {
+                for route in table {
+                    if route.id == id { return std.json.encode(info(route, method, host)) }
+                }
+            }
+        },
+        .WrongMethod { allow } => return std.json.encode(Inspection {
+            status: 405, method: verb, allow: allow.to_owned(), host_pattern: host.clone(),
+        }),
+        .NotFound => (),
+    }
+    std.json.encode(Inspection { status: 404, method: verb, host_pattern: host.clone() })
+}
+
+/// Describe the selected handler without invoking it or echoing request data.
+pub fn inspect(table: [Route], method: http.Method, target: str) -> str fails { http.RouteConflict } {
+    let router = compile(table)?
+    describe(table, router, method, target, "")
+}
+
+/// List every route in declaration order after checking the whole table.
+pub fn inventory(table: [Route]) -> str fails { http.RouteConflict } {
+    let _ = compile(table)?
+    checked_inventory(table)
+}
+
+priv fn checked_inventory(table: [Route]) -> str {
+    let rows: Vec<Inspection> = Vec.with_capacity(table.len())
+    for route in table { rows.push(info(route, route.method, "")) }
+    std.json.encode(rows)
+}

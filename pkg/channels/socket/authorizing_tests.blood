@@ -1,0 +1,146 @@
+namespace socket
+
+priv layer DeferredConnect: channels.SocketHandler {
+    fn start_connect(req: channels.Connect, ticket: u64) -> channels.ConnectStart {
+        assert ticket != 0 && req.headers.get_view("cookie").is_some()
+        .Deferred
+    }
+    fn connect(req: channels.Connect) -> Option<str> {
+        let .Some(cookie) = req.headers.get_view("cookie") else { return .None }
+        if cookie != "session=reader" { return .None }
+        .Some("reader")
+    }
+    fn join(_id: u64, _identity: str, _message: channels.Message) -> channels.Join {
+        channels.Join { accept: true }
+    }
+    fn handle(_id: u64, _identity: str, _message: channels.Message) -> channels.Action {
+        channels.Action {}
+    }
+    fn leave(_id: u64, _identity: str, _topic: str) {}
+}
+
+priv fn handshake_request(websocket: bool, cookie: str = "reader") -> http.Request fails { std.Malformed } {
+    let wire = std.bytes.Bytes.new()
+    let transport = if websocket { "websocket" } else { "longpoll" }
+    wire.push_str("GET /socket/$transport?vsn=2.0.0 HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\n")
+    wire.push_str("Cookie: session=$cookie\r\n")
+    if websocket {
+        wire.push_str("Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n")
+        wire.push_str("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n")
+    }
+    wire.push_str("\r\n")
+    let scan = 0u64
+    let .Whole { req } = http.next_request(wire.view_of(), mut scan, 2048) else {
+        fail std.Malformed { at: 0 }
+    }
+    http.Request.from_wire(req, move wire)
+}
+
+test "WebSocket lookup keeps the 101 private and parks the first frame until final admission" {
+    provide { DeferredConnect, Access(true), std.sys.Random.Fixed } {
+        let server = start(Options { handshake_ms: 20 })
+        server.guarded = true
+        let c = Client { fd: 1, token: 12, timer: 0, until_ms: 100 }
+        c.rx = fragment(true, 1, r#"[null,"1","phoenix","heartbeat",{}]"#)
+        channel_request(mut server, mut c, handshake_request(true)?, PathMatch { transport: .WebSocket }, tick(2))
+        assert c.mode == .Authorizing && c.ticket == 1 && c.until_ms == 22
+        assert c.tx.is_empty() && c.peer == 0 && !wants_read(c)
+        assert server.hub.count() == 0 && server.destinations.is_empty()
+        finish_handshake(mut server, mut c, tick(3))
+        assert c.tx.is_empty() && c.mode == .Authorizing
+        assert server.hub.complete_connect(c.ticket, .Continue(Map.new()))
+        finish_handshake(mut server, mut c, tick(4))
+        assert c.mode == .WebSocket && c.again && c.peer == 1 && c.guard_peer == 1
+        assert server.destinations.lookup(c.peer) == .Some(12)
+        assert c.ticket == 0 && server.handshakes.is_empty()
+        assert std.bytes.to_str(c.tx)?.starts_with("HTTP/1.1 101")
+        websocket_frames(mut server, mut c, tick(5))
+        assert !c.again && c.rx.is_empty() && server.hub.queued_bytes(c.peer) > 0
+    }
+}
+
+test "denied and expired WebSocket upgrades keep access closed even on same-turn worker completion" {
+    provide { DeferredConnect, Access(true), std.sys.Random.Fixed } {
+        let server = start(Options { handshake_ms: 20 })
+        for timeout in [true, false] {
+            let c = Client { fd: 1, token: 12, timer: 0, until_ms: 100 }
+            channel_request(mut server, mut c, handshake_request(true, "denied")?, PathMatch { transport: .WebSocket }, tick(2))
+            assert server.hub.complete_connect(c.ticket, .Continue(Map.new()))
+            finish_handshake(mut server, mut c, tick(if timeout { 22 } else { 21 }))
+            assert c.mode == .Closing && server.hub.count() == 0 && server.handshakes.is_empty()
+            assert std.bytes.to_str(c.tx)?.starts_with(if timeout { "HTTP/1.1 503" } else { "HTTP/1.1 403" })
+            assert !std.bytes.to_str(c.tx)?.contains("101 Switching")
+        }
+    }
+}
+
+test "a pending stream reserves poll capacity without issuing a token and reset releases it immediately" {
+    provide { DeferredConnect, Access(true), std.sys.Random.Fixed } {
+        let server = start(Options { poll_sessions: 1, handshake_ms: 10 })
+        let req = handshake_request(false)?
+        let .Waiting(first) = server.begin_poll(5, req, tick(10)) else { fail std.Malformed { at: 1 } }
+        assert first.deadline() == 20 && server.verifying_polls == 1 && server.sessions.is_empty()
+        assert server.take_poll(mut first, tick(11)).is_none()
+        let .Reply(full) = server.begin_poll(5, req, tick(11)) else { fail std.Malformed { at: 2 } }
+        assert std.bytes.to_str(full.body.as_bytes())?.contains("\"status\":500,\"token\":\"\"")
+        server.cancel_poll(move first)
+        assert server.verifying_polls == 0 && !server.hub.complete_connect(1, .Continue(Map.new()))
+        let .Waiting(next) = server.begin_poll(5, req, tick(12)) else { fail std.Malformed { at: 3 } }
+        assert server.hub.complete_connect(2, .Continue(Map.new()))
+        let .Some(result) = server.take_poll(mut next, tick(13)) else { fail std.Malformed { at: 4 } }
+        assert std.bytes.to_str(result.body.as_bytes())?.contains("\"status\":410")
+        assert !std.bytes.to_str(result.body.as_bytes())?.contains("\"token\":\"\"")
+        assert server.sessions.len() == 1 && server.hub.count() == 1 && server.verifying_polls == 0
+        assert server.take_poll(mut next, tick(14)).is_none()
+    }
+}
+
+test "stream timeout, lookup refusal and owner revocation hide credentials and drain all reservations" {
+    provide { DeferredConnect, Access(false), std.sys.Random.Fixed } {
+        let server = start(Options { poll_sessions: 1, handshake_ms: 10 })
+        server.guarded = true
+        let req = handshake_request(false)?
+        for i in 1u64..4 {
+            let .Waiting(wait) = server.begin_poll(6, req, tick(10)) else { fail std.Malformed { at: 1 } }
+            if i == 2 { assert server.hub.complete_connect(i, .Reject) }
+            if i == 3 { assert server.hub.complete_connect(i, .Continue(Map.new())) }
+            let time = if i == 1 { 20u64 } else { 11u64 }
+            let .Some(result) = server.take_poll(mut wait, tick(time)) else { fail std.Malformed { at: 2 } }
+            let body = std.bytes.to_str(result.body.as_bytes())?
+            assert body.contains(if i == 1 { "\"status\":500" } else { "\"status\":403" })
+            assert body.contains("\"token\":\"\"") && wait.client.collected.is_empty()
+            let awake: Set<u64> = Set.new()
+            expire_due(mut server, mut awake, tick(time), false)
+            assert server.hub.count() == 0 && server.verifying_polls == 0 && server.handshakes.is_empty()
+        }
+    }
+}
+
+test "drain fences new polls and a stream lookup completed on the same owner turn" {
+    provide { DeferredConnect, Access(true), std.sys.Random.Fixed } {
+        let server = start(Options {})
+        let req = handshake_request(false)?
+        let .Waiting(wait) = server.begin_poll(8, req, tick(1)) else { fail std.Malformed { at: 1 } }
+        assert server.hub.complete_connect(1, .Continue(Map.new()))
+        server.stopping = true
+        let .Some(reply) = server.take_poll(mut wait, tick(2)) else { fail std.Malformed { at: 2 } }
+        assert std.bytes.to_str(reply.body.as_bytes())?.contains("\"status\":500,\"token\":\"\"")
+        let .Reply(closed) = server.begin_poll(8, req, tick(3)) else { fail std.Malformed { at: 3 } }
+        assert closed.status == 503
+        assert server.hub.count() == 0 && server.hub.pending_connects() == 0
+        assert server.verifying_polls == 0 && server.handshakes.is_empty() && server.sessions.is_empty()
+    }
+}
+
+test "an inactive synchronous stream grant cannot expose a token" {
+    provide { Accepted, Access(false), std.sys.Random.Fixed } {
+        let server = start(Options {})
+        server.guarded = true
+        let req = handshake_request(false)?
+        let .Reply(denied) = server.begin_poll(8, req, tick(1)) else { fail std.Malformed { at: 1 } }
+        assert std.bytes.to_str(denied.body.as_bytes())?.contains("\"status\":403,\"token\":\"\"")
+        let awake: Set<u64> = Set.new()
+        expire_due(mut server, mut awake, tick(2), false)
+        assert server.sessions.is_empty() && server.hub.count() == 0
+    }
+}

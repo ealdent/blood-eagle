@@ -1,0 +1,76 @@
+namespace controller
+
+test "file sections measure only the selected bytes and preserve the display policy" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/reports/by team")?
+        let path = "by team/100% done"
+        std.sys.Fs.write("/reports/by team/100% done", b"abcdefghij")?
+        let middle = FileSection { offset: 2, length: .Some(4) }
+        let options = Download { filename: .Some("report.txt"), media: .Some("text/plain"), max_bytes: 4 }
+        let reply = middle.download(.Get, "/reports", path, options)?
+        assert reply.status == 200 && reply.content_type == "text/plain"
+        assert std.bytes.eq(reply.body.as_bytes(), b"cdef")
+        assert reply.header("Content-Disposition") == .Some(disposition("report.txt")?)
+        assert reply.header("X-Content-Type-Options") == .Some("nosniff")
+        assert reply.header("Cache-Control") == .Some("private, no-store")
+        assert reply.header("Accept-Ranges") == .Some("none")
+        for key in ["ETag", "Last-Modified", "Content-Range"] { assert reply.header(key).is_none() }
+
+        let head = middle.download(.Head, "/reports", path, options)?
+        assert head.status == 200 && head.body.as_bytes().is_empty()
+        assert head.header("Content-Disposition") == reply.header("Content-Disposition")
+        let tail = FileSection { offset: 7 }
+        let rest = tail.download(.Get, "/reports", path, options)?
+        assert rest.status == 200 && std.bytes.eq(rest.body.as_bytes(), b"hij")
+        let empty = FileSection { offset: 2, length: .Some(0) }
+        let end = FileSection { offset: 10 }
+        let all = FileSection {}
+        let short = FileSection { offset: 9, length: .Some(2) }
+        let methods: [http.Method; 2] = [.Get, .Head]
+        for method in methods {
+            assert empty.download(method, "/reports", path, options)?.body.len() == 0
+            let zero = end.download(method, "/reports", path, Download { max_bytes: 0 })?
+            assert zero.status == 200 && zero.body.len() == 0
+            assert all.download(method, "/reports", path, options)?.status == 413
+            let bad = short.download(method, "/reports", path, options)?
+            assert bad.status == 404 && bad.header("Content-Range").is_none()
+            assert bad.header("Content-Disposition").is_none()
+            assert all.download(method, "/reports", "missing")?.status == 404
+        }
+        assert middle.download(.Post, "/reports", path, options)?.status == 405
+        assert (try middle.download(.Get, "/reports", "../other")).is_err()
+        assert (try middle.download(.Get, "/reports", path, Download { filename: .Some("") })).is_err()
+    }
+}
+
+test "section bounds cannot wrap or implicitly shorten a requested length" {
+    let edge = std.sys.MAX_FILE_LEN
+    assert section_size(FileSection { offset: edge }, edge) == .Some(0)
+    assert section_size(FileSection { offset: edge - 1 }, edge) == .Some(1)
+    assert section_size(FileSection { offset: std.u64.MAX }, 3).is_none()
+    assert section_size(FileSection { offset: 1, length: .Some(std.u64.MAX) }, edge).is_none()
+    assert section_size(FileSection { offset: 6, length: .Some(0) }, 5).is_none()
+}
+
+test "a buffered section spans multiple reads and fails closed at early EOF" {
+    provide { std.sys.MemFs(), std.sys.Clock.Fixed } {
+        std.sys.Fs.make_dir_all("/reports")?
+        let data = std.bytes.Bytes.new()
+        data.push_byte('A')
+        for _ in 0..8192 { data.push_str("01234567") }
+        data.push_str("YZ")
+        std.sys.Fs.write("/reports/full", data.view_of().to_vec())?
+        let middle = FileSection { offset: 1, length: .Some(65_537) }
+        let reply = middle.download(.Get, "/reports", "full", Download { max_bytes: 65_537 })?
+        assert reply.status == 200 && std.bytes.eq(reply.body.as_bytes(), data.view_of()[1..65_538])
+
+        let opened = http.open_static_file(std.path.OsPath.from_str("/reports"), "/full", section_request(.Get))
+        match move opened {
+            .Reply(_) => { assert false },
+            .File { file, len, .. } => {
+                let short = selected_bytes(move file, 1, len, false)
+                assert short.status == 500 && short.header("Content-Disposition").is_none()
+            },
+        }
+    }
+}

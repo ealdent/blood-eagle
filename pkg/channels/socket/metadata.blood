@@ -1,0 +1,110 @@
+namespace socket
+
+priv fn header_token(name: str, max: u64, lowercase: bool) -> bool {
+    if name.is_empty() || name.len() > max || name == "*" { return false }
+    for i in 0..name.len() {
+        let byte = name.byte(i)
+        if !http.is_tchar(byte) || (lowercase && byte >= 'A' && byte <= 'Z') { return false }
+    }
+    true
+}
+
+priv fn reserved_header(name: str) -> bool {
+    if name.starts_with("sec-websocket-") || name.starts_with("x-phoenix-")
+        || name.starts_with("proxy-") { return true }
+    for field in ["host", "origin", "authorization", "cookie", "sec-fetch-site", "user-agent",
+        "connection", "keep-alive", "upgrade", "te", "trailer", "transfer-encoding", "content-length"] {
+        if name == field { return true }
+    }
+    false
+}
+
+priv fn validate_metadata(options: Options) fails { Configuration } {
+    if options.connect_headers.len() > 16 || options.connect_header_bytes > 65_536
+        || (!options.connect_headers.is_empty() && options.connect_header_bytes == 0) {
+        fail .InvalidHeader
+    }
+    let fields: Set<str> = Set.new()
+    for name in options.connect_headers {
+        if !header_token(name, 64, true) || reserved_header(name) || !fields.insert(name.clone()) {
+            fail .InvalidHeader
+        }
+    }
+    if options.subprotocols.len() > 16 { fail .InvalidSubprotocol }
+    let protocols: Set<str> = Set.new()
+    for name in options.subprotocols {
+        if !header_token(name, 128, false) || name.starts_with(AUTH_PROTOCOL) || !protocols.insert(name.clone()) {
+            fail .InvalidSubprotocol
+        }
+    }
+}
+
+/// Copy a bounded set of explicitly declared private request headers.
+/// Check lengths before allocating any of the chosen header values.
+priv fn extra_headers(mut headers: Map<str, str>, req: http.Request, options: Options) -> bool {
+    let bytes = req.rx.view_of()
+    let lines = req.head.headers
+    let remaining = options.connect_header_bytes
+    for name in options.connect_headers {
+        let value = http.header_in(bytes, lines, name) ?? continue
+        let used = name.len() + value.len.to_u64()
+        if used > remaining || !last_header(bytes, lines, value, name) { return false }
+        let start = value.off.to_u64()
+        let text = http.text(bytes, start, start + value.len.to_u64()) ?? return false
+        headers.insert(name.clone(), move text)
+        remaining -= used
+    }
+    true
+}
+
+priv fn allowed_poll_headers(options: Options) -> str {
+    let names = "Content-Type, X-Phoenix-AuthToken, X-Phoenix-LongPoll-Token"
+    for field in options.connect_headers { names = "$names, $field" }
+    names
+}
+
+// Borrow one field at a time. A limit on the accepted protocol count
+// must not first allocate a vector for every comma in the header.
+priv fn next_offer(raw: str, mut at: u64) -> Option<view str> from { raw } {
+    if at > raw.len() { return .None }
+    let start = at
+    let end = raw.find_sub_in(start, raw.len(), ",") ?? raw.len()
+    at = end + 1
+    .Some(std.text.trim_view(raw[start..end]))
+}
+
+@derive(Copy, Eq, Show)
+pub enum ProtocolError { Missing, Malformed, Unsupported }
+
+/// With no explicit policy accept an optional 'phoenix' offer as before.
+/// A configured list is in server preference order. Credentials are
+/// never candidates. Parse and authorize the Phoenix token separately.
+pub fn Options.select_protocol(options: Options, offers: Option<str>) -> Option<str> fails { ProtocolError } {
+    let .Some(raw) = offers else {
+        if options.require_subprotocol { fail .Missing }
+        return .None
+    }
+    let at = 0u64
+    if options.subprotocols.is_empty() && !options.require_subprotocol {
+        while next_offer(raw, mut at) is .Some(name) {
+            if name == "phoenix" { return .Some("phoenix") }
+        }
+        return .None
+    }
+    if raw.is_empty() || raw.len() > 8192 || options.subprotocols.len() > 16 { fail .Malformed }
+    let seen: Set<str> = Set.new()
+    let rank = options.subprotocols.len()
+    let count = 0u64
+    while next_offer(raw, mut at) is .Some(name) {
+        count += 1
+        if count > 32 { fail .Malformed }
+        if name.starts_with(AUTH_PROTOCOL) { continue }
+        if !header_token(name, 128, false) || !seen.insert(name.to_owned()) { fail .Malformed }
+        for i in 0..rank {
+            if name == options.subprotocols[i] { rank = i; break }
+        }
+    }
+    if rank < options.subprotocols.len() { return .Some(options.subprotocols[rank].clone()) }
+    if options.subprotocols.is_empty() && seen.contains("phoenix") { return .Some("phoenix") }
+    fail .Unsupported
+}

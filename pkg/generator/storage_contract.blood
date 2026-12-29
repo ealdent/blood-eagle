@@ -1,0 +1,187 @@
+namespace generator
+
+/// SQLite PRAGMAs supply the default schema queries, including for the
+/// in-memory repository tests of applications targeting PostgreSQL.
+priv struct StorageSource {
+    columns: str = "@sqlite@",
+    indexes: str = "@sqlite@",
+    terms: str = "@sqlite@",
+    keys: str = "@sqlite@",
+    generation: str = "",
+    collation: str = r#"!term.coll.eq_ignore_ascii_case("BINARY")"#,
+    description: str = "binary",
+}
+
+/// Generated only for applications that depend on a table they do not
+/// migrate. Use SQLite's typed read-only PRAGMAs, never execute a schema
+/// string fetched from the application's database.
+priv fn storage_runtime(nullable: bool, pg: bool, matches: bool) -> str {
+    let dialect = if pg { postgres_storage(nullable, matches) } else { StorageSource {} }
+    let parameter = if nullable { " nullable: Vec<str> = []," } else { "" }
+    let check = if nullable {
+        r#"(if nullable.contains(name) { col.notnull != 0 }
+                    else { col.notnull != 1 && !(id && affinity == "INTEGER") })"#
+    } else {
+        r#"(col.notnull != 1 && !(id && affinity == "INTEGER"))"#
+    }
+    let strict = if pg && nullable {
+        r#"            if index.origin == "strict_nulls" && nullable.contains(name) {
+                return .Some("incompatible null uniqueness in $table.$name")
+            }
+"#
+    } else { "" }
+    let mode = if matches {
+        r#"    @sql.Row(column: "match") mode: str,
+"#
+    } else { "" }
+    let full = if matches {
+        r#"        if require_simple && key.mode == "FULL" {
+            return .Some("incompatible MATCH FULL on optional reference $table.${key.child}")
+        }
+"#
+    } else { "" }
+    let source = r#"@derive(sql.Row)
+priv struct EagleColumn {
+    name: str,
+    @sql.Row(column: "type") affinity: str,
+    notnull: i64,
+    dflt_value: Option<str>,
+    pk: i64,
+}
+
+@derive(sql.Row)
+priv struct EagleIndex {
+    name: str,
+    unique: i64,
+    partial: i64,
+    origin: str,
+}
+
+@derive(sql.Row)
+priv struct EagleTerm {
+    name: Option<str>,
+    coll: str,
+    key: i64,
+}
+
+@derive(sql.Row)
+priv struct EagleForeignKey {
+    id: i64,
+    seq: i64,
+    @sql.Row(column: "table") parent: str,
+    @sql.Row(column: "from") child: str,
+    @sql.Row(column: "to") target: Option<str>,
+    on_delete: str,
+    on_update: str,
+@mode@}
+
+priv fn eagle_columns(
+    table: str, expected: [(str, str)],@parameter@
+) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let columns = @columns@
+    if columns.is_empty() { return .Some("missing table $table") }
+    if expected.len == 0 { fail sql.Error.Usage }
+    let (primary, _) = expected[0]
+    let seen: u64 = 0
+    for col in columns {
+        let found = false
+        for (name, affinity) in expected {
+            if col.name != name { continue }
+            let id = name == primary
+            if !col.affinity.eq_ignore_ascii_case(affinity) ||
+                (id && col.pk != 1) || (!id && col.pk != 0) ||
+                @check@ ||
+                (name == "version" && col.dflt_value != .Some("1")) {
+                return .Some("incompatible column $table.$name")
+            }
+@generation@            found = true
+            seen += 1
+            break
+        }
+        if !found && col.name == "owner_subject" { return .Some("missing ownership scope for $table") }
+        if !found && (col.pk != 0 || (col.notnull != 0 && (col.dflt_value ?? "NULL").eq_ignore_ascii_case("NULL"))) {
+            return .Some("unexpected required column in $table")
+        }
+    }
+    if seen != expected.len { return .Some("missing required column in $table") }
+    .None
+}
+
+priv fn eagle_indexes(
+    table: str, scoped: bool, expected: [str],@index_parameter@
+) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let indexes = @indexes@
+    let found: Set<str> = Set.new()
+    for index in indexes {
+        if index.unique != 1 { continue }
+        let terms = @terms@
+        let fields: Vec<str> = []
+        for term in terms {
+            if term.key != 1 { continue }
+            if @collation@ { return .Some("expected @description@ collation in $table") }
+            let name = term.name ?? return .Some("unsupported expression index in $table")
+@strict@            fields.push(name.clone())
+        }
+        if index.origin == "pk" && fields.len() == 1 { continue }
+        if scoped && (fields.is_empty() || fields[0] != "owner_subject") {
+            return .Some("unique key must begin with owner_subject in $table")
+        }
+        if index.partial != 0 { continue }
+        if scoped && fields.len() == 2 { let _ = found.insert(fields[1].clone()) }
+        if !scoped && fields.len() == 1 { let _ = found.insert(fields[0].clone()) }
+    }
+    for name in expected {
+        if !found.contains(name) { return .Some("missing unique key for $table.$name") }
+    }
+    .None
+}
+
+priv fn eagle_foreign_keys(
+    table: str, scoped: bool, expected: [(str, str, str)],@match_parameter@
+) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let keys = @keys@
+    let width: u64 = if scoped { 2 } else { 1 }
+    if keys.len() != width * expected.len { return .Some("wrong foreign keys in $table") }
+    for key in keys {
+@full@        if (key.on_delete != "NO ACTION" && key.on_delete != "RESTRICT") ||
+            (key.on_update != "NO ACTION" && key.on_update != "RESTRICT") {
+            return .Some("unexpected cascading foreign key in $table")
+        }
+    }
+    for (field, parent, primary) in expected {
+        let found = false
+        for key in keys {
+            let target = key.target ?? continue
+            if key.child != field || key.parent != parent || target != primary { continue }
+            if !scoped && key.seq == 0 { found = true }
+            if scoped && key.seq == 1 {
+                for owner in keys {
+                    if owner.id == key.id && owner.seq == 0 && owner.parent == parent &&
+                        owner.child == "owner_subject" && owner.target == .Some("owner_subject") {
+                        found = true
+                    }
+                }
+            }
+        }
+        if !found { return .Some("invalid foreign key for $table.$field") }
+    }
+    .None
+}
+
+"#
+    let columns = r#"sql"PRAGMA table_info(${sql.ident(table)})".query_as<EagleColumn>()?"#
+    let indexes = r#"sql"PRAGMA index_list(${sql.ident(table)})".query_as<EagleIndex>()?"#
+    let terms = r#"sql"PRAGMA index_xinfo(${sql.ident(index.name)})".query_as<EagleTerm>()?"#
+    let keys = r#"sql"PRAGMA foreign_key_list(${sql.ident(table)})".query_as<EagleForeignKey>()?"#
+    source.replace("@parameter@", parameter)
+        .replace("@index_parameter@", if pg { parameter.clone() } else { "" })
+        .replace("@check@", check).replace("@strict@", strict)
+        .replace("@mode@", mode).replace("@full@", full)
+        .replace("@match_parameter@", if matches { " require_simple: bool = false," } else { "" })
+        .replace("@generation@", dialect.generation).replace("@collation@", dialect.collation)
+        .replace("@description@", dialect.description)
+        .replace("@columns@", dialect.columns.replace("@sqlite@", columns))
+        .replace("@indexes@", dialect.indexes.replace("@sqlite@", indexes))
+        .replace("@terms@", dialect.terms.replace("@sqlite@", terms))
+        .replace("@keys@", dialect.keys.replace("@sqlite@", keys))
+}

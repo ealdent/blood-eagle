@@ -1,0 +1,63 @@
+/// Loopback-only, temporary guest sessions. No external account service,
+/// mail delivery, stored browser credentials or shared fixtures.
+namespace session_chat
+
+priv struct Settings {
+    browser: session.Config
+    keys: session.Keys
+    proof: socket_session.Proof
+}
+
+priv struct Client {
+    home: str
+    script: str
+    phoenix: str
+}
+
+priv fn now() -> Option<u64> needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { return .None }
+    .Some(ns.to_u64() / 1_000_000_000)
+}
+
+pub fn main() -> u8 fails {
+    std.sys.IoError, std.Malformed, http.RouteConflict, http.WorkerLimitExceeded, socket.Configuration, session.Error, auth.Error,
+} {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if std.sys.Env.var("BLOOD_SESSION_PROFILE") == .Some("1") { return profile()? }
+        let port = std.num.parse_u64(std.sys.Env.var("BLOOD_PORT") ?? "4171") ?? return 2
+        if port == 0 || port > 65535 { return 2 }
+        let method = std.sys.Env.var("BLOOD_SESSION_PROOF") ?? "header"
+        let source: socket_session.Proof = if method == "header" { .AuthToken } else if method == "query" { .Query }
+            else { return 2 }
+        let origin = "http://127.0.0.1:$port"
+        let config = session.Config {
+            name: "_guest_chat", origin: .Some(origin.clone()), secure: false, max_age_secs: 1800,
+        }
+        session.validate(config)?
+        let app = Settings { browser: config, keys: session.Keys.fresh()?, proof: source }
+        defer app.keys.wipe()
+        let client = Client {
+            home: std.sys.Fs.read_text("examples/session_chat/index.html")?,
+            script: std.sys.Fs.read_text("examples/session_chat/guest.js")?,
+            phoenix: std.sys.Fs.read_text("tests/chat/node_modules/phoenix/priv/static/phoenix.js")?,
+        }
+        let db = std.sync.Shared.new_mutex(auth.Directory.new(auth.Config {
+            max_users: 128, max_sessions: 128, max_links: 128, session_secs: 1800,
+        })?)
+        defer std.sync.Shared.release_mutex(move db)
+        let options = socket.Options {
+            allowed_origins: [origin], origin_policy: .Listed, poll_ms: 1000,
+            channels: channels.Limits { identity_bytes: 256, message_bytes: 4096, json_values: 64 },
+        }
+        options.validate()?
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        let listener = http.listen(port.to_u16())?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { auth.Memory(db), Pages(app, client), Rooms(app, db), Live(app, db) } {
+            socket.serve_bounded_guarded_on(listener, signals, options, http.WorkerConfig { workers: 2 })?
+        }
+        0
+    }
+}

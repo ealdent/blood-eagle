@@ -1,0 +1,95 @@
+namespace endpointtest
+
+/// Test a route or a prefix of a step pipeline without invoking the action.
+@derive(Eq, Show)
+pub enum Stop { Route, Through(str), BeforeAction }
+
+/// A test can inspect the exchange at the stop point or supply a response
+/// that the entered steps will unwind. The default returns 204.
+pub shareable service Probe default Probe.Empty {
+    fn reached(route: routes.Route, req: http.Request, mut tx: endpoint.Exchange)
+}
+
+pub layer Probe.Empty: Probe {
+    fn reached(_route: routes.Route, _req: http.Request, mut tx: endpoint.Exchange) {
+        tx.response = http.Response.no_content()
+    }
+}
+
+priv fn prefix(stop: Stop, steps: [str]) -> Option<u64> needs { endpoint.Site } {
+    if stop is .Route { return .Some(0) }
+    if endpoint.Site.middleware() == .Explicit { return .None }
+    if stop is .Through(name) {
+        let found: Option<u64> = .None
+        for i in 0..steps.len() {
+            if steps[i] == name {
+                if found.is_some() { return .None }
+                found = .Some(i + 1)
+            }
+        }
+        return found
+    }
+    .Some(steps.len())
+}
+
+// Validate the entire selection before the first guard or enter hook.
+// A repeated declaration can be selected twice, once for each occurrence.
+@budget(max_heap_allocs: 0)
+priv fn declared_subset(wanted: [str], declared: [str]) -> bool {
+    if wanted.is_empty() || wanted.len() > declared.len() { return false }
+    for i in 0..wanted.len() {
+        let name = wanted[i]
+        if name.is_empty() { return false }
+        let remaining = 1u64
+        for j in 0..i {
+            if wanted[j] == name { remaining += 1 }
+        }
+        for step in declared {
+            if name != step { continue }
+            remaining -= 1
+            if remaining == 0 { break }
+        }
+        if remaining != 0 { return false }
+    }
+    true
+}
+
+priv fn run_steps(steps: [str], route: routes.Route, req: http.Request, mut tx: endpoint.Exchange)
+    needs { endpoint.Site, Probe } {
+    flow.run_when<endpoint.Exchange>(
+        steps.len(), mut tx,
+        { i, state => endpoint.Site.applies(steps[i], route, req, state) },
+        { i, mut state => endpoint.Site.enter(steps[i], req, mut state) },
+        { mut state => Probe.reached(route, req, mut state) },
+        { i, mut state => endpoint.Site.leave(steps[i], mut state) },
+    )
+}
+
+pub layer Bypass(stop: Stop): endpoint.Site needs { endpoint.Site, Probe } {
+    fn middleware() -> endpoint.Middleware { .Explicit }
+    fn handle(route: routes.Route, req: http.Request, mut tx: endpoint.Exchange) {
+        let .Some(count) = prefix(stop, route.middleware) else {
+            tx.stage = "test.invalid_boundary"
+            tx.response = http.Response.text(500, "test boundary requires an unambiguous declarative pipeline")
+            return
+        }
+        run_steps(route.middleware[0..count], route, req, mut tx)
+    }
+    ..
+}
+
+/// Run the named middleware in the test's order. The route must declare
+/// each selected occurrence. The action never runs. For the whole normal
+/// chain or a prefix use Bypass. Only install these layers in tests.
+pub layer BypassOnly(steps: Vec<str>): endpoint.Site needs { endpoint.Site, Probe } {
+    fn middleware() -> endpoint.Middleware { .Explicit }
+    fn handle(route: routes.Route, req: http.Request, mut tx: endpoint.Exchange) {
+        if endpoint.Site.middleware() != .Steps || !declared_subset(steps, route.middleware) {
+            tx.stage = "test.invalid_boundary"
+            tx.response = http.Response.text(500, "test selection requires named steps from this route")
+            return
+        }
+        run_steps(steps, route, req, mut tx)
+    }
+    ..
+}

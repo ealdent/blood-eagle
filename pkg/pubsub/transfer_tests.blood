@@ -1,0 +1,116 @@
+namespace pubsub
+
+priv fn large_event(value: u8) -> Publication {
+    Publication { topic: "a", event: "book", binary: true, body: Vec.filled<u8>(32_768, value) }
+}
+
+test "collect transfers a staged body to one or many readers without allocating another body" {
+    let selected = Selection { topics: ["a"] }
+    let origin = Origin { node: 4, incarnation: 17 }
+    for readers in [1u64, 2u64, 16u64] {
+        let b = Broker.new(selected, readers)?
+        defer b.release()
+        for id in 0..readers { assert b.subscribe(id, "a") == .Added }
+        let feed = Feed.empty()
+        assert feed.configure(selected)
+        let event = large_event(5)
+        assert feed.binary("a", "book", event.body, .Some(origin))
+        event.body[0] = 99
+        let before = std.perf.heap_bytes()
+        b.collect(mut feed)
+        // A descriptor or shared handle is fine, a second body is not.
+        assert std.perf.heap_bytes() - before < 16_384
+        assert !feed.pending()
+        for i in 0..readers {
+            assert b.stats(i) is .Some(s) && s.pending == 1 && s.bytes == 32_773
+            assert b.with_delivery<bool>(i, { item =>
+                let .Message(packet) = item else { return false }
+                packet.remote == .Some(origin) && packet.publication.binary &&
+                    packet.publication.body.len() == 32_768 && packet.publication.body[0] == 5
+            })
+            assert b.receive(i) is .Empty
+        }
+    }
+}
+
+test "owned fanout skips excluded and blocked readers and keeps gap order" {
+    let b = Broker.new(Selection { topics: ["a"] }, 3, BufferLimits { messages: 1, bytes: 32_773 })?
+    defer b.release()
+    assert b.publish_owned(large_event(0)) == Receipt {}
+    for id in 0..3 { assert b.subscribe(id, "a") == .Added }
+    assert b.publish_owned(large_event(1), .Some(0)) == Receipt { delivered: 2 }
+    assert b.receive(1) is .Message(item) && item.publication.body[0] == 1
+    // Only one destination is eligible. A shared body is unnecessary.
+    let next = large_event(2)
+    let before = std.perf.heap_bytes()
+    assert b.publish_owned(move next, .Some(1)) == Receipt { delivered: 1, refused: 1 }
+    assert std.perf.heap_bytes() - before < 16_384
+    assert b.receive(0) is .Message(item) && item.remote.is_none() && item.publication.body[0] == 2
+    assert b.receive(1) is .Empty
+    assert b.receive(2) is .Message(item) && item.publication.body[0] == 1
+    assert b.receive(2) is .Gap(1)
+    assert b.receive(2) is .Empty
+    let post = large_event(3)
+    let start = std.perf.heap_bytes()
+    assert b.publish_owned(move post).delivered == 3
+    assert std.perf.heap_bytes() - start < 16_384
+    let .Message(first) = b.receive(0) else { assert false; return }
+    first.publication.body[0] = 0
+    assert b.receive(1) is .Message(item) && item.publication.body[0] == 3
+    assert b.receive(2) is .Message(item) && item.publication.body[0] == 3
+    b.close()
+    assert b.publish_owned(large_event(4)) == Receipt {}
+}
+
+test "a small publication cannot pin an oversized producer scratch buffer" {
+    let b = Broker.new(Selection { topics: ["a"] }, 1, BufferLimits { bytes: 256 })?
+    defer b.release()
+    assert b.subscribe(0, "a") == .Added
+    let body: Vec<u8> = []
+    body.reserve(1_048_576)
+    body.push(42)
+    let post = Publication { topic: "a", event: "x", binary: true, body: move body }
+    assert post.body.cap() >= 1_048_576
+    let before = std.perf.heap_bytes()
+    assert b.publish_owned(move post) == Receipt { delivered: 1 }
+    assert std.perf.heap_bytes() - before < 16_384
+    let .Message(saved) = b.receive(0) else { assert false; return }
+    assert saved.publication.body == [42] && saved.publication.body.cap() <= 256
+}
+
+test "owned and borrowed sends report the same progress across the sharing threshold" {
+    let a = Broker.new(Selection { topics: ["a"] }, 4, BufferLimits { messages: 2, bytes: 1024 })?
+    defer a.release()
+    let b = Broker.new(Selection { topics: ["a"] }, 4, BufferLimits { messages: 2, bytes: 1024 })?
+    defer b.release()
+    for i in 0..4 {
+        assert a.subscribe(i, "a") == .Added
+        assert b.subscribe(i, "a") == .Added
+    }
+    for length in [0u64, 253u64, 254u64, 255u64, 1023u64] {
+        for i in 0..5 {
+            let post = Publication { topic: "a", event: "x", body: Vec.filled<u8>(length, i.to_u8()) }
+            let prior = a.publish(post, .Some(i))
+            let current = b.publish_owned(move post, .Some(i))
+            assert prior == current
+        }
+        for i in 0..4 {
+            for _ in 0..4 {
+                let expected = a.receive(i)
+                let actual = b.receive(i)
+                match expected {
+                    .Message(saved) => {
+                        let .Message(next) = actual else { assert false; return }
+                        assert saved.publication.body == next.publication.body
+                        assert !next.publication.binary && next.remote.is_none()
+                    },
+                    .Gap(missed) => { assert actual is .Gap(lost) && lost == missed },
+                    .Empty => { assert actual is .Empty },
+                    _ => { assert false },
+                }
+            }
+        }
+    }
+    b.close()
+    assert b.publish_owned(large_event(1)) == Receipt {}
+}

@@ -1,0 +1,142 @@
+namespace routes
+
+priv fn path_literal(schema: std.meta.Schema) -> str fails { std.meta.Refused } {
+    let attrs = std.meta.def_attrs(schema, schema.target)
+    if std.meta.has_attr(attrs, "name")? {
+        fail std.meta.Refused { field: "", reason: "put @routes.Path(name: ...) on a field" }
+    }
+    if std.meta.has_attr(attrs, "literal")? {
+        if std.meta.has_attr(attrs, "pattern")? {
+            fail std.meta.Refused { field: "", reason: "choose either an encoded pattern or a decoded literal" }
+        }
+        let text = std.meta.attr_str(attrs, "literal", "")?
+        return encode_pattern(text) catch {
+            DeclarationError { reason, .. } => fail std.meta.Refused { field: "", reason },
+        }
+    }
+    let pattern = std.meta.attr_str(attrs, "pattern", "")?
+    if pattern.is_empty() {
+        fail std.meta.Refused { field: "", reason: "put @routes.Path(pattern: ...) on the struct" }
+    }
+    if invalid_literal(pattern) {
+        fail std.meta.Refused { field: "", reason: "expected an encoded origin path without a query or fragment" }
+    }
+    check_pattern(pattern) catch {
+        DeclarationError { reason, .. } => fail std.meta.Refused { field: "", reason },
+    }
+    pattern
+}
+
+priv fn path_member(field: std.meta.Field) -> str fails { std.meta.Refused } {
+    if std.meta.has_attr(field.attrs, "literal")? {
+        fail std.meta.Refused { field: field.name.clone(), reason: "put @routes.Path(literal: ...) on the struct" }
+    }
+    if std.meta.has_attr(field.attrs, "pattern")? {
+        fail std.meta.Refused { field: field.name.clone(), reason: "put @routes.Path(pattern: ...) on the struct" }
+    }
+    if field.refined.is_some() || !(field.default is .Required) {
+        fail std.meta.Refused { field: field.name.clone(), reason: "expected a required field without a default or refinement" }
+    }
+    let name = std.meta.attr_str(field.attrs, "name", field.name)?
+    if name.is_empty() {
+        fail std.meta.Refused { field: field.name.clone(), reason: "expected a nonempty path parameter name" }
+    }
+    name
+}
+
+// Produce ordinals once in the compiler. Both generated directions can use
+// these positions directly, independently of the struct's field order.
+priv fn path_order(pattern: str, fields: Vec<std.meta.Field>) -> Vec<u64> fails { std.meta.Refused } {
+    let names: Vec<str> = []
+    for field in fields {
+        let name = path_member(field)?
+        if names.contains(name) {
+            fail std.meta.Refused { field: field.name.clone(), reason: "duplicate path parameter name" }
+        }
+        names.push(move name)
+    }
+    let order: Vec<u64> = []
+    let at = 0u64
+    loop {
+        let capture = next_field(pattern, at) ?? break
+        let index = 0u64
+        while index < names.len() && names[index] != capture.name { index += 1 }
+        if index == names.len() {
+            fail std.meta.Refused { field: "", reason: "missing field for path parameter '${capture.name}'" }
+        }
+        order.push(index)
+        at = capture.end
+    }
+    for i in 0..fields.len() {
+        if !order.contains(i) {
+            fail std.meta.Refused { field: fields[i].name.clone(), reason: "no matching parameter in the route pattern" }
+        }
+    }
+    order
+}
+
+priv fn path_call(
+    mut b: std.meta.Builder, callee: std.meta.Def, ty: std.meta.Ty, move args: Vec<std.meta.CallArg>,
+) -> std.meta.Expr {
+    let call = std.meta.push_expr(mut b, .Call { callee, type_args: [ty], args, member: "", has_member: false })
+    std.meta.push_expr(mut b, .Propagate { value: call })
+}
+
+priv fn plan_path(schema: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    std.meta.check_target_non_generic(schema, "routes.Path")?
+    let fields = match std.meta.def_info(schema, schema.target).shape {
+        .Struct { linear: false, fields } => fields,
+        _ => fail std.meta.Refused { field: "", reason: "routes.Path requires a non-linear struct" },
+    }
+    if fields.len() > 16 || std.meta.is_positional(fields.view_of()) {
+        fail std.meta.Refused { field: "", reason: "routes.Path accepts at most sixteen named fields" }
+    }
+    let literal = path_literal(schema)?
+    let order = path_order(literal, fields)?
+    let get = std.meta.declared_use(schema, "routes.PathReader.get")?
+    let push = std.meta.declared_use(schema, "routes.PathWriter.push")?
+    let parts = std.meta.declared_use(schema, "routes.PathReader.parts")?
+    let extend = std.meta.declared_use(schema, "routes.PathWriter.extend")?
+    let b = std.meta.builder(schema)
+    let pattern = std.meta.str_lit(mut b, literal)
+    let input = std.meta.param(mut b, 0)
+    let record = std.meta.param(mut b, 0)
+    let output = std.meta.param(mut b, 1)
+    let inits: Vec<std.meta.FieldInit> = []
+    let writes: Vec<std.meta.Expr> = []
+    for i in 0..order.len() {
+        let field = fields[order[i]]
+        let key = std.meta.str_lit(mut b, path_member(field)?)
+        let index = std.meta.u64_lit(mut b, i)
+        let (reader, writer, ty) = match std.meta.instance_item(schema, field.ty, "std.Vec") {
+            .None => (get, push, field.ty),
+            .Some(inner) => {
+                if i + 1 != order.len() || !literal.contains("*") {
+                    fail std.meta.Refused { field: field.name.clone(), reason: "a vector requires a terminal wildcard" }
+                }
+                (parts, extend, inner)
+            },
+        }
+        let value = path_call(mut b, reader, ty, [
+            std.meta.read_arg(input), std.meta.read_arg(index), std.meta.read_arg(key),
+        ])
+        inits.push(std.meta.FieldInit { name: field.name.clone(), value })
+        let member = std.meta.field_expr(mut b, record, field.name)
+        writes.push(path_call(mut b, writer, ty, [std.meta.inout_arg(output), std.meta.read_arg(member)]))
+    }
+    let read = std.meta.quote_record(mut b, schema.target, inits)
+    let write = std.meta.block_stmts(mut b, writes)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "pattern", overflow: .Default, body: pattern },
+        std.meta.ImplFn { name: "read_path", overflow: .Default, body: read },
+        std.meta.ImplFn { name: "write_path", overflow: .Default, body: write },
+    ])
+}
+
+/// Compile one pattern and the application's named struct into a Path.
+@budget(max_steps: 2000000)
+pub fn derive_path(schema: std.meta.Schema) -> std.meta.DerivePlan {
+    plan_path(schema) catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason },
+    }
+}

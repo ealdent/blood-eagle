@@ -1,0 +1,115 @@
+namespace generator
+
+/// The child migration owns its indexes. An existing parent migration can
+/// remain byte-identical even when a private association is added later.
+priv fn constraint_sql(p: Project, f: Feature, version: u64, pg_database: bool = false, prefix: str = "") -> (str, str, str) {
+    let before = ""
+    let checks = ""
+    let after = ""
+    let scoped = requested_scope(f)
+    let owner = if scoped { "owner_subject, " } else { "" }
+    let seen: Set<str> = Set.new()
+    for i in 0..f.fields.len() {
+        let field = f.fields[i]
+        let name = field.name
+        if unique_field(field) { checks.push(", UNIQUE ($owner$name)") }
+        if reference(field) is .Some(name_or_table) {
+            let (parent, primary, external) = reference_target(p, name_or_table)
+            if scoped && !external && seen.insert(parent.clone()) {
+                before.push("CREATE UNIQUE INDEX IF NOT EXISTS _eagle_owner_$parent ON $prefix$parent(owner_subject, $primary); ")
+            }
+            checks.push(", FOREIGN KEY ($owner$name) REFERENCES $prefix$parent($owner$primary)")
+            if !unique_field(field) {
+                // A split data package sees only domain declarations. Its
+                // test fixture slots may differ from migration versions.
+                let key = if pg_database && external_table(f) { "e_${sql_table(f)}" }
+                    else if external_table(f) { "external_${sql_table(f)}" } else { "$version" }
+                after.push("; CREATE INDEX _eagle_fk_${key}_$i ON $prefix${sql_table(f)}($owner$name)")
+            }
+        }
+        let choices = enum_choices(field)
+        if !choices.is_empty() {
+            let values: Vec<str> = []
+            for term in choices { values.push("'$term'") }
+            let joined = std.text.join(values, ", ")
+            checks.push(", CHECK ($name IN ($joined))")
+        }
+    }
+    (before, checks, after)
+}
+
+priv fn mapped_constraints(p: Project) -> bool {
+    for item in p.features {
+        if item.kind == "context" && item.options.contains("constraints") { return true }
+    }
+    false
+}
+
+priv fn context_constraints(p: Project, f: Feature) -> bool {
+    let context = by_model(p, "context", f.model) ?? return false
+    context.options.contains("constraints")
+}
+
+priv fn constraint_lookup(p: Project, schema: Feature) -> str {
+    if !has_unique(schema) && !has_references(schema) { return "" }
+    let field_list = ""
+    let taken = r#"    let matching_@field@ = sql"SELECT @primary@ FROM @table@ WHERE @predicate@@field@=${draft.@field@} AND @primary@<>@sql_id@ LIMIT 1".scalar_opt<@id_type@>() ?? return .Unavailable
+    if matching_@field@.is_some() {
+        return .Invalid(changes.Issue { field: "@field@", code: "unique", message: "Already in use." })
+    }
+"#
+    let related = r#"    let linked_@field@ = sql"SELECT @target@ FROM @parent@ WHERE @predicate@@target@=${draft.@field@} LIMIT 1".scalar_opt<@id_type@>() ?? return .Unavailable
+    if linked_@field@.is_none() {
+        return .Invalid(changes.Issue { field: "@field@", code: "reference", message: "Choose an available record." })
+    }
+"#
+    for field in schema.fields {
+        let lookup = ""
+        if reference(field) is .Some(name_or_table) {
+            let (parent, primary, _) = reference_target(p, name_or_table)
+            lookup.push(related.replace("@field@", field.name).replace("@parent@", parent)
+                .replace("@target@", primary))
+        }
+        if unique_field(field) {
+            if array_field(field) {
+                lookup.push(taken.replace(r#"${draft.@field@}"#, r#"${std.json.encode(draft.@field@)}"#)
+                    .replace("@field@", field.name))
+            } else {
+                lookup.push(taken.replace("@field@", field.name))
+            }
+        }
+        if lookup.is_empty() { continue }
+        if optional_field(field) {
+            let guarded = lookup.trim().replace("\n", "\n    ")
+            field_list.push("    if draft.${field.name}.is_some() {\n        $guarded\n    }\n")
+        } else {
+            field_list.push(lookup)
+        }
+    }
+    let out = r#"/// The database decides conflicts. Inspect only this account's records
+/// after a failed constraint, and never disclose the conflicting value.
+priv fn rejected_@key@(@subject_param@draft: @model@Draft@id@) -> Failure needs { sql.Db } {
+@lookups@    .Unavailable
+}
+
+"#
+    out.replace("@lookups@", field_list).replace("@id@", if has_unique(schema) { ", id: @key_type@" } else { "" })
+}
+
+priv fn write_failure(schema: Feature, updating: bool) -> str {
+    if !has_unique(schema) && !has_references(schema) { return "?? fail Failure.Unavailable" }
+    let branch = r#"catch {
+                sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint => fail rejected_@key@(@subject_arg@draft@id@),
+                _ => fail Failure.Unavailable,
+            }"#
+    let id = if !has_unique(schema) { "" } else if updating { ", id" } else { ", @first_cursor@" }
+    branch.replace("@id@", id)
+}
+
+priv fn delete_failure(f: Feature) -> str {
+    if !f.options.contains("constraints") { return "?? fail Failure.Unavailable" }
+    r#"catch {
+                sql.Error.ForeignKeyViolation => fail Failure.Referenced,
+                _ => fail Failure.Unavailable,
+            }"#
+}

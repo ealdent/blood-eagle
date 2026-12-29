@@ -1,0 +1,161 @@
+namespace channelwork
+
+priv struct Job {
+    peer: u64
+    identity: str
+    message: channels.Message
+    deadline_ms: u64
+    join_key: u64 = 0
+    input: Input = Input {}
+}
+
+priv fn job_key(job: Job) -> u64 {
+    if job.join_key != 0 { job.join_key } else { job.message.generation }
+}
+
+priv struct Target {
+    call: u64
+    bytes: u64
+    joining: bool
+    inbox: Option<channels.InboxKind>
+    peer: u64
+    message: channels.Message
+    deadline_ms: u64
+}
+
+priv fn target(job: Job) -> Target {
+    let message = job.message.reference()
+    message.generation = job_key(job)
+    Target {
+        call: job.input.call, bytes: job.input.bytes, joining: job.join_key != 0, inbox: job.input.inbox,
+        peer: job.peer, message, deadline_ms: job.deadline_ms,
+    }
+}
+
+priv enum Work { Channel(Job), Connect(OpeningJob) }
+
+priv enum Outcome {
+    Ready(channels.Action), Answered(Option<std.Box<channels.Answer>>), Joined(channels.JoinDecision), Connected(channels.ConnectDecision),
+    Timeout, Cancelled, TooLarge,
+}
+
+priv struct Finished {
+    connecting: bool = false
+    generation: u64
+    result: Outcome
+}
+
+/// Exactly one submitted head and a FIFO of waiting events per live
+/// membership. A cancelled or expired head still owns admission until
+/// its worker returns. A later join can never inherit that head.
+priv struct Lane {
+    head: Target
+    waiting_bytes: u64 = 0
+    waiting: std.VecDeque<Job> = std.VecDeque.new()
+    cancelled: bool = false
+    // A submitted head may time out or lose its notification binding.
+    // Either case suppresses the result and interrupts cooperative work.
+    expired: bool = false
+    applying: bool = false
+    queued_notices: bool = false
+    queued_calls: bool = false
+}
+
+// Only enabled budgets install keys. Each admitted job holds one
+// credit in each active index until the owner actually releases it.
+priv struct Reservations {
+    peers: Map<u64, u64> = Map.new()
+    topics: Map<str, u64> = Map.new()
+}
+
+priv struct Registry {
+    opening: Map<u64, OpeningSlot> = Map.new()
+    open_due: u64 = std.u64.MAX
+    abort_seen: u64 = 0
+    reserved: Reservations = Reservations {}
+    replies: Replies = Replies {}
+    active: Map<u64, Lane> = Map.new()
+    due: u64 = std.u64.MAX
+    running: bool = false
+    attached: bool = false
+    closed: bool = false
+    stats: Stats = Stats {}
+    timings: Timings = Timings {}
+}
+
+pub struct Pool {
+    priv config: Config
+    priv state: std.sync.Shared<std.sync.Mutex<Registry>>
+    priv wake: std.sync.Mutex<Option<std.sys.Waker>>
+    priv ready: std.sync.Channel<Work>
+    priv done: std.sync.Channel<Finished>
+}
+
+pub fn Pool.new(config: Config = Config {}) -> Pool fails { Invalid } {
+    config.validate()?
+    Pool {
+        config: config.clone(),
+        state: std.sync.Shared.new_mutex(Registry {}),
+        wake: std.sync.Mutex.new<Option<std.sys.Waker>>(.None),
+        ready: std.sync.Channel.new<Work>(config.max_in_flight),
+        done: std.sync.Channel.new<Finished>(config.max_in_flight),
+    }
+}
+
+pub fn Pool.stats(pool: Pool) -> Stats {
+    pool.state.with_mutex { registry => registry.stats.clone() }
+}
+
+priv fn signal(pool: Pool) {
+    // A binding can change while this worker is returning a completion.
+    // Retain it under the mutex, then signal and release after unlocking.
+    let held = std.sync.Mutex.with<Option<std.sys.Waker>, Option<std.sys.Waker>>(pool.wake, { slot =>
+        if slot is .Some(wake) { .Some(wake.share()) } else { .None }
+    })
+    let .Some(handle) = move held else { return }
+    handle.wake()
+    handle.release()
+}
+
+priv fn bind(pool: Pool, move next: Option<std.sys.Waker>) {
+    let old = std.sync.Mutex.with<Option<std.sys.Waker>, Option<std.sys.Waker>>(pool.wake, { mut slot =>
+        std.mem.replace<Option<std.sys.Waker>>(mut slot, move next)
+    })
+    match move old { .Some(wake) => wake.release(), .None => () }
+}
+
+priv fn close(pool: Pool) {
+    let replies = pool.state.with_mutex { mut registry =>
+        if !registry.closed {
+            registry.closed = true
+            for lane in registry.active.values_view() {
+                if !lane.cancelled && !lane.expired { registry.stats.cancelled += 1 }
+                registry.stats.cancelled += lane.waiting.len()
+            }
+            for slot in registry.opening.values_view() {
+                if !slot.cancelled && !slot.expired { registry.stats.cancelled += 1 }
+            }
+            registry.opening.clear()
+            registry.stats.connecting = 0
+            registry.active.clear()
+            registry.reserved.peers.clear()
+            registry.reserved.topics.clear()
+            registry.stats.pending = 0
+            registry.stats.input_bytes = 0
+            registry.stats.joining = 0
+        }
+        std.mem.replace<Replies>(mut registry.replies, Replies {})
+    }
+    close_replies(move replies)
+    pool.ready.close()
+    pool.done.close()
+}
+
+pub fn Pool.release(move pool: Pool) {
+    close(pool)
+    let Pool { ready, done, state, wake, .. } = move pool
+    ready.release()
+    done.release()
+    release_registry(move state)
+    if std.sync.Mutex.into_inner<Option<std.sys.Waker>>(move wake) is .Some(handle) { handle.release() }
+}

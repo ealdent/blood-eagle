@@ -1,0 +1,230 @@
+namespace routes
+
+pub struct Path.Attrs {
+    /// One encoded origin path, including all scoped captures.
+    pub pattern: str = "",
+    /// Alternatively, write decoded static text around the same captures.
+    pub literal: str = "",
+    /// Bind a field to a differently named capture.
+    pub name: str = "",
+}
+
+/// One application type defines the pattern, reads a match and writes
+/// decoded values in declaration order. The framework still owns escaping,
+/// policy and verification against the complete router.
+@deriver(
+    derive_path,
+    attrs: Path.Attrs,
+    uses: [LinkError, PathReader.get, PathReader.parts, PathWriter.push, PathWriter.extend],
+)
+pub trait Path {
+    fn pattern() -> str
+    fn read_path(input: PathReader) -> Self from {} fails { LinkError }
+    fn write_path(value: Self, mut output: PathWriter) fails { LinkError }
+}
+
+/// Fill the pattern of an ordinary Route without repeating the literal.
+pub fn pattern<T: Path>() -> str {
+    Path.pattern<T>()
+}
+
+@derive(Copy)
+priv enum PathSource {
+    Matched(view RouteInfo),
+    Routed(view http.Request),
+}
+
+/// Available only for the matching pattern. Read decoded positions in
+/// declaration order, with the declared name used for diagnostics.
+@derive(Copy)
+pub struct PathReader {
+    priv source: PathSource,
+    priv skip: u64 = 0,
+    priv limit: u64 = 16,
+}
+
+// Both the underlying router and the derive accept at most 16 fields.
+// A manual implementation can ask for a missing position. In particular,
+// a prefix decoder cannot read a field from the child record.
+priv fn PathReader.index(input: PathReader, ordinal: u64) -> u64 {
+    if ordinal >= input.limit { 16 } else { input.skip + ordinal }
+}
+
+pub fn PathReader.get<T: http.ParamValue>(
+    input: PathReader, index: u64, name: str,
+) -> T from {} fails { LinkError } {
+    let slot = input.index(index)
+    match input.source {
+        .Matched(info) => {
+            let id = info.route.id
+            if slot >= info.len() { fail .MissingParam { id, name: name.clone() } }
+            let span = info.spans[slot]
+            let start = span.off.to_u64()
+            decode_capture<T>(id, name, info.path[start..start + span.len.to_u64()])?
+        },
+        .Routed(req) => {
+            let id = req.route_id
+            let value = req.param(slot) ?? fail .MissingParam { id, name: name.clone() }
+            if !value.contains("%") {
+                return http.ParamValue.from_param<T>(value) ?? fail .InvalidParam { id, name: name.clone() }
+            }
+            decode_capture<T>(id, name, value)?
+        },
+    }
+}
+
+// Decode directly into the final vector. In particular, a numeric trail
+// never retains all the component strings alongside the decoded values.
+priv fn read_parts<T: http.ParamValue>(
+    id: u32, name: str, encoded: view str,
+) -> Vec<T> from {} fails { LinkError } {
+    let count = wildcard_count(encoded)
+    let result: Vec<T> = Vec.with_capacity(count)
+    let at = 0u64
+    for i in 0..count {
+        let text = wildcard_part(id, name, encoded, mut at)?
+        if !splat_part(text, i, count) { fail .InvalidParam { id, name: name.clone() } }
+        let part = http.ParamValue.from_param<T>(text) ?? fail .InvalidParam { id, name: name.clone() }
+        result.push(move part)
+    }
+    result
+}
+
+/// Split the terminal wildcard before decoding. Reject a component that
+/// would introduce another slash if passed to the reverse router.
+pub fn PathReader.parts<T: http.ParamValue>(
+    input: PathReader, index: u64, name: str,
+) -> Vec<T> from {} fails { LinkError } {
+    let slot = input.index(index)
+    match input.source {
+        .Matched(info) => {
+            let id = info.route.id
+            let field = info.param(slot) ?? fail .MissingParam { id, name: name.clone() }
+            if !field.wildcard { fail .InvalidParam { id, name: name.clone() } }
+            read_parts<T>(id, name, field.encoded)?
+        },
+        .Routed(req) => {
+            let id = req.route_id
+            let raw = req.param(slot) ?? fail .MissingParam { id, name: name.clone() }
+            read_parts<T>(id, name, raw)?
+        },
+    }
+}
+
+/// The cursor borrows the reverse template and owns a single growing path.
+/// No mutable access to the template or raw buffer escapes through the API.
+pub struct PathWriter {
+    priv template: view Template,
+    priv id: u32,
+    priv next: u64 = 0,
+    priv at: u64 = 0,
+    priv text: str,
+}
+
+// Borrow the declaration only while the text buffer is detached. This
+// keeps the immutable template and the mutable output separate in Blood.
+priv fn PathWriter.begin(output: PathWriter, mut text: str) -> u64 fails { LinkError } {
+    if output.next >= output.template.fields.len() { fail .ExtraParam { id: output.id } }
+    let field = output.template.fields[output.next]
+    text.push(output.template.pattern[output.at..field.start])
+    field.end
+}
+
+priv fn PathWriter.finish(mut output: PathWriter, end: u64, move text: str) {
+    output.next += 1
+    output.at = end
+    output.text = move text
+}
+
+pub fn PathWriter.push<T: http.ParamValue>(mut output: PathWriter, value: T) fails { LinkError } {
+    let text = std.mem.take(mut output.text)
+    let end = output.begin(mut text)?
+    let field = output.template.fields[output.next]
+    append_param(mut text, field, output.template.encoding, output.id, http.format_param<T>(value))?
+    output.finish(end, move text)
+}
+
+/// Each member occupies exactly one segment. The same boundary applies to splat().
+pub fn PathWriter.extend<T: http.ParamValue>(mut output: PathWriter, values: Vec<T>) fails { LinkError } {
+    let text = std.mem.take(mut output.text)
+    let end = output.begin(mut text)?
+    let field = output.template.fields[output.next]
+    if !field.wildcard { fail .InvalidParam { id: output.id, name: field.name.clone() } }
+    for i in 0..values.len() {
+        let part = http.format_param<T>(values[i])
+        if !splat_part(part, i, values.len()) { fail .InvalidParam { id: output.id, name: field.name.clone() } }
+        if i > 0 { text.push("/") }
+        std.url.encode_component(mut text, part)
+    }
+    output.finish(end, move text)
+}
+
+priv fn path_template<T: Path>(urls: Links, id: u32) -> view Template from { urls } fails { LinkError } {
+    let index = urls.slots.find(id) ?? fail .UnknownRoute { id }
+    let item = urls.templates[index]
+    if item.pattern != pattern<T>() { fail .UnknownRoute { id } }
+    item
+}
+
+/// Check an existing application table at startup, including static paths.
+pub fn Links.check_path<T: Path>(urls: Links, id: u32) fails { LinkError } {
+    let _ = path_template<T>(urls, id)?
+}
+
+/// Verify the typed path before publication, query strings or fragments.
+/// The same Destination also works with nested forward mounts.
+pub fn Links.typed<T: Path>(urls: Links, id: u32, value: T) -> Destination fails { LinkError } {
+    let (method, target) = render_typed<T>(urls, id, value, "")?
+    Destination { method, target }
+}
+
+// Only the configured public prefix is exempt from local route matching.
+// Reserve space once for that prefix, the template and a short trailer.
+priv fn render_typed<T: Path>(
+    urls: Links, id: u32, value: T, prefix: str,
+) -> (http.Method, str) fails { LinkError } {
+    let item = path_template<T>(urls, id)?
+    render_typed_tail<T>(urls, item, id, item.method, value, prefix, "", 0, 0)?
+}
+
+priv fn render_typed_tail<T: Path>(
+    urls: Links, item: Template, id: u32, method: http.Method, value: T,
+    origin: str, bound: str, at: u64, next: u64,
+) -> (http.Method, str) fails { LinkError } {
+    let size = origin.len() + bound.len() + item.pattern.len() - at + 16
+    let output = PathWriter { template: item, id, at, next, text: std.text.with_capacity(size) }
+    if !origin.is_empty() { output.text.push(origin) }
+    if !bound.is_empty() { output.text.push(bound) }
+    Path.write_path<T>(value, mut output)?
+    if output.next < item.fields.len() {
+        fail .MissingParam { id, name: item.fields[output.next].name.clone() }
+    }
+    output.text.push(item.pattern[output.at..])
+    verify_target(urls.router, method, id, output.text[origin.len()..])?
+    (method, move output.text)
+}
+
+priv fn request_template(urls: Links, req: http.Request) -> view Template from { urls } fails { LinkError } {
+    let id = req.route_id
+    let index = urls.slots.find(id) ?? fail .UnknownRoute { id }
+    let item = urls.templates[index]
+    if !registered_pattern(urls, item, req) || req.param_count.to_u64() != item.fields.len() {
+        fail .UnknownRoute { id }
+    }
+    item
+}
+
+/// Decode a previously matched request, verifying the request's ID and
+/// pattern against the reverse table before reading the first capture.
+pub fn Links.captures<T: Path>(urls: Links, req: http.Request) -> T from {} fails { LinkError } {
+    let item = request_template(urls, req)?
+    if item.pattern != pattern<T>() { fail .UnknownRoute { id: req.route_id } }
+    Path.read_path<T>(PathReader { source: .Routed(req) })?
+}
+
+/// Decode a standalone or host-scoped match without scanning its pattern
+/// once for each parameter.
+pub fn RouteInfo.captures<T: Path>(info: RouteInfo) -> T from {} fails { LinkError } {
+    if info.route.pattern != pattern<T>() { fail .UnknownRoute { id: info.route.id } }
+    Path.read_path<T>(PathReader { source: .Matched(info) })?
+}

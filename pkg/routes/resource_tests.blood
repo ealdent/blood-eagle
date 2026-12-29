@@ -1,0 +1,210 @@
+namespace routes
+
+test "action IDs are reversible across every resource subset with both update methods" {
+    let actions: Vec<Action> = [.Index, .New, .Create, .Show, .Edit, .Update, .Delete]
+    let expected: Vec<(Action, http.Method)> = [
+        (.Index, .Get), (.New, .Get), (.Create, .Post), (.Show, .Get),
+        (.Edit, .Get), (.Update, .Patch), (.Update, .Put), (.Delete, .Delete),
+    ]
+    let api = Scope { prefix: "/v1" }
+    for mask in 0u64..128u64 {
+        let enabled: Vec<Action> = []
+        let flag = 1u64
+        for action in actions {
+            if (mask & flag) != 0 { enabled.push(action) }
+            flag *= 2
+        }
+        let files = Resource {
+            first_id: 500, controller: "Files", path: "/files", only: .Some(enabled.clone()),
+        }
+        let slots = files.actions()?
+        let table = api.resources(files)?
+        assert table.len() == slots.len()
+        let seen = 0u64
+        for i in 0..expected.len() {
+            let (action, method) = expected[i]
+            let id = 500u32 + i.to_u32()
+            if !enabled.contains(action) {
+                assert slots.lookup(id).is_none() && slots.id(action).is_none()
+                continue
+            }
+            assert slots.lookup(id) == .Some((action, method))
+            assert slots.id(action, .Some(method)) == .Some(id)
+            if method != .Put { assert slots.id(action) == .Some(id) }
+            assert table[seen].id == id && table[seen].method == method
+            seen += 1
+        }
+        assert seen == slots.len()
+    }
+}
+
+test "action lookup drives verified links and distinguishes the declaration method on HEAD" {
+    let scope = Scope { prefix: "/library" }
+    let books = Resource {
+        first_id: 70, path: "/books", param: "book-id", controller: "Books", except: [.Edit, .Delete],
+    }
+    let actions = books.actions()?
+    assert actions.len() == 6
+    assert actions.id(.Index, .Some(.Head)).is_none()
+    assert actions.id(.Edit).is_none() && actions.id(.Delete).is_none()
+    assert actions.id(.Update) == .Some(75) && actions.id(.Update, .Some(.Put)) == .Some(76)
+    assert actions.lookup(69).is_none() && actions.lookup(74).is_none() && actions.lookup(78).is_none()
+    let table = scope.resources(books)?
+    let urls = links(table)?
+    let live = matcher(move table)?
+    let show = actions.id(.Show) ?? fail std.NotFound {}
+    let path = urls.path(show, [("book-id", "N & A")])?
+    assert path == "/library/books/N%20%26%20A"
+    let .Matched(current) = live.route_info(.Head, path) else { assert false; return () }
+    assert actions.lookup(current.route.id) == .Some((.Show, .Get))
+    assert current.method == .Head && current.capture<str>("book-id")? == "N & A"
+    assert (try urls.path(show, [("book-id", "new")])) is .Err(.Shadowed { id: 73, by: 71 })
+}
+
+test "singleton and upper-bound resource maps retain holes and reject synthetic parameter paths" {
+    let profile = Resource {
+        first_id: std.u32.MAX - 8, controller: "Account", path: "/account", singleton: true,
+    }
+    let slots = profile.actions()?
+    assert slots.len() == 7 && slots.id(.Index).is_none()
+    assert slots.id(.Delete) == .Some(std.u32.MAX - 1)
+    assert slots.lookup(std.u32.MAX).is_none() && slots.lookup(0).is_none()
+    assert slots.lookup(std.u32.MAX - 8).is_none() && slots.lookup(std.u32.MAX - 1) == .Some((.Delete, .Delete))
+    let scope = Scope {}
+    for param in ["id}/{extra", "id}/other/{key", "key/key", "name#end", "a?b", "id*", "book id", "x\ny"] {
+        let invalid = Resource { first_id: 1, controller: "Books", path: "/books", param: param.clone() }
+        assert (try invalid.actions()).is_err()
+        assert (try scope.member(invalid)).is_err()
+        assert (try scope.resources(invalid)).is_err()
+    }
+}
+
+test "local member keys rename only direct actions at each depth" {
+    let site = Scope {
+        prefix: "/{lang}", handler_prefix: "Library", presentation: "json",
+        through: [Pipeline { name: "reader", steps: ["locale"], services: ["Locales"] }],
+        max_body: .Some(256),
+    }
+    let shelves = Resource {
+        first_id: 100, path: "/shelves", controller: "Shelves", param: "shelf_id",
+        only: .Some([.Show, .Update]), metadata: Metadata.new([("team", "catalog")])?,
+    }
+    let books = Resource {
+        first_id: 120, path: "/books", controller: "Books", param: "book_id",
+        only: .Some([.Show]),
+    }
+    let chapters = Resource {
+        first_id: 140, path: "/chapters", controller: "Chapters", only: .Some([.Show]),
+    }
+    let table = site.resources(shelves)?
+    let shelf = site.member(shelves)?
+    let book = shelf.member(books)?
+    table.append_move(shelf.resources(books)?)
+    table.append_move(book.resources(chapters)?)
+    let catalog = site.collection(shelves)?
+    table.push(catalog.route(Route {
+        id: 90, method: .Get, pattern: "/featured", handler: "Shelves.featured", source: "featured.blood",
+    })?)
+    assert table.len() == 6
+    assert table[0].pattern == "/{lang}/shelves/{shelf_id}" && table[0].id == 103
+    assert table[1].pattern == table[0].pattern && table[1].method == .Patch
+    assert table[2].pattern == table[0].pattern && table[2].method == .Put
+    assert table[3].pattern == "/{lang}/shelves/{shelf_id}/books/{book_id}"
+    assert table[4].pattern == "/{lang}/shelves/{shelf_id}/books/{book_id}/chapters/{id}"
+    assert table[5].pattern == "/{lang}/shelves/featured"
+    for route in table {
+        assert route.metadata.get("team") is .Some(team) && team == "catalog"
+        assert route.presentation == "json" && route.max_body == .Some(256)
+        assert route.pipelines == ["reader"] && route.middleware == ["locale"] && route.services == ["Locales"]
+    }
+    let ordinary = links(table)?
+    assert ordinary.path(103, [("shelf_id", "42"), ("lang", "pt")])? == "/pt/shelves/42"
+    let parents = ordinary.with_member_key(site, shelves)?
+    let urls = parents.with_member_key(shelf, books)?
+    let live = matcher(move table)?
+    assert urls.path(103, [("lang", "pt"), ("id", "42")])? == "/pt/shelves/42"
+    for id in [105u32, 106u32] {
+        assert urls.path(id, [("lang", "pt"), ("id", "42")])? == "/pt/shelves/42"
+    }
+    let book_path = urls.path(123, [("shelf_id", "42"), ("lang", "pt"), ("id", "17")])?
+    assert book_path == "/pt/shelves/42/books/17"
+    assert (try urls.path(103, [("lang", "pt"), ("shelf_id", "42")])) is .Err(.MissingParam { name: "id", .. })
+    let top = std.json.decode<Inspection>(live.inspect(.Get, "/pt/shelves/42"))?
+    assert top.pattern == "/{lang}/shelves/{shelf_id}"
+    let target = urls.path(143, [("id", "99"), ("lang", "pt"), ("book_id", "17"), ("shelf_id", "42")])?
+    assert target == "/pt/shelves/42/books/17/chapters/99"
+    let .Matched(hit) = live.route_info(.Head, target) else { assert false; return () }
+    assert hit.route.id == 143 && hit.route.handler == "Library.Chapters.show"
+    assert hit.capture<u64>("shelf_id")? == 42 && hit.capture<u64>("book_id")? == 17
+    assert hit.capture<u64>("id")? == 99
+    let row = std.json.decode<Inspection>(live.inspect(.Get, "/pt/shelves/featured"))?
+    assert row.id == .Some(90) && row.handler == "Library.Shelves.featured" && row.source == "featured.blood"
+    assert row.pattern == "/{lang}/shelves/featured" && row.metadata.get_cloned("team") == .Some("catalog")
+    assert (try urls.path(103, [("lang", "pt"), ("id", "featured")])) is .Err(.Shadowed { id: 103, by: 90 })
+    assert site.prefix == "/{lang}" && site.metadata.entries().is_empty()
+}
+
+test "a local member key never loosens HTTP prefix checks or crosses a scope boundary" {
+    let site = Scope { prefix: "/{tenant}" }
+    let books = Resource { first_id: 10, path: "/books", controller: "Books", param: "book_slug" }
+    let table = site.resources(books)?
+    let plain = links(table)?
+    let local = plain.with_member_key(site, books, "slug")?
+    for id in [13u32, 15u32, 16u32, 17u32] {
+        assert local.path(id, [("tenant", "red"), ("slug", "a b")])? == "/red/books/a%20b"
+    }
+    assert local.path(14, [("tenant", "red"), ("slug", "a b")])? == "/red/books/a%20b/edit"
+    assert local.path(11, [("tenant", "red")])? == "/red/books/new"
+    assert local.path(12, [("tenant", "red")])? == "/red/books"
+    assert (try local.with_member_key(site, books, "next")).is_err()
+    for key in ["", "slug}/{extra", "key/key", "name#end", "a?b", "id*", "book id", "x\ny", "tenant"] {
+        let copy = links(table)?
+        assert (try copy.with_member_key(site, books, key)).is_err()
+    }
+    let wrong_scope = links(table)?
+    assert (try wrong_scope.with_member_key(Scope {}, books)).is_err()
+    let stale = links(table)?
+    books.first_id = 90
+    assert (try stale.with_member_key(site, books)).is_err()
+    books.first_id = 10
+    books.only = .Some([.Index, .New])
+    let collection_only = links(table)?
+    assert (try collection_only.with_member_key(site, books)).is_err()
+    books.only = .None
+    books.singleton = true
+    let one = site.member(books)?
+    let all = site.collection(books)?
+    assert one.prefix == "/{tenant}/books" && all.prefix == one.prefix
+    let singleton = links(site.resources(books)?)?
+    assert (try singleton.with_member_key(site, books)).is_err()
+    table.push(Route { id: 100, method: .Get, pattern: "/{tenant}/books/{slug}/pages", handler: "list" })
+    assert (try links(table)) is .Err(.AmbiguousParam { .. })
+}
+
+priv layer MemberPage(pattern: str, urls: Links): http.App {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        builder.add(.Get, pattern, 13)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let key = urls.capture<u64>(req, "id") ?? return http.Response.status(409)
+        if (try urls.capture<u64>(req, "book_id")).is_ok() { return http.Response.status(500) }
+        let here = urls.current(req, .Clear) ?? return http.Response.status(500)
+        http.Response.ok("$key").with_header("Content-Location", here.path())
+    }
+}
+
+test "a local link spelling cannot authenticate a request from an unrelated table" {
+    let scope = Scope {}
+    let books = Resource { first_id: 10, path: "/books", controller: "Books", param: "book_id", only: .Some([.Show]) }
+    let plain = links(scope.resources(books)?)?
+    let urls = plain.with_member_key(scope, books)?
+    provide { MemberPage("/books/{book_id}", urls) } {
+        let reply = http.call(.Get, "/books/98?book_id=1")
+        assert reply.status == 200 && reply.header("Content-Location") == .Some("/books/98")
+        assert std.bytes.to_str(reply.body.as_bytes())? == "98"
+    }
+    provide { MemberPage("/books/{id}", urls) } {
+        assert http.call(.Get, "/books/98").status == 409
+    }
+}

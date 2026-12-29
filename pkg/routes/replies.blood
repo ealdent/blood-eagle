@@ -1,0 +1,106 @@
+namespace routes
+
+/// Fields added to an OpenAPI response only while exporting. A response
+/// header has one wire value. Its schema uses the same scalar types as a
+/// documented request header.
+pub struct ReplyHeader {
+    pub name: str,
+    pub type_name: str = "str",
+    pub required: bool = false,
+    pub description: str = "",
+}
+
+/// One entry per route ID and status. An entry matching the operation's
+/// status can add a description or headers without repeating the body type.
+pub struct Reply {
+    pub route_id: u32,
+    pub status: u16,
+    pub description: str = "",
+    pub headers: Vec<ReplyHeader> = [],
+    pub response_type: str = "",
+}
+
+priv fn reply_index(table: [Route], replies: [Reply]) -> Map<u32, Vec<u64>> fails { DeclarationError } {
+    let entries: Map<u32, Vec<u64>> = Map.new()
+    for route in table { entries.insert(route.id, []) }
+    for i in 0..replies.len() {
+        let id = replies[i].route_id
+        if entries.get_view(id).is_none() { fail invalid("route_$id", "unknown OpenAPI response route") }
+        let slot = entries.ensure(id, [])
+        entries.push_at(slot, i)
+    }
+    entries
+}
+
+priv fn response_headers(path: str, fields: [ReplyHeader]) -> std.json.Value fails { DeclarationError } {
+    let headers = std.json.object()
+    let seen: Set<str> = Set.new()
+    for field in fields {
+        let name = std.text.lower(field.name)
+        for i in 0..name.len() {
+            if !http.is_tchar(name.byte(i)) { fail invalid(path, "invalid response header name") }
+        }
+        // OpenAPI ignores Content-Type in a response's headers object.
+        if name.is_empty() || name == "content-type" || !seen.insert(move name) {
+            fail invalid(path, "empty, reserved or duplicate response header")
+        }
+        let header = std.json.object()
+        if !field.description.is_empty() { header.push("description", string_value(field.description)) }
+        header.push("required", .Bool { value: field.required })
+        header.push("schema", schema(field.type_name))
+        headers.push(field.name, header.finish())
+    }
+    headers.finish()
+}
+
+priv fn openapi_reply(
+    path: str, status: Option<u16>, response_type: str, description: str, fields: [ReplyHeader], names: Set<str>,
+) -> std.json.Value fails { DeclarationError } {
+    let reason = "Application response"
+    if status is .Some(code) {
+        if code < 100 || code > 599 { fail invalid(path, "expected an HTTP status from 100 through 599") }
+        reason = http.reason(code)
+    }
+    let reply = std.json.object()
+    reply.push("description", string_value(if description.is_empty() { reason.clone() } else { description.clone() }))
+    if !fields.is_empty() { reply.push("headers", response_headers(path, fields)?) }
+    if !response_type.is_empty() {
+        reply.push("x-blood-type", string_value(response_type))
+        if registered_schema(response_type, names) is .Some(value) {
+            if status is .Some(code) && (code < 200 || code == 204 || code == 205 || code == 304) {
+                fail invalid(path, "bodyless response has a JSON schema")
+            }
+            reply.push("content", json_content(value))
+        }
+    }
+    reply.finish()
+}
+
+priv fn responses(route: Route, names: Set<str>, replies: [Reply], slots: Vec<u64>)
+    -> std.json.Value fails { DeclarationError } {
+    let out = std.json.object()
+    let seen: Set<u16> = Set.new()
+    let primary = false
+    let op = route.operation
+    for slot in slots {
+        let reply = replies[slot]
+        let code = reply.status
+        if !seen.insert(code) { fail invalid(route.pattern, "duplicate OpenAPI response status") }
+        let body = reply.response_type.clone()
+        if op.status == .Some(code) {
+            primary = true
+            if !op.response_type.is_empty() {
+                if !body.is_empty() && body != op.response_type {
+                    fail invalid(route.pattern, "response type differs from the operation")
+                }
+                body = op.response_type.clone()
+            }
+        }
+        out.push("$code", openapi_reply(route.pattern, .Some(code), body, reply.description, reply.headers, names)?)
+    }
+    if !primary {
+        let key = match op.status { .Some(code) => "$code", .None => "default" }
+        out.push(key, openapi_reply(route.pattern, op.status, op.response_type, "", [], names)?)
+    }
+    out.finish()
+}

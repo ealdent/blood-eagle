@@ -1,0 +1,233 @@
+namespace eagle
+
+/// How `eagle routes` presents a report. The zero value writes exactly what
+/// the command always has. Only a terminal gets styles or a heading.
+priv struct Display {
+    pretty: bool = false,
+    terminal: bool = false,
+    icons: bool = false,
+    palette: Palette = Palette {},
+    columns: u64 = 80,
+}
+
+/// SGR parameters, empty when color is off.
+priv struct Palette { red: str = "", brass: str = "" }
+
+/// These two accents come from the eagle theme in pkg/views (--be-sun and
+/// --be-brass). Both keep at least 3:1 contrast on its light and dark grounds,
+/// so there is no need to guess the terminal's background.
+priv fn palette(term: str, depth: str) -> Palette {
+    if depth == "truecolor" || depth == "24bit" { return Palette { red: "38;2;236;81;65", brass: "38;2;149;104;50" } }
+    if term.contains("256color") { return Palette { red: "38;5;167", brass: "38;5;94" } }
+    Palette { red: "31", brass: "33" }
+}
+
+priv fn terminal_columns() -> u64 needs { std.sys.Tty } {
+    // Borrow stdout for one ioctl. Releasing the handle leaves it open.
+    let fd = std.os.from_raw(1)
+    let size = try std.sys.Tty.winsize(fd)
+    let _ = std.os.into_raw(move fd)
+    match size {
+        .Ok(found) => if found.cols == 0 { 80 } else { found.cols.to_u64() },
+        .Err(_) => 80,
+    }
+}
+
+priv fn display_for(call: ApplicationCall) -> Display needs { std.sys.Env, std.sys.Stdio, std.sys.Tty } {
+    if !call.listing || call.json { return Display {} }
+    if !std.sys.Stdio.is_tty(1) { return Display { pretty: call.pretty } }
+    let term = std.sys.Env.var("TERM") ?? ""
+    let plain = term.is_empty() || term == "dumb"
+    let color = !plain && std.sys.Env.var_non_empty("NO_COLOR").is_none()
+    Display {
+        pretty: !call.table, terminal: true, icons: call.icons && !plain,
+        palette: if color { palette(term, std.sys.Env.var("COLORTERM") ?? "") } else { Palette {} },
+        columns: terminal_columns(),
+    }
+}
+
+priv fn paint(text: str, code: str) -> str {
+    if code.is_empty() || text.is_empty() { return text.clone() }
+    "\u{1b}[${code}m$text\u{1b}[0m"
+}
+
+/// Controls can drive a terminal and bidirectional overrides can reorder it.
+priv fn unsafe_char(c: u32) -> bool {
+    c < 32 || (c >= 127 && c < 160) || c == 0x061c || c == 0x200e || c == 0x200f ||
+        (c >= 0x2028 && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069)
+}
+
+/// Use JSON's own escape, so a formatted document decodes to the same values.
+priv fn visible(text: str, lines: bool = false) -> str {
+    let out = ""
+    for c in text.chars() {
+        if unsafe_char(c) && !(lines && c == '\n') {
+            out.push("\\u")
+            std.enc.push_hex(mut out, [(c / 256).to_u8(), (c % 256).to_u8()], 2)
+        } else { std.text.push_char(mut out, c) }
+    }
+    out
+}
+
+priv fn accent(colors: Palette, key: str) -> str {
+    match key {
+        "method" | "methods" | "allow" => if colors.red.is_empty() { "" } else { "1;${colors.red}" },
+        "handler" => colors.red.clone(),
+        "path" | "pattern" | "host_pattern" | "mount" | "url" => if colors.brass.is_empty() { "" } else { "1;${colors.brass}" },
+        "source" | "handler_source" | "file" => colors.brass.clone(),
+        _ => "",
+    }
+}
+
+priv fn string_end(text: str, start: u64) -> u64 {
+    let i = start + 1
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '\\' { i += 2; continue }
+        i += 1
+        if c == '"' { return i }
+    }
+    text.len()
+}
+
+/// Color values by their field name. The text itself is copied unchanged.
+priv fn highlight(text: str, colors: Palette) -> str {
+    if colors.red.is_empty() { return text.clone() }
+    let out = ""
+    let style = ""
+    let plain: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) != '"' { i += 1; continue }
+        let end = string_end(text, i)
+        out.push(text[plain..i])
+        let token = text[i..end].clone()
+        if end < text.len() && text.byte(end) == ':' {
+            style = accent(colors, text[i + 1..end - 1])
+            out.push(paint(token, "2"))
+        } else { out.push(paint(token, style)) }
+        plain = end
+        i = end
+    }
+    out.push(text[plain..text.len()])
+    out
+}
+
+/// Printed above a report on terminals only. Icons never enter the JSON.
+priv fn route_heading(title: str, view: Display) -> str {
+    let out = "${paint("Blood Eagle", accent(view.palette, "method"))}  $title\n"
+    if !view.palette.red.is_empty() {
+        for (key, label) in [("method", "METHOD"), ("path", "/path"), ("handler", "handler"), ("source", "source")] {
+            out.push(paint("${icon(view, key)}$label", accent(view.palette, key)))
+            out.push(if key == "source" { "\n" } else { "  " })
+        }
+    }
+    out.push("\n")
+    out
+}
+
+priv fn icon(view: Display, key: str) -> str {
+    if !view.icons { return "" }
+    match key { "handler" => "↳ ", "source" => "• ", _ => "" }
+}
+
+/// Keep the application's bytes unless a formatted document was requested.
+priv fn json_text(raw: str, title: str, view: Display) -> str fails { generator.Error } {
+    if !view.pretty { return raw.clone() }
+    let body = std.json.format_pretty(raw) ?? fail error("application output is not valid JSON, use --json to see it")
+    let text = highlight(visible(body, true), view.palette)
+    if view.terminal { "${route_heading(title, view)}$text\n" } else { "$text\n" }
+}
+
+priv fn report_title(call: ApplicationCall, raw: str) -> str {
+    let one = call.args.len() > 1
+    if call.args[0] == "routes.examples" { return "resource links" }
+    if call.args[0] == "transports" { return if one { "socket transport" } else { "socket transports" } }
+    if one { return "route" }
+    let rows = std.json.decode<Vec<RouteRow>>(raw) ?? return "routes"
+    count_text(rows.len(), "route")
+}
+
+priv fn write_json(raw: str, title: str, view: Display) needs { std.sys.Stdio } fails { std.sys.IoError, generator.Error } {
+    std.sys.Stdio.write_out(json_text(raw, title, view)?)?
+}
+
+priv fn write_table(text: str, view: Display) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(if view.terminal { visible(text, true) } else { text.clone() })?
+}
+
+/// Pad by display width before adding styles.
+priv fn cell(text: str, width: u64, code: str) -> str {
+    let used = std.text.str_width(text)
+    let gap = std.text.repeat(" ", if width > used { width - used } else { 0 })
+    "${paint(text, code)}$gap  "
+}
+
+/// A labeled line in a block. Icons only decorate the label.
+priv fn entry(mut out: str, view: Display, key: str, label: str, value: str) {
+    let mark = icon(view, key)
+    let gap = if view.icons && mark.is_empty() { "  " } else { "" }
+    out.push("  $mark$gap${cell(label, 10, "")}$value\n")
+}
+
+priv fn styled(value: str, view: Display, key: str) -> str {
+    paint(visible(value), accent(view.palette, key))
+}
+
+/// One declaration per block. Long values stay whole and wrap where the
+/// terminal wraps them.
+priv fn route_block(row: RouteRow, detail: bool, view: Display) -> str {
+    let out = "${styled(row.method, view, "method")}  ${styled(row_text(row), view, "path")}\n"
+    entry(mut out, view, "handler", "handler", styled(row.handler, view, "handler"))
+    entry(mut out, view, "source", "source", styled(row.source, view, "source"))
+    entry(mut out, view, "", "lane", lane(row))
+    if !detail { return out }
+    if !row.middleware.is_empty() { entry(mut out, view, "", "middleware", visible(std.text.join(row.middleware, " -> "))) }
+    if !row.services.is_empty() { entry(mut out, view, "", "services", visible(std.text.join(row.services, ", "))) }
+    for item in row.sources {
+        entry(mut out, view, "source", "stage",
+            "${visible(item.stage)}  ${styled(item.file, view, "source")}  ${visible(item.symbol)}")
+    }
+    if !row.focused_test.is_empty() { entry(mut out, view, "", "test", visible(row.focused_test)) }
+    out
+}
+
+/// Columns when every row fits the window, otherwise a block for each route.
+priv fn terminal_routes(rows: [RouteRow], detail: bool, view: Display) -> str {
+    for row in rows {
+        if row.status != 200 { return visible(route_table(rows, detail), true) }
+    }
+    let out = ""
+    let path: u64 = 4
+    let handler: u64 = 7
+    let source: u64 = 6
+    for row in rows {
+        path = std.num.max(path, std.text.str_width(visible(row_text(row))))
+        handler = std.num.max(handler, std.text.str_width(visible(row.handler)))
+        source = std.num.max(source, std.text.str_width(visible(row.source)))
+    }
+    let marks: u64 = if view.icons { 2 } else { 0 }
+    // METHOD and LANE take 7 and 6 cells. Four gaps separate the five columns.
+    if detail || 21 + path + handler + source + marks * 2 > view.columns {
+        for row in rows {
+            if !out.is_empty() { out.push("\n") }
+            out.push(route_block(row, detail, view))
+        }
+        return out
+    }
+    let indent = std.text.repeat(" ", marks)
+    out.push("${cell("METHOD", 7, "")}${cell("PATH", path, "")}$indent${cell("HANDLER", handler, "")}${cell("LANE", 6, "")}${indent}SOURCE\n")
+    for row in rows {
+        out.push(cell(visible(row.method), 7, accent(view.palette, "method")))
+        out.push(cell(visible(row_text(row)), path, accent(view.palette, "path")))
+        out.push(icon(view, "handler"))
+        out.push(cell(visible(row.handler), handler, accent(view.palette, "handler")))
+        out.push(cell(lane(row), 6, ""))
+        out.push("${icon(view, "source")}${styled(row.source, view, "source")}\n")
+    }
+    out
+}
+
+priv fn show_routes(rows: [RouteRow], detail: bool, view: Display) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(if view.terminal { terminal_routes(rows, detail, view) } else { route_table(rows, detail) })?
+}

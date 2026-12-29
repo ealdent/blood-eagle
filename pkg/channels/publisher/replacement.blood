@@ -1,0 +1,64 @@
+namespace publisher
+
+// Keep the original membership address. A new application message
+// may have another reply reference but must belong to the same join.
+// Timer delivery is a private inbox message, never a client reply.
+priv fn same_join(held: Target, to: Target) -> bool {
+    held.owner == to.owner && held.peer == to.peer &&
+        held.message.generation == to.message.generation && held.message.topic == to.message.topic &&
+        held.message.join_ref == to.message.join_ref
+}
+
+priv fn replace_pending(mut agenda: Agenda, config: Config, timer: Timer,
+    to: Target, move event: channels.Push, due: u64) -> Schedule {
+    let .Some(index) = agenda.entries.index_of_opt(timer.slot) else { return .Invalid }
+    let entries = agenda.entries.values_view_mut()
+    if entries[index].serial != timer.serial || !same_join(entries[index].to, to) { return .Invalid }
+    let bytes = size(entries[index].to).saturating_add(event.size())
+    if bytes > config.timer_bytes { return .TooLarge }
+    let retained = agenda.stats.bytes - entries[index].bytes
+    if agenda.stats.armed == std.u64.MAX || bytes > config.timer_bytes - retained { return .Full }
+    // Nothing before this point changes the previous event or deadline.
+    // The slot stays in the same ownership and verification state.
+    let next = Timer { owner: timer.owner, slot: timer.slot, serial: agenda.stats.armed + 1 }
+    entries[index].serial = next.serial
+    entries[index].bytes = bytes
+    entries[index].event = move event
+    agenda.timers.set(timer.slot, .Some(due))
+    agenda.stats.armed = next.serial
+    agenda.stats.replaced += 1
+    agenda.stats.bytes = retained + bytes
+    .Armed(next)
+}
+
+priv fn replace_at(p: Publisher, timer: Timer, to: Target, move event: channels.Push,
+    delay_ms: u64, now_ns: u64) -> Schedule {
+    let valid = valid_delay(event, delay_ms, now_ns)
+    let due = if valid { now_ns + delay_ms * 1_000_000 } else { 0u64 }
+    let (scheduled, held) = std.sync.Mutex.with<Mailbox, (Schedule, Option<std.sys.Waker>)>(p.queue, { mut box =>
+        let earliest = box.agenda.timers.next() ?? std.u64.MAX
+        let status = if !box.active { Schedule.Closed }
+            else if p.config.timers == 0 { Schedule.Disabled }
+            else if !valid || timer.owner != box.owner { Schedule.Invalid }
+            else { replace_pending(mut box.agenda, p.config, timer, to, move event, due) }
+        if !(status is .Armed(_)) {
+            box.agenda.stats.rejected = box.agenda.stats.rejected.saturating_add(1)
+        }
+        // A later deadline may cost one early poll. An earlier deadline
+        // must interrupt the old wait, even for a previously checked slot.
+        if due < earliest && status is .Armed(_) && box.wake is .Some(wake) {
+            (status, .Some(wake.share()))
+        } else { (status, .None) }
+    })
+    signal(move held)
+    scheduled
+}
+
+/// Atomically replace one pending private event and its deadline. Supply
+/// the current timer handle and a target for the same membership. An
+/// accepted change returns a fresh handle. A failure leaves an unclaimed
+/// timer untouched, including when the new event would exceed capacity.
+pub fn Publisher.replace_timer(p: Publisher, timer: Timer, to: Target,
+    move event: channels.Push, delay_ms: u64) -> Schedule needs { std.sys.Clock } {
+    replace_at(p, timer, to, move event, delay_ms, std.sys.Clock.now())
+}

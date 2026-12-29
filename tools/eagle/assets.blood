@@ -1,0 +1,121 @@
+namespace eagle
+
+priv struct PublicFiles {
+    root: str = "priv/static",
+    output: Option<str> = .None,
+    digest: assets.Options = assets.Options {},
+    clean: assets.Cleanup = assets.Cleanup {},
+    port: u16 = 4001,
+    interval: u64 = 200,
+    origins: Vec<str> = [],
+}
+
+priv fn asset_number(text: str, field: str) -> u64 fails { generator.Error } {
+    std.num.parse_u64(text) ?? fail error("expected an unsigned number for $field")
+}
+
+priv fn http_origin(value: str) -> str fails { generator.Error } {
+    let url = std.url.parse(value) ?? fail error("expected an HTTP origin")
+    if value != url.origin() || (url.scheme != "http" && url.scheme != "https") {
+        fail error("expected an HTTP origin")
+    }
+    value.clone()
+}
+
+priv fn compression_flag(mut options: assets.Options, flag: str) -> bool {
+    match flag {
+        "--no-gzip" => options.gzip = false,
+        "--zstd" => options.zstd = true,
+        "--deflate" => options.deflate = true,
+        _ => return false,
+    }
+    true
+}
+
+priv fn asset_args(args: Vec<str>) -> PublicFiles fails { generator.Error } {
+    let options = PublicFiles {}
+    let command = args[0]
+    let has_root = false
+    let has_port = false
+    let retention = false
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        if (command == "digest" || command == "digest.clean") &&
+            (arg == "-o" || arg == "--output" || arg.starts_with("--output=")) {
+            if options.output.is_some() { fail error("choose one output directory") }
+            let path = if arg.starts_with("--output=") { arg[9..].clone() } else {
+                let dir = args.get(i) ?? fail error("missing directory for $arg")
+                i += 1
+                dir.clone()
+            }
+            if path.is_empty() || path.starts_with("-") { fail error("expected a directory for --output") }
+            options.output = .Some(move path)
+            continue
+        }
+        if command == "digest" && compression_flag(mut options.digest, arg) { continue }
+        if command == "digest" && arg == "--no-vsn" { options.digest.version = false }
+        else if command == "digest" && arg == "--no-rewrite" { options.digest.rewrite = false }
+        else if command == "digest.clean" && arg == "--all" { options.clean.all = true }
+        else if command == "digest.clean" && (arg == "--age" || arg == "--keep") {
+            let value = asset_number(args.get(i) ?? "", arg)?
+            if arg == "--age" { options.clean.age_seconds = value } else { options.clean.keep = value }
+            retention = true
+            i += 1
+        } else if command == "dev" && arg == "--poll-ms" {
+            options.interval = asset_number(args.get(i) ?? "", arg)?
+            if options.interval < 10 || options.interval > 60000 { fail error("--poll-ms must be 10 to 60000") }
+            i += 1
+        } else if command == "dev" && arg == "--origin" {
+            let value = args.get(i) ?? fail error("missing value for --origin")
+            options.origins.push(http_origin(value)?)
+            i += 1
+        } else if arg.starts_with("--") || arg.is_empty() { fail error("unknown option $arg") }
+        else if !has_root { options.root = arg.clone(); has_root = true }
+        else if !has_port && command == "dev" {
+            let port = asset_number(arg, "port")?
+            if port == 0 || port > 65535 { fail error("port must be 1 to 65535") }
+            options.port = port.to_u16()
+            has_port = true
+        } else { fail error("unexpected argument $arg") }
+    }
+    if command == "digest.clean" && options.output is .Some(path) {
+        if has_root { fail error("choose a cleanup path or --output") }
+        options.root = path.clone()
+    }
+    if options.clean.all && retention { fail error("choose --all or a retention policy") }
+    options
+}
+
+priv fn public_files(args: Vec<str>) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.tasks.Tasks
+} fails { generator.Error, std.sys.IoError } {
+    let opts = asset_args(args)?
+    if args[0] == "digest" {
+        let output = opts.output ?? opts.root.clone()
+        let manifest = assets.digest_to(opts.root, output, opts.digest) catch {
+            std.sys.IoError { kind, path } => fail error("$path ${kind.message()}"),
+            assets.Error.OverlappingRoots => fail error("separate asset roots cannot contain each other"),
+            err => fail error("cannot digest ${opts.root} into $output: ${std.text.show(err)}"),
+        }
+        std.sys.Stdio.write_out("Digested ${manifest.latest.len()} assets in $output\n")?
+        return
+    }
+    if args[0] == "digest.clean" {
+        let count = assets.clean(opts.root, opts.clean) catch {
+            std.sys.IoError { kind, path } => fail error("$path ${kind.message()}"),
+            err => fail error("cannot clean ${opts.root}: ${std.text.show(err)}"),
+        }
+        std.sys.Stdio.write_out("Removed $count digest entries from ${opts.root}\n")?
+        return
+    }
+    let server = devserver.Options { root: opts.root.clone(), poll_ms: opts.interval }
+    if !opts.origins.is_empty() { server.origins = opts.origins.clone() }
+    std.sys.Stdio.write_out("Watching ${opts.root} on http://127.0.0.1:${opts.port}\n")?
+    devserver.serve(opts.port, server) catch {
+        std.sys.IoError { kind, path } => fail error("$path ${kind.message()}"),
+        assets.Error.InvalidRoot => fail error("expected a public directory at ${opts.root}"),
+        _ => fail error("development server failed to start"),
+    }
+}

@@ -1,0 +1,80 @@
+namespace outbox
+
+/// A database row contains immutable job input and independently writable
+/// scheduling columns. Use scalar SQL types on both supported databases.
+@derive(sql.Row)
+priv struct Row {
+    id: i64,
+    job_key: str,
+    request: str,
+    status: str,
+    active: i64,
+    attempts: i64,
+    started: i64,
+    due: i64,
+}
+
+/// Hold reviews in one contiguous index range. The strict prune cutoff
+/// can never include this value, including for a pre-review pruner.
+/// Store the actual review time in the status tag until resolution.
+priv const NEVER: i64 = 9223372036854775807i64
+
+priv fn label(job: durable.Job) -> str {
+    match job.state {
+        .Pending => "pending", .Running => "running", .Completed => "completed",
+        .Delivering => "delivering", .Review => "review:${job.at}",
+        .Cancelled => "cancelled", .Expired => "expired", .Exhausted => "exhausted",
+    }
+}
+
+priv fn active(state: durable.State) -> i64 {
+    if state == .Pending || state == .Running || state == .Delivering { 1 } else { 0 }
+}
+
+priv fn check_time(n: u64) fails { durable.Error } {
+    if n > 9223372036854775807u64 { fail durable.Error.Invalid }
+}
+
+priv fn validate(request: durable.Request) fails { durable.Error } {
+    if !request.is_valid() || request.key.contains("\0") { fail durable.Error.Invalid }
+    check_time(request.available)?
+    check_time(request.deadline)?
+}
+
+priv fn decode(row: Row) -> durable.Job fails { durable.Error } {
+    if row.id <= 0 || row.attempts < 0 || row.started < 0 || row.due < 0 { fail durable.Error.Storage }
+    let at = row.due.to_u64()
+    let state: durable.State = if row.status.starts_with("review:") {
+        if row.due != NEVER { fail durable.Error.Storage }
+        at = std.num.parse_u64(row.status[7..row.status.len()]) ?? fail durable.Error.Storage
+        if at > NEVER.to_u64() || row.status != "review:$at" { fail durable.Error.Storage }
+        .Review
+    } else { match row.status {
+        "pending" => .Pending, "running" => .Running, "completed" => .Completed,
+        "delivering" => .Delivering,
+        "cancelled" => .Cancelled, "expired" => .Expired, "exhausted" => .Exhausted,
+        _ => fail durable.Error.Storage,
+    } }
+    if active(state) != row.active { fail durable.Error.Storage }
+    let request = std.json.decode<durable.Request>(row.request) ?? fail durable.Error.Storage
+    validate(request) ?? fail durable.Error.Storage
+    if request.key != row.job_key { fail durable.Error.Storage }
+    let job = durable.Job {
+        id: row.id.to_u64(), request, state,
+        attempts: row.attempts.to_u64(), started: row.started.to_u64(), at,
+    }
+    if !job.is_valid() { fail durable.Error.Storage }
+    move job
+}
+
+priv fn change(queue: Queue, job: durable.Job) needs { sql.Db } fails { sql.Error, durable.Error } {
+    check_time(job.at)?
+    let due = if job.state == .Review { NEVER } else { job.at.to_i64() }
+    let n = sql"""
+        UPDATE eagle_outbox_jobs
+        SET status=${label(job)}, active=${active(job.state)}, attempts=${job.attempts.to_i64()},
+            started=${job.started.to_i64()}, due=$due
+        WHERE id=${job.id.to_i64()} AND namespace=${queue.name}
+        """.exec()?
+    if n != 1 { fail durable.Error.Storage }
+}

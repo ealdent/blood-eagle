@@ -1,0 +1,65 @@
+namespace endpoint
+
+priv fn fixture() -> (Bound, Control) needs { std.sys.Net, std.tasks.Tasks }
+    fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, InvalidLimits, ProfileError } {
+    bind(http.ServerConfig { port: 0 }, revisions(), variants(), Limits { workers: 1, max_in_flight: 2 })?
+}
+
+test "staging an application before serving, closing it and retaining a health probe" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (server, control) = fixture()?
+        let probe = control.probe()
+        defer probe.release()
+        assert !probe.ready() && !control.status().listening && control.status().port > 0
+        let address = control.server_info()
+        assert address == probe.server_info() && address == server.server_info()
+        assert address.port() == control.status().port && !address.is_unix()
+        control.set_ready(true)
+        assert !probe.ready()
+        assert (try control.activate("missing")) == .Err(ProfileError.UnknownProfile("missing"))
+        assert (try control.activate("normal")) == .Ok(0)
+        assert (try control.activate("paused")) == .Ok(1)
+        assert (try control.activate("paused")) == .Ok(1)
+        assert control.status().profile == "paused" && control.status().requested == 1
+        server.close()
+        assert control.status().done && !control.status().ready && control.wait_timeout(0)
+        assert (try control.activate("normal")) == .Err(ProfileError.Stopped)
+        control.release()
+        assert !probe.ready() && probe.server_info() == address
+    }
+}
+
+priv layer StopImmediately: Manager {
+    fn supervise() fails { std.sys.IoError, ProfileError } { fail ProfileError.Stopped }
+}
+
+test "an application management error stops the listener and joins workers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Silent, Example, StopImmediately } {
+        let (server, control) = fixture()?
+        defer control.release()
+        let failed = try {
+            server.run_managed()?
+            false
+        } catch {
+            ProfileError.Stopped => true,
+            _ => ?,
+        }
+        assert failed && control.status().done
+    }
+}
+
+test "a stopped listener cannot be reactivated even before entering the signal loop" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Silent, Example } {
+        let watcher = std.sys.Signals.open([.Hup])?
+        defer watcher.close() ?? ()
+        let (server, control) = fixture()?
+        defer control.release()
+        control.shutdown()
+        control.shutdown()
+        control.set_ready(true)
+        assert !control.status().ready && control.status().stopping
+        assert (try control.activate("normal")) == .Err(ProfileError.Stopped)
+        server.run_on_signals(watcher)?
+        assert control.status().done && control.wait_timeout(0)
+    }
+}

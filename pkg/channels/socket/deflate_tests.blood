@@ -1,0 +1,107 @@
+namespace socket
+
+test "deflate negotiation grants only an independent 32 KiB server window" {
+    let config = Deflate {}
+    let reset = "$RESPONSE_EXTENSION\r\n"
+    assert config.accept("permessage-deflate") == .Some(reset.clone())
+    assert config.accept("other,permessage-deflate; client_max_window_bits") == .Some(reset.clone())
+    assert config.accept("permessage-deflate; client_no_context_takeover; client_max_window_bits=8; server_no_context_takeover") == .Some(reset.clone())
+    assert config.accept("permessage-deflate; server_max_window_bits=\"15\"") == .Some("$RESPONSE_EXTENSION; server_max_window_bits=15\r\n")
+    assert config.accept("permessage-deflate; server_max_window_bits=14, permessage-deflate") == .Some(reset.clone())
+    for suffix in ["", "unknown", "server_max_window_bits", "server_max_window_bits=14",
+        "client_max_window_bits=08", "client_max_window_bits=\"16\"", "client_no_context_takeover=1",
+        "client_max_window_bits; client_max_window_bits=10", "server_no_context_takeover; server_no_context_takeover"] {
+        assert config.accept("permessage-deflate; $suffix").is_none()
+    }
+    assert config.accept("x; v=\"a, permessage-deflate, b\"").is_none()
+    assert !valid_deflate(Deflate { wire_bytes: 0 })
+    assert !valid_deflate(Deflate { max_blocks: 0 })
+    assert !valid_deflate(Deflate { decoded_bytes: 0 })
+    assert !valid_deflate(Deflate { outbound_bytes: 1 })
+    assert valid_deflate(Deflate { outbound_bytes: 0 })
+}
+
+priv fn decode_deflate(bytes: [u8], binary: bool = false, config: Deflate = Deflate {}) -> Event {
+    let body: Vec<u8> = []
+    body.push_bytes(bytes)
+    inflate_event(channels.Packet { binary: true, bytes: move body }, binary, 64, config)
+}
+
+test "RFC 7692 Hello vectors accept partial, complete and multiple blocks" {
+    for event in [decode_deflate(b"\xf2H\xcd\xc9\xc9\x07\x00"),
+        decode_deflate(b"\xf3H\xcd\xc9\xc9\x07\x00\x00"),
+        decode_deflate(b"\xf2H\x05\x00\x00\x00\xff\xff\xca\xc9\xc9\x07\x00")] {
+        let .Data(packet) = event else { assert false; return }
+        assert !packet.binary && std.bytes.to_str(packet.bytes)? == "Hello"
+    }
+    let .Data(empty) = decode_deflate([0]) else { assert false; return }
+    assert empty.bytes.is_empty()
+    let .Data(binary) = decode_deflate([250,15,0], true) else { assert false; return }
+    assert binary.binary && binary.bytes == [255]
+    assert decode_deflate([250,15,0]) is .Reject(1007)
+    assert decode_deflate([]) is .Reject(1007)
+    assert decode_deflate([7]) is .Reject(1007)
+    assert decode_deflate(b"\xf3H\xcd\xc9\xc9\x07\x00") is .Reject(1007)
+    assert decode_deflate(b"\xf2H\xcd\xc9\xc9\x07\x00", false, Deflate { wire_bytes: 6 }) is .Reject(1009)
+    assert decode_deflate(b"\xf2H\xcd\xc9\xc9\x07\x00", false, Deflate { decoded_bytes: 4 }) is .Reject(1009)
+    assert decode_deflate(b"\x00\x00\x00\xff\xff\x00\x00\x00\xff\xff\x00", false, Deflate { max_blocks: 1 }) is .Reject(1008)
+}
+
+test "RSV1 stays on the first data frame through split reads and control traffic" {
+    let state = Fragments.new()
+    let config = Deflate {}
+    let start = fragment(false, 1, [242,72])
+    start.set(0, 65)
+    assert state.step(start, 64).event is .Reject(1002)
+    let partial = std.bytes.Bytes.new()
+    partial.push_bytes(start.view_range(0, 4))
+    assert config.decode(mut state, mut partial, 0, 64, 4).event is .More
+    assert partial.byte(0) == 65
+    assert config.decode(mut state, mut start, 0, 64, 4).event is .Continue
+    assert start.byte(0) == 65 && state.inflating == .Some(false)
+    let ping = fragment(true, 9, "test")
+    assert config.decode(mut state, mut ping, 0, 64, 4).event is .Ping(_)
+    let last = fragment(true, 0, [205,201,201,7,0])
+    let final = config.decode(mut state, mut last, 0, 64, 4)
+    let .Data(packet) = final.event else { assert false; return }
+    assert !packet.binary && std.bytes.to_str(packet.bytes)? == "Hello"
+    assert state.inflating.is_none()
+    ping.set(0, 201)
+    assert config.decode(mut state, mut ping, 0, 64, 4).event is .Reject(1002)
+}
+
+test "custom transports can encode negotiated packets beside ordinary frames" {
+    let config = Deflate { min_bytes: 128 }
+    let rx_only = Deflate { outbound_bytes: 0 }
+    let invalid = Deflate { max_blocks: 0 }
+    assert invalid.accept("permessage-deflate").is_none()
+    let state = Fragments.new()
+    let rx = fragment(true, 1, "hi")
+    let prefix = fragment(true, 2, "test")
+    let at = prefix.len()
+    prefix.push_bytes(rx)
+    assert invalid.decode(mut state, mut rx, 0, 64).event is .Reject(1002)
+    let plain = config.decode(mut state, mut prefix, at, 64)
+    assert plain.consumed == rx.len()
+    let .Data(text) = plain.event else { assert false; return }
+    assert !text.binary && std.bytes.to_str(text.bytes)? == "hi"
+    for binary in [true, false] {
+        let tx = std.bytes.Bytes.new()
+        let packet = channels.Packet { binary, bytes: Vec.filled<u8>(512, 65) }
+        config.append(mut tx, text)
+        let offset = tx.len()
+        assert offset == 4 && tx.byte(0) == 129
+        config.append(mut tx, packet)
+        assert tx.byte(offset) == if binary { 194 } else { 193 }
+        assert tx.len() < 64
+        tx.set(offset, 130)
+        let .Frame { frame, consumed } = http.ws_decode_frame(tx.view_range(offset, tx.len()), 1024)
+            else { assert false; return }
+        assert consumed == tx.len() - offset
+        assert inflate_message(move frame.payload, 512, config)? == packet.bytes
+        tx.clear()
+        rx_only.append(mut tx, packet)
+        assert tx.byte(0) == if binary { 130 } else { 129 }
+        assert tx.len() == 516
+    }
+}

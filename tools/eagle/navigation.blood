@@ -1,0 +1,390 @@
+namespace eagle
+
+/// The project still owns dispatch. Translate CLI options to the stable
+/// application commands and keep JSON as the default output.
+priv struct ApplicationCall {
+    binary: str = "",
+    args: Vec<str> = [],
+    listing: bool = false,
+    table: bool = false,
+    json: bool = false,
+    pretty: bool = false,
+    icons: bool = true,
+    locations: bool = false,
+    path: Option<PathRequest> = .None,
+    check: bool = false,
+    cases: str = "",
+    tests: bool = false,
+    preview: bool = false,
+}
+
+priv fn route_path(target: str) -> str fails { generator.Error } {
+    if target.starts_with("/") {
+        let end = std.num.min(target.find("?") ?? target.len(), target.find("#") ?? target.len())
+        return target[0..end].clone()
+    }
+    let invalid = "expected an absolute path or HTTP(S) URL without credentials"
+    let url = std.url.parse_view(target) ?? fail error(invalid)
+    if !std.text.eq_ignore_ascii_case(url.scheme, "https") && !std.text.eq_ignore_ascii_case(url.scheme, "http") {
+        fail error(invalid)
+    }
+    if url.host.len() == 0 || url.userinfo.len() != 0 { fail error(invalid) }
+    url.path.to_owned()
+}
+
+priv fn application_call(args: Vec<str>) -> ApplicationCall fails { generator.Error } {
+    let mode = args[0]
+    if mode == "path" { return path_call(args)? }
+    let listing = mode == "routes"
+    let transport = false
+    let explain = false
+    let capacity = false
+    let call = ApplicationCall { listing, tests: mode == "test" }
+    let method: Option<str> = .None
+    let target: Option<str> = .None
+    let origin: Option<str> = .None
+    let i: u64 = 1
+    if call.tests {
+        if args.len() <= i || args[i] != "--route" { fail error("test accepts --route METHOD PATH") }
+        i += 1
+    }
+    if mode == "inspect" || call.tests {
+        if args.len() < i + 2 { fail error("expected METHOD PATH") }
+        method = .Some(args[i].clone())
+        target = .Some(args[i + 1].clone())
+        i += 2
+    }
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if flag == "--table" && !call.table && (listing || mode == "inspect") {
+            call.table = true
+            continue
+        }
+        if flag == "--json" && listing && !call.json {
+            call.json = true
+            continue
+        }
+        if flag == "--pretty" && listing && !call.pretty {
+            call.pretty = true
+            continue
+        }
+        if flag == "--no-icons" && listing && call.icons {
+            call.icons = false
+            continue
+        }
+        if flag == "--transport" && !transport && (listing || mode == "inspect") {
+            transport = true
+            continue
+        }
+        if flag == "--locations" && !call.locations && (listing || mode == "inspect") {
+            call.locations = true
+            continue
+        }
+        if flag == "--capacity" && mode == "inspect" && !capacity {
+            capacity = true
+            continue
+        }
+        if flag == "--explain" && mode == "config" && !explain {
+            explain = true
+            continue
+        }
+        if flag == "--check" && listing && !call.check {
+            call.check = true
+            continue
+        }
+        if flag == "--dry-run" && call.tests && !call.preview {
+            call.preview = true
+            continue
+        }
+        let value = args.get(i) ?? fail error("missing option value")
+        if value.is_empty() || value.starts_with("--") { fail error("missing option value") }
+        if flag == "--app" && call.binary.is_empty() { call.binary = value.clone() }
+        else if flag == "--examples" && listing && origin.is_none() {
+            let _ = routes.Origin.parse(value) ?? fail error("--examples needs an HTTP(S) origin without a path or credentials")
+            origin = .Some(value.clone())
+        }
+        else if flag == "--cases" && listing && call.cases.is_empty() { call.cases = value.clone() }
+        else if flag == "--method" && listing && method.is_none() { method = .Some(value.clone()) }
+        else if flag == "--info" && listing && target.is_none() { target = .Some(value.clone()) }
+        else { fail error("unexpected or repeated option") }
+        i += 1
+    }
+    if (call.json && call.pretty) || (call.table && (call.json || call.pretty)) {
+        fail error("choose one of --table, --json or --pretty")
+    }
+    if origin is .Some(base) {
+        if transport || call.locations || call.check || !call.cases.is_empty() || method.is_some() || target.is_some() {
+            fail error("--examples accepts only output options and --app")
+        }
+        call.args = ["routes.examples", base]
+        return call
+    }
+    if capacity && (transport || call.locations) { fail error("--capacity cannot use --locations or --transport") }
+    if transport && (call.locations || call.check) { fail error("--transport cannot use --locations or --check") }
+    if call.locations && target.is_none() { fail error("--locations needs an individual route") }
+    if !call.cases.is_empty() && !call.check { fail error("--cases requires --check") }
+    if call.check && target.is_some() { fail error("--check inspects the entire inventory") }
+    if target is .Some(path) {
+        let verb = std.text.ascii_upper_str(method ?? "GET")
+        let allowed: Vec<str> = ["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "HEAD", "TRACE", "CONNECT", "QUERY"]
+        if !allowed.contains(verb) && !(transport && verb == "WS") { fail error("invalid HTTP method") }
+        call.args = [if transport { "transports" } else if capacity { "inspect.capacity" } else { "inspect" }, verb, route_path(path)?]
+    } else {
+        if method.is_some() { fail error("--method requires --info") }
+        call.args = [if transport { "transports" } else if mode == "server" { "serve" }
+            else if explain { "config.explain" } else { mode.clone() }]
+    }
+    call
+}
+
+@derive(std.Json)
+priv struct ResourceURL { helper: str, id: u32, method: str, url: str }
+
+priv fn example_table(text: str) -> str fails { generator.Error } {
+    let rows = std.json.decode<Vec<ResourceURL>>(text) ?? fail error("invalid resource URL examples")
+    let width: u64 = 6
+    for row in rows { width = std.num.max(width, row.helper.len()) }
+    let out = "ID    METHOD  "
+    out.push(column("HELPER", width))
+    out.push("URL\n")
+    for row in rows {
+        out.push(column("${row.id}", 4))
+        out.push(column(row.method, 6))
+        out.push(column(row.helper, width))
+        out.push(row.url)
+        out.push("\n")
+    }
+    out
+}
+
+@derive(std.Json)
+priv struct RouteTrace {
+    stage: str,
+    file: str,
+    symbol: str,
+}
+
+@derive(std.Json)
+priv struct RouteRow {
+    status: u16,
+    method: str,
+    id: Option<u32> = .None,
+    max_body: Option<u64> = .None,
+    encoded_params: bool = false,
+    host_pattern: str = "",
+    pattern: str = "",
+    handler: str = "",
+    source: str = "",
+    sources: Vec<RouteTrace> = [],
+    inline_handler: bool = false,
+    focused_test: str = "",
+    allow: str = "",
+    middleware: Vec<str> = [],
+    services: Vec<str> = [],
+}
+
+priv fn row_text(row: RouteRow) -> str {
+    if row.host_pattern.is_empty() { return row.pattern.clone() }
+    "${row.host_pattern}${row.pattern}"
+}
+
+priv fn lane(row: RouteRow) -> str { if row.inline_handler { "inline" } else { "worker" } }
+
+priv fn column(value: str, width: u64) -> str {
+    let gap = if width > value.len() { width - value.len() } else { 0 }
+    let padding = std.text.repeat(" ", gap + 2)
+    "$value$padding"
+}
+
+priv fn route_table(rows: [RouteRow], detail: bool) -> str {
+    let path: u64 = 4
+    let handler: u64 = 7
+    for row in rows {
+        path = std.num.max(path, std.num.min(64, row_text(row).len()))
+        handler = std.num.max(handler, std.num.min(36, row.handler.len()))
+    }
+    let out = ""
+    out.push(column("METHOD", 7))
+    out.push(column("PATH", path))
+    out.push(column("HANDLER", handler))
+    out.push("LANE    SOURCE\n")
+    for row in rows {
+        if row.status != 200 {
+            let allow = if row.allow.is_empty() { "" } else { "  Allow  ${row.allow}" }
+            return "${row.status}  ${row.method}$allow\n"
+        }
+        out.push(column(row.method, 7))
+        out.push(column(row_text(row), path))
+        out.push(column(row.handler, handler))
+        out.push(column(lane(row), 6))
+        out.push(row.source)
+        out.push("\n")
+        if detail {
+            if !row.middleware.is_empty() {
+                let steps = std.text.join(row.middleware, " -> ")
+                out.push("Middleware  $steps\n")
+            }
+            if !row.services.is_empty() {
+                let services = std.text.join(row.services, ", ")
+                out.push("Services    $services\n")
+            }
+            for item in row.sources {
+                out.push("Stage       ${item.stage}  ${item.file}  ${item.symbol}\n")
+            }
+            if !row.focused_test.is_empty() { out.push("Test        ${row.focused_test}\n") }
+        }
+    }
+    out
+}
+
+/// Socket verbs describe a protocol, without HTTP status codes or worker lanes.
+@derive(std.Json)
+priv struct TransportRow {
+    result: str, method: str, transport: str, mount: str, pattern: str,
+    methods: Vec<str>, source: str, handler: str, handler_source: str,
+}
+
+priv fn transport_table(rows: [TransportRow]) -> str {
+    let width: u64 = 4
+    let names: u64 = 5
+    for row in rows {
+        width = std.num.max(width, std.num.min(64, row.pattern.len()))
+        names = std.num.max(names, std.num.min(64, row.mount.len()))
+    }
+    let out = column("VERB", 7)
+    out.push(column("PATH", width))
+    out.push(column("TRANSPORT", 9))
+    out.push(column("MOUNT", names))
+    out.push("HANDLER  MOUNT FILE  HANDLER FILE\n")
+    for row in rows {
+        if row.result == "unmatched" { return "unmatched  ${row.method}\n" }
+        out.push(column(row.method, 7))
+        out.push(column(row.pattern, width))
+        out.push(column(row.transport, 9))
+        out.push(column(row.mount, names))
+        out.push("${row.handler}  ${row.source}  ${row.handler_source}\n")
+        if row.result != "match" {
+            let verbs = std.text.join(row.methods, ", ")
+            out.push("${row.result}  Transport verbs  $verbs\n")
+        }
+    }
+    out
+}
+
+/// A hint selects local tests. It cannot name the executable, arbitrary
+/// flags or absolute paths. Never pass inspection output through a shell.
+priv fn focus_path(path: str) -> bool {
+    if path.len() > 256 { return false }
+    for part in std.text.split(path, "/") {
+        if part.is_empty() || part.starts_with(".") || part.starts_with("-") { return false }
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' && c != '.' { return false }
+        }
+    }
+    true
+}
+
+priv fn focus_filter(text: str) -> str fails { generator.Error } {
+    let invalid = "unsupported focused test filter"
+    if text.is_empty() || text.len() > 256 { fail error(invalid) }
+    let quote = text.byte(0)
+    let filter = if quote == '\'' || quote == '"' {
+        if text.len() < 3 || text.byte(text.len() - 1) != quote { fail error(invalid) }
+        text[1..text.len() - 1].clone()
+    } else { text.clone() }
+    if filter.starts_with("-") || filter.starts_with(" ") || filter.ends_with(" ") { fail error(invalid) }
+    for i in 0..filter.len() {
+        let c = filter.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' && c != ' ' && c != '.' { fail error(invalid) }
+    }
+    filter
+}
+
+priv fn focus_command(row: RouteRow) -> Vec<str> fails { generator.Error } {
+    if row.status != 200 { fail error("route inspection returned HTTP ${row.status}") }
+    let hint = row.focused_test
+    if hint.is_empty() { fail error("route has no focused test hint") }
+    let args: Vec<str> = ["test"]
+    let prefix = "blood test "
+    if !hint.starts_with(prefix) {
+        args.push("-k")
+        args.push(focus_filter(hint)?)
+        return args
+    }
+    let tail = hint[prefix.len()..hint.len()].clone()
+    if !tail.starts_with("-k ") {
+        let end = tail.find(" ") ?? tail.len()
+        let path = tail[0..end].clone()
+        if !focus_path(path) { fail error("unsupported focused test path") }
+        args.push(path)
+        if end == tail.len() { return args }
+        tail = tail[end + 1..tail.len()].clone()
+    }
+    if !tail.starts_with("-k ") { fail error("unsupported focused test hint") }
+    args.push("-k")
+    args.push(focus_filter(tail[3..tail.len()].clone())?)
+    args
+}
+
+priv fn inspect_application(binary: str, call: ApplicationCall, examples: [RouteCase], view: Display) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Stdio
+} fails { std.sys.IoError, generator.Error } {
+    let cmd = std.sys.command(binary)
+    cmd.args = call.args.clone()
+    cmd.stderr = .Inherit
+    let result = std.sys.Process.run_status(cmd)?
+    match result.status {
+        .Code { code } => if code != 0 {
+            // Passing JSON through also shows whatever a failing app printed.
+            if view.pretty && !call.check && !call.locations { write_table(result.stdout, view)? }
+            return code
+        },
+        .Signal { .. } | .Unknown => return 1,
+    }
+    // Checks and source locations build their own reports below.
+    if view.pretty && !call.check && !call.locations {
+        write_json(result.stdout, report_title(call, result.stdout), view)?
+        return 0
+    }
+    if call.args[0] == "inspect.capacity" {
+        std.sys.Stdio.write_out(capacity_table(result.stdout)?)?
+        return 0
+    }
+    if call.args[0] == "routes.examples" {
+        write_table(example_table(result.stdout)?, view)?
+        return 0
+    }
+    if call.args[0] == "transports" {
+        let rows: Vec<TransportRow> = if call.args.len() == 1 {
+            std.json.decode<Vec<TransportRow>>(result.stdout) ?? fail error("invalid transport inventory")
+        } else {
+            let item = std.json.decode<TransportRow>(result.stdout) ?? fail error("invalid transport description")
+            [item]
+        }
+        write_table(transport_table(rows), view)?
+        return 0
+    }
+    if call.args[0] == "routes" {
+        let rows = std.json.decode<Vec<RouteRow>>(result.stdout) ?? fail error("invalid route inventory")
+        if call.path is .Some(request) { return show_path(request, rows)? }
+        if call.check { return check_application(rows, call.table, examples, view)? }
+        show_routes(rows, false, view)?
+        return 0
+    }
+    let row = std.json.decode<RouteRow>(result.stdout) ?? fail error("invalid route description")
+    if call.tests {
+        let args = focus_command(row)?
+        if call.preview {
+            let preview: Vec<str> = ["blood"]
+            preview.append_move(move args)
+            std.sys.Stdio.write_out("${std.json.encode(preview)}\n")?
+            return 0
+        }
+        return child("blood", move args, false)?
+    }
+    if call.locations { return show_locations(row, result.stdout, call.table, view)? }
+    show_routes([row], true, view)?
+    0
+}

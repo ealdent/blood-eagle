@@ -1,0 +1,128 @@
+namespace routes
+
+priv fn form_query(source: str, sort: bool = true) -> FormQuery fails { std.json.Bad, FormQueryError } {
+    FormQuery.encode(std.json.decode<std.json.Value>(source)?, sort)?
+}
+
+test "verified form queries sort complete encoded pairs while keeping literal delimiters as data" {
+    let source = "{\"scope\":{\"tag\":[\"z\",\"a\",\"a\"],\"min\":1.10,\"in stock\":true},\"q\":\"café +&?#=[]*~%20\",\"before\":null,\"a&b\":false}"
+    let sorted = form_query(source)?
+    assert sorted.as_str() ==
+        "a%26b=false&before=&q=caf%C3%A9+%2B%26%3F%23%3D%5B%5D%2A~%2520&scope[in+stock]=true&scope[min]=1.10&scope[tag][]=a&scope[tag][]=a&scope[tag][]=z"
+    let ordered = form_query(source, false)?
+    assert ordered.as_str() ==
+        "scope[tag][]=z&scope[tag][]=a&scope[tag][]=a&scope[min]=1.10&scope[in+stock]=true&q=caf%C3%A9+%2B%26%3F%23%3D%5B%5D%2A~%2520&before=&a%26b=false"
+    assert form_query("{\"x\":[\" \",\"A\",\"+\",\"#\"]}")?.as_str() == "x[]=%23&x[]=%2B&x[]=+&x[]=A"
+    assert form_query("{\"x\":{},\"y\":[]}")?.as_str() == ""
+    let pairs = http.parse_query_pairs(sorted.as_str().to_owned())?
+    assert pairs[0].0 == "a&b" && pairs[0].1 == "false" && pairs[1].1 == ""
+    assert pairs[2].1 == "café +&?#=[]*~%20"
+    assert pairs[3].0 == "scope[in stock]" && pairs[7].0 == "scope[tag][]"
+}
+
+test "one encoded query may be shared across exact verified links, forwarded mounts and configured hosts" {
+    let query = form_query("{\"filters\":{\"author\":\"A+B Smith\"}}")?
+    let plain = links(link_table())?
+    let params: Vec<(str, str)> = [param<u64>("id", 42)]
+    let want = "/books/42?filters[author]=A%2BB+Smith#first%20page"
+    assert plain.path_query(90, params, query, "first page")? == want
+    assert plain.url_query(Origin.parse("https://books.test")?, 90, params, query, "first page")? ==
+        "https://books.test$want"
+    assert plain.path_query(7, [], form_query("{}")?, "cover")? == "/books/featured#cover"
+    assert (try plain.path_query(90, [("id", "featured")], query)) is .Err(.Shadowed { id: 90, by: 7 })
+    let table = Scope {}.forward(Forward { first_id: 20, path: "/store", handler: "catalog", methods: [.Get] })?
+    let outer = links(table)?
+    let mounted = outer.forward(20, [], plain.destination(90, params)?)?
+    assert mounted.path_query(query, "first page") == "/store$want"
+    let sites = hosts([Host { pattern: "*.shop.test", table }])?
+    let exposed = sites.links([SiteOrigin {
+        name: "main", origin: Origin.parse("https://main.shop.test")?, host_pattern: "*.shop.test",
+    }])?
+    assert exposed.url_query("main", 20, [], query)? == "https://main.shop.test/store?filters[author]=A%2BB+Smith"
+    assert exposed.forward_url_query("main", 20, [], plain.destination(90, params)?, query, "first page")? ==
+        "https://main.shop.test/store$want"
+    let missing: Option<str> = try exposed.url_query("other", 20, [], query)
+    assert missing.is_none()
+}
+
+priv fn query_object(keys: Vec<str>, values: Vec<std.json.Value>) -> std.json.Value {
+    let names = std.buf.new<str>()
+    let leaves = std.buf.new<std.json.Value>()
+    for key in keys { names.push(key.clone()) }
+    for item in values { leaves.push(item.clone()) }
+    .Object { keys: names, values: leaves }
+}
+
+test "form queries reject ambiguous keys and non-scalar list entries without reflecting values" {
+    let empty = std.json.decode<std.json.Value>("[]")?
+    assert (try FormQuery.encode(empty)) is .Err(.ExpectedObject)
+    for bad in ["{\"\":1}", "{\"a]\":null}", "{\"x\":{\"y[z]\":0}}"] {
+        let value = std.json.decode<std.json.Value>(bad)?
+        assert (try FormQuery.encode(value)) is .Err(.InvalidKey)
+    }
+    for bad in ["{\"a\":[[1]]}", "{\"rows\":[{\"key\":2}]}"] {
+        let value = std.json.decode<std.json.Value>(bad)?
+        assert (try FormQuery.encode(value)) is .Err(.InvalidShape)
+    }
+    let malformed = query_object(["pi"], [.Number { value: std.json.Number { text: "1&private=2" } }])
+    assert (try FormQuery.encode(malformed)) is .Err(.InvalidShape)
+    let duplicate = query_object(["a", "a"], [.Null, .Null])
+    assert (try FormQuery.encode(duplicate)) is .Err(.DuplicateKey)
+    let mismatched = query_object(["a"], [])
+    assert (try FormQuery.encode(mismatched)) is .Err(.InvalidShape)
+}
+
+test "form query limits include bracket bytes, empty containers, repeated pairs and escaped output" {
+    let name = std.text.repeat("x", 254)
+    let legal = query_object([name.clone()], [std.json.decode<std.json.Value>("[null]")?])
+    assert FormQuery.encode(legal)?.as_str().len() == 257
+    let extra = query_object(["x$name"], [std.json.decode<std.json.Value>("[null]")?])
+    assert (try FormQuery.encode(extra)) is .Err(.NameTooLong)
+    let value = std.text.repeat("t", 65534)
+    let large = query_object(["q"], [.Str { value }])
+    assert FormQuery.encode(large)?.as_str().len() == 65536
+    let wide = query_object(["q"], [.Str { value: std.text.repeat("+", 21845) }])
+    assert (try FormQuery.encode(wide)) is .Err(.TooLarge)
+    let fields = std.text.repeat("null,", 255)
+    let maximum = "{\"q\":[$fields 0]}"
+    assert form_query(maximum)?.as_str().len() == 256 * 5
+    let over = std.json.decode<std.json.Value>("{\"q\":[$fields 0],\"r\":{}}")?
+    assert (try FormQuery.encode(over)) is .Err(.TooManyFields)
+    let left = std.text.repeat("{\"k\":", 17)
+    let right = std.text.repeat("}", 17)
+    assert form_query("${left}1$right")?.as_str().ends_with("=1")
+    let deep = std.json.decode<std.json.Value>("{\"root\":${left}1$right}")?
+    assert (try FormQuery.encode(deep)) is .Err(.TooDeep)
+}
+
+test "sorted offsets cover the last byte of a maximum-size query and preserve duplicate list values" {
+    let data = query_object(["z", "a"], [.Str { value: std.text.repeat("v", 65531) }, .Null])
+    let sorted = FormQuery.encode(data)?
+    assert sorted.as_str().len() == 65536 && sorted.as_str().starts_with("a=&z=") && sorted.as_str().ends_with("v")
+    let ordered = FormQuery.encode(data, false)?
+    assert ordered.as_str().len() == 65536 && ordered.as_str().ends_with("v&a=")
+    let keys: Vec<str> = ["z", "A", "room", "a+b", "0", "a b", "α", "a", "aa", "_"]
+    for shift in 0..keys.len() {
+        let values: Vec<std.json.Value> = []
+        let names: Vec<str> = []
+        for i in 0..keys.len() {
+            names.push(keys[(i + shift) % keys.len()].clone())
+            values.push(std.json.decode<std.json.Value>(r#"["x"," x","x","&"]"#)?)
+        }
+        let tree = query_object(names, values)
+        let raw = FormQuery.encode(tree, false)?
+        let pieces: Vec<str> = []
+        let encoded = raw.as_str().to_owned()
+        for piece in encoded.split("&") { pieces.push(piece.clone()) }
+        pieces.sort()
+        let want = ""
+        for i in 0..pieces.len() {
+            if i > 0 { want.push("&") }
+            want.push(pieces[i])
+        }
+        assert FormQuery.encode(tree)?.as_str() == want
+        let repeated = names[1].clone()
+        names[0] = move repeated
+        assert (try FormQuery.encode(query_object(names, values))) is .Err(.DuplicateKey)
+    }
+}

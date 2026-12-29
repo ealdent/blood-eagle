@@ -1,0 +1,166 @@
+namespace generator
+
+test "scoped Pulse events and the listener serialize grant reads before trying the account lock" {
+    let app = Project { name: "desk" }
+    let accounts = saved(extend(app, feature("auth", ["Accounts", "User", "users"])?)?)?
+    let page = feature("pulse", ["Library", "Book", "books", "title"])?
+    page.options = ["javascript", "phoenix", "scope"]
+    let plan = extend(accounts, page)?
+    let socket = find_text(plan, "user_socket.blood")?
+    assert socket.contains("grants.with_mutex { mut known =>\n            let result = accounts.try_with_mutex")
+    assert socket.contains("SocketSessions.resume(token,")
+    let body = find_text(plan, "registry.blood")?
+    assert body.contains("SocketLookup(accounts, socket_reads)")
+    assert body.contains("new_mutex(SocketGrants {})")
+    // Account changes have to settle the verified grants before returning.
+    assert body.contains("auth.Memory(accounts), SocketAccounts(socket_reads), ")
+    assert body.contains("let actor = match socket_worker_grant(ctx, identity)")
+    assert !body.contains("auth.Accounts.resume(identity,")
+
+    // An existing scoped socket owns the older, subject-only service.
+    let older = accounts.clone()
+    older.features.push(Feature { kind: "socket", model: "User", options: ["routed", "scope"] })
+    older.validate()?
+    let upgrade = extend(older, page)?
+    let legacy = find_text(upgrade, "registry.blood")?
+    assert legacy.contains("SocketLookup(accounts)") && !legacy.contains("socket_reads")
+    assert legacy.contains("let actor = auth.Accounts.resume(identity,")
+    assert find_text(upgrade, "socket_worker.blood")?.contains("auth.Accounts.resume(token,")
+    assert !find_text(upgrade, "socket_worker_tests.blood")?.contains("check_busy_worker")
+    assert (try find_text(upgrade, "user_socket.blood")).is_err()
+
+    // One with session_reads alone shares an empty lock and has no SocketAccounts.
+    let shared = accounts.clone()
+    shared.features.push(Feature { kind: "socket", model: "User", options: ["routed", "scope", "session_reads"] })
+    shared.validate()?
+    let kept = extend(shared, page)?
+    let wiring = find_text(kept, "registry.blood")?
+    assert wiring.contains("SocketLookup(accounts, socket_reads)") && wiring.contains("new_mutex(())")
+    assert !wiring.contains("SocketAccounts") && !wiring.contains("SocketGrants")
+    let checks = find_text(kept, "socket_worker_tests.blood")?
+    assert checks.contains("let reads = std.sync.Shared.new_mutex(())") && !checks.contains("SocketGrants")
+    let invalid = accounts.clone()
+    invalid.features.push(Feature { kind: "socket", model: "User", options: ["routed", "scope", "session_grants"] })
+    assert (try invalid.validate()).is_err()
+}
+
+test "choose the stock Pulse client explicitly and keep a native form" {
+    let p = Project { name: "desk" }
+    let f = feature("pulse", ["Library", "Book", "books", "title"])?
+    let bad: Vec<Vec<str>> = [["phoenix"], ["javascript", "phoenix", "phoenix"], ["javascript", "pages", "phoenix"]]
+    for invalid in bad {
+        f.options = invalid.clone()
+        assert (try extend(p, f)).is_err()
+    }
+    f.options = ["javascript", "phoenix"]
+    let plan = extend(p, f)?
+    let app = saved(plan)?
+    assert channel_workers(app) && worker_limits(app) && routed_socket(app)
+    assert contains_kind(app, "assets") && !pushes_updates(app)
+    let pages = find_text(plan, "books_pulse.blood")?
+    assert pages.contains("phx-submit=\"refresh\"") && pages.contains("state.protect(")
+    assert pages.contains("phxview.Pages<PulseCursor>") && pages.contains("LibraryBookStore.list(page.after)")
+    assert !pages.contains("@slot@") && !pages.contains("pulse.Registry")
+    let client = find_text(plan, "books_client.blood")?
+    assert client.contains("new LiveSocket(") && client.contains("params: { name: \"pulse\" }")
+    assert !client.contains("client.channel(") && !client.contains("PulseRoot")
+    assert find_text(plan, "pulse_client/package-lock.json")?.contains("phoenix_live_view")
+    assert find_text(plan, "package.blood")?.contains("pkg/pulse/phoenix")
+    let report = outline(app, "Book")?
+    let item = report.features[report.features.len() - 1]
+    assert item.page_topic == "lv:eagle-180-*" && item.sources.contains("PULSE_CLIENT.md")
+    let registry = find_text(plan, "registry.blood")?
+    assert registry.contains(item.page_topic)
+    assert registry.contains("provide { PulseSocket, PulseWorker }") && registry.contains("pages.leave(root, id)")
+    assert registry.contains("cids_destroyed") && registry.contains("pulse_worker_config()")
+
+    // Reuse the same socket, worker code and client files. Give each
+    // page a separate registry and preserve the first page's route IDs.
+    let second = feature("pulse", ["Catalog", "Note", "notes", "name"])?
+    second.options = ["javascript", "phoenix", "push"]
+    let more = extend(app, second)?
+    let second_app = saved(more)?
+    assert pushes_updates(second_app)
+    assert (try find_text(more, "pulse_client/package.json")).is_err()
+    assert (try find_text(more, "socket_worker.blood")).is_err()
+    let both = find_text(more, "registry.blood")?
+    assert both.contains(item.page_topic) && both.contains("PulseRooms(sender, pulse_book, pulse_note)")
+    assert find_text(more, "notes_client.blood")?.contains("client.channel(\"pulse/note\"")
+    assert find_text(more, "package.blood")?.contains("pkg/channels/publisher")
+}
+
+test "LiveSocket validation hooks expose one matching set of public fields" {
+    let f = feature("pulse", ["Library", "Book", "books", "title:unique", "notes:optional", "pin:redact"])?
+    f.options = ["javascript", "forms", "validate_on_change", "phoenix", "push"]
+    let plan = extend(Project { name: "desk" }, f)?
+    let forms = find_text(plan, "books_pulse_forms.blood")?
+    let client = find_text(plan, "books_client.blood")?
+    let router = find_text(plan, "registry.blood")?
+    assert forms.contains("let fields: Vec<str> = [\"title\",\"notes\"]")
+    assert forms.contains("event.value.len() != 2") && forms.contains("!page.creating && page.editing.is_none()")
+    assert client.contains("[\"title\",\"notes\"], 300, checkField)") && client.contains("hook.pushEvent(\"validate\"")
+    assert !client.contains("\"pin\"")
+    assert router.contains("return pages.query(root, ctx.peer") && router.contains("book_pulse_validate(event, mounted.state())")
+}
+
+test "bookmarks map GETs and LiveSocket history to the same connected selection" {
+    let p = Project { name: "desk" }
+    let f = feature("pulse", ["Library", "Book", "books", "title", "pin:redact"])?
+    f.options = ["javascript", "forms", "pages", "phoenix"]
+    let plan = extend(p, f)?
+    let list = find_text(plan, "books_pulse.blood")?
+    let forms = find_text(plan, "books_pulse_forms.blood")?
+    assert list.contains("cursor = book_select_panel(cursor, path, query)?")
+    assert list.contains("book_bookmark(page, input.path)") && list.contains("book_visit(target, page, previous, ctx)")
+    assert list.contains("data-phx-link=\"patch\"") && forms.contains("Back to books")
+    assert !forms.contains("@table_words@") && !forms.contains("data-live-click=") && !forms.contains("phx-click=")
+    assert forms.contains("book_pulse_id(path[") && forms.contains("next.showing = .Some(id)")
+    assert forms.contains("pulse.Command.navigate(address, .Replace)") && forms.contains("page.back")
+    assert !forms.contains("<dt>Pin</dt>") && !forms.contains("@back_arg@")
+    let registry = find_text(plan, "registry.blood")?
+    assert registry.contains("pulse_events(true)") && registry.contains("events.push(\"live_patch\")")
+
+    // Sharing the worker pool does not add patch links to a second list.
+    let other = feature("pulse", ["Library", "Note", "notes", "name"])?
+    other.options = ["javascript", "phoenix"]
+    let changed = extend(saved(plan)?, other)?
+    assert find_text(changed, "registry.blood")?.contains("pulse_events(false)")
+    assert !find_text(changed, "notes_pulse.blood")?.contains("data-phx-link=")
+}
+
+test "connected editors keep selection and the draft revision separate from row refreshes" {
+    let p = Project { name: "desk", id_type: "uuidv7" }
+    let f = feature("pulse", ["Library", "Book", "books", "title:unique", "pin:redact"])?
+    f.options = ["javascript", "forms", "phoenix", "push"]
+    let plan = extend(p, f)?
+    let list = find_text(plan, "books_pulse.blood")?
+    assert list.contains("cursor.after.text()")
+    assert list.contains("phx-click=\"edit\"") && list.contains("form[phx-submit=delete]")
+    assert list.contains("frame.reuse(previous, \"editor\")") && list.contains("book_edit_page(event, page, previous, ctx)")
+    let forms = find_text(plan, "books_pulse_forms.blood")?
+    assert forms.contains("phx-click=\"new\"") && forms.contains("name=\"_pulse_revision\"")
+    assert forms.contains("page.draft_revision") && forms.contains("book_pulse_write(event.name, page.editing, form, draft)")
+    assert !forms.contains("data-live-click=") && !forms.contains("@key@")
+    assert find_text(plan, "books_client.blood")?.contains("phx:eagle:announce")
+}
+
+test "a connected Pulse list upgrades existing socket wiring and rejects incompatible privacy" {
+    let p = Project { name: "desk" }
+    let channel = saved(extend(p, feature("channel", ["Room"])?)?)?
+    let f = feature("pulse", ["Library", "Book", "books", "title"])?
+    f.options = ["javascript", "phoenix"]
+    let plan = extend(channel, f)?
+    let app = saved(plan)?
+    assert !channel_workers(channel) && channel_workers(app)
+    assert find_text(plan, "registry.blood")?.contains("room_event(id, identity, message)")
+    assert (try find_text(plan, "user_socket.blood")).is_err()
+    let broken = app.clone()
+    for i in 0..broken.features.len() {
+        if broken.features[i].kind == "socket" { broken.features[i].options = ["routed"] }
+    }
+    assert (try broken.validate()).is_err()
+    let account = feature("auth", ["Accounts", "User", "users"])?
+    let auth = saved(extend(channel, account)?)?
+    f.options.push("scope")
+    assert (try extend(auth, f)).is_err()
+}

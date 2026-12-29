@@ -1,0 +1,144 @@
+namespace generator
+
+test "resource examples use enabled route constructors and preserve old entry points" {
+    let app = Project { name: "desk", id_type: "uuidv7" }
+    let book = feature("html", ["Library", "Book", "books", "title"])?
+    book.actions = ["index", "show"]
+    let after = saved(extend(app, book)?)?
+    let code = registry(after)
+    assert entry_text(after).contains("routes.examples") && code.contains("BookHtmlRoute.key(")
+    assert code.contains("BookHtmlRoute.Show") && code.contains("BookHtmlRoute.Page")
+    assert !code.contains("BookHtmlRoute.Create") && !code.contains("@sample@") && !code.contains("@type@")
+    assert code.contains("route.to_url(links, origin)") && code.contains("route.to_path(links)")
+    let prior = after.clone()
+    prior.runtime = 1
+    assert !registry(prior).contains("resource_urls(") && !entry_text(prior).contains("routes.examples")
+}
+
+test "new startup diagnostics leave the earlier application and registry templates intact" {
+    let app = Project { name: "desk" }
+    assert app.runtime == 3 && entry_text(app).contains("@derive(Copy, std.Json)")
+    let old = Project { name: "desk", runtime: 1 }
+    assert !entry_text(old).contains("@derive(Copy, std.Json)")
+    assert entry_text(old).contains("response_ms: Option<u64>")
+    let book = feature("html", ["Library", "Book", "books", "title"])?
+    let earlier = saved(extend(old, book)?)?
+    assert earlier.runtime == 1
+    assert registry(earlier).contains("_ => startup_failed(\"cannot open or migrate database\")")
+    let current = extend(app, book)?
+    let startup = find_text(current, "registry.blood")?
+    assert startup.contains("_ => { std.sys.Stdio.eprintln(\"cannot open or migrate database\"); 1 }")
+    assert !startup.contains("@database_error@") && !startup.contains(r#"$message"#)
+    let action = find_text(current, "books_html.blood")?
+    assert action.contains("controller.action<u16>") && action.contains("Failure.Missing => .Err(404)")
+    assert (try project(Project { name: "other", runtime: 4 })).is_err()
+}
+
+test "runtime configuration reports only the installed services and preserves the application main" {
+    let p = Project { name: "shop" }
+    let bare = registry(p)
+    assert bare.contains("if mode == \"config.explain\"")
+    assert bare.contains("let inputs: Vec<RuntimeInput>")
+    assert bare.contains("runtime_input(\"BLOOD_WORKERS\"")
+    assert !bare.contains("BLOOD_TLS_KEY") && !bare.contains("BLOOD_VITALS_EMAIL")
+    assert !bare.contains("BLOOD_DB_PATH") && !bare.contains("BLOOD_DB_WORKERS")
+    assert !bare.contains("@tasks@") && bare.contains("tls: false, channels: false")
+    let web = saved(extend(p, feature("auth", ["Accounts", "User", "users"])?)?)?
+    let protected = saved(extend(web, feature("vitals", [])?)?)?
+    let with_socket = saved(extend(protected, feature("socket", [])?)?)?
+    let plan = extend(with_socket, feature("https", [])?)?
+    let code = find_text(plan, "registry.blood")?
+    assert code.contains("tls: true, channels: true")
+    assert code.contains("runtime_input(\"BLOOD_TLS_KEY\", .None, \"required\")")
+    assert code.contains("runtime_input(\"BLOOD_VITALS_EMAIL\", .None, \"disabled\")")
+    assert code.contains("runtime_input(\"BLOOD_SESSION_KEY\", .None, \"generated\")")
+    assert !code.contains("BLOOD_AUTH_PATH")
+    for edit in plan.edits { assert !edit.path.ends_with("main.blood") }
+    assert !registry(Project { name: "old", runtime: 0 }).contains("config.explain")
+}
+
+test "connection details remain hidden while pool sizes are visible in a PostgreSQL project" {
+    let p = Project { name: "shop", database: "postgres", database_workers: .Some(3) }
+    let plan = extend(p, feature("json", ["Library", "Book", "books", "title"])?)?
+    let code = find_text(plan, "registry.blood")?
+    assert code.contains("runtime_input(\"BLOOD_DB_WORKERS\", .Some(cfg.database_workers)")
+    assert code.contains("runtime_input(\"BLOOD_DATABASE_URL\", .None, \"required\")")
+    assert !code.contains("runtime_input(\"BLOOD_DB_PATH\"")
+    assert code.contains("std.sys.Dns, std.sys.TlsRoots")
+    assert !code.contains("@tasks@")
+}
+
+test "transport inspection is an explicit upgrade with no new package or re-created socket" {
+    let root = Project { name: "messenger" }
+    assert !entry_text(root).contains("socket_inspection")
+    let first = extend(root, feature("socket", ["User"])?)?
+    let app = saved(first)?
+    assert !mounted_socket(app)
+    assert !find_text(first, "registry.blood")?.contains("socket_mounts")
+    assert (try find_text(first, "main.blood")).is_err()
+    let request = Feature { kind: "socket", model: "User", options: ["mounts"] }
+    let installed = extend(app, request)?
+    let ready = saved(installed)?
+    assert mounted_socket(ready) && ready.features.len() == app.features.len()
+    assert package_text(ready) == package_text(app)
+    assert find_text(installed, "socket_mounts.blood")?.contains(r#"socket.Mount.at("main", "/socket")"#)
+    assert find_text(installed, "main.blood")?.contains(r#"if mode == "transports""#)
+    for edit in installed.edits {
+        assert edit.path != "user_socket.blood" && edit.path != "package.blood"
+        if edit.path == "main.blood" { assert edit.previous == .Some(entry_text(app)) }
+        if edit.path == "registry.blood" { assert edit.previous == .Some(registry(app)) }
+    }
+    assert (try extend(ready, request)).is_err()
+    let summary = outline(ready)?
+    assert summary.features[0].sources.contains("socket_mounts.blood")
+    assert summary.features[0].root.is_empty()
+    let rooms = extend(ready, deferred("channel", ["Room"])?)?
+    assert mounted_socket(saved(rooms)?)
+    assert (try find_text(rooms, "socket_mounts.blood")).is_err()
+    assert (try find_text(rooms, "main.blood")).is_err()
+    let code = find_text(rooms, "registry.blood")?
+    assert code.contains("paths.resolve(") && code.contains("let options = mounted_options(")
+    assert code.contains("socket.Paths.compile(socket_mounts())")
+    assert !code.contains("found.params") && !code.contains("@handler@")
+}
+
+test "workspace mounts keep the socket scope, worker budgets and application sources" {
+    let web = Project { name: "messenger", layout: "workspace" }
+    let accounts = saved(extend(web, default_accounts()?)?)?
+    let request = Feature { kind: "socket", model: "Reader", options: ["worker", "mounts"] }
+    let installed = extend(accounts, request)?
+    let app = saved(installed)?
+    assert mounted_socket(app) && scoped_socket(app) && routed_socket(app)
+    assert channel_workers(app) && worker_limits(app)
+    let code = find_text(installed, "apps/messenger/registry.blood")?
+    assert code.contains("apps/messenger/socket_mounts.blood")
+    assert code.contains("apps/messenger/reader_socket.blood")
+    assert code.contains("reader_socket_connect") && code.contains("channels.Guard, SocketSessions")
+    assert find_text(installed, "apps/messenger/main.blood")?.contains("socket_inspection")
+    assert (try extend_with(app, request, Reuse { no_scope: true })).is_err()
+    let ordinary = saved(extend(web, feature("socket", [])?)?)?
+    let site = saved(extend(ordinary, default_accounts()?)?)?
+    let attach = Feature { kind: "socket", model: "User", options: ["mounts"] }
+    assert (try extend(site, attach)).is_err()
+    let enabled = saved(extend_with(site, attach, Reuse { no_scope: true })?)?
+    assert !scoped_socket(enabled) && mounted_socket(enabled)
+}
+
+test "mount requests preserve ledger validation and compose a single main edit" {
+    let root = Project { name: "messenger" }
+    let first = feature("socket", [])?
+    let request = Feature { kind: "socket", model: "User", options: ["mounts"] }
+    let steps: Vec<Addition> = [Addition { feature: first.clone() }, Addition { feature: request.clone() }]
+    let compiled = batch(root, steps, true)?
+    assert mounted_socket(saved(compiled.plan)?)
+    assert find_text(compiled.plan, "main.blood")?.contains("socket_inspection")
+    let existing = saved(extend(root, first)?)?
+    let other = request.clone()
+    other.model = "Other"
+    assert (try extend(existing, other)).is_err()
+    let duplicate = request.clone()
+    duplicate.options.push("mounts")
+    assert (try extend(existing, duplicate)).is_err()
+    assert (try extend(Project { name: "old", runtime: 0 }, request)).is_err()
+    assert (try extend(root, Feature { kind: "channel", model: "Room", options: ["mounts"] })).is_err()
+}

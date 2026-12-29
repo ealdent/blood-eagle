@@ -1,0 +1,126 @@
+namespace channels
+
+test "the owner and reader validate independent presence limits" {
+    let selected = PresenceWatch { topics: ["room:1"] }
+    selected.validate()?
+    assert (try selected.validate(5)).err() == .Some(.Topics)
+    assert (try PresenceWatch { topics: ["room", "room"] }.validate()).err() == .Some(.Topics)
+    assert (try PresenceWatch { topics: ["room"], messages: 0 }.validate()).err() == .Some(.Messages)
+    assert (try PresenceWatch { topics: ["room"], bytes: 0 }.validate()).err() == .Some(.Bytes)
+    assert (try PresenceWatch { topics: ["room"], state_bytes: 1 }.validate()).err() == .Some(.StateBytes)
+    let box = PresenceInbox.new(selected)?
+    defer box.release()
+    assert box.receive(30_001) is .Invalid
+    assert box.receive(1) is .Empty
+    box.close()
+    box.close()
+    assert box.receive() is .Closed
+    assert box.stats().closed && !box.stats().reading
+}
+
+test "a slow presence reader keeps the admitted prefix and one current snapshot per busy topic" {
+    let config = PresenceWatch { topics: ["room:1", "room:2"] }
+    let reader = config.clone()
+    reader.messages = 1
+    let box = PresenceInbox.new(reader)?
+    defer box.release()
+    slow_reader(box, config)?
+}
+
+priv fn slow_reader(box: PresenceInbox, config: PresenceWatch) fails { Access } {
+    provide { Rooms, EnqueuePresence(box) } {
+        let h = Hub.new(Limits {})
+        assert h.watch_presence(config)
+        let a = h.connect(Connect { target: "reader" })?
+        let b = h.connect(Connect { target: "guest" })?
+        let c = h.connect(Connect { target: "reader" })?
+        assert h.receive(a, JOIN_ROOM, false) == .Accepted
+        assert h.receive(b, JOIN_OTHER, false) == .Accepted
+        assert h.receive(c, JOIN_ROOM, false) == .Accepted
+        h.flush_presence()
+        assert h.disconnect(b)
+        assert h.receive(a, r#"["1","2","room:1","away",{}]"#, false) == .Accepted
+        h.flush_presence()
+        let full = box.stats()
+        assert full.pending == 1 && full.resets == 2 && full.coalesced == 4
+        let expected = h.presence_state("room:1")
+        assert full.reset_bytes == wire_size(expected) + 2
+        PresenceHandler.stop()
+        assert box.stats().closed
+        let .Change(first) = box.receive() else { assert false; return }
+        assert first.topic == "room:1" && first.source == .Local
+        assert first.diff.joins.get_view("reader") is .Some(first_group) && first_group.metas.len() == 1
+        let .Resync { topic, current } = box.receive() else { assert false; return }
+        assert topic == "room:2" && current is .Some(empty) && empty.is_empty()
+        let .Resync { topic: name, current: groups } = box.receive() else { assert false; return }
+        assert name == "room:1" && groups is .Some(room) && std.json.encode(room) == std.json.encode(expected)
+        assert box.receive(50) is .Closed
+        let drained = box.stats()
+        assert drained.pending == 0 && drained.bytes == 0 && drained.resets == 0 && drained.reset_bytes == 0
+        assert h.disconnect(a) && h.disconnect(c)
+        h.flush_presence()
+        assert box.receive() is .Closed
+    }
+}
+
+test "an unavailable presence snapshot forces a replacement before more deltas" {
+    let config = PresenceWatch { topics: ["room:1", "room:2"] }
+    let box = PresenceInbox.new(PresenceWatch { topics: ["room:1"], messages: 1, state_bytes: 2 })?
+    defer box.release()
+    restore_reader(box, config)?
+}
+
+priv fn restore_reader(box: PresenceInbox, config: PresenceWatch) fails { Access } {
+    provide { Rooms, EnqueuePresence(box) } {
+        let h = Hub.new(Limits {})
+        assert h.watch_presence(config)
+        let a = h.connect(Connect { target: "reader" })?
+        assert h.receive(a, JOIN_OTHER, false) == .Accepted
+        h.flush_presence()
+        assert box.receive() is .Empty
+        assert h.receive(a, JOIN_ROOM, false) == .Accepted
+        assert h.receive(a, r#"["1","2","room:1","away",{}]"#, false) == .Accepted
+        h.flush_presence()
+        assert box.receive() is .Change(_)
+        assert box.receive() is .Resync { topic: _, current: .None }
+        assert h.receive(a, r#"["1","3","room:1","away",{}]"#, false) == .Accepted
+        h.flush_presence()
+        assert box.receive() is .Resync { topic: _, current: .None }
+        assert h.disconnect(a)
+        h.flush_presence()
+        assert box.receive() is .Resync { topic: _, current: .Some(empty) } && empty.is_empty()
+        let b = h.connect(Connect { target: "reader" })?
+        assert h.receive(b, JOIN_ROOM, false) == .Accepted
+        h.flush_presence()
+        assert box.receive() is .Change(_)
+        assert box.stats().accepted == 2 && box.stats().coalesced == 3
+    }
+}
+
+test "a byte limit can coalesce into a pending owner resync without exceeding the topic budget" {
+    let box = PresenceInbox.new(PresenceWatch { topics: ["room:1"], bytes: 1 })?
+    defer box.release()
+    resync_reader(box)?
+}
+
+priv fn resync_reader(box: PresenceInbox) fails { Access } {
+    provide { Rooms, EnqueuePresence(box) } {
+        let h = Hub.new(Limits {})
+        assert h.watch_presence(PresenceWatch { topics: ["room:1"], messages: 1 })
+        let a = h.connect(Connect { target: "reader" })?
+        let b = h.connect(Connect { target: "guest" })?
+        assert h.receive(a, JOIN_ROOM, false) == .Accepted
+        assert h.receive(b, JOIN_ROOM, false) == .Accepted
+        h.flush_presence()
+        assert box.stats().resyncs == 1 && box.stats().resets == 1
+        assert h.disconnect(b)
+        h.flush_presence()
+        assert box.stats().coalesced == 1 && box.stats().bytes == 0
+        let .Resync { topic, current } = box.receive() else { assert false; return }
+        assert topic == "room:1" && current is .Some(state) && state.len() == 1 && state.contains("reader")
+        assert h.disconnect(a)
+        h.flush_presence()
+        assert box.receive() is .Resync { topic: _, current: .Some(room) } && room.is_empty()
+        assert box.stats().accepted == 0 && box.stats().reset_bytes == 0
+    }
+}

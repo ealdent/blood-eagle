@@ -1,0 +1,75 @@
+namespace queries
+
+@derive(sql.Table, Eq, Show)
+@sql.Table(name: "articles")
+priv struct Article {
+    @sql.Table(pk: true, column: "article_id") priv id: i64,
+    priv owner: i64,
+    priv title: str,
+    priv year: Option<i64>,
+}
+
+priv fn fields() -> Vec<Field> {
+    [
+        Field { name: "id", column: "article_id", kind: .Integer, sortable: true, allow: [.Equal, .AnyOf, .Above] },
+        Field { name: "title", kind: .Text, sortable: true, allow: [.Equal, .Different, .AnyOf] },
+        Field { name: "date", column: "year", kind: .Integer, sortable: true, allow: [.AtLeast, .AtMost, .Missing, .Present] },
+    ]
+}
+
+priv fn schema() -> Source fails { Error } { source<Article>(fields())? }
+
+priv fn fixture() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(Article.create_table_sql(.Sqlite))?
+    sql.exec_script("INSERT INTO articles VALUES (1,7,'a',2001),(2,7,'a',2001),(3,7,'z',2000),(4,7,'b',NULL),(5,7,'a',NULL),(6,9,'z',2001),(7,9,'other',NULL),(8,8,'r',2002)")?
+}
+
+priv fn value(row: Article, field: str) -> sql.Val {
+    match field {
+        "date" => if row.year is .Some(year) { sql.int(year) } else { sql.null() },
+        "title" => sql.text(row.title),
+        "id" => sql.int(row.id),
+        _ => sql.null(),
+    }
+}
+
+test "all page sizes keep ties and nulls in the requested order within an owner" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        fixture()?
+        let set = schema()?
+        let options: Vec<Sort> = [Sort { field: "date", direction: .Desc }, Sort { field: "title" }]
+        let effective = set.ordering(options)?
+        assert effective.len() == 3 && effective[2].field == "id"
+        for size in 1u64..7u64 {
+            let seen: Vec<i64> = []
+            let window = Window { take: size, order: options.clone() }
+            for _ in 0..6 {
+                let found = set.read<Article>(sql"owner = ${7i64}", [], window, { row, field => value(row, field) })?
+                assert !found.entries.is_empty() && found.entries.len() <= size
+                for row in found.entries { seen.push(row.id) }
+                if found.next is .Some(next) { window.after = next.clone() } else { break }
+            }
+            assert seen == [1, 2, 3, 5, 4]
+        }
+    }
+}
+
+test "filter values stay bound and scope disjunctions cannot escape the filters" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        fixture()?
+        let set = schema()?
+        let visible = sql"owner = ${7i64} OR owner = ${8i64}"
+        let any = Filter { field: "title", op: .AnyOf, values: [sql.text("a"), sql.text("other")] }
+        let filters = [any, compare("date", .AtLeast, sql.int(2001))]
+        let count = set.count(visible, filters)?
+        assert count.scalar<i64>()? == 2
+        assert set.exists(visible, [Filter { field: "id", op: .AnyOf }])?.scalar<i64>()? == 0
+        let missing = Filter { field: "date", op: .Missing }
+        assert set.count(visible, [missing])?.scalar<i64>()? == 2
+        let statement = set.page(visible, [compare("title", .Equal, sql.text("River's account"))], Window { take: 1 })?
+        let (pg, arguments) = statement.build(.Postgres)?
+        assert !pg.contains("River") && pg.contains("$4")
+        assert arguments == [sql.int(7), sql.int(8), sql.text("River's account"), sql.int(2)]
+        assert statement.query_as<Article>()?.is_empty()
+    }
+}

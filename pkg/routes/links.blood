@@ -1,0 +1,384 @@
+namespace routes
+
+/// Validated application origin. Choose it from configuration, independently
+/// of a request's Host header.
+pub struct Origin { priv text: str }
+
+@derive(Copy, Eq, Show)
+pub struct InvalidOrigin {}
+
+priv fn scheme_end(raw: str) -> u64 fails { InvalidOrigin } {
+    if raw.starts_with("https://") { return 8 }
+    if raw.starts_with("http://") { return 7 }
+    fail InvalidOrigin {}
+}
+
+priv fn check_authority(raw: str, start: u64, end: u64) fails { InvalidOrigin } {
+    if end <= start { fail InvalidOrigin {} }
+    let names = http.HostRouterBuilder.new().compile()
+    if names.select_host(.None, raw[start..end]) is .InvalidHost { fail InvalidOrigin {} }
+}
+
+/// Accept http(s)://host[:port] with an optional final slash. Use the HTTP
+/// router's own authority validation, including bracketed IPv6 and port bounds.
+pub fn Origin.parse(raw: str) -> Origin fails { InvalidOrigin } {
+    let start = scheme_end(raw)?
+    let end = if raw.ends_with("/") { raw.len() - 1 } else { raw.len() }
+    check_authority(raw, start, end)?
+    let text: view str = raw[0..end]
+    Origin { text: text.to_owned() }
+}
+
+/// Diagnostics include declared field names and IDs, never submitted values.
+@derive(Eq, Show)
+pub enum LinkError {
+    UnknownRoute { id: u32 },
+    MissingParam { id: u32, name: str },
+    DuplicateParam { id: u32, name: str },
+    ExtraParam { id: u32 },
+    InvalidParam { id: u32, name: str },
+    Unroutable { id: u32 },
+    Shadowed { id: u32, by: u32 },
+}
+
+priv struct Field {
+    name: str,
+    start: u64,
+    end: u64,
+    wildcard: bool,
+}
+
+priv struct Template {
+    method: http.Method,
+    pattern: str,
+    fields: Vec<Field>,
+    encoding: http.ParamEncoding,
+    forward: bool = false,
+    local_key: bool = false,
+}
+
+/// A compiled table for generating paths and parsing named parameters.
+/// Construct once alongside the HTTP router and reuse for every request.
+pub struct Links {
+    priv router: http.Router,
+    priv slots: Index,
+    priv templates: Vec<Template>,
+}
+
+priv fn invalid_literal(pattern: str) -> bool {
+    if pattern.starts_with("//") { return true }
+    for i in 0..pattern.len() {
+        let b = pattern.byte(i)
+        if b == '[' || b == ']' || b == '^' || b == '|' { return true }
+        if b <= 32 || b >= 127 || b == '?' || b == '#' || b == '\\' || b == '"' || b == '<' || b == '>' || b == 96 {
+            return true
+        }
+    }
+    for segment in pattern.split("/") {
+        if segment == "." || segment == ".." { return true }
+        if segment.contains("%") {
+            let decoded = ""
+            std.url.decode_segment(segment, mut decoded) ?? return true
+            for i in 0..decoded.len() {
+                let byte = decoded.byte(i)
+                if byte < 32 || byte == 127 { return true }
+            }
+            if decoded == "." || decoded == ".." || decoded.contains("/") || decoded.contains("\\") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Called after native compilation has checked brace and wildcard grammar.
+priv fn template(route: Route) -> Template {
+    let fields: Vec<Field> = []
+    let at: u64 = 0
+    while at < route.pattern.len() {
+        let field = next_field(route.pattern, at) ?? break
+        fields.push(Field {
+            name: field.name.to_owned(), start: field.start, end: field.end, wildcard: field.wildcard,
+        })
+        at = field.end
+    }
+    Template { method: route.method, pattern: route.pattern.clone(), fields, encoding: route.encoding }
+}
+
+/// Check the entire table before emitting any links. A static path must be an
+/// already encoded origin path that a browser will keep intact.
+pub fn links(table: [Route]) -> Links fails { http.RouteConflict } {
+    let router = compile(table)?
+    let slots = index(table)
+    let templates: Vec<Template> = Vec.with_capacity(table.len())
+    for i in 0..table.len() {
+        if invalid_literal(table[i].pattern) {
+            fail http.RouteConflict.InvalidPattern {
+                index: i, path: table[i].pattern.clone(), reason: "expected an encoded origin path for link generation",
+            }
+        }
+        let item = template(table[i])
+        item.forward = forwarding_pair(table[i], table, slots)
+        templates.push(move item)
+    }
+    Links { router, slots, templates }
+}
+
+// Preserve the slash boundaries shared by wildcards and decoded
+// declarations. Each caller checks its own leading slash policy.
+priv fn encode_parts(mut path: str, value: view str) {
+    let bytes: [u8] = value
+    let at: u64 = 0
+    while at < value.len() {
+        let stop = std.bytes.find_byte(bytes, at, value.len(), '/')
+        std.url.encode_component(mut path, value[at..stop])
+        if stop == value.len() { break }
+        path.push("/")
+        at = stop + 1
+    }
+}
+
+priv fn push_wildcard(mut path: str, value: str) -> bool {
+    if value.starts_with("/") || value.contains("//") { return false }
+    encode_parts(mut path, value)
+    true
+}
+
+// Allow space for a typical short query or fragment without walking the
+// values twice. The buffer still grows normally for longer encoded values.
+priv fn trailer_space(query: [(str, str)], fragment: str) -> u64 {
+    if query.is_empty() && fragment.is_empty() { 0 } else { 16 }
+}
+
+priv fn render(
+    links: Links, id: u32, params: [(str, str)], origin: str, extra: u64,
+) -> str fails { LinkError } {
+    let i = links.slots.find(id) ?? fail .UnknownRoute { id }
+    let t = links.templates[i]
+    let path = interpolate(t, id, params, extra, origin)?
+    // Only the path after the trusted origin participates in dispatch.
+    verify_target(links.router, t.method, id, path[origin.len()..])?
+    path
+}
+
+priv fn interpolate(
+    t: Template, id: u32, params: [(str, str)], reserve: u64 = 0, origin: str = "",
+) -> str fails { LinkError } {
+    if params.len() > 16 { fail .ExtraParam { id } }
+    let path = std.text.with_capacity(origin.len() + t.pattern.len() + reserve)
+    if !origin.is_empty() { path.push(origin) }
+    append_fields(t, id, params, 0, 0, mut path)?
+    path
+}
+
+// Dynamic pairs and statically ordered Path fields share this boundary.
+priv fn append_param(
+    mut path: str, field: Field, encoding: http.ParamEncoding, id: u32, value: str,
+) fails { LinkError } {
+    if field.wildcard {
+        if !push_wildcard(mut path, value) { fail .InvalidParam { id, name: field.name.clone() } }
+    } else {
+        if value.is_empty() || (encoding == .Strict && value.contains("/")) {
+            fail .InvalidParam { id, name: field.name.clone() }
+        }
+        std.url.encode_component(mut path, value)
+    }
+}
+
+priv fn append_fields(
+    t: Template, id: u32, params: [(str, str)], start: u64, skip: u64, mut path: str,
+) fails { LinkError } {
+    let at = start
+    for i in skip..t.fields.len() {
+        let field = t.fields[i]
+        path.push(t.pattern[at..field.start])
+        let found = false
+        for (name, value) in params {
+            if field.name != name { continue }
+            if found { fail .DuplicateParam { id, name: field.name.clone() } }
+            found = true
+            append_param(mut path, field, t.encoding, id, value)?
+        }
+        if !found { fail .MissingParam { id, name: field.name.clone() } }
+        at = field.end
+    }
+    if params.len() + skip != t.fields.len() { fail .ExtraParam { id } }
+    path.push(t.pattern[at..])
+}
+
+// Keep the native query span length including the delimiter. This
+// distinguishes an explicit empty query from a target with no query.
+@budget(max_heap_allocs: 0)
+priv fn checked_query_size(
+    router: http.Router, method: http.Method, id: u32, target: str,
+) -> u64 fails { LinkError } {
+    let spans: [http.ParamSpan; 16] = [http.ParamSpan { off: 0, len: 0 }; 16]
+    match router.match_target_bytes(method, target, mut spans) {
+        .Found { index, query, has_query, .. } => {
+            if index != id.to_u64() { fail .Shadowed { id, by: index.to_u32() } }
+            if has_query { query.len.to_u64() + 1 } else { 0 }
+        },
+        _ => fail .Unroutable { id },
+    }
+}
+
+priv fn verify_target(router: http.Router, method: http.Method, id: u32, target: str) fails { LinkError } {
+    let _ = checked_query_size(router, method, id, target)?
+}
+
+priv fn encoded_bytes(target: str, fragment: bool) -> bool {
+    let seen_fragment = false
+    let at: u64 = 0
+    while at < target.len() {
+        let b = target.byte(at)
+        if b < 33 || b > 126 || b == '\\' || b == '"' || b == '<' || b == '>'
+            || b == '{' || b == '}' || b == '^' || b == '|' || b == 96 {
+            return false
+        }
+        if b == '#' {
+            if !fragment || seen_fragment { return false }
+            seen_fragment = true
+        }
+        if b == '%' {
+            if at + 2 >= target.len() || std.num.digit_value(target.byte(at + 1)) >= 16
+                || std.num.digit_value(target.byte(at + 2)) >= 16 {
+                return false
+            }
+            at += 2
+        }
+        at += 1
+    }
+    true
+}
+
+/// Check a generated URL from a typed service against the full route table.
+/// Accept an encoded local path with optional query from the service codec.
+pub fn Links.verify(links: Links, id: u32, move target: str) -> str fails { LinkError } {
+    let checked = links.from_target(id, move target)?
+    move checked.target
+}
+
+/// Verify a service-generated local request target before forwarding or
+/// publishing it. Its existing query is opaque and retains its spelling.
+pub fn Links.from_target(links: Links, id: u32, move target: str) -> Destination fails { LinkError } {
+    let i = links.slots.find(id) ?? fail .UnknownRoute { id }
+    checked_destination(links.router, links.templates[i].method, id, move target)?
+}
+
+priv fn checked_destination(
+    router: http.Router, method: http.Method, id: u32, move target: str,
+) -> Destination fails { LinkError } {
+    if !target.starts_with("/") || target.starts_with("//") { fail .Unroutable { id } }
+    if !encoded_bytes(target, false) { fail .Unroutable { id } }
+    let query_bytes = checked_query_size(router, method, id, target)?
+    Destination { method, target, query_bytes }
+}
+
+priv fn append_fragment(mut path: str, fragment: str) {
+    if !fragment.is_empty() {
+        path.push("#")
+        std.url.encode_component(mut path, fragment)
+    }
+}
+
+/// Supply decoded values. Path fields are named and may be in any order.
+/// Query pairs preserve order and repeated keys. A link must resolve back to
+/// the requested ID, so "new" cannot accidentally select a different route.
+pub fn Links.path(
+    links: Links,
+    id: u32,
+    params: Vec<(str, str)> = [],
+    query: Vec<(str, str)> = [],
+    fragment: str = "",
+) -> str fails { LinkError } {
+    let path = render(links, id, params, "", trailer_space(query, fragment))?
+    finish_path(move path, query, fragment)
+}
+
+priv fn start_query(mut path: str, existing: u64) {
+    if existing == 0 { path.push("?") }
+    if existing > 1 && !path.ends_with("&") { path.push("&") }
+}
+
+priv fn finish_path(move out: str, query: [(str, str)], fragment: str, existing: u64 = 0) -> str {
+    if !query.is_empty() { start_query(mut out, existing) }
+    for i in 0..query.len() {
+        let (key, value) = query[i]
+        if i != 0 { out.push("&") }
+        std.url.push_query(mut out, key, value, .Percent)
+    }
+    append_fragment(mut out, fragment)
+    out
+}
+
+pub fn Links.url(
+    links: Links,
+    origin: Origin,
+    id: u32,
+    params: Vec<(str, str)> = [],
+    query: Vec<(str, str)> = [],
+    fragment: str = "",
+) -> str fails { LinkError } {
+    let path = render(links, id, params, origin.text, trailer_space(query, fragment))?
+    finish_path(move path, query, fragment)
+}
+
+/// Typed query structs share the HTTP request parser's field names and codecs.
+pub fn Links.path_with<Q: http.Query>(
+    links: Links, id: u32, params: [(str, str)], query: Q, fragment: str = "",
+) -> str fails { LinkError } {
+    finish_query<Q>(render(links, id, params, "", 16)?, query, fragment)
+}
+
+priv fn finish_query<Q: http.Query>(move out: str, query: Q, fragment: str, existing: u64 = 0) -> str {
+    let encoded = http.format_query<Q>(query)
+    if !encoded.is_empty() {
+        start_query(mut out, existing)
+        out.push(encoded)
+    }
+    append_fragment(mut out, fragment)
+    out
+}
+
+pub fn Links.url_with<Q: http.Query>(
+    links: Links, origin: Origin, id: u32, params: [(str, str)], query: Q, fragment: str = "",
+) -> str fails { LinkError } {
+    finish_query<Q>(render(links, id, params, origin.text, 16)?, query, fragment)
+}
+
+/// Format a typed path or query parameter without encoding it twice.
+pub fn param<T: http.ParamValue>(name: str, value: T) -> (str, str) {
+    (name.clone(), http.format_param<T>(value))
+}
+
+priv fn request_field(links: Links, req: http.Request, name: str) -> (str, bool) fails { LinkError } {
+    let id = req.route_id
+    let slot = links.slots.find(id) ?? fail .UnknownRoute { id }
+    let t = links.templates[slot]
+    if !registered_pattern(links, t, req) { fail .UnknownRoute { id } }
+    for i in 0..t.fields.len() {
+        if t.fields[i].name != name { continue }
+        let value = req.param(i) ?? fail .MissingParam { id, name: name.clone() }
+        return (move value, t.fields[i].wildcard)
+    }
+    fail .ExtraParam { id }
+}
+
+/// Read a named parameter from a routed request. Decoding is strict and '+'
+/// stays '+'. The error identifies the declared field without its input.
+pub fn Links.capture<T: http.ParamValue>(
+    links: Links, req: http.Request, name: str,
+) -> T fails { LinkError } {
+    let (value, _) = request_field(links, req, name)?
+    if !value.contains("%") {
+        return http.ParamValue.from_param<T>(value) ?? fail .InvalidParam { id: req.route_id, name: name.clone() }
+    }
+    decode_capture<T>(req.route_id, name, value)?
+}
+
+/// Decode a named catch-all as path segments, splitting before decoding.
+pub fn Links.segments(links: Links, req: http.Request, name: str) -> Vec<str> fails { LinkError } {
+    let (value, wildcard) = request_field(links, req, name)?
+    if !wildcard { fail .InvalidParam { id: req.route_id, name: name.clone() } }
+    wildcard_segments(req.route_id, name, value)?
+}

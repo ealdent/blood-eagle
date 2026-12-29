@@ -1,0 +1,88 @@
+namespace languages
+
+@derive(std.Json)
+priv struct Page {
+    heading: str,
+    detail: str,
+}
+
+priv fn translate_count(catalog: gettext.Catalog, move name: str, count: Option<u64>) -> Page fails { gettext.Error } {
+    let heading = welcome().translate(catalog, [("name", name)])?
+    let detail = match count {
+        .Some(n) => books().translate(catalog, [], .Some(n))?,
+        .None => count_error().translate(catalog)?,
+    }
+    Page { heading, detail }
+}
+
+priv fn translate_page(catalog: gettext.Catalog, move name: str, count: str) -> (u16, Page) fails { gettext.Error } {
+    let parsed: Option<u64> = try std.num.parse_u64(count)
+    let status: u16 = if parsed.is_some() { 200 } else { 422 }
+    (status, translate_count(catalog, move name, parsed)?)
+}
+
+priv fn shelf(catalog: gettext.Catalog, move name: str, count: str, language: str, format: controller.Format)
+    -> http.Response fails { gettext.Error, html.Error } {
+    let (status, page) = translate_page(catalog, move name, count)?
+    if format == .Json { return http.Response.json(status, page) }
+    let document = html.strict"""
+        <!doctype html>
+        <html lang="$language">
+          <head><meta charset="utf-8"><title>${page.heading}</title></head>
+          <body><main><h1>${page.heading}</h1><p>${page.detail}</p></main></body>
+        </html>
+        """?
+    http.Response.html(status, move document)
+}
+
+// Only public shelf parameters belong in the destination. Publish the
+// selected format explicitly so a manual follow can omit Accept.
+priv fn start(
+    catalog: gettext.Catalog, links: routes.Links, req: http.Request,
+    language: str, format: controller.Format, params: controller.Params,
+) -> http.Response fails { controller.Error } {
+    let value = params.optional("count")? ?? "1"
+    let count = std.num.parse_u64(value) ?? fail controller.Error.BadInput
+    let query: Vec<(str, str)> = [routes.param<u64>("count", count), ("_format", format.name())]
+    let url = links.path(2, [("language", language.clone())], query) ?? fail controller.Error.InvalidLocation
+    if format == .Json { return controller.redirect(url)? }
+    let label = books().translate(catalog, [], .Some(count)) ?? return http.Response.empty(500)
+    let page = controller.RedirectPage { title: label.clone(), label, lang: language.clone() }
+    page.local(req, url)?
+}
+
+priv fn answer(
+    library: Library, links: routes.Links, route: routes.Route, req: http.Request,
+) -> http.Response fails { controller.Error } {
+    let index = if req.param(0) is .Some(tag) {
+        library.supported.find(tag) ?? return http.Response.empty(404)
+    } else {
+        let preferences = controller.list_header(req, "Accept-Language")? ?? ""
+        try { library.supported.negotiate(preferences)? } catch {
+            gettext.Error.Limit => fail controller.Error.TooLarge,
+            _ => fail controller.Error.NotAcceptable,
+        }
+    }
+    let language = library.supported.names()[index].clone()
+    let params = controller.query(req, controller.Limits { bytes: 1024, fields: 4 })?
+    let format = params.accepts(req, [.Html, .Json])?
+    if route.handler == "start" {
+        let redirect = start(library.messages[index], links, req, language, format, params)?
+        return redirect.with_header("Content-Language", language)
+    }
+    let name = params.optional("name")? ?? "Sam"
+    if name.is_empty() || name.len() > 128 { fail controller.Error.BadInput }
+    let count = params.optional("count")? ?? "1"
+    let output = shelf(library.messages[index], move name, count, language, format) ?? return http.Response.empty(500)
+    output.with_header("Content-Language", language)
+}
+
+priv layer Translations(move library: Library, move links: routes.Links): endpoint.Site {
+    fn handle(route: routes.Route, req: http.Request, mut tx: endpoint.Exchange) {
+        let output = try { answer(library, links, route, req)? } catch {
+            e => http.Response.empty(e.status()),
+        }
+        let vary = if req.param(0).is_some() { "Accept" } else { "Accept, Accept-Language" }
+        tx.response = output.with_header("Vary", vary)
+    }
+}

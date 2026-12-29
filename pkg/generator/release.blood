@@ -1,0 +1,132 @@
+namespace generator
+
+priv fn release_command(p: Project) -> str {
+    if !contains_kind(p, "release") { return "" }
+    let credentials = if persistent_accounts(p) {
+        r#"        let path = std.sys.Env.var("BLOOD_AUTH_PATH") ?? ""
+        if path.trim().is_empty() || !(check_storage(path, false) ?? false) {
+            std.sys.Stdio.eprintln("set BLOOD_AUTH_PATH and BLOOD_MAIL_PATH to separate private directories")
+            return 2
+        }
+"#
+    } else { "" }
+    if postgres(p) && contains_kind(p, "schema") {
+        credentials.push(r#"        if database_config().is_none() {
+            std.sys.Stdio.eprintln("set BLOOD_DATABASE_URL to a valid PostgreSQL URL")
+            return 2
+        }
+"#)
+    }
+    if contains_kind(p, "https") {
+        credentials.push(r#"        let identity = read_https_identity() ?? {
+            std.sys.Stdio.eprintln("invalid BLOOD_PUBLIC_ORIGIN, BLOOD_TLS_CERT or BLOOD_TLS_KEY")
+            return 2
+        }
+        identity.close()
+"#)
+    }
+    if contains_kind(p, "vitals") {
+        credentials.push(r#"        if vitals_operator().is_none() {
+            std.sys.Stdio.eprintln("invalid BLOOD_VITALS_EMAIL")
+            return 2
+        }
+"#)
+    }
+    if container_release(p) {
+        credentials.push(r#"        if deployment_address().is_none() {
+            std.sys.Stdio.eprintln("BLOOD_BIND must be 127.0.0.1 or 0.0.0.0")
+            return 2
+        }
+"#)
+    }
+    let request = r#"    if mode == "release.check" {
+@credentials@        return check_release(ReleasePolicy { database: @db@, sessions: @sessions@ })
+    }
+"#
+    request.replace("@credentials@", credentials).replace("@db@", if contains_kind(p, "schema") { "true" } else { "false" })
+        .replace("@sessions@", if browser_enabled(p) { "true" } else { "false" })
+}
+
+priv fn add_release(mut plan: Plan, p: Project) {
+    let source = r#"namespace @app@
+
+/// Application-owned deployment checks. Run these in the target environment,
+/// separately from build, migration and startup.
+priv struct ReleasePolicy {
+    database: bool,
+    sessions: bool,
+}
+
+priv fn release_problems(policy: ReleasePolicy, path: str, origin: str, encoded: str) -> Vec<str> {
+    let problems: Vec<str> = []
+    if policy.database && (path.trim().is_empty() || path == ":memory:") {
+        problems.push("BLOOD_DB_PATH must identify a persistent SQLite file")
+    }
+    if policy.sessions {
+        let valid_origin = if (try std.url.parse(origin)) is .Ok(url) {
+            url.scheme == "https" && url.origin() == origin
+        } else { false }
+        if !valid_origin { problems.push("set BLOOD_PUBLIC_ORIGIN to the public HTTPS origin") }
+        let key = std.enc.base64_decode_vec(encoded, .UrlNoPad) ?? []
+        if key.len() < 32 { problems.push("set BLOOD_SESSION_KEY to at least 32 random bytes in URL-safe base64") }
+    }
+    problems
+}
+
+priv fn check_release(policy: ReleasePolicy) -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let problems = release_problems(policy, std.sys.Env.var("BLOOD_DB_PATH") ?? "",
+        std.sys.Env.var("BLOOD_PUBLIC_ORIGIN") ?? "", std.sys.Env.var("BLOOD_SESSION_KEY") ?? "")
+    for issue in problems { std.sys.Stdio.eprintln(issue) }
+    if problems.is_empty() { 0 } else { 2 }
+}
+"#
+    let tests = r#"namespace @app@
+
+test "release checks identify missing settings without printing credentials" {
+    let configured = ReleasePolicy { database: true, sessions: true }
+    let issues = release_problems(configured, ":memory:", "http://localhost", "private")
+    assert issues.len() == 3
+    for message in issues { assert !message.contains("private") }
+    assert release_problems(ReleasePolicy { database: false, sessions: false }, "", "", "").is_empty()
+}
+"#
+    let docs = r#"# Deploying @app@
+
+Run `eagle deps` and review `package.lock`. Run `eagle test` before building.
+`eagle release` compiles a native executable into `build/release/@app@`.
+Copy the release directory to a compatible host with the same operating
+system and architecture. The configurable policy lives in `@policy@`.
+
+Set the port and worker limits as needed. A generated database owner needs
+a persistent, writable location in `BLOOD_DB_PATH`. Generated sessions need
+a public HTTPS origin in `BLOOD_PUBLIC_ORIGIN` and a stable secret in
+`BLOOD_SESSION_KEY`. Provision the secret separately from the binary.
+Run `eagle gen.secret` once in a private environment for a suitable value.
+Persistent account directories need their own private `BLOOD_AUTH_PATH`.
+Keep runtime databases, the private mail outbox and secrets outside the
+release. Include the packaged `priv/static` tree if the app serves files.
+
+```sh
+./@app@ release.check
+./@app@ config
+./@app@ routes
+./@app@ serve
+```
+
+Run `./@app@ migrate` before serving when using generated SQL schemas.
+Startup also applies pending migrations. Put TLS termination in front
+of the loopback listener. Use `/health` for a liveness probe and allow
+running work to finish after SIGTERM. These checks cover required
+settings only. Review authentication, delivery, storage and failure
+handling against your application's needs before deployment.
+"#
+    if postgres(p) {
+        source = source.replace("BLOOD_DB_PATH must identify a persistent SQLite file", "set BLOOD_DATABASE_URL to a valid PostgreSQL URL")
+            .replace("BLOOD_DB_PATH", "BLOOD_DATABASE_URL")
+        docs = docs.replace("a persistent, writable location in `BLOOD_DB_PATH`", "a private PostgreSQL URL in `BLOOD_DATABASE_URL`")
+        docs.push(postgres_guide(p))
+    }
+    plan.create(p.file("release.blood"), source.replace("@app@", p.name))
+    plan.create(p.file("release_tests.blood"), tests.replace("@app@", p.name))
+    plan.create("RELEASE.md", docs.replace("@app@", p.name).replace("@policy@", p.file("release.blood")))
+}

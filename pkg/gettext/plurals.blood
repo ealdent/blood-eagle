@@ -1,0 +1,155 @@
+namespace gettext
+
+/// A small expression tree for Plural-Forms. Nodes only reference earlier
+/// nodes and have no access to application code, memory or external services.
+@derive(Copy, Eq)
+priv enum Op {
+    Value, Count, Not, Negative, Mul, Div, Rem, Add, Sub,
+    Lt, Le, Gt, Ge, Eq, Ne, And, Or, Choose, End,
+}
+
+@derive(Copy)
+priv struct Expr {
+    op: Op,
+    a: u64 = 0,
+    b: u64 = 0,
+    c: u64 = 0,
+}
+
+pub struct Plurals {
+    priv forms: u64,
+    priv tree: Vec<Expr>,
+}
+
+priv struct Cursor {
+    at: u64 = 0,
+    tree: Vec<Expr> = [],
+}
+
+priv fn Cursor.space(mut cursor: Cursor, text: str) {
+    while cursor.at < text.len() {
+        let b = text.byte(cursor.at)
+        if b != ' ' && b != '\t' { break }
+        cursor.at += 1
+    }
+}
+
+priv fn Cursor.take(mut cursor: Cursor, text: str, token: str) -> bool {
+    cursor.space(text)
+    if !text[cursor.at..text.len()].starts_with(token) { return false }
+    cursor.at += token.len()
+    true
+}
+
+priv fn Cursor.record(mut cursor: Cursor, node: Expr) -> u64 fails { Error } {
+    let index = cursor.tree.len()
+    if index >= 128 { fail .Limit }
+    cursor.tree.push(node)
+    index
+}
+
+priv fn operator(input: str) -> (Op, u64, u64) {
+    if input.starts_with("||") { return (.Or, 2, 2) }
+    if input.starts_with("&&") { return (.And, 3, 2) }
+    if input.starts_with("==") { return (.Eq, 4, 2) }
+    if input.starts_with("!=") { return (.Ne, 4, 2) }
+    if input.starts_with("<=") { return (.Le, 5, 2) }
+    if input.starts_with(">=") { return (.Ge, 5, 2) }
+    if input.is_empty() { return (.End, 0, 0) }
+    match input.byte(0) {
+        '<' => (.Lt, 5, 1), '>' => (.Gt, 5, 1),
+        '+' => (.Add, 6, 1), '-' => (.Sub, 6, 1),
+        '*' => (.Mul, 7, 1), '/' => (.Div, 7, 1), '%' => (.Rem, 7, 1),
+        _ => (.End, 0, 0),
+    }
+}
+
+priv fn Cursor.parse(mut cursor: Cursor, text: str, floor: u64, depth: u64) -> u64 fails { Error } {
+    if depth > 32 { fail .Limit }
+    let left = if cursor.take(text, "(") {
+        let inner = cursor.parse(text, 1, depth + 1)?
+        if !cursor.take(text, ")") { fail .Plural }
+        inner
+    } else if cursor.take(text, "n") {
+        cursor.record(Expr { op: .Count })?
+    } else if cursor.take(text, "!") {
+        let a = cursor.parse(text, 8, depth + 1)?
+        cursor.record(Expr { op: .Not, a })?
+    } else if cursor.take(text, "-") {
+        let a = cursor.parse(text, 8, depth + 1)?
+        cursor.record(Expr { op: .Negative, a })?
+    } else {
+        let start = cursor.at
+        while cursor.at < text.len() && digit(text.byte(cursor.at)) { cursor.at += 1 }
+        if start == cursor.at { fail .Plural }
+        let a = std.num.parse_u64(text[start..cursor.at]) ?? fail .Plural
+        cursor.record(Expr { op: .Value, a })?
+    }
+    loop {
+        cursor.space(text)
+        let (op, priority, width) = operator(text[cursor.at..text.len()])
+        if priority < floor { break }
+        cursor.at += width
+        let right = cursor.parse(text, priority + 1, depth + 1)?
+        left = cursor.record(Expr { op, a: left, b: right })?
+    }
+    if floor == 1 && cursor.take(text, "?") {
+        let yes = cursor.parse(text, 1, depth + 1)?
+        if !cursor.take(text, ":") { fail .Plural }
+        let no = cursor.parse(text, 1, depth + 1)?
+        return cursor.record(Expr { op: .Choose, a: left, b: yes, c: no })?
+    }
+    left
+}
+
+priv fn truth(yes: bool) -> u64 { if yes { 1 } else { 0 } }
+
+priv fn evaluate(tree: [Expr], index: u64, n: u64) -> u64 fails { Error } {
+    let node = tree[index]
+    if node.op == .Value { return node.a }
+    if node.op == .Count { return n }
+    let a = evaluate(tree, node.a, n)?
+    if node.op == .Not { return truth(a == 0) }
+    if node.op == .Negative { return 0u64.wrapping_sub(a) }
+    if node.op == .Choose {
+        let branch = if a != 0 { node.b } else { node.c }
+        return evaluate(tree, branch, n)?
+    }
+    if node.op == .And && a == 0 { return 0 }
+    if node.op == .Or && a != 0 { return 1 }
+    let b = evaluate(tree, node.b, n)?
+    if (node.op == .Div || node.op == .Rem) && b == 0 { fail .Plural }
+    match node.op {
+        .Mul => a.wrapping_mul(b), .Div => a / b, .Rem => a % b,
+        .Add => a.wrapping_add(b), .Sub => a.wrapping_sub(b),
+        .Lt => truth(a < b), .Le => truth(a <= b), .Gt => truth(a > b), .Ge => truth(a >= b),
+        .Eq => truth(a == b), .Ne => truth(a != b),
+        .And => truth(b != 0), .Or => truth(b != 0),
+        _ => fail .Plural,
+    }
+}
+
+pub fn Plurals.parse(text: str) -> Plurals fails { Error } {
+    if text.len() > 1024 { fail .Limit }
+    let cursor = Cursor {}
+    if !cursor.take(text, "nplurals") || !cursor.take(text, "=") { fail .Plural }
+    cursor.space(text)
+    let start = cursor.at
+    while cursor.at < text.len() && digit(text.byte(cursor.at)) { cursor.at += 1 }
+    let forms = std.num.parse_u64(text[start..cursor.at]) ?? fail .Plural
+    if forms == 0 || forms > 16 || !cursor.take(text, ";") { fail .Plural }
+    if !cursor.take(text, "plural") || !cursor.take(text, "=") { fail .Plural }
+    let _ = cursor.parse(text, 1, 1)?
+    let _ = cursor.take(text, ";")
+    cursor.space(text)
+    if cursor.at != text.len() { fail .Plural }
+    Plurals { forms, tree: move cursor.tree }
+}
+
+pub fn Plurals.forms(rule: Plurals) -> u64 { rule.forms }
+
+pub fn Plurals.index(rule: Plurals, count: u64) -> u64 fails { Error } {
+    let value = evaluate(rule.tree.view_of(), rule.tree.len() - 1, count)?
+    if value >= rule.forms { fail .Plural }
+    value
+}

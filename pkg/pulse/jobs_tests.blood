@@ -1,0 +1,155 @@
+namespace pulse
+
+test "async assigns count queued work, running callbacks and unread results against admission" {
+    let jobs = Jobs.new<str, str>(2, 100)?
+    defer jobs.release()
+    let first = jobs.start("a", 0)?
+    let next = jobs.start("b", 1)?
+    assert (try jobs.start("c", 2)) == .Err(.Full)
+    assert jobs.state(first) == .Queued && jobs.take(first, 2)?.is_none()
+    assert jobs.step({ ticket, input =>
+        assert jobs.state(ticket) == .Running
+        "$input!"
+    })
+    assert jobs.state(first) == .Ready
+    assert (try jobs.start("c", 3)) == .Err(.Full)
+    assert jobs.take(first, 4)? == .Some("a!")
+    assert (try jobs.take(first, 4)) == .Err(.Gone)
+    let last = jobs.start("c", 5)?
+    jobs.close()
+    assert (try jobs.start("d", 6)) == .Err(.Closed)
+    jobs.run({ _, input => "$input!" })
+    assert jobs.take(next, 7)? == .Some("b!")
+    assert jobs.take(last, 7)? == .Some("c!")
+    assert jobs.len() == 0
+}
+
+test "cancellation skips queued tasks and suppresses late responses without blocking a new owner" {
+    let jobs = Jobs.new<u64, u64>(2, 10)?
+    defer jobs.release()
+    let stale = jobs.start(1, 0)?
+    let active = jobs.start(2, 1)?
+    assert jobs.cancel(stale) && !jobs.cancel(stale)
+    let calls = 0u64
+    assert jobs.step({ _, value => calls += 1; value + 1 })
+    assert calls == 0
+    assert jobs.step({ ticket, value =>
+        assert ticket == active
+        assert jobs.cancel(ticket)
+        calls += 1
+        value + 1
+    })
+    assert calls == 1 && jobs.state(active) == .Gone
+    assert !jobs.step({ _, _ => 0u64 })
+    let fresh = jobs.start(3, 2)?
+    assert fresh != stale && fresh != active
+    assert jobs.step({ _, value => value + 1 })
+    assert jobs.take(fresh, 11)? == .Some(4)
+}
+
+test "task deadlines reclaim unclaimed results and stale operations" {
+    let jobs = Jobs.new<u64, u64>(2, 10)?
+    defer jobs.release()
+    let first = jobs.start(1, 0)?
+    let second = jobs.start(2, 1)?
+    assert jobs.step({ _, value => value + 1 })
+    assert (try jobs.take(first, 10)) == .Err(.Gone)
+    assert jobs.prune(10) == 0 && jobs.prune(11) == 1
+    assert jobs.state(second) == .Gone
+    assert jobs.len() == 0
+}
+
+test "worker handles admit status checks and skip cancelled tickets after shutdown" {
+    let jobs = Jobs.new<u64, u64>(2, 10)?
+    defer jobs.release()
+    let workers = jobs.workers()
+    defer release_workers(move workers)
+    let first = jobs.start(1, 0)?
+    let second = jobs.start(2, 1)?
+    assert jobs.cancel(first)
+    jobs.close()
+    let calls = 0u64
+    run_worker(workers, { ticket, value =>
+        assert worker_state(workers, ticket) == .Running
+        calls += 1
+        value + 1
+    })
+    assert calls == 1 && jobs.take(second, 3)? == .Some(3)
+    assert worker_state(workers, second) == .Gone
+}
+
+test "worker notifications run after publication without holding the inbox and skip cancelled jobs" {
+    let jobs = Jobs.new<str, str>(3, 100)?
+    defer jobs.release()
+    let workers = jobs.workers()
+    defer release_workers(move workers)
+    let removed = jobs.start("queued", 1)?
+    let active = jobs.start("running", 2)?
+    let delivered = jobs.start("ready", 3)?
+    assert jobs.cancel(removed)
+    jobs.close()
+    let notices = 0u64
+    run_worker_ready(workers, { ticket, input =>
+        assert worker_state(workers, ticket) == .Running
+        if ticket == active { assert jobs.cancel(ticket) }
+        "$input!"
+    }, { ticket, input =>
+        assert ticket == delivered && input == "ready"
+        assert worker_state(workers, ticket) == .Ready
+        assert (try jobs.take(ticket, 5)) == .Ok(.Some("ready!"))
+        notices += 1
+    })
+    assert notices == 1 && jobs.len() == 0
+}
+
+test "notifications do not consume results or prevent expiry when the receiver is absent" {
+    let jobs = Jobs.new<u64, u64>(2, 10)?
+    defer jobs.release()
+    let workers = jobs.workers()
+    defer release_workers(move workers)
+    let ticket = jobs.start(1, 0)?
+    jobs.close()
+    run_worker_ready(workers, { _, value => value + 1 }, { _, _ => () })
+    assert jobs.state(ticket) == .Ready && jobs.len() == 1
+    assert jobs.prune(10) == 1 && (try jobs.take(ticket, 10)) is .Err(.Gone)
+}
+
+test "a cleanup handle cancels queued, running and completed jobs without consuming the answers" {
+    let jobs = Jobs.new<str, str>(1, 10)?
+    defer jobs.release()
+    let controller = jobs.control()
+    defer controller.release()
+    let shared = controller.share()
+    defer shared.release()
+    let first = jobs.start("queued", 0)?
+    assert shared.state(first) == .Queued && controller.cancel(first)
+    let second = jobs.start("running", 1)?
+    assert jobs.step({ ticket, value =>
+        assert value == "running" && ticket == second && shared.state(ticket) == .Running
+        assert shared.cancel(ticket)
+        "late answer"
+    })
+    assert !shared.cancel(second) && (try jobs.take(second, 2)) == .Err(.Gone)
+    let last = jobs.start("ready", 3)?
+    assert jobs.step({ _, value => value.clone() })
+    assert shared.state(last) == .Ready && controller.cancel(last)
+    assert (try jobs.take(last, 4)) == .Err(.Gone)
+    assert jobs.len() == 0
+}
+
+test "queue release reclaims remaining work even while cancellation handles are retained" {
+    let (controller, first, second) = {
+        let jobs = Jobs.new<str, str>(2, 10)?
+        defer jobs.release()
+        let one = jobs.start("completed", 0)?
+        let two = jobs.start("pending", 1)?
+        assert jobs.step({ _, value => value.clone() })
+        jobs.close()
+        let handle = jobs.control()
+        assert handle.state(one) == .Ready && handle.state(two) == .Queued
+        (move handle, one, two)
+    }
+    defer controller.release()
+    assert controller.state(first) == .Gone && controller.state(second) == .Gone
+    assert !controller.cancel(first) && !controller.cancel(second)
+}

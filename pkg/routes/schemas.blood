@@ -1,0 +1,202 @@
+namespace routes
+
+/// JSON Schema 2020-12 atoms supported by the OpenAPI 3.1 exporter. An
+/// Object refers to another component by name, so recursive models work.
+@derive(Eq, Show)
+pub enum JsonType {
+    Text, Boolean, Integer, Number, Uuid, Date, DateTime,
+    Enum(Vec<str>), Object(str), AnyObject, Base64,
+}
+
+/// Describe the on-wire field explicitly. Required means present. Nullable
+/// means the value itself may be JSON null, including for a whole array.
+pub struct Property {
+    pub name: str,
+    pub value: JsonType = .Text,
+    pub required: bool = true,
+    pub nullable: bool = false,
+    pub array: bool = false,
+    pub description: str = "",
+    pub minimum: Option<i64> = .None,
+    pub maximum: Option<i64> = .None,
+    pub min_length: Option<u64> = .None,
+    pub max_length: Option<u64> = .None,
+    pub min_items: Option<u64> = .None,
+    pub max_items: Option<u64> = .None,
+}
+
+/// Components are supplied to documentation generation only. One component
+/// can describe many routes without adding metadata to the dispatch table.
+pub struct ObjectSchema {
+    pub name: str,
+    pub properties: Vec<Property>,
+    pub description: str = "",
+}
+
+priv fn component_name(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') { continue }
+        if b != '-' && b != '_' && b != '.' { return false }
+    }
+    true
+}
+
+priv fn reference_schema(name: str) -> std.json.Value {
+    let schema = std.json.object()
+    schema.push(r#"$ref"#, string_value("#/components/schemas/$name"))
+    schema.finish()
+}
+
+priv fn json_type(name: str) -> std.json.Value {
+    let schema = std.json.object()
+    schema.push("type", string_value(name))
+    schema.finish()
+}
+
+priv fn property_atom(owner: str, field: Property, names: Set<str>) -> std.json.Value fails { DeclarationError } {
+    let out = std.json.object()
+    if !field.nullable && !field.array && !field.description.is_empty() {
+        out.push("description", string_value(field.description))
+    }
+    if field.minimum is .Some(minimum) {
+        if field.value != .Integer && field.value != .Number {
+            fail invalid(owner, "minimum needs a numeric field")
+        }
+        out.push("minimum", .Number { value: std.json.Number { text: "$minimum" } })
+    }
+    if field.maximum is .Some(maximum) {
+        if field.value != .Integer && field.value != .Number {
+            fail invalid(owner, "maximum needs a numeric field")
+        }
+        if field.minimum is .Some(minimum) && minimum > maximum { fail invalid(owner, "reversed numeric bounds") }
+        out.push("maximum", .Number { value: std.json.Number { text: "$maximum" } })
+    }
+    if field.min_length.is_some() || field.max_length.is_some() {
+        if field.value != .Text && field.value != .Base64 { fail invalid(owner, "length bounds need a text field") }
+        if field.min_length is .Some(limit) {
+            if limit > (field.max_length ?? std.u64.MAX) { fail invalid(owner, "reversed field length bounds") }
+            out.push("minLength", numeric_value(limit))
+        }
+        if field.max_length is .Some(limit) { out.push("maxLength", numeric_value(limit)) }
+    }
+    match field.value {
+        .AnyObject => {
+            out.push("type", string_value("object"))
+            out.push("additionalProperties", .Bool { value: true })
+        },
+        .Object(target) => {
+            if !names.contains(target) { fail invalid(owner, "unknown JSON component") }
+            out.push(r#"$ref"#, string_value("#/components/schemas/$target"))
+        },
+        .Integer => out.push("type", string_value("integer")),
+        .Number => out.push("type", string_value("number")),
+        .Boolean => out.push("type", string_value("boolean")),
+        .Enum(choices) => {
+            if choices.is_empty() { fail invalid(owner, "empty JSON enum") }
+            let values = std.buf.new<std.json.Value>()
+            let seen: Set<str> = Set.new()
+            for choice in choices {
+                if !seen.insert(choice.clone()) { fail invalid(owner, "duplicate JSON enum value") }
+                values.push(string_value(choice))
+            }
+            out.push("type", string_value("string"))
+            out.push("enum", .List { items: values })
+        },
+        .Text | .Uuid | .Date | .DateTime | .Base64 => {
+            out.push("type", string_value("string"))
+            if field.value == .Base64 { out.push("contentEncoding", string_value("base64")) }
+            if field.value == .Uuid { out.push("format", string_value("uuid")) }
+            if field.value == .Date { out.push("format", string_value("date")) }
+            if field.value == .DateTime { out.push("format", string_value("date-time")) }
+        },
+    }
+    out.finish()
+}
+
+priv fn property_schema(owner: str, field: Property, names: Set<str>) -> std.json.Value fails { DeclarationError } {
+    if (field.min_items.is_some() || field.max_items.is_some()) && !field.array {
+        fail invalid(owner, "item bound needs an array")
+    }
+    if (field.min_items ?? 0) > (field.max_items ?? std.u64.MAX) {
+        fail invalid(owner, "reversed item bounds")
+    }
+    let value = property_atom(owner, field, names)?
+    if field.array {
+        let list = std.json.object()
+        list.push("type", string_value("array"))
+        if !field.nullable && !field.description.is_empty() {
+            list.push("description", string_value(field.description))
+        }
+        list.push("items", value)
+        if field.min_items is .Some(limit) { list.push("minItems", numeric_value(limit)) }
+        if field.max_items is .Some(limit) { list.push("maxItems", numeric_value(limit)) }
+        value = list.finish()
+    }
+    if !field.nullable { return move value }
+    let out = std.json.object()
+    let choices = std.buf.new<std.json.Value>()
+    choices.push(value.clone())
+    choices.push(json_type("null"))
+    if !field.description.is_empty() { out.push("description", string_value(field.description)) }
+    out.push("anyOf", .List { items: choices })
+    out.finish()
+}
+
+priv fn component_names(schemas: [ObjectSchema]) -> Set<str> fails { DeclarationError } {
+    let names: Set<str> = Set.new()
+    for item in schemas {
+        if !component_name(item.name) || !names.insert(item.name.clone()) {
+            fail invalid(item.name, "invalid or duplicate OpenAPI component name")
+        }
+    }
+    names
+}
+
+priv fn components(schemas: [ObjectSchema], names: Set<str>) -> std.json.Value fails { DeclarationError } {
+    let items = std.json.object()
+    for item in schemas {
+        let out = std.json.object()
+        out.push("type", string_value("object"))
+        if !item.description.is_empty() { out.push("description", string_value(item.description)) }
+        let properties = std.json.object()
+        let seen: Set<str> = Set.new()
+        let required = std.buf.new<std.json.Value>()
+        for field in item.properties {
+            if field.name.is_empty() || !seen.insert(field.name.clone()) {
+                fail invalid(item.name, "empty or duplicate JSON property")
+            }
+            properties.push(field.name, property_schema(item.name, field, names)?)
+            if field.required { required.push(string_value(field.name)) }
+        }
+        out.push("properties", properties.finish())
+        if required.len() > 0 { out.push("required", .List { items: required }) }
+        items.push(item.name, out.finish())
+    }
+    let result = std.json.object()
+    result.push("schemas", items.finish())
+    result.finish()
+}
+
+/// Preserve the programmer's choice of JSON representation. A Vec<T> names
+/// an array only when T is one of the application's registered components.
+priv fn registered_schema(name: str, names: Set<str>) -> Option<std.json.Value> {
+    if names.contains(name) { return .Some(reference_schema(name)) }
+    let start: u64 = if name.starts_with("Vec<") { 4 } else if name.starts_with("std.Vec<") { 8 } else { 0 }
+    if start == 0 || !name.ends_with(">") { return .None }
+    let item = name[start..name.len() - 1]
+    if !names.contains(item) { return .None }
+    let array = std.json.object()
+    array.push("type", string_value("array"))
+    array.push("items", reference_schema(item))
+    .Some(array.finish())
+}
+
+priv fn json_content(value: std.json.Value) -> std.json.Value {
+    let media = std.json.object()
+    media.push("schema", value)
+    let content = std.json.object()
+    content.push("application/json", media.finish())
+    content.finish()
+}

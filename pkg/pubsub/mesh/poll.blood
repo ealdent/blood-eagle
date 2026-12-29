@@ -1,0 +1,137 @@
+namespace mesh
+
+// The wire position of an unsent private frame relative to the first
+// private enqueue in the current batch. The link may compact its physical
+// byte buffer in the meantime without invalidating these positions.
+@derive(Copy)
+priv struct Boundary { start: u64, end: u64 }
+
+priv struct PollFrames {
+    sent: u64 = 0
+    reserved: u64 = 0
+    outgoing: std.VecDeque<Boundary> = std.VecDeque.new()
+    incoming: std.VecDeque<Vec<u8>> = std.VecDeque.new()
+    received: u64 = 0
+}
+
+priv fn poll_grant(config: Config, node: u64) -> bool {
+    if config.security != .Authenticated || node == 0 { return false }
+    for peer in config.peers {
+        if peer.node == node { return peer.poll_frames }
+    }
+    false
+}
+
+// The original hello is still unsent at the first authenticated turn.
+// Advertise only to a granted peer, without sending a client request.
+priv fn offer_polls(mut link: Link, config: Config, source: Origin) -> bool {
+    if !poll_grant(config, link.protected.peer) { return true }
+    if link.sent != 0 || link.tx.len() != HEADER_BYTES { return false }
+    link.tx.clear()
+    header(mut link.tx, HEADER_BYTES, POLL_HELLO, 0, 0, source, 0)
+    true
+}
+
+priv fn enable_polls(mut link: Link, config: Config) {
+    let .Some(order) = link.order else { return }
+    if order.origin.node == link.protected.peer && poll_grant(config, link.protected.peer) {
+        link.poll_frames.push(PollFrames {})
+    }
+}
+
+/// Only this explicitly configured list can carry poll frames. A private
+/// route grants access to credentials and must be narrower than discovery.
+pub fn Mesh.poll_peers(m: Mesh) -> Vec<u64> {
+    let peers: Vec<u64> = []
+    if m.config.security == .Authenticated {
+        for peer in m.config.peers { if peer.poll_frames { peers.push(peer.node) } }
+    }
+    peers
+}
+
+pub fn Mesh.poll_bytes(m: Mesh) -> u64 {
+    if m.config.security != .Authenticated { return 0 }
+    std.num.min(m.config.max_publication_bytes, m.config.poll_queue.bytes.saturating_sub(HEADER_BYTES))
+}
+
+/// Local connection epoch, fresh even after the same process reconnects.
+/// No caller should cache a peer address or a previous socket descriptor.
+pub fn Mesh.poll_link(m: Mesh, node: u64) -> Option<u64> {
+    let .Some(target) = m.targets.get_view(node) else { return .None }
+    let .Some(link) = m.links.get_view(target.token) else { return .None }
+    if link.failed || link.poll_frames.is_empty() || link.protected.peer != node { return .None }
+    .Some(link.token)
+}
+
+priv fn admit_poll(mut frames: PollFrames, limits: pubsub.BufferLimits, move payload: Vec<u8>) -> bool {
+    let n = payload.len() + HEADER_BYTES
+    if frames.incoming.len() >= limits.messages || n > limits.bytes.saturating_sub(frames.received) { return false }
+    frames.received += n
+    frames.incoming.push_back(move payload)
+    true
+}
+
+/// Inspect the private FIFO without consuming a packet that the owner
+/// cannot admit until its next bounded exchange.
+pub fn Mesh.next_poll(m: Mesh, node: u64, epoch: u64) -> Option<u64> {
+    let .Some(link) = m.links.get_view(epoch) else { return .None }
+    if link.failed || link.protected.peer != node || link.poll_frames.is_empty() { return .None }
+    let .Some(data) = link.poll_frames[0].incoming.front() else { return .None }
+    .Some(data.len())
+}
+
+/// Drain after turn. Private data never enters a PubSub publication,
+/// subscription, snapshot or public change report.
+pub fn Mesh.take_poll(mut m: Mesh, node: u64, epoch: u64) -> Option<Vec<u8>> {
+    let .Some(i) = m.links.index_of_opt(epoch) else { return .None }
+    let links = m.links.values_view_mut()
+    if links[i].failed || links[i].protected.peer != node || links[i].poll_frames.is_empty() { return .None }
+    let .Some(body) = links[i].poll_frames[0].incoming.pop_front() else { return .None }
+    links[i].poll_frames[0].received -= body.len() + HEADER_BYTES
+    .Some(move body)
+}
+
+priv fn written(mut frames: PollFrames, count: u64) {
+    if frames.outgoing.is_empty() { return }
+    frames.sent += count
+    while frames.outgoing.front() is .Some(span) {
+        if frames.sent < span.end { return }
+        frames.reserved -= span.end - span.start
+        let _ = frames.outgoing.pop_front()
+    }
+    frames.sent = 0
+}
+
+priv fn in_flight(frames: PollFrames) -> u64 {
+    let .Some(first) = frames.outgoing.front() else { return 0 }
+    frames.reserved - frames.sent.saturating_sub(first.start)
+}
+
+priv fn enqueue_poll(mut link: Link, origin: Origin, config: Config, node: u64, data: [u8]) -> bool {
+    if link.failed || link.protected.peer != node || link.poll_frames.is_empty() ||
+        data.is_empty() || data.len() > config.max_publication_bytes || link.sent_sequence == std.u64.MAX { return false }
+    let length = data.len() + HEADER_BYTES
+    if link.poll_frames[0].outgoing.len() >= config.poll_queue.messages ||
+        length > config.poll_queue.bytes.saturating_sub(link.poll_frames[0].reserved) { return false }
+    let start = link.poll_frames[0].sent.saturating_add(link.tx.len() - link.sent)
+    if length > std.u64.MAX - start { return false }
+    let live_bytes = link.tx.len() - std.num.max(link.sent, link.snapshot_end)
+    trim_prefix(mut link, live_bytes)
+    link.sent_sequence += 1
+    header(mut link.tx, length, POLL_FRAME, 0, 0, origin, link.sent_sequence)
+    link.tx.push_bytes(data)
+    link.started = true
+    if link.queued == 0 { link.first_end = link.tx.len() }
+    link.queued += 1
+    link.poll_frames[0].outgoing.push_back(Boundary { start, end: start + length })
+    link.poll_frames[0].reserved += length
+    true
+}
+
+/// No retries, resets, implicit fanout or fallback. False leaves the public
+/// queue intact. True denotes local admission only, never remote delivery.
+pub fn Mesh.send_poll(mut m: Mesh, node: u64, epoch: u64, data: [u8]) -> bool {
+    let .Some(i) = m.links.index_of_opt(epoch) else { return false }
+    let links = m.links.values_view_mut()
+    enqueue_poll(mut links[i], m.source, m.config, node, data)
+}

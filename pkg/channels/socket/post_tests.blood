@@ -1,0 +1,327 @@
+namespace socket
+
+priv fn numbered_post(count: u64, token: str = "t", bad: bool = false, numbers: u64 = 0) -> http.Request fails { std.Malformed } {
+    let body = ""
+    let payload = "{}"
+    if numbers > 0 {
+        let values = std.text.join(Vec.filled<str>(numbers, "0"), ",")
+        payload = "{\"rows\":[$values]}"
+    }
+    for i in 0..count {
+        if i > 0 { body.push("\n") }
+        body.push("[null,\"beat-$i\",\"phoenix\",\"heartbeat\",$payload]")
+    }
+    if bad { body.push("\n[") }
+    post_with_body(body, token)?
+}
+
+priv fn post_with_body(body: str, token: str, vsn: str = "") -> http.Request fails { std.Malformed } {
+    let wire = std.bytes.Bytes.new()
+    let selector = if vsn.is_empty() { "" } else { "vsn=$vsn&" }
+    wire.push_str("POST /socket/longpoll?${selector}token=$token HTTP/1.1\r\nHost: localhost\r\nCookie: session=reader\r\n")
+    wire.push_str("Content-Type: application/x-ndjson\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+    let scan = 0u64
+    let .Whole { req } = http.next_request(wire.view_of(), mut scan, 262144) else { fail std.Malformed { at: 0 } }
+    http.Request.from_wire(req, move wire)
+}
+
+priv fn posting_peer(mut server: Server, move token: str = "t", serializer: channels.Serializer = .V2) -> u64
+    needs { channels.SocketHandler } fails { channels.Access } {
+    let peer = server.hub.connect(channels.Connect { target: "/", transport: .LongPoll, serializer })?
+    add_session(mut server, move token, Session { peer, audience: "localhost", until_ms: 100 })
+    peer
+}
+
+priv fn no_posts(server: Server) -> bool {
+    server.posts.is_empty() && server.post_packets == 0 && server.post_bytes == 0 && server.post_values == 0
+}
+
+test "optionally pace validated POST dispatch, never a disabled long-poll listener" {
+    Options { poll_dispatch: .Some(PollDispatch {}) }.validate()?
+    for work in [PollDispatch { packets: 0 }, PollDispatch { packets: 1025 }, PollDispatch { pending: 0 },
+        PollDispatch { pending: 257 }, PollDispatch { pending_packets: 16 }, PollDispatch { pending_packets: 65537 },
+        PollDispatch { pending_bytes: 0 }, PollDispatch { pending_bytes: std.u64.MAX }] {
+        assert (try Options { poll_dispatch: .Some(work) }.validate()).err() == .Some(.InvalidLimit)
+    }
+    let bad = Options { longpoll: "", poll_dispatch: .Some(PollDispatch {}) }
+    assert (try bad.validate()).err() == .Some(.InvalidLimit)
+}
+
+test "a GET can observe an ordered prefix but a POST acknowledges only after its last frame" {
+    provide { Accepted, Access(true), std.sys.Random.Fixed } {
+        let server = start(Options { poll_dispatch: .Some(PollDispatch { packets: 2 }) })
+        let id = posting_peer(mut server)?
+        let req = numbered_post(5)?
+        let get = poll_request("GET", "session=reader", "")?
+        let .Waiting(reader) = server.begin_poll(7, get, tick(1)) else { fail std.Malformed { at: 1 } }
+        let .Waiting(post) = server.begin_poll(7, req, tick(2)) else { fail std.Malformed { at: 2 } }
+        assert post.deadline() == 0 && server.hub.queued_bytes(id) == 0
+        assert server.post_packets == 5 && server.post_bytes == req.body_bytes().len()
+        // Another stream using the same token cannot overtake the POST.
+        let .Reply(denied) = server.begin_poll(7, numbered_post(1)?, tick(3)) else { fail std.Malformed { at: 3 } }
+        assert logical(denied) == 500
+        assert server.take_poll(mut post, tick(4)).is_none()
+        let .Some(first) = server.take_poll(mut reader, tick(4)) else { fail std.Malformed { at: 4 } }
+        let prefix = std.json.decode<PollBody>(std.bytes.to_str(first.body.as_bytes())?)?
+        assert prefix.status == 200 && prefix.token == "t" && prefix.messages.len() == 2
+        for i in 0..2 { assert (prefix.messages[i].as_str() ?? "").contains("beat-$i") }
+        assert server.take_poll(mut post, tick(5)).is_none()
+        assert server.post_packets == 5
+        let .Some(ack) = server.take_poll(mut post, tick(6)) else { fail std.Malformed { at: 5 } }
+        let accepted = std.json.decode<PollBody>(std.bytes.to_str(ack.body.as_bytes())?)?
+        assert accepted.status == 200 && accepted.token.is_empty() && accepted.messages.is_empty()
+        assert no_posts(server) && server.sessions.get("t")?.until_ms == 60006
+        for i in 2..5 {
+            let .Some(packet) = server.hub.pop(id) else { fail std.Malformed { at: 6 } }
+            assert std.bytes.to_str(packet.bytes)?.contains("beat-$i")
+        }
+        assert server.hub.queued_bytes(id) == 0 && server.take_poll(mut post, tick(7)).is_none()
+    }
+}
+
+test "malformed batches fail before dispatch, small POSTs and default batches remain inline" {
+    provide { Accepted, Access(true), std.sys.Random.Fixed } {
+        for enabled in [false, true] {
+            let options = Options {}
+            if enabled { options.poll_dispatch = .Some(PollDispatch { packets: 2 }) }
+            let server = start(options)
+            let id = posting_peer(mut server)?
+            let .Reply(bad) = server.begin_poll(8, numbered_post(8, "t", true)?, tick(1)) else {
+                fail std.Malformed { at: 1 }
+            }
+            assert logical(bad) == 400 && no_posts(server) && server.hub.queued_bytes(id) == 0
+            let n = if enabled { 2u64 } else { 100u64 }
+            let .Reply(ok) = server.begin_poll(8, numbered_post(n)?, tick(2)) else { fail std.Malformed { at: 2 } }
+            assert logical(ok) == 200 && no_posts(server) && server.hub.mailbox_usage().packets == n
+        }
+    }
+}
+
+test "staged reservations cover pending owners, packets and original input bytes" {
+    provide { Accepted, Access(true), std.sys.Random.Fixed } {
+        let first = numbered_post(3)?
+        let second = numbered_post(3, "q")?
+        for work in [PollDispatch { packets: 1, pending: 1 }, PollDispatch { packets: 1, pending_packets: 5 },
+            PollDispatch { packets: 1, pending_bytes: first.body_bytes().len() }] {
+            let server = start(Options { poll_dispatch: .Some(work) })
+            let id = posting_peer(mut server)?
+            let other = posting_peer(mut server, "q")?
+            let .Waiting(active) = server.begin_poll(1, first, tick(1)) else { fail std.Malformed { at: 1 } }
+            assert server.take_poll(mut active, tick(2)).is_none()
+            let .Reply(busy) = server.begin_poll(2, second, tick(3)) else { fail std.Malformed { at: 2 } }
+            assert logical(busy) == 500 && server.hub.queued_bytes(other) == 0
+            // Small independent work can still make progress.
+            let .Reply(fast) = server.begin_poll(2, numbered_post(1, "q")?, tick(3)) else {
+                fail std.Malformed { at: 3 }
+            }
+            assert logical(fast) == 200 && server.hub.queued_bytes(other) > 0
+            server.cancel_poll(move active)
+            assert no_posts(server) && server.hub.pop(id).is_some() && server.hub.queued_bytes(id) == 0
+            let .Waiting(next) = server.begin_poll(2, second, tick(4)) else { fail std.Malformed { at: 4 } }
+            server.cancel_poll(move next)
+            assert no_posts(server)
+        }
+    }
+}
+
+test "revocation, expiry, lost response capacity and timeouts stop unprocessed frames" {
+    provide { Accepted, Access(true), std.sys.Random.Fixed } {
+        for reason in ["revoked", "expired", "stopped", "timeout", "short"] {
+            let server = start(Options { response_ms: 10, poll_dispatch: .Some(PollDispatch { packets: 1 }) })
+            server.guarded = true
+            let peer = posting_peer(mut server)?
+            let .Waiting(post) = server.begin_poll(9, numbered_post(3)?, tick(1)) else {
+                fail std.Malformed { at: 1 }
+            }
+            assert server.take_poll(mut post, tick(2)).is_none()
+            assert server.hub.pop(peer).is_some()
+            let awake: Set<u64> = Set.new()
+            if reason == "expired" { expire_due(mut server, mut awake, tick(100), false) }
+            if reason == "stopped" { server.stopping = true }
+            let now = if reason == "timeout" { 11u64 } else if reason == "expired" { 100u64 } else { 3u64 }
+            let cap = if reason == "short" { 16u64 } else { std.u64.MAX }
+            provide { Access(reason != "revoked") } {
+                let .Some(reply) = server.take_poll(mut post, tick(now), cap) else { fail std.Malformed { at: 2 } }
+                if reason == "revoked" {
+                    assert logical(reply) == 403 && session_deadline(server) == 0
+                } else if reason == "stopped" || reason == "expired" {
+                    assert logical(reply) == 410
+                } else { assert logical(reply) == 500 }
+                assert !std.bytes.to_str(reply.body.as_bytes())?.contains("\"token\":\"t\"")
+            }
+            assert no_posts(server) && server.hub.queued_bytes(peer) == 0
+        }
+    }
+}
+
+test "an authenticated peer has independent parked GET and staged POST allowances" {
+    provide { Accepted, Access(true), std.sys.Random.Fixed } {
+        let owner = relay_server(1, 2, 1)
+        owner.options.poll_dispatch = .Some(PollDispatch { packets: 1 })
+        let front = relay_server(2, 1, 1)
+        let id = bind_reader(mut owner)?
+        let get = via_peer("GET")?
+        let req = numbered_post(4, EXAMPLE_KEY)?
+        let .Waiting(reader) = front.begin_poll(9, get, tick(1)) else { fail std.Malformed { at: 1 } }
+        let .Waiting(post) = front.begin_poll(9, req, tick(1)) else { fail std.Malformed { at: 2 } }
+        move_polls(mut front, mut owner, 2)
+        assert owner.relay[0].parked.len() == 2 && owner.post_packets == 4
+        move_polls(mut front, mut owner, 3)
+        move_polls(mut owner, mut front, 4)
+        let .Some(first) = front.take_poll(mut reader, tick(5)) else { fail std.Malformed { at: 3 } }
+        assert logical(first) == 200 && std.bytes.to_str(first.body.as_bytes())?.contains("beat-0")
+        assert front.take_poll(mut post, tick(5)).is_none()
+        let before = owner.hub.queued_bytes(id)
+        front.cancel_poll(move post)
+        move_polls(mut front, mut owner, 6)
+        assert no_posts(owner) && owner.relay[0].parked.is_empty()
+        assert owner.hub.queued_bytes(id) == before
+    }
+}
+
+test "staging 100 poll frames reuses the validated payloads and vector" {
+    provide { std.sys.Host, Accepted, Access(true) } {
+        for numbers in [0u64, 128] {
+            let req = numbered_post(100, "t", false, numbers)?
+            let server = start(Options { poll_dispatch: .Some(PollDispatch {}) })
+            let id = posting_peer(mut server)?
+            let initial = std.perf.heap_bytes()
+            let packets = decode_poll(req.body_bytes(), server.options, true)?
+            let decoded = std.perf.heap_bytes() - initial
+            let before = std.perf.heap_bytes()
+            let .Waiting(post) = server.begin_poll(11, req, tick(2)) else { fail std.Malformed { at: 1 } }
+            let staged = std.perf.heap_bytes() - before
+            let .Some(queued) = server.posts.get_view(id) else { fail std.Malformed { at: 2 } }
+            let vector_bytes = queued.packets.cap() * std.mem.size_of<channels.Prepared>()
+            assert queued.packets.cap() == packets.cap() && queued.packets.len() == 100
+            // Staging the first batch pays for admission and one small
+            // map. The wire body, parsed values and vector must not copy.
+            assert staged <= decoded + 4096 && staged >= vector_bytes
+            assert vector_bytes <= 24 * 1024
+            if numbers == 0 { assert staged <= 28 * 1024 }
+            let wire = server.post_bytes
+            server.cancel_poll(move post)
+            assert no_posts(server)
+            let work = PollDispatch { pending_json_values: 16_384 }
+            let limited = start(Options { poll_dispatch: .Some(work) })
+            let _ = posting_peer(mut limited)?
+            let start_cost = std.perf.heap_bytes()
+            let .Waiting(checked) = limited.begin_poll(12, req, tick(2)) else { fail std.Malformed { at: 3 } }
+            let counted = std.perf.heap_bytes() - start_cost
+            let per_frame = if numbers == 0 { 6u64 } else { numbers + 8 }
+            assert limited.post_values == per_frame * 100 && counted <= staged + 4096
+            limited.cancel_poll(move checked)
+            assert no_posts(limited)
+            std.sys.Stdio.write_out("poll=100 numbers=$numbers wire=$wire vector=$vector_bytes decoded=$decoded staged=$staged counted=$counted\n")?
+        }
+    }
+}
+
+test "a stale staged caller cannot touch a moved slot or a reused session token" {
+    provide { Accepted, Access(true), std.sys.Random.Fixed } {
+        let server = start(Options { poll_dispatch: .Some(PollDispatch { packets: 1 }) })
+        let retired = posting_peer(mut server)?
+        let second = posting_peer(mut server, "q")?
+        let first = numbered_post(3)?
+        let next = numbered_post(2, "q")?
+        let .Waiting(stale) = server.begin_poll(1, first, tick(1)) else { fail std.Malformed { at: 1 } }
+        let .Waiting(current) = server.begin_poll(1, next, tick(1)) else { fail std.Malformed { at: 2 } }
+        assert server.take_poll(mut stale, tick(2)).is_none()
+        assert server.take_poll(mut current, tick(2)).is_none()
+        let awake: Set<u64> = Set.new()
+        close_session(mut server, 0, mut awake, false)
+        assert !server.hub.connected(retired) && server.poll_slots.lookup(second) == .Some(0)
+        assert server.post_packets == 2 && server.post_bytes == next.body_bytes().len()
+        let third = posting_peer(mut server)?
+        let .Waiting(fresh) = server.begin_poll(1, first, tick(3)) else { fail std.Malformed { at: 3 } }
+        let .Some(expired) = server.take_poll(mut stale, tick(4)) else { fail std.Malformed { at: 4 } }
+        assert logical(expired) == 410 && server.posts.len() == 2
+        let .Some(ack) = server.take_poll(mut current, tick(5)) else { fail std.Malformed { at: 5 } }
+        assert logical(ack) == 200 && server.post_packets == 3
+        assert server.sessions.get("q")?.until_ms == 60005 && server.sessions.get("t")?.until_ms == 100
+        assert server.hub.queued_bytes(third) == 0
+        server.cancel_poll(move fresh)
+        assert no_posts(server)
+    }
+}
+
+test "pending JSON capacity holds exact counts across slices and releases on cancellation" {
+    provide { Accepted, Access(true), std.sys.Random.Fixed } {
+        let work = PollDispatch { packets: 1, pending_json_values: 12 }
+        let server = start(Options { poll_dispatch: .Some(work) })
+        assert server.hub.instrument()
+        let _ = posting_peer(mut server)?
+        let other = posting_peer(mut server, "q")?
+        let _ = server.hub.observations()
+        let first = numbered_post(2)?
+        let second = numbered_post(2, "q")?
+        let .Waiting(a) = server.begin_poll(1, first, tick(1)) else { fail std.Malformed { at: 1 } }
+        assert server.post_values == 12 && server.take_poll(mut a, tick(2)).is_none()
+        assert server.post_values == 12
+        let .Reply(busy) = server.begin_poll(2, second, tick(3)) else { fail std.Malformed { at: 2 } }
+        assert logical(busy) == 500
+        let pressure = server.hub.observations()
+        assert pressure.events.len() == 1 && pressure.events[0].peer == other
+        assert pressure.events[0].operation == .Overload && pressure.events[0].cause == .Capacity
+        // The staging budget cannot reject a short inline dispatch.
+        let inline = numbered_post(1, "q", false, 32)?
+        let .Reply(ok) = server.begin_poll(2, inline, tick(4)) else { fail std.Malformed { at: 3 } }
+        assert logical(ok) == 200 && server.post_values == 12
+        server.cancel_poll(move a)
+        assert no_posts(server)
+        let .Waiting(b) = server.begin_poll(2, second, tick(5)) else { fail std.Malformed { at: 4 } }
+        assert server.take_poll(mut b, tick(6)).is_none()
+        let .Some(ack) = server.take_poll(mut b, tick(7)) else { fail std.Malformed { at: 5 } }
+        assert logical(ack) == 200 && no_posts(server)
+        server.options.poll_json_values = 11
+        let .Reply(large) = server.begin_poll(2, second, tick(8)) else { fail std.Malformed { at: 6 } }
+        assert logical(large) == 413 && no_posts(server)
+        let limit = server.hub.observations()
+        assert limit.events.len() == 1 && limit.events[0].peer == other
+        assert limit.events[0].operation == .Failure && limit.events[0].cause == .JsonValues
+    }
+}
+
+test "a staged binary-only batch needs no JSON capacity" {
+    provide { Accepted, Access(true), std.sys.Random.Fixed } {
+        let work = PollDispatch { packets: 1, pending_json_values: 0 }
+        let server = start(Options { poll_dispatch: .Some(work) })
+        let _ = posting_peer(mut server)?
+        let raw: Vec<u8> = [0,1,1,1,1,'1','2','r','e',0,255]
+        let packet = std.enc.base64_str(raw, .Standard)
+        let req = post_with_body("$packet\n$packet", "t")?
+        let .Waiting(post) = server.begin_poll(1, req, tick(1)) else { fail std.Malformed { at: 1 } }
+        assert server.post_values == 0 && server.post_packets == 2
+        server.cancel_poll(move post)
+        let .Reply(full) = server.begin_poll(1, numbered_post(2)?, tick(2)) else { fail std.Malformed { at: 2 } }
+        assert logical(full) == 500 && no_posts(server)
+    }
+}
+
+test "a custom serializer spends the larger normalized charge and counts decoded JSON" {
+    provide { Accepted, Access(true), std.sys.Random.Fixed } {
+        for encoding in [channels.PollFrames.Text, .Binary] {
+            let options = demo_options(encoding)
+            let normalized = 2 * "phoenixheartbeat1{}".len()
+            let encoded = if encoding == .Text { " read " } else { "AP8=" }
+            let req = post_with_body("$encoded\n$encoded", "t", "custom")?
+            assert req.body_bytes().len() < normalized
+            let limits = [(normalized, 12u64, true), (normalized - 1, 12u64, false), (normalized, 11u64, false)]
+            for (bytes, values, allowed) in limits {
+                let work = PollDispatch { packets: 1, pending_bytes: bytes, pending_json_values: values }
+                options.poll_dispatch = .Some(work)
+                let server = start(options)
+                let peer = posting_peer(mut server, "t", .Custom)?
+                if allowed {
+                    let .Waiting(post) = server.begin_poll(1, req, tick(1)) else { fail std.Malformed { at: 1 } }
+                    assert server.post_bytes == normalized && server.post_values == 12
+                    server.cancel_poll(move post)
+                } else {
+                    let .Reply(busy) = server.begin_poll(1, req, tick(2)) else { fail std.Malformed { at: 2 } }
+                    assert logical(busy) == 500
+                }
+                assert no_posts(server) && server.hub.queued_bytes(peer) == 0
+            }
+        }
+    }
+}

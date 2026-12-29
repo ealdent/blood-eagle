@@ -1,0 +1,183 @@
+namespace generator
+
+priv fn container_release(p: Project) -> bool {
+    for item in p.features {
+        if item.kind == "release" { return item.options == ["docker"] }
+    }
+    false
+}
+
+/// The container can opt into an all-interface bind on its own network.
+/// The executable retains its loopback default outside the container.
+priv fn deployment_startup(p: Project, source: str) -> str {
+    let enabled = container_release(p)
+    let bind = if enabled {
+        r#"    let address = deployment_address() ?? return startup_failed("BLOOD_BIND must be 127.0.0.1 or 0.0.0.0")
+"#
+    } else { "" }
+    let args = if enabled { ", address" } else { "" }
+    let params = if enabled { ", address: u32" } else { "" }
+    if contains_kind(p, "https") {
+        bind.push(r#"    let identity = read_https_identity() ?? return startup_failed("invalid BLOOD_PUBLIC_ORIGIN, BLOOD_TLS_CERT or BLOOD_TLS_KEY")
+    let encryption = secure.Owner.negotiated(move identity)
+    defer encryption.close()
+"#)
+        args.push(", encryption")
+        params.push(", encryption: secure.Owner")
+    }
+    source.replace("@bind_check@", bind)
+        .replace("@entry_bind@", if persistent_accounts(p) { params.clone() } else { "" })
+        .replace("@bind_arg@", args)
+        .replace("@bind_param@", params)
+        .replace("@listen@", if enabled { "http.listen_on(address, cfg.port)" } else { "http.listen(cfg.port)" })
+}
+
+/// Both forms retain the same worker limits and signal watcher.
+priv fn deployment_run(p: Project) -> str {
+    if !container_release(p) {
+        return r#"        endpoint.serve_on_signals(cfg.port, move table, endpoint.Limits {
+            @http_limits@,
+        }, signals)?"#
+    }
+    if checks_expiry(p) { return measured_listener(p) }
+    r#"        let limits = endpoint.Limits { @http_limits@ }
+        let listener = http.ServerConfig { addr: address, port: cfg.port, drain_ms: limits.drain_ms }
+        provide { endpoint.SharedSite(move table), endpoint.Inline, endpoint.Worker,
+            http.Ticker.None, http.SseHub.None, http.PipeLane.None } {
+            endpoint.run(move listener, limits, signals)?
+        }"#
+}
+
+/// An existing release policy belongs to the application. Install the
+/// separate container files without rewriting that policy or its guide.
+priv fn extend_release(p: Project, f: Feature) -> Plan fails { Error } {
+    let next = p.clone()
+    for i in 0..next.features.len() {
+        if next.features[i].kind != "release" { continue }
+        if !next.features[i].options.is_empty() { fail reject("container release already installed") }
+        next.features[i] = f.clone()
+    }
+    next.validate()?
+    let plan = Plan {}
+    add_container(mut plan, next)
+    plan.update(p.file("registry.blood"), registry(p), registry(next))
+    plan.update(MANIFEST.clone(), metadata(p), metadata(next))
+    plan
+}
+
+priv fn add_container(mut plan: Plan, p: Project) {
+    let source = r#"namespace @app@
+
+priv fn deployment_bind(value: str) -> Option<u32> {
+    match value {
+        "127.0.0.1" => .Some(http.LOOPBACK),
+        "0.0.0.0" => .Some(http.ANY_ADDR),
+        _ => .None,
+    }
+}
+
+priv fn deployment_address() -> Option<u32> needs { std.sys.Env } {
+    deployment_bind(std.sys.Env.var("BLOOD_BIND") ?? "127.0.0.1")
+}
+"#
+    let tests = r#"namespace @app@
+
+test "deployment address accepts only the two explicit IPv4 bindings" {
+    assert deployment_bind("127.0.0.1") == .Some(http.LOOPBACK)
+    assert deployment_bind("0.0.0.0") == .Some(http.ANY_ADDR)
+    for invalid in ["", "localhost", "0", "127.0.0.1:4000", " 0.0.0.0"] {
+        assert deployment_bind(invalid).is_none()
+    }
+}
+"#
+    let recipe = r#"# Build the matching Linux executable with eagle release first.
+ARG RUNTIME_IMAGE=debian:trixie-slim
+FROM ${RUNTIME_IMAGE}
+WORKDIR /srv/eagle
+COPY --chown=65532:65532 build/release/@app@ /srv/eagle/@app@
+COPY --chown=65532:65532 build/release/priv/static/ /srv/eagle/priv/static/
+USER 65532:65532
+EXPOSE 4000
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["./@app@"]
+CMD ["serve"]
+"#
+    let context = r#"**
+!build/
+build/**
+!build/release/
+build/release/**
+!build/release/@app@
+!build/release/priv/
+build/release/priv/**
+!build/release/priv/static/
+!build/release/priv/static/**
+"#
+    plan.create(p.file("deployment.blood"), source.replace("@app@", p.name))
+    plan.create(p.file("deployment_tests.blood"), tests.replace("@app@", p.name))
+    plan.create("Dockerfile", recipe.replace("@app@", p.name))
+    plan.create(".dockerignore", context.replace("@app@", p.name))
+    let guide = container_guide(p)
+    if postgres(p) {
+        guide = guide.replace("`BLOOD_DB_PATH`, `BLOOD_AUTH_PATH` and `BLOOD_MAIL_PATH`", "`BLOOD_AUTH_PATH` and `BLOOD_MAIL_PATH`")
+            .replace("Run one writer per SQLite database.", "Use a private network with PostgreSQL access for `migrate`. The previous `--network=none` check is offline.")
+        guide.push(postgres_guide(p))
+        guide.push("\nMake the trusted certificate roots available in the runtime image for TLS.\n")
+    }
+    plan.create("CONTAINER.md", guide)
+}
+
+priv fn container_guide(p: Project) -> str {
+    r#"# Running @app@ in a container
+
+Review [the release guide](RELEASE.md) and build on Linux for the target
+CPU architecture. The image needs a compatible GNU C library. Select a
+reviewed image digest with `--build-arg RUNTIME_IMAGE=...` to pin the base.
+The Docker client sends only the packaged executable and public files.
+Keep secrets, account state and databases outside the project directory.
+
+```sh
+eagle deps
+eagle test
+eagle release
+docker build --network=none -t @app@:local .
+docker run --rm --network=none --read-only @app@:local config
+```
+
+The process runs as UID and GID 65532. Create a private state directory
+owned by that user if the application stores data. In the examples,
+replace `/srv/@app@/state` and `/srv/@app@/runtime.env` with local absolute
+paths. Restrict the environment file to its owner. Use paths inside
+`/data` for `BLOOD_DB_PATH`, `BLOOD_AUTH_PATH` and `BLOOD_MAIL_PATH` when
+needed. Use separate private directories for the account and mail stores.
+Use a stable `BLOOD_SESSION_KEY` and the public HTTPS origin for browser
+sessions.
+
+```sh
+docker run --rm --read-only --network=none \
+  --env-file /srv/@app@/runtime.env \
+  --mount type=bind,src=/srv/@app@/state,dst=/data \
+  @app@:local release.check
+```
+
+For SQL-backed applications, repeat the command with `migrate` before
+startup. Take a backup first. Run one writer per SQLite database. Omit
+the state mount when the application requires no persistent storage.
+
+```sh
+docker run --rm --read-only --name @app@ \
+  --env-file /srv/@app@/runtime.env \
+  --mount type=bind,src=/srv/@app@/state,dst=/data \
+  --env BLOOD_BIND=0.0.0.0 --publish 127.0.0.1:4000:4000 \
+  @app@:local serve
+```
+
+The default bind address is `127.0.0.1` inside the container. The last
+command explicitly selects all container interfaces and publishes the
+port only on host loopback. Other containers on the same network may
+also reach this listener. Keep the network private. Terminate TLS in a
+trusted proxy. Check `/health` on host loopback. Use `docker stop` to
+send SIGTERM directly to the server and allow time to drain workers.
+Generating or packaging these files never runs Docker.
+"#.replace("@app@", p.name)
+}

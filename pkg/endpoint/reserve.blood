@@ -1,0 +1,170 @@
+namespace endpoint
+
+/// Reserve part of an existing worker and admission budget for one class
+/// of requests. Neither group can consume idle capacity in the other.
+@derive(Copy)
+pub struct Reservation {
+    pub workers: u64 = 1
+    pub max_in_flight: u64 = 1
+}
+
+pub fn Reservation.split(reserved: Reservation, total: Limits) -> (Limits, Limits) fails { InvalidLimits } {
+    if total.max_in_flight > MAX_IN_FLIGHT || reserved.workers == 0 || reserved.workers >= total.workers ||
+       reserved.max_in_flight < reserved.workers || reserved.max_in_flight >= total.max_in_flight ||
+       total.max_in_flight - reserved.max_in_flight < total.workers - reserved.workers { fail InvalidLimits {} }
+    let common = total
+    common.workers -= reserved.workers
+    common.max_in_flight -= reserved.max_in_flight
+    let separate = total
+    separate.workers = reserved.workers
+    separate.max_in_flight = reserved.max_in_flight
+    (common, separate)
+}
+
+/// Called on the reactor after routing. Never block in this service.
+/// Inline handlers and protocol failures bypass it.
+pub service Classifier {
+    fn reserved(route_id: u32, req: http.Request) -> bool
+}
+
+pub layer ByRoute(ids: Vec<u32>): Classifier {
+    fn reserved(route_id: u32, _req: http.Request) -> bool { ids.contains(route_id) }
+}
+
+/// Use one transport wake handle and drain both completion queues on every
+/// wake. The connection ID only belongs to the reactor that owns both pools.
+pub layer Split(common: http.WorkerPool, separate: http.WorkerPool): http.WorkerLane needs {
+    Classifier, http.SseHub
+} {
+    fn is_active() -> bool { true }
+
+    fn is_closed() -> bool {
+        let a = provide { http.WorkerLane.FromPool(common) } { http.WorkerLane.is_closed() }
+        let b = provide { http.WorkerLane.FromPool(separate) } { http.WorkerLane.is_closed() }
+        a || b
+    }
+
+    fn max_response_bytes() -> u64 {
+        let a = provide { http.WorkerLane.FromPool(common) } { http.WorkerLane.max_response_bytes() }
+        let b = provide { http.WorkerLane.FromPool(separate) } { http.WorkerLane.max_response_bytes() }
+        std.num.min(a, b)
+    }
+
+    fn claim_reactor(id: u64, move wake: http.OffloadWake) -> bool {
+        let shared = wake.share()
+        let first = provide { http.WorkerLane.FromPool(common) } {
+            http.WorkerLane.claim_reactor(id, move shared)
+        }
+        if !first { wake.release(); return false }
+        let second = provide { http.WorkerLane.FromPool(separate) } {
+            http.WorkerLane.claim_reactor(id, move wake)
+        }
+        if !second {
+            provide { http.WorkerLane.FromPool(common) } { http.WorkerLane.release_reactor(id) }
+        }
+        second
+    }
+
+    fn release_reactor(id: u64) {
+        provide { http.WorkerLane.FromPool(common) } { http.WorkerLane.release_reactor(id) }
+        provide { http.WorkerLane.FromPool(separate) } { http.WorkerLane.release_reactor(id) }
+    }
+
+    fn try_submit(id: u64, conn: http.ConnId, meta: http.RequestMeta,
+        move req: http.Request, move body: http.CompletedBody) -> std.Result<(), (http.Overloaded, http.Request)> {
+        if Classifier.reserved(meta.route_id, req) {
+            provide { http.WorkerLane.FromPool(separate) } {
+                http.WorkerLane.try_submit(id, conn, meta, move req, move body)
+            }
+        } else {
+            provide { http.WorkerLane.FromPool(common) } {
+                http.WorkerLane.try_submit(id, conn, meta, move req, move body)
+            }
+        }
+    }
+
+    fn drain_into(id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        let a = provide { http.WorkerLane.FromPool(common) } { http.WorkerLane.drain_into(id, mut out) }
+        let b = provide { http.WorkerLane.FromPool(separate) } { http.WorkerLane.drain_into(id, mut out) }
+        a + b
+    }
+
+    fn in_flight() -> u64 { common.in_flight() + separate.in_flight() }
+}
+
+/// Build a pair for a custom WorkerLane using the same reservation
+/// checks as Split. Release both handles even on listener startup failure.
+pub fn reserved_pools(limits: Limits, reservation: Reservation) -> (http.WorkerPool, http.WorkerPool)
+    needs { std.tasks.Tasks } fails { http.WorkerLimitExceeded, InvalidLimits } {
+    let (shared, isolated) = reservation.split(limits)?
+    let limit = http.WorkerPool.max_workers()
+    if limits.workers > limit { fail http.WorkerLimitExceeded { requested: limits.workers, limit } }
+    let common = worker_pool(shared)?
+    let separate = worker_pool(isolated) catch {
+        err => { common.release(); fail err },
+    }
+    (move common, move separate)
+}
+
+/// Bind and drain a caller-provided lane over these two worker pools.
+/// The caller retains both handles. The lane must use these same pools.
+pub fn run_pools(
+    move config: http.ServerConfig, common: http.WorkerPool, separate: http.WorkerPool, signals: std.sys.SignalWatcher,
+) needs {
+    http.WorkerLane, http.Exchange, http.WorkerHandler, http.Ticker, http.SseHub, http.PipeLane,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict } {
+    let (server, handle) = http.BoundServer.bind(move config)?
+    defer handle.release()
+    scope {
+        let a = fork { common.run() }
+        let b = fork { separate.run() }
+        defer {
+            common.close()
+            separate.close()
+            std.tasks.Task.join_ok<()>(move a)
+            std.tasks.Task.join_ok<()>(move b)
+        }
+        server.run_on_signals(signals)?
+    }
+}
+
+pub fn run_reserved(
+    move config: http.ServerConfig, limits: Limits, reservation: Reservation, signals: std.sys.SignalWatcher,
+) needs {
+    Classifier, http.Exchange, http.WorkerHandler, http.Ticker, http.SseHub, http.PipeLane,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks,
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, InvalidLimits } {
+    let (common, separate) = reserved_pools(limits, reservation)?
+    defer common.release()
+    defer separate.release()
+    provide { CheckAge(limits), Split(common, separate) } {
+        run_pools(move config, common, separate, signals)?
+    }
+}
+
+pub fn serve_reserved(
+    port: u16, move declarations: Vec<routes.Route>, limits: Limits, reservation: Reservation,
+) needs {
+    Classifier, Site, Observer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, InvalidLimits } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    serve_reserved_on_signals(port, move declarations, limits, reservation, signals)?
+}
+
+/// Use a watcher opened by the caller before starting other application tasks.
+pub fn serve_reserved_on_signals(
+    port: u16, move declarations: Vec<routes.Route>, limits: Limits, reservation: Reservation,
+    signals: std.sys.SignalWatcher,
+) needs {
+    Classifier, Site, Observer, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.tasks.Tasks
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, InvalidLimits } {
+    let (common, separate) = reserved_pools(limits, reservation)?
+    defer common.release()
+    defer separate.release()
+    provide { SharedSite(move declarations), Inline, CheckedWorker(limits), http.Ticker.None, http.SseHub.None,
+        http.PipeLane.None, Split(common, separate) } {
+        run_pools(http.ServerConfig { port, drain_ms: limits.drain_ms }, common, separate, signals)?
+    }
+}

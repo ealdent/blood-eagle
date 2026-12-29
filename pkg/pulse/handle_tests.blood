@@ -1,0 +1,98 @@
+namespace pulse
+
+priv fn present_count(value: u64) -> Transition<u64> fails { Error } {
+    Transition.render<u64>(value, { n => count(n) ?? fail Error.InvalidPatch })?
+}
+
+test "encoded lifecycle handling stages all assignments and a halted response together" {
+    let hooks = Hooks.new<u64>(3)?
+    hooks.attach(.Info, "step", 3u64)?
+    hooks.attach(.Info, "stop", 0u64)?
+    hooks.attach(.Info, "skipped", 99u64)?
+    let input = Message<u64> { stage: .Info, name: "read", target: "value", payload: 7 }
+    let page = counter(4)?
+    let rejected: Result<u64, Error> = try page.handle_with(0, hooks, input, { amount, message, state =>
+        if amount == 3 { return Decision<u64>.Assign(state + message.payload) }
+        if amount != 0 { fail Error.InvalidKey }
+        let draft = present_count(state + 1)?.send(Command.title("Ready"))
+        .Halt(move draft)
+    }, { _, _, _ => fail Error.InvalidToken }, { candidate, patch, source =>
+        assert source == .Hook
+        assert candidate.version() == 1 && candidate.state() == 12
+        assert patch.commands == [Command.title("Ready")]
+        fail Error.Full
+    })
+    assert rejected is .Err(.Full) && page.version() == 0 && page.state() == 4
+    let accepted = page.handle_with(0, hooks, input, { amount, _, state =>
+        if amount == 3 { return Decision<u64>.Assign(state + amount) }
+        .Halt(present_count(state)?.send(Command.title("Ready")))
+    }, { _, _, _ => fail Error.InvalidToken }, { proposed, patch, source =>
+        assert source == .Hook
+        assert proposed.version() == 1 && patch.base == 0
+        std.json.encode(patch)
+    })?
+    let patch = std.json.decode<Patch>(accepted)?
+    assert patch.commands == [Command.title("Ready")] && page.state() == 7
+    assert page.version() == 1 && page.snapshot().commands.is_empty()
+}
+
+test "encoded lifecycle handling validates the revision and target before callbacks" {
+    let input = Message<u64> { stage: .Event, name: "adjust", target: "other", payload: 4 }
+    let hooks = Hooks.new<u64>()?
+    hooks.attach(.Event, "bonus", 1u64)?
+    let page = counter(1)?
+    for expected in 0..2 {
+        let rejected: Result<str, Error> = try page.handle_with(expected, hooks, input,
+            { _, _, _ => fail Error.InvalidToken }, { _, _, _ => fail Error.InvalidToken },
+            { _, _, _ => fail Error.InvalidToken })
+        if expected == 0 { assert rejected is .Err(.MissingKey) }
+        else { assert rejected is .Err(.Stale(0)) }
+    }
+    input.target = "value"
+    let answer = page.handle_with(0, hooks, input, { bonus, _, n =>
+        Decision<u64>.Assign(n + bonus)
+    }, { message, value, _ =>
+        present_count(value + message.payload)?
+    }, { proposed, patch, source =>
+        assert source == .Handler
+        assert patch.changes.write[0].markup == "<output>6</output>"
+        proposed.state().to_owned()
+    })?
+    assert answer == 6 && page.version() == 1
+}
+
+test "encoded lifecycle root replies distinguish address errors and stale resets" {
+    let root = Root.new("total", counter(1)?)?
+    let client = TestRoot.mount(root)?
+    let event = client.event(Message<u64> { stage: .Async, name: "complete", target: "value", payload: 10 })
+    let policies = Hooks.new<bool>()?
+    policies.attach(.Async, "permit", true)?
+    let reply = root.handle_with(event, policies, { allow, _, _ =>
+        if !allow { fail Error.InvalidToken }
+        Decision<u64>.Continue
+    }, { input, current, _ =>
+        present_count(current + input.payload)?
+    }, { id, session, patch, source =>
+        assert source == .Handler
+        assert id == "total" && session.version() == 1
+        RootPatch { root: id.clone(), patch: patch.clone() }
+    })?
+    assert root.state() == 11 && reply.patch.version == 1 && !reply.patch.reset
+    let reset = root.handle_with(event, policies, { _, _, _ => fail Error.InvalidToken },
+        { _, _, _ => fail Error.InvalidToken }, { id, session, patch, source =>
+            assert source == .Reset
+            assert session.version() == 1 && patch.reset
+            RootPatch { root: id.clone(), patch: patch.clone() }
+        })?
+    client.apply(reset)?
+    assert client.client().version() == 1 && root.version() == 1
+    let wrong = client.event(1u64)
+    wrong.root = "other"
+    let ignored: Result<str, Error> = try root.dispatch_with(wrong,
+        { _, _, _ => fail Error.InvalidToken }, { _, _, _ => fail Error.InvalidToken })
+    assert ignored is .Err(.MissingKey)
+    let rejected: Result<u64, Error> = try root.dispatch_with(client.event(2u64), { n, by, _ =>
+        present_count(n + by)?
+    }, { _, _, _ => fail Error.Full })
+    assert rejected is .Err(.Full) && root.version() == 1 && root.state() == 11
+}

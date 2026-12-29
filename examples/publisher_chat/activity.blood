@@ -1,0 +1,128 @@
+namespace publisher_chat
+
+/// Keep only counts in the application. The callback borrows the complete
+/// room, but no public names, device references or metadata enter this log.
+@derive(std.Json)
+priv struct Activity {
+    started: u64 = 0
+    stopped: u64 = 0
+    local: u64 = 0
+    peer: u64 = 0
+    owner_loss: u64 = 0
+    joins: u64 = 0
+    leaves: u64 = 0
+    resyncs: u64 = 0
+    unavailable: u64 = 0
+    available: bool = true
+    keys: u64 = 0
+    devices: u64 = 0
+    devices_at_stop: u64 = 0
+}
+
+@derive(std.Json)
+priv struct Report {
+    publisher: publisher.Stats
+    activity: Activity
+    timers: publisher.TimerStats
+}
+
+priv fn activity(book: Address) -> Activity {
+    std.sync.Mutex.with<Saved, Activity>(book.slot, { saved => saved.activity.clone() })
+}
+
+priv fn devices(groups: Map<str, presence.Group>) -> u64 {
+    let n = 0u64
+    for group in groups.values_view() { n += group.metas.len() }
+    n
+}
+
+priv layer RecordActivity(book: Address): channels.PresenceHandler {
+    fn init() {
+        std.sync.Mutex.with<Saved, ()>(book.slot, { mut saved => saved.activity.started += 1 })
+    }
+    fn handle_metas(event: channels.PresenceEvent, current: Map<str, presence.Group>) {
+        let count = devices(current)
+        let joins = devices(event.diff.joins)
+        let leaves = devices(event.diff.leaves)
+        std.sync.Mutex.with<Saved, ()>(book.slot, { mut saved =>
+            match event.source {
+                .Local => { saved.activity.local += 1 },
+                .Peer => { saved.activity.peer += 1 },
+                .OwnerLoss => { saved.activity.owner_loss += 1 },
+            }
+            saved.activity.joins += joins
+            saved.activity.leaves += leaves
+            saved.activity.available = true
+            saved.activity.keys = current.len()
+            saved.activity.devices = count
+        })
+    }
+    fn resync(_topic: str, current: Option<Map<str, presence.Group>>) {
+        let count = if current is .Some(groups) { devices(groups) } else { 0u64 }
+        let keys = if current is .Some(groups) { groups.len() } else { 0u64 }
+        std.sync.Mutex.with<Saved, ()>(book.slot, { mut saved =>
+            saved.activity.resyncs += 1
+            if current.is_none() { saved.activity.unavailable += 1 }
+            saved.activity.available = current.is_some()
+            saved.activity.keys = keys
+            saved.activity.devices = count
+        })
+    }
+    fn stop() {
+        std.sync.Mutex.with<Saved, ()>(book.slot, { mut saved =>
+            saved.activity.stopped += 1
+            saved.activity.devices_at_stop = saved.activity.devices
+        })
+    }
+}
+
+priv fn tracked(p: publisher.Publisher, book: Address, key: str, listener: std.os.Fd, signals: std.sys.SignalWatcher,
+    options: socket.Options, workers: http.WorkerConfig) needs {
+    socket.Wire, socket.Attachment, channels.SocketHandler, channels.Inbox, channels.Calls, channels.Guard, socket.Requests,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { socket.Configuration, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    if book.watch == 0 {
+        p.serve_using_on(listener, signals, options, workers)?
+        return
+    }
+    let config = channels.PresenceWatch { topics: ["room:books"], messages: book.watch }
+    if book.inbox == 0 {
+        provide { RecordActivity(book), socket.ObservePresence(config) } {
+            p.serve_using_on(listener, signals, options, workers)?
+        }
+        return
+    }
+    let box = channels.PresenceInbox.new(channels.PresenceWatch {
+        topics: ["room:books"], messages: book.inbox,
+    }) ?? fail std.sys.io(.Invalid, "invalid presence inbox")
+    defer box.release()
+    if book.profile_delay == 0 {
+        observe(p, book, box, key, listener, signals, options, workers, config)?
+        return
+    }
+    config.profiles = .Some(channels.ProfileLimits {
+        follow_metadata: book.follow_metadata, follow_public_keys: book.follow_public_keys,
+    })
+    let delay = book.profile_delay
+    scope {
+        let worker = fork { refresh_profiles(p, box, delay) }
+        defer {
+            box.close()
+            std.tasks.Task.join_ok<()>(move worker)
+        }
+        observe(p, book, box, key, listener, signals, options, workers, config)?
+    }
+}
+
+priv fn observe(p: publisher.Publisher, book: Address, box: channels.PresenceInbox, key: str,
+    listener: std.os.Fd, signals: std.sys.SignalWatcher,
+    options: socket.Options, workers: http.WorkerConfig, config: channels.PresenceWatch) needs {
+    socket.Wire, socket.Attachment, channels.SocketHandler, channels.Inbox, channels.Calls, channels.Guard, socket.Requests,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { socket.Configuration, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    provide { RecordActivity(book), PresencePages(box, key, book.profile_delay == 0) } {
+        provide { ForwardActivity(box), socket.ObservePresence(config) } {
+            p.serve_using_on(listener, signals, options, workers)?
+        }
+    }
+}

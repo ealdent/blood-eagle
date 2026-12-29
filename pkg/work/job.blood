@@ -1,0 +1,126 @@
+namespace work
+
+/// One owner mutates each queue, e.g. a deterministic test or a worker task.
+/// Success and exhaustion are terminal so a replay cannot repeat a completed job.
+@derive(Copy, Eq, Show)
+pub enum State { Pending, Running, Completed, Exhausted }
+
+@derive(Copy, Eq, Show)
+pub struct Job {
+    pub id: u64
+    pub attempts: u64
+    pub state: State
+}
+
+/// Each attempt at admission has one outcome. A replay remains identifiable
+/// even after the owner has closed admission or filled the queue.
+@derive(Copy, Eq, Show)
+pub enum Admission { Accepted, Duplicate, Retired, Full, Closed }
+
+pub struct Queue {
+    priv jobs: Map<u64, Job>
+    priv accepting: bool
+    priv limit: u64 = std.u64.MAX
+    priv retired: Option<u64> = .None
+}
+
+pub fn Queue.new() -> Queue { Queue { jobs: Map.new(), accepting: true } }
+
+/// Count all retained jobs, including terminal ones. Do not preallocate
+/// storage based on a caller-supplied limit.
+pub fn Queue.bounded(limit: u64) -> Option<Queue> {
+    if limit == 0 { return .None }
+    .Some(Queue { jobs: Map.new(), accepting: true, limit })
+}
+
+pub fn Queue.len(q: Queue) -> u64 { q.jobs.len() }
+
+pub fn Queue.close(mut q: Queue) { q.accepting = false }
+
+/// A duplicate ID always denotes the original job. Return true only for fresh work.
+pub fn Queue.enqueue(mut q: Queue, id: u64) -> bool {
+    q.admit(id) == .Accepted
+}
+
+pub fn Queue.admit(mut q: Queue, id: u64) -> Admission {
+    if q.retired is .Some(last) { if id <= last { return .Retired } }
+    if q.jobs.contains(id) { return .Duplicate }
+    if !q.accepting { return .Closed }
+    if q.jobs.len() >= q.limit { return .Full }
+    q.jobs.insert(id, Job { id, state: .Pending, attempts: 0 })
+    .Accepted
+}
+
+pub fn Queue.retired_through(q: Queue) -> Option<u64> { q.retired }
+
+/// Declare that the owner needs no new work or history at or below last.
+/// Gaps are retired as well. Reject the whole change if a job in the
+/// prefix is still pending or running. Repeating a retirement is harmless.
+pub fn Queue.retire_through(mut q: Queue, last: u64) -> Option<u64> {
+    if q.retired is .Some(previous) { if last <= previous { return .Some(0) } }
+    let eligible = 0u64
+    for job in q.jobs.values_view() {
+        if job.id > last { continue }
+        if job.state == .Pending || job.state == .Running { return .None }
+        eligible += 1
+    }
+    if eligible == q.jobs.len() {
+        q.jobs.clear()
+    } else if eligible > 0 {
+        // Removal moves the last key into the hole. Descending order
+        // means that key has already passed the retention check.
+        let i = q.jobs.len()
+        while i > 0 {
+            i -= 1
+            let id = q.jobs.keys_view()[i]
+            if id <= last { let _ = q.jobs.remove(id) }
+        }
+    }
+    q.retired = .Some(last)
+    .Some(eligible)
+}
+
+pub fn Queue.status(q: Queue, id: u64) -> Option<Job> { q.jobs.lookup(id) }
+
+/// The attempt number distinguishes a stale response from the current claim.
+pub fn Queue.claim(mut q: Queue, id: u64) -> Option<Job> {
+    let .Some(job) = q.status(id) else { return .None }
+    if job.state != .Pending || job.attempts == std.u64.MAX { return .None }
+    job.attempts += 1
+    job.state = .Running
+    q.jobs.insert(id, job)
+    .Some(job)
+}
+
+/// A retry budget of N gives at most N + 1 attempts including the initial try.
+pub fn Queue.finish(mut q: Queue, claim: Job, ok: bool, retries: u64) -> Option<State> {
+    let .Some(job) = q.status(claim.id) else { return .None }
+    if job.state != .Running || job != claim { return .None }
+    job.state = if ok { .Completed }
+        else if job.attempts <= retries && job.attempts < std.u64.MAX { .Pending }
+        else { .Exhausted }
+    q.jobs.insert(job.id, job)
+    .Some(job.state)
+}
+
+@derive(Copy)
+pub struct Retry {
+    pub retries: u64
+    pub delay: std.time.Duration
+}
+
+/// Run one pending job in its owner's scope. The callback commits its result
+/// only on success. Cancellation during backoff leaves the next attempt pending.
+@inline
+pub fn Queue.run(mut q: Queue, id: u64, policy: Retry, attempt: Job -> bool) -> Option<Job>
+    needs { std.tasks.Tasks } fails { std.tasks.Cancelled }
+{
+    loop {
+        if std.tasks.scope_cancelled() { fail std.tasks.Cancelled {} }
+        let .Some(ticket) = q.claim(id) else { break }
+        let succeeded = attempt(ticket)
+        if q.finish(ticket, succeeded, policy.retries) != .Some(.Pending) { break }
+        std.tasks.sleep(policy.delay)?
+    }
+    q.status(id)
+}

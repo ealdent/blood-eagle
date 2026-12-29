@@ -1,0 +1,143 @@
+namespace assets
+
+/// Keep a single copy when the source and fingerprint have identical
+/// contents. Unchanged files do not count against the pending write budget.
+priv struct Sidecar {
+    paths: Vec<str>
+    bytes: Vec<u8>
+}
+
+priv struct Batch {
+    max: u64
+    remaining: u64
+    pending: Vec<Sidecar> = []
+}
+
+priv fn publish_sidecars(batch: Batch) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for item in batch.pending {
+        for path in item.paths { std.sys.Fs.write_atomic(path, item.bytes)? }
+    }
+}
+
+/// Only a previously tracked file can be replaced, even if someone
+/// else's sidecar happens to contain exactly the expected bytes.
+priv fn destination(
+    build: Build, name: str, suffix: str, hash: str, max: u64, mut files: Map<str, str>,
+    mut retired: Map<str, str>, mut paths: Vec<str>,
+) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let root = build.target
+    let file = "$name$suffix"
+    if !logical(file) { fail .InvalidPath }
+    let dest = "$root/$file"
+    let old = files.remove(name)
+    if old is .None { old = retired.remove(file) }
+    let replace = true
+    if std.sys.Fs.exists(dest)? {
+        let .Some(expected) = old else { return }
+        let current = std.sys.Fs.read_regular_bounded_nofollow(dest, max)?
+        let actual = integrity(current.view_of())
+        if actual != expected { fail .Changed }
+        if actual == hash && std.sys.Fs.exists("$root/$name")? {
+            // A touch or a restored original can invalidate an otherwise
+            // identical sidecar. Refresh it so the file server can use it.
+            replace = std.sys.Fs.stat("$root/$name")?.modified.ns > std.sys.Fs.stat(dest)?.modified.ns
+        }
+    }
+    if replace { paths.push(move dest) }
+    files.insert(name.clone(), hash.clone())
+}
+
+priv fn prepare_encoded(
+    build: Build, name: str, other: str, suffix: str, move encoded: Option<Vec<u8>>,
+    mut batch: Batch, mut files: Map<str, str>, mut retired: Map<str, str>,
+) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    let .Some(bytes) = move encoded else {
+        if files.remove(name) is .Some(old) { retired.insert("$name$suffix", move old) }
+        if !other.is_empty() && files.remove(other) is .Some(old) { retired.insert("$other$suffix", move old) }
+        return
+    }
+    if bytes.len() > batch.max { fail .Limit }
+    let hash = integrity(bytes)
+    let paths: Vec<str> = []
+    destination(build, name, suffix, hash, batch.max, mut files, mut retired, mut paths)?
+    if !other.is_empty() {
+        destination(build, other, suffix, hash, batch.max, mut files, mut retired, mut paths)?
+    }
+    if paths.is_empty() { return }
+    if bytes.len() > batch.remaining { fail .Limit }
+    // A one-shot encoder may reserve the entire uncompressed size.
+    // Charge retained capacity and trim scratch space before staging.
+    if bytes.cap() > bytes.len() + 256 || bytes.cap() > batch.remaining {
+        let compact: Vec<u8> = Vec.with_capacity(bytes.len())
+        compact.push_bytes(bytes)
+        bytes = move compact
+    }
+    if bytes.cap() > batch.remaining { fail .Limit }
+    batch.remaining -= bytes.cap()
+    batch.pending.push(Sidecar { paths, bytes })
+}
+
+priv fn encode_files(
+    build: Build, coding: str, mut batch: Batch, mut files: Map<str, str>, mut retired: Map<str, str>,
+) needs { Compressor, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let suffix = sidecar_suffix(coding) ?? fail .InvalidCoding
+    let names = build.ready.keys_view()
+    let prepared = build.ready.values_view()
+    for i in 0..names.len() {
+        let name = names[i]
+        let row = prepared[i]
+        let encoded = Compressor.compress(coding, name, row.output)?
+        let other = if row.original is .None { name } else { "" }
+        prepare_encoded(build, row.path, other, suffix, move encoded, mut batch, mut files, mut retired)?
+        if row.original is .Some(bytes) {
+            let raw = Compressor.compress(coding, name, bytes)?
+            prepare_encoded(build, name, "", suffix, move raw, mut batch, mut files, mut retired)?
+        }
+    }
+}
+
+priv fn retire(files: Map<str, str>, suffix: str, mut retired: Map<str, str>) {
+    let paths = files.keys_view()
+    let hashes = files.values_view()
+    for i in 0..paths.len() {
+        retired.insert("${paths[i]}$suffix", hashes[i].clone())
+    }
+}
+
+priv fn take_variant(mut old: Vec<Variant>, coding: str) -> Variant {
+    for i in 0..old.len() {
+        if old[i].coding == coding {
+            return old.swap_remove(i) ?? Variant { coding: coding.clone() }
+        }
+    }
+    Variant { coding: coding.clone() }
+}
+
+priv fn prepare_sidecars(build: Build, codings: [str], mut m: Manifest) -> Batch
+    needs { Compressor, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let batch = Batch {
+        max: build.options.limits.max_file_bytes.saturating_add(1_048_576),
+        remaining: build.options.limits.max_encoded_bytes,
+    }
+    let old = std.mem.replace<Vec<Variant>>(mut m.variants, [])
+    let gzip = false
+    for coding in codings {
+        if coding == "gzip" {
+            gzip = true
+            encode_files(build, coding, mut batch, mut m.gzip, mut m.retired)?
+        } else {
+            let variant = take_variant(mut old, coding)
+            encode_files(build, coding, mut batch, mut variant.files, mut m.retired)?
+            m.variants.push(move variant)
+        }
+    }
+    if !gzip {
+        retire(m.gzip, ".gz", mut m.retired)
+        m.gzip = Map.new()
+    }
+    for variant in old {
+        let suffix = sidecar_suffix(variant.coding) ?? fail .InvalidManifest
+        retire(variant.files, suffix, mut m.retired)
+    }
+    batch
+}

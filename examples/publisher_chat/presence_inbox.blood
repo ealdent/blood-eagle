@@ -1,0 +1,72 @@
+namespace publisher_chat
+
+/// Keep the existing count-only handler and give a separate consumer a
+/// bounded stream of the same public changes.
+priv layer ForwardActivity(box: channels.PresenceInbox): channels.PresenceHandler needs { channels.PresenceHandler } {
+    fn init() { channels.PresenceHandler.init() }
+
+    fn handle_metas(event: channels.PresenceEvent, current: Map<str, presence.Group>) {
+        channels.PresenceHandler.handle_metas(event, current)
+        box.handle_metas(event, current)
+    }
+
+    fn resync(topic: str, current: Option<Map<str, presence.Group>>) {
+        channels.PresenceHandler.resync(topic, current)
+        box.resync(topic, current)
+    }
+
+    fn stop() {
+        box.close()
+        channels.PresenceHandler.stop()
+    }
+}
+
+priv layer PresencePages(box: channels.PresenceInbox, key: str, manual: bool): socket.Requests needs { socket.Requests } {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        socket.Requests.routes(mut builder)?
+        builder.add(.Get, "/presence-inbox", 30)?
+        if manual { builder.add(.Post, "/presence-inbox/take/{ms}", 31)? }
+    }
+
+    fn reply(req: http.Request) -> http.Response {
+        if req.route_id != 30 && req.route_id != 31 { return socket.Requests.reply(req) }
+        if http.unmatched_response(req) is .Some(response) { return move response }
+        if key.is_empty() || !std.crypto.ct_eq(req.bearer() ?? "", key) { return http.Response.empty(403) }
+        if req.route_id == 30 { return http.Response.json(200, box.stats()).with_header("Cache-Control", "no-store") }
+        let timeout = std.num.parse_u64(req.param(0) ?? "") ?? return http.Response.empty(400)
+        if timeout > 2000 { return http.Response.empty(400) }
+        incoming(box.receive(timeout)).with_header("Cache-Control", "no-store")
+    }
+}
+
+@derive(std.Json)
+priv struct Changed {
+    topic: str
+    source: str
+    diff: presence.Diff
+}
+
+@derive(std.Json)
+priv struct Replaced {
+    topic: str
+    source: str = "resync"
+    current: Option<Map<str, presence.Group>>
+}
+
+priv fn incoming(move item: channels.PresenceDelivery) -> http.Response {
+    match move item {
+        .Change(event) => {
+            let source = match event.source {
+                .Local => "local",
+                .Peer => "peer",
+                .OwnerLoss => "owner_loss",
+            }
+            http.Response.json(200, Changed { topic: event.topic, source, diff: event.diff })
+        },
+        .Resync { topic, current } => http.Response.json(200, Replaced { topic, current }),
+        .Busy => http.Response.empty(429),
+        .Empty => http.Response.empty(204),
+        .Invalid => http.Response.empty(400),
+        .Closed => http.Response.empty(503),
+    }
+}

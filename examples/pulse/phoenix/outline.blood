@@ -1,0 +1,235 @@
+/// A read-only index of one private log. Regrouping moves stable sighting
+/// keys under new parents. Closing a group unmounts just its children.
+namespace phxboard
+
+@derive(Copy, Eq)
+priv enum OutlineKind { Heading, Group, Sighting }
+
+@derive(Eq)
+priv struct OutlineItem {
+    kind: OutlineKind
+    title: str = ""
+    members: Vec<u64> = []
+    starred: bool = false
+    number: u64 = 0
+}
+
+@derive(Copy)
+priv struct OutlineSource {
+    log: LogView
+    revision: u64
+}
+
+priv fn outline_source(board: Board) -> OutlineSource {
+    OutlineSource { log: log_view(board.log.state()), revision: board.items_version }
+}
+
+priv fn outline_path(root: str) -> str { "/log/$root/index" }
+
+priv fn outline_group(key: str, label: str, move members: Vec<u64>) -> pulse.Assign<OutlineItem> {
+    let value = OutlineItem { kind: .Group, title: label.clone(), members }
+    pulse.Assign<OutlineItem> { key: key.clone(), value }
+}
+
+/// Build the entire level in log order. Group keys are small, stable
+/// application IDs. The user's species label is only ever text.
+priv fn outline_groups(data: OutlineSource, species: bool) -> Vec<pulse.Assign<OutlineItem>> from {} {
+    let groups: Map<str, Vec<u64>> = Map.new()
+    let position = 0u64
+    data.log.items.for_each { _, bird =>
+        let label = if species { bird.species.clone() }
+            else if bird.starred { "Starred" } else { "Other sightings" }
+        if groups.index_of_str_opt(label) is .Some(i) {
+            let lists = groups.values_view_mut()
+            lists[i].push(position)
+        } else { groups.insert(move label, [position]) }
+        position += 1
+    }
+    let out: Vec<pulse.Assign<OutlineItem>> = []
+    if species {
+        let entries = groups.into_entries()
+        for (title, members) in move entries {
+            let i = out.len()
+            out.push(outline_group("species-$i", title, move members))
+        }
+    } else {
+        if groups.remove("Starred") is .Some(stars) {
+            out.push(outline_group("marked", "Starred", move stars))
+        }
+        if groups.remove("Other sightings") is .Some(rest) {
+            out.push(outline_group("unmarked", "Other sightings", move rest))
+        }
+    }
+    out
+}
+
+priv fn outline_children(
+    data: OutlineSource, key: str, input: OutlineItem, state: bool,
+) -> Vec<pulse.Assign<OutlineItem>> from {} fails { pulse.Error } {
+    if key == "index" { return outline_groups(data, state) }
+    if input.kind != .Group || !state { return [] }
+    let out = Vec.with_capacity<pulse.Assign<OutlineItem>>(input.members.len())
+    let keys = data.log.items.keys()
+    for position in input.members {
+        if position >= keys.len() { fail pulse.Error.MissingKey }
+        let id = keys[position]
+        let bird = data.log.items.get(id) ?? fail pulse.Error.MissingKey
+        let value = OutlineItem {
+            kind: .Sighting, title: bird.species.clone(), starred: bird.starred, number: position + 1,
+        }
+        out.push(pulse.Assign<OutlineItem> { key: id.clone(), value })
+    }
+    out
+}
+
+priv fn outline_action(kind: OutlineKind, state: bool) -> (str, str) {
+    match kind {
+        .Heading => if state { ("rank", "Group by star") } else { ("names", "Group by species") },
+        .Group => if state { ("fold", "Collapse") } else { ("open", "Expand") },
+        .Sighting => if state { ("hide", "Hide details") } else { ("details", "Details") },
+    }
+}
+
+/// Groups start in ascending log positions. The form supplies an explicit
+/// direction so replaying a request can never flip the order twice.
+priv fn group_order(members: [u64]) -> (str, str) {
+    if members.len() > 1 && members[0] > members[members.len() - 1] {
+        return ("restore-group", "Restore log order")
+    }
+    ("reverse-group", "Reverse order")
+}
+
+priv fn group_button(
+    mut actions: pulse.KeyedRows, key: str, name: str, move choice: (str, str),
+) fails { pulse.Error, html.Error } {
+    let (value, label) = move choice
+    let id = "$name-$key"
+    actions.add(name, pulse.rendered"""
+        <button id="$id" form="index-$key" type="submit" name="action"
+            value="$value" aria-labelledby="$id title-$key">$label</button>
+        """?)?
+}
+
+priv fn group_buttons(
+    key: str, members: [u64], expanded: bool,
+) -> pulse.KeyedRows fails { pulse.Error, html.Error } {
+    if !expanded || members.len() < 2 { return pulse.KeyedRows.new() }
+    let actions = pulse.KeyedRows.new(4)
+    group_button(mut actions, key, "show", ("show-group", "Show all details"))?
+    group_button(mut actions, key, "hide", ("hide-group", "Hide all details"))?
+    group_button(mut actions, key, "order", group_order(members))?
+    group_button(mut actions, key, "print", (sheet_action(members), "Print group"))?
+    move actions
+}
+
+priv fn outline_markup(
+    data: OutlineSource, key: str, input: OutlineItem, state: bool,
+    handoff: Option<view phxview.FormBinding> = .None,
+) -> pulse.Rendered from {} fails { html.Error, phxview.Error, pulse.Error } {
+    let model = data.log.model
+    let path_to_index = html.Url.parse_local(outline_path(model.root))?
+    let target = "#${model.root}-$key"
+    let marker = if handoff is .Some(binding) { binding.trigger_attributes()? } else { html.Attrs.new() }
+    let (intent, label) = outline_action(input.kind, state)
+    let expanded = if state { "true" } else { "false" }
+    let attrs = if input.kind == .Heading { html.Attrs.new() }
+        else { html.Attrs.new().aria("expanded", expanded).aria("labelledby", "verb-$key title-$key") }
+    let form = pulse.rendered"""
+        <form id="index-$key" action="$path_to_index" method="post"
+            phx-submit="index-toggle" phx-auto-recover="ignore" phx-target="$target" $marker>
+          <input type="hidden" name="_csrf_token" value="${model.csrf}">
+          <input type="hidden" name="source" value="${data.revision}">
+          <input type="hidden" name="node" value="$key">
+          <button type="submit" id="verb-$key" name="action" value="$intent" $attrs>$label</button>
+        </form>
+        """?
+    let section = match input.kind {
+        .Heading => {
+            let back = phxview.link_attrs(path(model.root, model.stars), .Navigate)?
+            let by = if state { "species" } else { "star" }
+            let count = data.log.items.len()
+            pulse.rendered"""
+                <section id="field-index" aria-labelledby="index-title">
+                  <a $back>Back to sightings</a>
+                  <h1 id="index-title">Sighting index</h1>
+                  <p role="status">Sightings grouped by $by · $count total</p>
+                  $form
+                </section>
+                """?
+        },
+        .Group => {
+            let actions = group_buttons(key, input.members, state)?
+            let panel = pulse.rendered"""
+                <div class="index-group" data-group="$key">
+                  <h2 id="title-$key">${input.title}</h2>
+                  <span>${input.members.len()}</span>$form
+                  <div class="index-controls">$actions</div>
+                </div>
+                """?
+            // A collapsed group has the same controls field but no
+            // buttons. Reordering edits just the two dependent controls.
+            if model.track_fields && input.members.len() >= 2 { let _ = panel.take_rows(move actions) }
+            panel
+        },
+        .Sighting => {
+            let status = if input.starred { "Starred" } else { "Unstarred" }
+            let detail = if state { html.strict"<p>Log position ${input.number} · $status</p>"? }
+                else { html.Html.empty() }
+            pulse.rendered"""
+                <div class="index-entry" data-entry="$key">
+                  <div><h3 id="title-$key">${input.title}</h3>$detail</div>$form
+                </div>
+                """?
+        },
+    }
+    if model.track_fields { let _ = section.nest(form) }
+    section
+}
+
+priv fn outline_card(
+    data: OutlineSource, key: str, input: OutlineItem, state: bool,
+) -> pulse.Component<bool> from {} fails { pulse.Error } {
+    if !data.log.model.track_fields {
+        return pulse.Component.render<bool>(state, { selected =>
+            let body = outline_markup(data, key, input, selected) ?? fail pulse.Error.InvalidPatch
+            body.into_html()
+        })?
+    }
+    pulse.Component.rendered<bool>(state, { selected =>
+        outline_markup(data, key, input, selected) ?? fail pulse.Error.InvalidPatch
+    })?
+}
+
+priv fn outline_level(
+    data: OutlineSource, depth: u64, batch: pulse.Batch<OutlineItem, bool>,
+) -> Vec<pulse.Replacement<bool>> from {} fails { pulse.Error } {
+    let expected = match depth { 1 => OutlineKind.Heading, 2 => OutlineKind.Group, 3 => OutlineKind.Sighting, _ => fail .Full }
+    let out = Vec.with_capacity<pulse.Replacement<bool>>(batch.len())
+    for i in 0..batch.len() {
+        let input = batch.assign(i).to_owned()
+        if input.kind != expected { fail .InvalidPatch }
+        let state = if batch.prior(i) is .Some(old) { old.state().to_owned() } else { expected == .Group }
+        let card = outline_card(data, batch.key(i).to_owned(), input, state)?
+        out.push(batch.replace(i, move card))
+    }
+    out
+}
+
+priv fn show_details(
+    data: OutlineSource, batch: pulse.Batch<OutlineItem, bool>, expanded: bool,
+) -> Vec<pulse.Replacement<bool>> from {} fails { pulse.Error } {
+    let out = Vec.with_capacity<pulse.Replacement<bool>>(batch.len())
+    for i in 0..batch.len() {
+        let input = batch.assign(i).to_owned()
+        if input.kind != .Sighting { fail .InvalidPatch }
+        let body = outline_card(data, batch.key(i).to_owned(), input, expanded)?
+        out.push(batch.replace(i, move body))
+    }
+    out
+}
+
+priv fn outline_frame(tree: pulse.ComponentTree<OutlineItem, bool>) -> pulse.Frame fails { pulse.Error } {
+    let frame = pulse.Frame.new(pulse.Limits { max_regions: 81 })
+    tree.render(mut frame)?
+    frame
+}

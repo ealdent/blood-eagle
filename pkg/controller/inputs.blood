@@ -1,0 +1,122 @@
+namespace controller
+
+/// The winning source for one top-level action parameter.
+@derive(Copy, Eq, Show)
+pub enum Source { Path, Body, Query }
+
+pub struct Parameter {
+    pub source: Source
+    pub value: std.json.Value
+}
+
+/// A request-local, explicitly requested view of the three input sources.
+/// Uploaded files stay separate. Their byte ranges refer to the original
+/// request body. Use the original sources for source-specific operations.
+pub struct ActionParams {
+    pub path: Params
+    pub query: Params
+    pub form: Params = Params {}
+    pub files: Vec<FilePart> = []
+    pub json: Option<std.json.Value> = .None
+    priv limits: Limits
+}
+
+/// Name the current route's captures using the same router that matched
+/// the request. Decode each path segment once. A literal '+' stays '+'.
+pub fn path_params(router: http.Router, req: http.Request, limits: Limits = Limits {}) -> Params fails { Error } {
+    let pattern = router.route_pattern(req.route_id) ?? fail Error.BadInput
+    if req.pattern != pattern || req.param_count > 16 { fail Error.BadInput }
+    let route = req.route_id.to_u64()
+    let n = req.param_count.to_u64()
+    if !router.param_name(route, n).is_empty() { fail Error.BadInput }
+    if n > limits.fields { fail Error.TooLarge }
+    let remaining = limits.bytes
+    let path = Params {}
+    for i in 0..n {
+        let name = router.param_name(route, i)
+        let raw = req.param(i) ?? fail Error.BadInput
+        if name.is_empty() { fail Error.BadInput }
+        if name.len() > limits.name_bytes || raw.len() > remaining { fail Error.TooLarge }
+        remaining -= raw.len()
+        let value = ""
+        std.url.decode_segment(raw, mut value) ?? fail Error.BadInput
+        if value.len() > limits.field_bytes { fail Error.TooLarge }
+        path.pairs.push((name, value))
+    }
+    move path
+}
+
+/// Use the request's compiled router. Limits apply independently to the
+/// path captures, query and buffered body. Each source remains available.
+pub fn action_params(req: http.Request, router: http.Router, limits: Limits = Limits {}) -> ActionParams fails { Error } {
+    ActionParams.new(req, path_params(router, req, limits)?, limits)?
+}
+
+/// A custom router supplies its already decoded and bounded path fields.
+pub fn ActionParams.new(req: http.Request, move path: Params, limits: Limits = Limits {}) -> ActionParams fails { Error } {
+    let inputs = ActionParams { path, query: query(req, limits)?, limits }
+    read_inputs(req, move inputs, false)?
+}
+
+/// Decode only the bounded body of a write. Unlike action_params, neither
+/// captures nor query fields participate. Check a single Content-Type
+/// before selecting the form, multipart or JSON parser.
+pub fn body_params(req: http.Request, limits: Limits = Limits {}) -> ActionParams fails { Error } {
+    let inputs = ActionParams { path: Params {}, query: Params {}, limits }
+    read_inputs(req, move inputs, true)?
+}
+
+priv fn read_inputs(req: http.Request, move inputs: ActionParams, check_type: bool)
+    -> ActionParams fails { Error } {
+    let limits = inputs.limits
+    let method = req.method()
+    if method != .Post && method != .Put && method != .Patch && method != .Delete { return move inputs }
+    if req.body_bytes().len() == 0 { return move inputs }
+    if req.body_bytes().len() > limits.bytes { fail Error.TooLarge }
+    let header = body_header(req, limits, check_type)?
+    let media = media_name(header)
+    if same_media(media, "application/x-www-form-urlencoded") {
+        inputs.form = decoded_form(req, limits)?
+    } else if same_media(media, "multipart/form-data") {
+        let raw = std.bytes.to_str(header) ?? fail Error.BadInput
+        let MultipartIndex { fields, files } = index_multipart(raw, req.body_bytes(), limits)?
+        inputs.form = move fields
+        inputs.files = move files
+    } else {
+        if !json_media(media, check_type) { fail Error.Unsupported }
+        let body = decoded_json<std.json.Value>(req, limits.bytes)?
+        let remaining = limits.fields
+        inputs.json = .Some(checked_tree(move body, limits, mut remaining, 0, false)?)
+    }
+    move inputs
+}
+
+/// Select one top-level key. The first source with that key owns the
+/// entire subtree, even for null, false, empty text or an empty container.
+/// Reject ambiguous scalars in the selected form or query group.
+pub fn ActionParams.get(inputs: ActionParams, key: str) -> Option<Parameter> fails { Error } {
+    if key.is_empty() || key.contains("[") || key.contains("]") { fail Error.BadInput }
+    if key.len() > inputs.limits.name_bytes { fail Error.TooLarge }
+    if inputs.path.optional(key)? is .Some(text) {
+        return .Some(Parameter { source: .Path, value: .Str { value: text } })
+    }
+    if inputs.json is .Some(body) {
+        if body.is_object() {
+            if body.get_view(key) is .Some(item) {
+                return .Some(Parameter { source: .Body, value: item.to_owned() })
+            }
+        } else if key == "_json" {
+            return .Some(Parameter { source: .Body, value: body.clone() })
+        }
+    } else if inputs.form.group(key, inputs.limits)? is .Some(item) {
+        return .Some(Parameter { source: .Body, value: item })
+    }
+    if inputs.query.group(key, inputs.limits)? is .Some(item) {
+        return .Some(Parameter { source: .Query, value: item })
+    }
+    .None
+}
+
+pub fn ActionParams.require(inputs: ActionParams, key: str) -> Parameter fails { Error } {
+    inputs.get(key)? ?? fail Error.Missing
+}

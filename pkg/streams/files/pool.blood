@@ -1,0 +1,122 @@
+namespace filestream
+
+/// One independently scheduled reader and at most one waiting block per slot.
+/// An opened file remains in a reader task until transfer, timeout or close.
+@derive(Copy, Eq, Show)
+pub struct Options {
+    pub readers: u64 = 4
+    pub chunk_bytes: u64 = 65_536
+    pub max_bytes: u64 = 1_073_741_824
+    pub idle_ms: u64 = 15_000
+}
+
+@derive(Copy, Eq, Show)
+pub struct Invalid {}
+
+priv struct Slice {
+    file: std.os.Fd
+    offset: u64
+    len: u64
+}
+
+@derive(Copy, Eq)
+priv enum Phase { Free, Reading, Ready, Last, Stopped }
+
+priv struct Transfer {
+    conn: u64 = 0
+    request: u64 = 0
+    phase: Phase = .Free
+    waiting: bool = false
+    data: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub struct Pool {
+    priv options: Options
+    priv jobs: Vec<std.sync.Channel<Slice>>
+    priv signals: Vec<std.sync.Channel<u8>>
+    priv states: std.sync.Mutex<Vec<Transfer>>
+    priv stopping: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    priv started: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+}
+
+pub fn Pool.new(options: Options = Options {}) -> Pool needs { std.tasks.Tasks } fails { Invalid } {
+    if options.readers == 0 || options.readers > 64 || options.readers > std.tasks.Tasks.carrier_limit() ||
+        options.chunk_bytes == 0 || options.chunk_bytes > 65_536 || options.max_bytes == 0 ||
+        options.idle_ms == 0 || options.idle_ms > 3_600_000 { fail Invalid {} }
+    let jobs = Vec.new_linear<std.sync.Channel<Slice>>()
+    let signals = Vec.new_linear<std.sync.Channel<u8>>()
+    let states: Vec<Transfer> = []
+    for _ in 0..options.readers {
+        jobs.push_linear(std.sync.Channel.new<Slice>(1))
+        signals.push_linear(std.sync.Channel.new<u8>(1))
+        states.push(Transfer {})
+    }
+    Pool { options, jobs, signals, states: std.sync.Mutex.new<Vec<Transfer>>(move states) }
+}
+
+/// Stop admission and wake all idle readers. Join run before releasing.
+pub fn Pool.close(pool: Pool) {
+    if pool.stopping.swap(true, .AcqRel) { return }
+    for i in 0..pool.options.readers {
+        pool.jobs.view_linear()[i].close()
+        pool.signals.view_linear()[i].close()
+    }
+}
+
+priv fn discard(move job: Slice) needs { std.sys.Fs } {
+    let Slice { file, .. } = move job
+    std.sys.Fs.close_quiet(move file)
+}
+
+pub fn Pool.release(move pool: Pool) needs { std.sys.Fs } {
+    pool.close()
+    let Pool { jobs, signals, states, .. } = move pool
+    for job in move jobs { job.close_drain(|move item: Slice| { discard(move item) }) }
+    for signal in move signals { signal.release() }
+    let entries = std.sync.Mutex.into_inner<Vec<Transfer>>(move states)
+    for i in 0..entries.len() { entries[i].data.zeroize() }
+}
+
+priv fn same(state: Transfer, meta: http.RequestMeta) -> bool {
+    state.phase != .Free && state.conn == meta.conn_id.raw() && state.request == meta.request_id
+}
+
+priv fn claim(pool: Pool, meta: http.RequestMeta) -> Option<u64> {
+    std.sync.Mutex.with<Vec<Transfer>, Option<u64>>(pool.states, { mut slots =>
+        for i in 0..slots.len() {
+            if slots[i].phase != .Free { continue }
+            slots[i].phase = .Reading
+            slots[i].conn = meta.conn_id.raw()
+            slots[i].request = meta.request_id
+            slots[i].waiting = false
+            return .Some(i)
+        }
+        .None
+    })
+}
+
+/// Drop any unconsumed bytes outside the table lock. Remember whether a
+/// pending pull must be woken to observe a read failure.
+priv fn free(pool: Pool, i: u64) -> bool {
+    let prior = std.sync.Mutex.with<Vec<Transfer>, Transfer>(pool.states, { mut slots =>
+        std.mem.replace<Transfer>(mut slots[i], Transfer {})
+    })
+    prior.data.zeroize()
+    prior.waiting
+}
+
+priv fn assign(pool: Pool, meta: http.RequestMeta, move job: Slice) -> Option<u64> needs { std.sys.Fs } {
+    if !pool.stopping.load(.Acquire) && !meta.cancelled {
+        if claim(pool, meta) is .Some(i) {
+            match pool.jobs.view_linear()[i].try_send(move job) {
+                .Ok(_) => return .Some(i + 1),
+                .Err(.Closed(late)) => discard(move late),
+                .Err(.Full(late)) => discard(move late),
+            }
+            let _ = free(pool, i)
+            return .None
+        }
+    }
+    discard(move job)
+    .None
+}

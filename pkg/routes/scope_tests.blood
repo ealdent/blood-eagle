@@ -1,0 +1,109 @@
+namespace routes
+
+priv fn api_scope() -> Scope {
+    Scope {
+        prefix: "/api", handler_prefix: "API", presentation: "json", max_body: .Some(2048),
+        through: [Pipeline {
+            name: "common", steps: ["trace", "accept_json"], services: ["Log"],
+            sources: [Source { stage: "trace", file: "api.blood", symbol: "trace" }],
+        }],
+    }
+}
+
+test "scopes compose ordered middleware with inspectable services and stricter limits" {
+    let api = api_scope()
+    let staff = api.nest(Scope {
+        prefix: "/staff", handler_prefix: "Staff", max_body: .Some(4096),
+        through: [Pipeline { name: "auth", steps: ["login"], services: ["Log", "Session"] }],
+    })?
+    assert staff.prefix == "/api/staff" && staff.max_body == .Some(2048)
+    let route = staff.route(Route {
+        id: 7, method: .Get, pattern: "/", handler: "index",
+        middleware: ["audit"], services: ["Catalog", "Session"], max_body: .Some(0),
+        sources: [Source { stage: "handler", file: "staff.blood", symbol: "index" }],
+    })?
+    assert route.middleware == ["trace", "accept_json", "login", "audit"]
+    assert route.services == ["Log", "Session", "Catalog"]
+    assert route.presentation == "json" && route.max_body == .Some(0)
+    let data = inspect([route], .Get, "/api/staff?redact=yes")?
+    let info = std.json.decode<Inspection>(data)?
+    assert info.pipelines == ["common", "auth"]
+    assert info.middleware == ["trace", "accept_json", "login", "audit"]
+    assert info.handler == "API.Staff.index" && info.sources.len() == 2
+    assert info.sources[0].symbol == "trace" && info.sources[1].symbol == "index"
+    let other = api.route(Route { id: 8, method: .Get, pattern: "/books", handler: "books", presentation: "html" })?
+    assert other.handler == "API.books" && other.middleware == ["trace", "accept_json"]
+    assert other.presentation == "html" && other.max_body == .Some(2048)
+}
+
+test "resource actions keep IDs across selection and nest by the same parent capture" {
+    let api = api_scope()
+    let books = Resource { first_id: 20, path: "/books", controller: "Books", param: "book_id" }
+    let table = api.resources(books)?
+    assert table.len() == 8
+    let chapter_scope = api.member(books)?
+    table.append_move(chapter_scope.resources(Resource {
+        first_id: 41, path: "/chapters", controller: "Chapters", only: .Some([.Show, .Update]),
+        source: "chapters.blood", focused_test: "chapter updates",
+    })?)
+    assert table.len() == 11
+    let router = compile(table)?
+    assert resolve(router, .Get, "/api/books") == .Matched { id: 20, params: [] }
+    assert resolve(router, .Get, "/api/books/new") == .Matched { id: 21, params: [] }
+    assert resolve(router, .Post, "/api/books") == .Matched { id: 22, params: [] }
+    assert resolve(router, .Get, "/api/books/5") == .Matched { id: 23, params: ["5"] }
+    assert resolve(router, .Get, "/api/books/5/edit") == .Matched { id: 24, params: ["5"] }
+    assert resolve(router, .Patch, "/api/books/5") == .Matched { id: 25, params: ["5"] }
+    assert resolve(router, .Put, "/api/books/5") == .Matched { id: 26, params: ["5"] }
+    assert resolve(router, .Delete, "/api/books/5") == .Matched { id: 27, params: ["5"] }
+    let target = "/api/books/5/chapters/11"
+    assert resolve(router, .Get, target) == .Matched { id: 44, params: ["5", "11"] }
+    assert resolve(router, .Patch, target) == .Matched { id: 46, params: ["5", "11"] }
+    assert resolve(router, .Put, target) == .Matched { id: 47, params: ["5", "11"] }
+    assert resolve(router, .Get, "/api/books/5/chapters") == .Missing
+    assert resolve(router, .Delete, target) is .WrongMethod { .. }
+    let info = std.json.decode<Inspection>(inspect(table, .Patch, target)?)?
+    assert info.pattern == "/api/books/{book_id}/chapters/{id}"
+    assert info.handler == "API.Chapters.update" && info.source == "chapters.blood"
+    assert info.focused_test == "chapter updates"
+    assert info.middleware == ["trace", "accept_json"]
+}
+
+test "singleton resources omit member IDs and mounting retains literal route precedence" {
+    let account = Scope {}.resources(Resource {
+        first_id: 300, path: "/account", controller: "Account", singleton: true,
+        except: [.Delete],
+    })?
+    assert account.len() == 6
+    let mount = Scope { prefix: "/v1" }
+    let table = mount.mount(account)?
+    table.append_move(mount.mount(fixtures())?)
+    let router = compile(table)?
+    assert resolve(router, .Get, "/v1/account") == .Matched { id: 303, params: [] }
+    assert resolve(router, .Put, "/v1/account") == .Matched { id: 306, params: [] }
+    assert resolve(router, .Get, "/v1/account/1") == .Missing
+    assert resolve(router, .Delete, "/v1/account") is .WrongMethod { .. }
+    assert resolve(router, .Get, "/v1/books/featured") == .Matched { id: 7, params: [] }
+    assert resolve(router, .Get, "/v1/books/hi") == .Matched { id: 90, params: ["hi"] }
+    assert account[0].pattern == "/account/new"
+}
+
+test "invalid declarations fail before registration" {
+    let api = api_scope()
+    assert (try api.nest(api)).is_err()
+    assert (try api.nest(Scope { prefix: "v1" })).is_err()
+    assert (try api.nest(Scope { prefix: "/wild/*path" })).is_err()
+    assert (try api.resources(Resource {
+        first_id: std.u32.MAX - 7, path: "/a", controller: "A",
+    })).is_err()
+    assert (try api.resources(Resource {
+        first_id: 1, path: "/a", controller: "A", singleton: true, only: .Some([.Index]),
+    })).is_err()
+    assert (try api.resources(Resource {
+        first_id: 1, path: "/a", controller: "A", only: .Some([.Show]), except: [.Delete],
+    })).is_err()
+    assert (try api.resources(Resource {
+        first_id: 1, path: "/a", controller: "A", only: .Some([.Show, .Show]),
+    })).is_err()
+    assert api.resources(Resource { first_id: 1, path: "/a", controller: "A", only: .Some([]) })?.is_empty()
+}

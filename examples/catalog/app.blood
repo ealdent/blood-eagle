@@ -1,0 +1,120 @@
+namespace catalog
+
+/// These declarations drive both dispatch and local inspection.
+priv fn catalog_routes(inline_json: bool = false) -> Vec<routes.Route> {
+    [
+        routes.Route {
+            id: 5, method: .Get, pattern: "/health", handler: "health",
+            source: "examples/catalog/app.blood", presentation: "text", inline_handler: true,
+            sources: [routes.Source { stage: "health", file: "examples/catalog/app.blood", symbol: "answer" }],
+            max_body: .Some(0), focused_test: "blood test examples/catalog -k 'health'",
+        },
+        book_route(routes.Route {
+            id: 1, method: .Get, pattern: "/api/books/{id}",
+            handler: "book_json", presentation: "json", inline_handler: inline_json,
+            focused_test: "blood test examples/catalog -k 'client contract'",
+        }),
+        book_route(routes.Route {
+            id: 2, method: .Get, pattern: "/api/books/featured",
+            handler: "featured", presentation: "json", inline_handler: inline_json,
+            focused_test: "blood test examples/catalog -k 'literal wins'",
+        }),
+        book_route(routes.Route {
+            id: 3, method: .Get, pattern: "/books/{id}",
+            handler: "book_page", presentation: "html",
+            focused_test: "blood test examples/catalog -k 'book page'",
+        }),
+        book_route(routes.Route {
+            id: 4, method: .Get, pattern: "/books/{id}/edition",
+            handler: "edition", presentation: "fragment",
+            focused_test: "blood test examples/catalog -k 'fragment'",
+        }),
+    ]
+}
+
+priv fn book_route(move route: routes.Route) -> routes.Route {
+    route.middleware = ["nosniff", "empty_body"]
+    route.services = ["Catalog"]
+    route.source = "examples/catalog/app.blood"
+    route.sources = [routes.Source { stage: "dispatch", file: route.source.clone(), symbol: "answer" }]
+    if route.handler != "featured" {
+        route.sources.push(routes.Source { stage: "decode_id", file: "examples/catalog/reference.blood", symbol: "book_id" })
+    }
+    route.sources.push(routes.Source { stage: "catalog.lookup", file: "examples/catalog/books.blood", symbol: "lookup" })
+    route.sources.push(routes.Source { stage: "storage", file: "examples/catalog/books.blood", symbol: "Shelf" })
+    if route.presentation == "json" {
+        route.sources.push(routes.Source { stage: "error", file: "examples/catalog/reference.blood", symbol: "problem" })
+    } else {
+        route.sources.push(routes.Source { stage: "render", file: "examples/catalog/views.blood", symbol: "render_book" })
+        route.sources.push(routes.Source { stage: "error", file: "examples/catalog/views.blood", symbol: "render_problem" })
+    }
+    move route
+}
+
+priv fn failure(json: bool, status: u16, message: str) -> http.Response {
+    if json { problem(status, message) } else { render_problem(status) }
+}
+
+priv fn answer(route: routes.Route, req: http.Request, mut tx: endpoint.Exchange) -> http.Response needs { Catalog } {
+    if route.handler == "health" {
+        tx.stage = "health"
+        return http.Response.ok("ok")
+    }
+    let json = route.presentation == "json"
+    tx.stage = "decode_id"
+    let id = if route.handler == "featured" {
+        7u64
+    } else {
+        book_id(req.param(0) ?? "") ?? return failure(json, 400, "invalid_id")
+    }
+    tx.stage = "catalog.lookup"
+    let book = try { lookup(id, tx.client)? } catch {
+        LookupError.Missing => return failure(json, 404, "book_not_found"),
+        LookupError.Unavailable => return failure(json, 500, "internal_error"),
+        LookupError.Abandoned => {
+            tx.stage = "catalog.cancelled"
+            return http.Response.empty(499)
+        },
+        LookupError.TimedOut => return failure(json, 504, "lookup_timeout"),
+    }
+    tx.stage = "render"
+    if json { return http.Response.json(200, book) }
+    let query = std.bytes.to_str(req.query()) ?? return render_problem(400)
+    render_book(book, query, route.presentation == "fragment")
+}
+
+priv layer Books: endpoint.Site needs { Catalog } {
+    fn enter(step: str, req: http.Request, mut tx: endpoint.Exchange) -> bool {
+        if step == "empty_body" && req.body_bytes().len() != 0 {
+            tx.stage = "empty_body"
+            tx.response = http.Response.status(400)
+            return false
+        }
+        true
+    }
+
+    fn handle(route: routes.Route, req: http.Request, mut tx: endpoint.Exchange) {
+        let result = answer(route, req, mut tx)
+        tx.response = move result
+    }
+
+    fn leave(step: str, mut tx: endpoint.Exchange) {
+        if step == "nosniff" {
+            tx.response = tx.response.with_header("X-Content-Type-Options", "nosniff")
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct Start { started: u64, method: str, route: str }
+
+priv layer Trace(active: bool, lifecycle: bool): endpoint.Observer needs { std.sys.Stdio, std.sys.Clock } {
+    fn enabled() -> bool { active }
+    fn now_ns() -> u64 { std.sys.Clock.now() }
+    fn start(id: u64, method: str, route: str) {
+        if lifecycle {
+            std.sys.Stdio.eprintln(std.json.encode(Start { started: id, method: method.clone(), route: route.clone() }))
+        }
+    }
+    fn finish(event: endpoint.Event) { std.sys.Stdio.eprintln(std.json.encode(event)) }
+}

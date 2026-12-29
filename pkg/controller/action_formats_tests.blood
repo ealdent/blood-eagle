@@ -1,0 +1,159 @@
+namespace controller
+
+priv fn format_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Post, "/reports", 1)?
+    b.add(.Post, "/reports/{_format}", 2)?
+    b.add(.Get, "/reports", 3)?
+    b.add(.Post, "/maps", 4)?
+    b.add(.Post, "/pages", 5)?
+    b.add(.Post, "/short", 6)?
+    b.add(.Post, "/limited", 7)?
+}
+
+priv fn format_router() -> http.Router fails { http.RouteConflict } {
+    let b = http.RouterBuilder.new()
+    format_routes(mut b)?
+    b.compile()?
+}
+
+priv fn format_offers() -> Offers<Format> fails { Error } {
+    let list = Offers.new<Format>()
+    list.add("geo", "application/geo+json", .Json)?
+    list.add("tile", "image/png", .Binary)?
+    list
+}
+
+priv layer ActionFormats(router: http.Router): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        format_routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let limits = match req.route_id {
+            6 => Limits { name_bytes: 3 },
+            7 => Limits { field_bytes: 3 },
+            _ => Limits {},
+        }
+        let inputs = try { action_params(req, router, limits)? } catch {
+            err => return problem(.Text, err.status()),
+        }
+        let query_only = req.header("X-Query-Only").is_some()
+        if req.route_id == 4 {
+            let maps = format_offers() ?? return http.Response.status(500)
+            if query_only {
+                return maps.respond(req, { item => http.Response.ok(item.value.name()) })
+            }
+            return maps.respond_params(req, inputs, { item =>
+                http.Response.ok(item.value.name()).with_content_type(item.media).with_header("Vary", "Origin")
+            })
+        }
+        if req.route_id == 5 {
+            let pages = Variants.new<Format, Format>()
+            pages.put(.Json, Template { view: .Json })
+            pages.put(.Html, Template { view: .Html, layout: .Some(.Text), root: .Some(.Xml) })
+            return pages.respond_params(req, inputs, { format, plan =>
+                if format == .Html && plan.view == .Html && plan.layout == .Some(.Text) && plan.root == .Some(.Xml) {
+                    return http.Response.ok("wrapped")
+                }
+                http.Response.status(500)
+            })
+        }
+        if query_only {
+            return respond(req, [.Json, .Csv], { format => http.Response.ok(format.name()) })
+        }
+        inputs.respond(req, [.Json, .Csv], { format =>
+            http.Response.ok(format.name()).with_header("Vary", "Accept-Language")
+        })
+    }
+}
+
+test "action format prioritizes the decoded path, body and query before Accept" {
+    let router = format_router()?
+    provide { ActionFormats(router) } {
+        let form_header = "Content-Type: application/x-www-form-urlencoded\r\nAccept: text/csv\r\n"
+        let path = http.call(.Post, "/reports/%6ason?_format=csv", form_header, "_format=csv&_format=csv")
+        assert path.status == 200 && std.bytes.to_str(path.body.as_bytes())? == "json"
+        let body = http.call(.Post, "/reports?_format=csv&_format=csv", form_header, "%5fformat=j%73on")
+        assert body.status == 200 && std.bytes.to_str(body.body.as_bytes())? == "json"
+        assert body.headers.contains("Vary: Accept-Language\r\n") && body.headers.contains("Vary: Accept\r\n")
+        let query = http.call(.Post, "/reports?_format=json", form_header, "other=1")
+        assert std.bytes.to_str(query.body.as_bytes())? == "json"
+        let legacy = http.call(.Post, "/reports?_format=csv", "${form_header}X-Query-Only: yes", "_format=json")
+        assert std.bytes.to_str(legacy.body.as_bytes())? == "csv"
+        let header = http.call(.Get, "/reports", "Accept: application/json;q=0\r\nAccept: */*")
+        assert std.bytes.to_str(header.body.as_bytes())? == "csv"
+        assert http.call(.Post, "/reports/pdf?_format=json", form_header, "_format=csv").status == 406
+    }
+}
+
+test "an explicit invalid action selector never falls through to a lower source" {
+    let router = format_router()?
+    provide { ActionFormats(router) } {
+        let header = "Content-Type: application/merge-patch+json\r\nAccept: text/csv"
+        for value in ["null", "false", "42", "[]", "{}", "\"\"", "\"JSON\"", "\"pdf\""] {
+            let bad = http.call(.Post, "/reports?_format=json", header, "{\"_format\":$value}")
+            assert bad.status == 406 && bad.header("Vary") == .Some("Accept")
+        }
+        let json = http.call(.Post, "/reports?_format=csv", header, "{\"_format\":\"json\"}")
+        assert std.bytes.to_str(json.body.as_bytes())? == "json"
+        let form_header = "Content-Type: application/x-www-form-urlencoded"
+        assert http.call(.Post, "/reports?_format=csv", form_header, "_format[]=json").status == 406
+        assert http.call(.Get, "/reports?_format%5Bname%5D=csv").status == 406
+        let duplicate = http.call(.Post, "/reports?_format=csv", form_header, "_format=json&_format=csv")
+        assert duplicate.status == 400 && duplicate.header("Vary") == .Some("Accept")
+        assert http.call(.Get, "/reports?_format=json&_format=csv").status == 400
+        assert http.call(.Post, "/reports/csv?other=%ff", form_header, "_format=json").status == 400
+    }
+}
+
+test "action negotiation honors input limits and skips Accept only for explicit choices" {
+    let router = format_router()?
+    provide { ActionFormats(router) } {
+        let header = "Content-Type: application/x-www-form-urlencoded\r\nAccept: text/csv"
+        let short = http.call(.Post, "/short", header, "id=1")
+        assert std.bytes.to_str(short.body.as_bytes())? == "csv"
+        assert http.call(.Post, "/short?_format=json", header).status == 413
+        let large = http.call(.Post, "/limited", header, "_format=json")
+        assert large.status == 413 && large.header("Vary") == .Some("Accept")
+        let broken = "Content-Type: application/json\r\nAccept: text/csv;note=\"unfinished"
+        assert http.call(.Post, "/reports", broken, "{}").status == 400
+        assert http.call(.Post, "/reports", broken, "{\"_format\":\"csv\"}").status == 200
+    }
+}
+
+test "multipart selects text and leaves file bytes out of action negotiation" {
+    let router = format_router()?
+    provide { ActionFormats(router) } {
+        let header = "Content-Type: multipart/form-data; boundary=demo\r\n"
+        let file = "--demo\r\nContent-Disposition: form-data; name=_format; filename=tile\r\n\r\npdf\r\n"
+        let text = "--demo\r\nContent-Disposition: form-data; name=_format\r\n\r\ncsv\r\n"
+        let only_file = http.call(.Post, "/reports?_format=json", header, "$file--demo--\r\n")
+        assert std.bytes.to_str(only_file.body.as_bytes())? == "json"
+        let both = http.call(.Post, "/reports?_format=json", header, "$file$text--demo--\r\n")
+        assert std.bytes.to_str(both.body.as_bytes())? == "csv"
+    }
+}
+
+test "custom offers and templates use the selected action root and vary their responses" {
+    let router = format_router()?
+    provide { ActionFormats(router) } {
+        let header = "Content-Type: application/json\r\nAccept: application/geo+json\r\n"
+        let tile = http.call(.Post, "/maps?_format=geo", header, "{\"_format\":\"tile\"}")
+        assert tile.status == 200 && tile.content_type == "image/png"
+        assert std.bytes.to_str(tile.body.as_bytes())? == "bin"
+        assert tile.headers.contains("Vary: Origin\r\n") && tile.headers.contains("Vary: Accept\r\n")
+        let legacy = http.call(.Post, "/maps?_format=geo", "${header}X-Query-Only: yes", "{\"_format\":\"tile\"}")
+        assert std.bytes.to_str(legacy.body.as_bytes())? == "json"
+        let fallback = http.call(.Post, "/maps", "Content-Type: application/json\r\nAccept: image/*", "{}")
+        assert fallback.content_type == "image/png"
+        for invalid in ["null", "\"json\""] {
+            let bad = http.call(.Post, "/maps?_format=geo", header, "{\"_format\":$invalid}")
+            assert bad.status == 406 && bad.header("Vary") == .Some("Accept")
+        }
+        let page = http.call(.Post, "/pages?_format=json", header, "{\"_format\":\"html\"}")
+        assert std.bytes.to_str(page.body.as_bytes())? == "wrapped"
+        assert page.header("Vary") == .Some("Accept")
+        let denied = http.call(.Post, "/pages", header, "{\"_format\":\"csv\"}")
+        assert denied.status == 406 && denied.header("Vary") == .Some("Accept")
+    }
+}

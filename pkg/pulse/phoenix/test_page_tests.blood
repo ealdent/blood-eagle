@@ -1,0 +1,110 @@
+namespace phxview
+
+test "rendered page offers the decoded root and session to the application before connecting" {
+    let origin = "https://books.test"
+    let session = mounted()?
+    let wire = Projection.mount("shelf", session)?
+    let plain = wire.document(session)?
+    assert (try open_page(plain.as_str(), origin)) is .Err(.InvalidRoot)
+    let issued = "read & \"display\""
+    let document = wire.document(session, issued)?
+    let params = std.json.Value.parse(r#"{"_csrf_token":"ours","_mounts":42,"_mount_attempts":3,"_live_referer":"old"}"#)?
+    let (client, message) = open_page(document.as_str(), "https://BOOKS.test:443/shelf?q=Sea#first", params)?
+    assert !client.connected() && message.topic == "lv:shelf" && message.event == "phx_join"
+    assert message.payload.get("static")?.is_null() && message.payload.get("sticky")?.as_bool() == .Some(false)
+    assert (try join_request(message, "https://other.test")) is .Err(.InvalidRoute)
+    let request = join_request(message, origin)?
+    assert request.root == "shelf" && request.token == issued && request.path == "/shelf?q=Sea#first"
+    assert !request.navigating && !request.rejoining() && request.mount_attempts() == 0
+    assert request.params.get("_mounts")?.as_u64() == .Some(0)
+    assert request.params.get("_mount_attempts")?.as_u64() == .Some(0)
+    assert request.params.get_view("_live_referer").is_none() && request.params.get_view("_track_static").is_none()
+    assert request.params.get("_csrf_token")?.as_str() == .Some("ours")
+    assert params.get("_mounts")?.as_u64() == .Some(42)
+    let _ = client.joined(channels.Join { accept: true, response: wire.join_payload(session, "Shelf")? })?
+    assert client.connected() && client.title() == "Shelf" && client.markup("first") == .Some("<p>&lt;One&gt;</p>")
+}
+
+test "rendered page resolves marked assets against the first base without changing the join URL" {
+    let body = r##"<!doctype html>
+        <link phx-track-static href="styles/blue.css?vsn=1&amp;skin=sea">
+        <base target="_blank"><base href="../assets/"><base href="/unused/">
+        <script src="./lib/../blue.js" phx-track-static></script>
+        <script src="../code.js"></script><div href="/ignored" phx-track-static></div>
+        <div id="shelf" data-phx-main data-phx-session="ticket">
+          <img src="/img/shore.png#preview" phx-track-static>
+          <script src="blue.js" phx-track-static></script>
+        </div>"##
+    let origin = "https://books.test"
+    let params = std.json.Value.parse(r#"{"_track_static":["wrong"]}"#)?
+    let (_, packet) = open_page(body, "$origin/library/reader", params)?
+    let join = join_request(packet, origin)?
+    let expected = std.json.Value.parse(r##"[
+        "https://books.test/assets/styles/blue.css?vsn=1&skin=sea",
+        "https://books.test/assets/blue.js",
+        "https://books.test/img/shore.png#preview",
+        "https://books.test/assets/blue.js"
+    ]"##)?
+    assert join.path == "/library/reader" && join.params.get("_track_static")? == expected
+    assert !join.static_changed(origin, { path => path != "/assets/red.js" })?
+    assert join.static_changed(origin, { path => path != "/assets/blue.js" })?
+}
+
+test "rendered page excludes inert copies and nested roots but preserves tracked child assets" {
+    let body = r#"<!-- <div id='shelf'> -->
+        <script>var example = '<div data-phx-main id="shelf">'</script>
+        <noscript><div data-phx-main id="shelf"></div></noscript>
+        <template><base href="/ignore/"><div data-phx-main id="shelf"></div>
+          <template><img src="/ignore" phx-track-static></template>
+        </template>
+        <TITLE><div id="shelf"></TITLE>
+        <div id="shelf" data-phx-main data-phx-session="root" data-phx-static="">
+            <textarea><div id="shelf"></textarea>
+            <div id="other" data-phx-sticky data-phx-session="child"></div>
+            <div id="nested" data-phx-parent-id="shelf" data-phx-session="child">
+              <img src="//cdn.test/map.png" phx-track-static>
+            </div>
+        </div>"#
+    let origin = "https://books.test"
+    let (_, message) = open_page(body, origin)?
+    let request = join_request(message, origin)?
+    assert request.root == "shelf" && request.path == "/" && request.token == "root"
+    assert request.params.get("_track_static")? == std.json.Value.parse(r#"["https://cdn.test/map.png"]"#)?
+    assert request.static_changed(origin, { _ => true })?
+}
+
+test "rendered page rejects ambiguous IDs and invalid main markers before sending any message" {
+    let url = "https://books.test/"
+    let body = "<div id='shelf' data-phx-main data-phx-session='token'></div>"
+    for wrong in ["", "<div data-phx-main data-phx-session='token'></div>",
+        "<div data-phx-main id='invalid id' data-phx-session='token'></div>",
+        "<div id='shelf' data-phx-main data-phx-sticky data-phx-session='token'></div>",
+        "<div id='shelf' data-phx-main data-phx-parent-id='root' data-phx-session='token'></div>",
+        "$body<div data-phx-main id='more' data-phx-session='two'></div>"] {
+        assert (try open_page(wrong, url)) is .Err(.InvalidRoot)
+    }
+    for duplicate in ["$body<span id='shelf'></span>", "$body<b id='x'></b><i id='&#120;'></i>"] {
+        assert (try open_page(duplicate, url)) is .Err(.DuplicateItem)
+    }
+    assert (try open_page("<div id='shelf' data-phx-main></div>", url)) is .Err(.InvalidTicket)
+    let unsupported = "<div id='shelf' data-phx-main data-phx-session='token' data-phx-static='state'></div>"
+    assert (try open_page(unsupported, url)) is .Err(.Unsupported)
+    for broken in ["$body<template>", "$body<script>", "$body<input id=x id=y>", "$body<a href='"] {
+        assert (try open_page(broken, url)) is .Err(.InvalidMessage)
+    }
+}
+
+test "rendered page requires an HTTP location and supports explicit connection hints without marked assets" {
+    let body = "<div id='shelf' data-phx-main data-phx-session='token'></div>"
+    let origin = "http://books.test:4000"
+    for url in ["/", "ftp://books.test/", "https://reader@books.test/", "bad"] {
+        assert (try open_page(body, url)) is .Err(.InvalidRoute)
+    }
+    let script = "<script phx-track-static src='file:///data.js'></script>"
+    assert (try open_page("$script$body", origin)) is .Err(.InvalidRoute)
+    assert (try open_page(body, origin, string("not params"))) is .Err(.InvalidMessage)
+    let params = std.json.Value.parse(r#"{"_track_static":["/old.js"]}"#)?
+    let (_, packet) = open_page(body, origin, params)?
+    let join = join_request(packet, origin)?
+    assert join.params.get("_track_static")? == params.get("_track_static")?
+}

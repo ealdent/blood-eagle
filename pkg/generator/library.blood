@@ -1,0 +1,184 @@
+namespace generator
+
+priv fn library(p: Project) -> bool {
+    p.layout == "library" || p.layout == "library_workspace" || p.layout == "library_member"
+}
+
+priv fn local_member(p: Project) -> bool { p.layout == "member" || p.layout == "library_member" }
+priv fn standalone(p: Project) -> bool { p.layout == "standalone" || p.layout == "library" }
+priv fn workspace(p: Project) -> bool { p.layout == "workspace" || p.layout == "library_workspace" || split_layout(p) }
+
+priv fn library_uses_scope(p: Project) -> bool {
+    let models = scoped_models(p)
+    for f in p.features {
+        if f.kind == "context" && models.contains(f.model) { return true }
+    }
+    false
+}
+
+priv fn library_project(p: Project) -> Plan {
+    let plan = Plan {}
+    if workspace(p) { plan.create("workspace.blood", workspace_text(p)) }
+    plan.create(p.file("package.blood"), package_text(p))
+    plan.create(p.file("registry.blood"), registry(p))
+    plan.create(p.file("library_tests.blood"), r#"namespace @app@
+
+test "library is available to native applications" {
+    assert PACKAGE == "@app@"
+}
+"#.replace("@app@", p.name))
+    plan.create(".gitignore", ".blood/\n/build/\n*.sqlite3*\n.env\n")
+    plan.create("README.md", deadline_guide(p, library_guide(p)))
+    plan.create(MANIFEST.clone(), metadata(p))
+    plan
+}
+
+/// Public handles hide the domain command and reply types. Only the
+/// database owner needs sql.Db. Share senders with application workers.
+priv fn library_owner(p: Project, observed: Vec<str>) -> str {
+    if !contains_kind(p, "context") { return "" }
+    let body = owner_source(p, observed)
+        .replace("priv enum Failure", "pub enum Failure")
+        .replace("priv fn submit(sender: repo.Sender<Command, Result<Reply, Failure>>", "priv fn submit(sender: Sender")
+        .replace("Failure>>(sender, move cmd", "Failure>>(sender.handle, move cmd")
+    body.push(r#"/// Create one owner per database connection. Close it before joining
+/// the task that calls run. Release its resources after the task exits.
+pub struct Owner {
+    priv queue: repo.Queue<Command, Result<Reply, Failure>>,
+}
+
+pub struct Sender {
+    priv handle: repo.Sender<Command, Result<Reply, Failure>>,
+}
+
+pub fn Owner.new(capacity: u64 = 16) -> Owner fails { repo.Error } {
+    Owner { queue: repo.Queue.new<Command, Result<Reply, Failure>>(capacity)? }
+}
+
+pub fn Owner.sender(owner: Owner) -> Sender { Sender { handle: owner.queue.sender() } }
+pub fn Owner.pending(owner: Owner) -> u64 { owner.queue.pending() }
+pub fn Owner.run(owner: Owner) needs { @owner_services@ } { database_owner(owner.queue) }
+@observed_entry@pub fn Owner.close(owner: Owner) { owner.queue.close() }
+
+pub fn Owner.release(move owner: Owner) {
+    let Owner { queue } = move owner
+    queue.release()
+}
+
+pub fn Sender.release(move sender: Sender) {
+    let Sender { handle } = move sender
+    handle.release()
+}
+
+"#)
+    let entry = if observed.is_empty() { "" } else { observed_library_owner(p) }
+    body.replace("@owner_services@", owner_services(p)).replace("@observed_entry@", entry)
+}
+
+priv fn library_registry(p: Project, observed: Vec<str> = []) -> str {
+    let code = r#"namespace @app@
+
+/// Generated from eagle.json. Keep custom application code in separate files.
+pub const PACKAGE: str = "@app@"
+"#.replace("@app@", p.name)
+    if !contains_kind(p, "schema") { return code }
+    code.push("\n")
+    code.push(key_parser(p))
+    code.push(library_owner(p, observed))
+    code.push(storage_checks(p))
+    code.push(migration_status_source(p))
+    code.push("pub fn migrate() -> u64 needs { sql.Db } fails { sql.Error } {\n    ${migration_body(p)}\n}\n")
+    code
+}
+
+priv fn library_guide(p: Project) -> str {
+    let intro = if local_member(p) {
+        "Add this package directory to the enclosing workspace before locking dependencies."
+    } else { "Use Blood ${TOOLCHAIN}. Run these commands from this directory." }
+    let text = r#"# @app@
+
+@intro@
+
+```sh
+eagle gen.embedded Address street city
+eagle gen.context Library Book books title code:unique
+eagle deps
+eagle test
+```
+
+This package exposes records, validated drafts and typed services.
+It has no HTTP listener or command-line entry point. Your application
+owns the database connection and chooses when to migrate and serve
+commands. The generated tests use an in-memory database.
+
+A consumer of the example context can wire it as follows. Include
+the SQL packages in the consumer's dependencies for this example.
+
+```blood
+provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+    let _ = @app@.migrate()?
+    let db = @app@.Owner.new()?
+    defer db.release()
+    let sender = db.sender()
+    defer sender.release()
+    scope {
+        let owner = fork { db.run() }
+        defer { db.close(); std.tasks.Task.join_ok<()>(move owner) }
+        provide { @app@.BookRepository(sender) } {
+            let .Ok(draft) = @app@.validate_book([("title", "A story"), ("code", "A1")])
+                else { fail @app@.Failure.Unavailable }
+            let book = @app@.LibraryBookStore.create(draft)?
+            assert book.id > 0
+        }
+    }
+}
+```
+
+Validate inputs at the boundary with the generated validator. For a
+context created with `--scope`, supply a verified `auth.Scope` as the
+second argument to the repository. The immutable account subject
+then limits every database operation. The caller owns authentication.
+
+Commit the manifest, dependency lock and generated source. Treat applied
+migration text as immutable. `registry.blood` belongs to the generator.
+"#
+    if binary_ids(p) {
+        text = text.replace("std.sys.Clock.Live, std.tasks.PoolTasks", "std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks")
+            .replace("assert book.id > 0", "assert @app@.parse_resource_id(book.id)?.version() == 7")
+        text.push(id_guide().replace("@data@", "@app@."))
+    }
+    if postgres(p) {
+        text = text.replace("The SQLite owner", "The database owner")
+            .replace("SQLite and JSON", "The SQLite test database and JSON")
+        text.push(postgres_guide(p))
+    }
+    text.replace("@app@", p.name).replace("@intro@", intro)
+}
+
+pub fn Project.is_library(p: Project) -> bool { library(p) }
+
+priv fn library_caps(p: Project) -> str {
+    if !contains_kind(p, "schema") { return "[]" }
+    if library_uses_scope(p) || (binary_ids(p) && contains_kind(p, "context")) { "[.Clock, .Random]" }
+    else { "[.Clock]" }
+}
+/// Consumers can inspect or serialize a validated draft. Deserializing
+/// a plain set of fields cannot produce a validated draft.
+priv fn draft_fields(p: Project, f: Feature, fields: str) -> str {
+    let values = ""
+    for field in f.fields {
+        let copy = if needs_copy(p, field) { ".clone()" } else { "" }
+        values.push("        ${field.name}: draft.${field.name}$copy,\n")
+    }
+    let source = r#"
+@derive(std.Json, Eq, Show)
+pub struct @model@Fields {
+@fields@}
+
+pub fn @model@Draft.fields(draft: @model@Draft) -> @model@Fields {
+    @model@Fields {
+@values@    }
+}
+"#
+    source.replace("@fields@", fields).replace("@values@", values)
+}

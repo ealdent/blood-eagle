@@ -1,0 +1,149 @@
+namespace intake
+
+priv fn job(pool: Pool, i: u64) -> Option<Head> {
+    std.sync.Mutex.with<Table, Option<Head>>(pool.table, { mut t =>
+        if t.slots[i].phase == .Cancelled { clear_slot(mut t, i); return .None }
+        if t.stopped || t.slots[i].phase != .Starting { return .None }
+        t.slots[i].phase = .Busy
+        std.mem.replace<Option<Head>>(mut t.slots[i].head, .None)
+    })
+}
+
+priv fn publish(pool: Pool, i: u64, move response: Option<http.Response>) -> bool {
+    let share = std.sync.Mutex.with<Table, Option<std.sys.Waker>>(pool.table, { mut t =>
+        if t.stopped || t.slots[i].phase == .Cancelled {
+            if response.is_some() { clear_slot(mut t, i) }
+            return .None
+        }
+        if response.is_some() {
+            t.slots[i].reply = move response
+            t.slots[i].phase = .Reply
+            t.stats.finished = t.stats.finished.saturating_add(1)
+        } else { t.slots[i].phase = .Ready }
+        if t.wake is .Some(w) { .Some(w.share()) } else { .None }
+    })
+    let ok = share.is_some()
+    notify(move share)
+    ok
+}
+
+priv fn cleanup_error(pool: Pool, count: u64) {
+    if count == 0 { return }
+    std.sync.Mutex.with<Table, ()>(pool.table, { mut t =>
+        t.stats.cleanup_errors = t.stats.cleanup_errors.saturating_add(count)
+    })
+}
+
+/// A signal is only a hint. The phase is authoritative, even when the data
+/// was already posted before the task parked or cancellation races a write.
+priv fn receive(pool: Pool, i: u64, mut block: std.bytes.Bytes) -> Option<bool> {
+    if !publish(pool, i, .None) { return .None }
+    while !std.tasks.scope_cancelled() {
+        let state = std.sync.Mutex.with<Table, Phase>(pool.table, { mut t =>
+            let phase = t.slots[i].phase
+            if t.stopped { return .Cancelled }
+            if phase == .Data || phase == .Last {
+                std.mem.swap<std.bytes.Bytes>(mut t.slots[i].block, mut block)
+                t.slots[i].phase = .Busy
+            }
+            phase
+        })
+        match state {
+            .Data => return .Some(false),
+            .Last => return .Some(true),
+            .Cancelled => return .None,
+            _ => { if (try pool.signals.view_linear()[i].recv()).is_err() { return .None } },
+        }
+    }
+    .None
+}
+
+priv fn run_form(pool: Pool, i: u64, req: http.Request, limits: controller.Limits,
+    mut block: std.bytes.Bytes) -> http.Response needs { std.sys.Fs, Handler } {
+    if req.head().content_length > limits.bytes { return http.Response.empty(413) }
+    let w = pool.folder.begin(req.header("Content-Type") ?? "", limits) catch {
+        err => return http.Response.empty(err.status()),
+    }
+    loop {
+        let last = receive(pool, i, mut block) ?? {
+            cleanup_error(pool, w.abort())
+            return http.Response.empty(503)
+        }
+        w.write(block.view_of()) catch {
+            std.sys.IoError { .. } => { cleanup_error(pool, w.abort()); return http.Response.empty(500) },
+            err => { cleanup_error(pool, w.abort()); return http.Response.empty(err.status()) },
+        }
+        if last { break }
+    }
+    let batch = w.finish() catch {
+        std.sys.IoError { .. } => return http.Response.empty(500),
+        err => return http.Response.empty(err.status()),
+    }
+    let response = Handler.form(req, mut batch)
+    cleanup_error(pool, batch.close())
+    response
+}
+
+priv fn run_file(pool: Pool, i: u64, req: http.Request, limit: u64,
+    mut block: std.bytes.Bytes) -> http.Response needs { std.sys.Fs, Handler } {
+    let file = pool.folder.create_file() ?? return http.Response.empty(500)
+    let path = file.path()
+    defer {
+        if (try std.sys.Fs.remove(path)).is_err() { cleanup_error(pool, 1) }
+    }
+    let len: u64 = 0
+    loop {
+        let last = receive(pool, i, mut block) ?? {
+            file.close() ?? cleanup_error(pool, 1)
+            return http.Response.empty(503)
+        }
+        if block.len() > limit - len {
+            file.close() ?? cleanup_error(pool, 1)
+            return http.Response.empty(413)
+        }
+        file.write_all(block.view_of()) ?? {
+            file.close() ?? cleanup_error(pool, 1)
+            return http.Response.empty(500)
+        }
+        len += block.len()
+        if last { break }
+    }
+    file.close() ?? return http.Response.empty(500)
+    Handler.file(req, .Spooled { path: path.clone(), len })
+}
+
+priv fn process(pool: Pool, i: u64, head: Head, mut block: std.bytes.Bytes) -> http.Response
+    needs { std.sys.Fs, Handler } {
+    match Handler.authorize(head.req, head.plan) {
+        .Reject(r) => r,
+        .Form(config) => {
+            let limits = config
+            limits.bytes = std.num.min(limits.bytes, head.limit)
+            run_form(pool, i, head.req, limits, mut block)
+        },
+        .File => run_file(pool, i, head.req, head.limit, mut block),
+    }
+}
+
+priv fn owner(pool: Pool, i: u64) needs { std.sys.Fs, Handler } {
+    let block = std.bytes.Bytes.new()
+    defer block.zeroize()
+    while !std.tasks.scope_cancelled() {
+        if (try pool.signals.view_linear()[i].recv()).is_err() { return }
+        let .Some(item) = job(pool, i) else { continue }
+        let reply = process(pool, i, item, mut block)
+        let _ = publish(pool, i, .Some(move reply))
+    }
+}
+
+pub fn Pool.run(pool: Pool) needs { std.tasks.Tasks, std.sys.Fs, Handler } {
+    if pool.started.swap(true, .AcqRel) { return }
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..pool.options.writers {
+            let task: std.tasks.Task<(), std.tasks.NoError> = fork { owner(pool, i) }
+            tasks.push_linear(move task)
+        }
+        for task in move tasks { std.tasks.Task.join_ok<()>(move task) }
+    }
+}

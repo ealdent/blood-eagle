@@ -1,0 +1,63 @@
+namespace vitals
+
+priv layer DelayClock(timestamp: u64): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { timestamp }
+    ..
+}
+
+priv layer GuardDispatch: endpoint.Site {
+    fn handle(_route: routes.Route, _req: http.Request, mut _tx: endpoint.Exchange) { assert false }
+}
+
+priv fn buffered_request() -> Option<http.Request> {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str("GET /orders/personal?q=private HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let scan = 0u64
+    let .Whole { req } = http.next_request(bytes.view_of(), mut scan, 512) else { return .None }
+    let request = http.Request.from_wire(req, move bytes)
+    request.pattern = "/orders/{id}"
+    .Some(move request)
+}
+
+test "worker expiry at the limit is distinct from a full queue and a completed 503" {
+    let meter = Meter.new(1, true)
+    defer meter.release()
+    let initial = meter.snapshot()
+    assert initial.expiry.is_none() && !std.json.encode(initial).contains("expired")
+    assert !prometheus(initial).contains("worker_expired")
+    let limits = endpoint.Limits { max_worker_delay_ms: 5, retry_after_secs: 3 }
+    let conn = http.ConnId { slot: 1, gen: 1 }
+    let meta = http.RequestMeta { conn_id: conn, start_ns: 20_000_000, route_id: 1 }
+    let .Some(request) = buffered_request() else { assert false; return }
+    provide { std.sys.Clock.Fixed, DelayClock(25_000_000), endpoint.Silent, Observe(meter),
+        GuardDispatch, endpoint.SharedSite([]), endpoint.CheckedWorker(limits) } {
+        assert endpoint.expiration(limits, 20_000_001).is_none()
+        assert endpoint.expiration(limits, 0).is_none()
+        let result = http.WorkerHandler.handle(meta, mut request, .Empty)
+        let .Reply(reply) = move result else { assert false; return }
+        assert reply.status == 503 && reply.header("Retry-After") == .Some("3")
+        assert reply.header("Cache-Control") == .Some("no-store") && reply.header("X-Request-Id").is_none()
+    }
+    let sample = meter.snapshot()
+    let .Some(e) = sample.expiry else { assert false; return }
+    assert e.count == 1 && e.unlabelled == 0 && e.last.limit_ms == 5 && e.last.delay_ms == 5
+    assert e.last.retry_after_secs == 3
+    assert sample.admission.is_none() && sample.transport.overflow == 0
+    assert sample.total.requests == 0 && sample.total.worker_samples == 0 && sample.active == 0 && sample.peak == 0
+    assert sample.routes.len() == 1 && sample.routes[0].route == "/orders/{id}" && sample.routes[0].expired == .Some(1)
+    assert sample.routes[0].counts.server_errors == 0 && !std.json.encode(sample).contains("personal")
+    let new_age = endpoint.Expiry { limit_ms: 5, delay_ms: 7, retry_after_secs: 3 }
+    meter.expired("POST", "/orders/{id}", new_age)
+    meter.expired("GET", "", new_age)
+    meter.start("GET", "/orders/{id}")
+    meter.finish(sample_event("/orders/{id}", 503, 72))
+    let after = meter.snapshot()
+    let .Some(second) = after.expiry else { assert false; return }
+    assert second.count == 3 && second.unlabelled == 2 && second.last.delay_ms == 7
+    assert after.unlabelled == 0 && after.total.requests == 1 && after.total.server_errors == 1
+    let text = prometheus(after)
+    assert !text.contains("personal") && !text.contains("private")
+    assert text.contains("blood_eagle_worker_expired_total 3\n")
+    assert text.contains("blood_eagle_worker_expired_unlabelled_total 2\n")
+    assert text.contains("blood_eagle_route_worker_expired_total{method=\"GET\",route=\"/orders/{id}\"} 1\n")
+}

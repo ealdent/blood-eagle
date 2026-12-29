@@ -1,0 +1,139 @@
+namespace reading
+
+priv const SHELF_TOPIC: str = "pulse:shelf"
+
+priv fn synchronize(session: pulse.Session<Shelf>, known: u64) -> pulse.Patch fails { html.Error } {
+    let patch = session.sync(known)
+    if patch.reset {
+        patch.commands = destination(.List(session.state().filter))?.commands(.Replace)
+    }
+    patch
+}
+
+@derive(std.Json)
+priv struct Joined {
+    memo: pulse.RootPatch
+    shelf: Option<pulse.Patch> = .None
+    visit: Option<pulse.Visit> = .None
+}
+
+priv fn joined(user: Reader, message: channels.Message) -> channels.Join {
+    let denied = channels.Join { accept: false }
+    let csrf = message.payload.get_view("csrf") ?? return denied
+    if !token_matches(user.shelf.state(), csrf.as_str() ?? "") { return denied }
+    let version = message.payload.get_view("version") ?? return denied
+    let known = version.as_u64() ?? return denied
+    let path = if message.payload.get_view("path") is .Some(value) { value.as_str() ?? return denied } else { "/" }
+    let screen = screen_at(path) ?? return denied
+    let memo = if message.payload.get_view("memo") is .Some(value) { value.as_u64() ?? return denied } else { 0u64 }
+    let result = Joined { memo: user.memo.sync(memo) }
+    if screen == .Progress {
+        if user.shelf.version() != known {
+            result.visit = .Some(visit_screen(user.shelf, true, .Traverse) ?? return denied)
+        }
+    } else {
+        result.shelf = .Some(synchronize(user.shelf, known) ?? return denied)
+    }
+    channels.Join { accept: true, response: channels.Payload.json(result) }
+}
+
+priv fn memo_event(mut user: Reader, payload: std.json.Value) -> channels.Action {
+    let id = payload.get_view("root") ?? return refused()
+    let known = payload.get_view("version") ?? return refused()
+    let text = payload.get_view("value") ?? return refused()
+    let event = pulse.RootEvent<str> {
+        root: id.as_str() ?? return refused(), version: known.as_u64() ?? return refused(),
+        payload: text.as_str() ?? return refused(),
+    }
+    let reply = save_memo(mut user.memo, event) ?? return refused()
+    channels.Action { reply: .Ok(channels.Payload.json(reply)) }
+}
+
+priv fn refused() -> channels.Action {
+    channels.Action { reply: .Error(channels.Payload.empty()) }
+}
+
+priv fn handle_event(mut session: pulse.Session<Shelf>, event: Event) -> channels.Action {
+    let patch = if session.version() == event.version {
+        dispatch(mut session, event) ?? return refused()
+    } else {
+        // A second tab may have updated the shelf. Send its authoritative
+        // contents without applying this event to an unexpected revision.
+        synchronize(session, event.version) ?? return refused()
+    }
+    channels.Action { reply: .Ok(channels.Payload.json(patch)) }
+}
+
+priv fn parse_event(payload: std.json.Value) -> Option<Event> {
+    let name = payload.get_view("name")?.as_str()?
+    let value = payload.get_view("value")?.as_str()?
+    let version = payload.get_view("version")?.as_u64()?
+    if name == "toggle" || name == "pin" || name == "remove" {
+        let target = payload.get_view("target")?.as_str()?
+        let expected = book_key(value) ?? return .None
+        if target != expected { return .None }
+    }
+    .Some(Event { name, value, version })
+}
+
+@derive(std.Json, Copy)
+priv struct Busy { retry: bool = true }
+
+priv fn denied_payload(reason: pulse.Error) -> channels.Payload {
+    if reason == .Busy { channels.Payload.json(Busy {}) } else { channels.Payload.empty() }
+}
+
+/// The hub authenticates each topic join. Only the joining socket ever gets
+/// a private shelf response. HTTP and socket events use the same owner.
+priv layer Room(
+    store: pulse.Owners<Reader>, port: u16, imports: Imports,
+): channels.SocketHandler needs { std.sys.Clock } {
+    fn connect(request: channels.Connect) -> Option<str> {
+        let host = request.headers.get_str("host") ?? return .None
+        if host != "127.0.0.1:$port" && host != "localhost:$port" { return .None }
+        if request.origin != "http://$host" { return .None }
+        session_token(request.headers.get_str("cookie") ?? "")
+    }
+
+    fn join(id: u64, identity: str, message: channels.Message) -> channels.Join {
+        if message.topic != SHELF_TOPIC || message.binary.is_some() {
+            return channels.Join { accept: false }
+        }
+        let now = now_ms()
+        try {
+            store.join(identity, id, now, { user, _ =>
+                let answer = joined(user, message)
+                if !answer.accept { fail pulse.Error.InvalidToken }
+                answer
+            })?
+        } catch {
+            reason => channels.Join { accept: false, response: denied_payload(reason) },
+        }
+    }
+
+    fn handle(id: u64, identity: str, message: channels.Message) -> channels.Action {
+        if message.topic != SHELF_TOPIC || message.binary.is_some() { return refused() }
+        let now = now_ms()
+        try {
+            store.handle(identity, id, now, { mut user =>
+                if message.event == "memo" { return memo_event(mut user, message.payload) }
+                if message.event == "navigate" { return navigate(mut user.shelf, message.payload) }
+                if message.event.starts_with("upload:") {
+                    let answer = file_event(imports, mut user.shelf, id, message, now)
+                    return channels.Action { reply: .Ok(channels.Payload.json(answer)) }
+                }
+                if message.event != "event" { return refused() }
+                let event = parse_event(message.payload) ?? return refused()
+                handle_event(mut user.shelf, event)
+            })?
+        } catch {
+            reason => channels.Action { reply: .Error(denied_payload(reason)) },
+        }
+    }
+
+    // Keep the session until its idle deadline so a rejoin can synchronize.
+    fn leave(id: u64, identity: str, _topic: str) {
+        drop_import(imports, id)
+        let _ = store.leave(identity, id)
+    }
+}

@@ -1,0 +1,146 @@
+namespace phxview
+
+priv fn viewport_stream() -> Stream fails { Error } {
+    Stream.new("weather", "observations", "records", StreamOptions { rows: 6 },
+        .Some(Viewport { top: "before", bottom: "after", overrun_target: "weather-heading" }))?
+}
+
+priv fn record_at(i: u64) -> WindowRow fails { html.Error } {
+    WindowRow { key: "r$i", body: html.strict"<p>Report $i</p>"? }
+}
+
+priv fn assert_range(client: TestClient, window: Window) fails { Error } {
+    let rows = client.stream("observations") ?? fail .InvalidStream
+    assert rows.len() == window.len() && rows.len() <= 6
+    for i in 0..rows.len() { assert rows.keys()[i] == "r${window.start() + i}" }
+}
+
+test "viewport rows preserve order, prune the far edge, reseed on reconnect and reset on overrun" {
+    let stream = viewport_stream()?
+    let page = stream_fixture(stream)?
+    let wire = Projection.mount("weather", page)?
+    let client = TestClient.new("weather")?
+    let window = Window.new(11, 3, 2)?
+    let seed = window.seed(stream, { i => record_at(i)? })?
+    let page_text = wire.document_with_streams(page, [seed.clone()])?
+    assert page_text.as_str().contains("phx-viewport-top=\"before\"")
+    assert page_text.as_str().contains("phx-viewport-bottom=\"after\"")
+    assert page_text.as_str().contains("phx-viewport-overrun-target=\"weather-heading\"")
+    assert page_text.as_str().contains("phx-target=\"#weather-observations\"")
+    let join = wire.encode_stream_join(page, [seed.clone()])?
+    assert join == wire.join_with_streams(page, [seed.clone()])?.encode()
+    let _ = client.accept(channels.Join { accept: true, response: wire.join_stream_payload(page, [seed])? })?
+    assert_range(client, window)?
+    let bottom = client.scroll("observations", .Later)?
+    assert bottom.payload.get("value")?.encode() == r#"{"id":"records-r2"}"#
+    let .Event(event) = wire.read(bottom, "")? else { fail Error.InvalidMessage }
+    assert window.request(stream, event, { i => "r$i" })? == .Some(.Later)
+    let calls = 0u64
+    for _ in 0..3 {
+        let next = client.scroll("observations", .Later)?
+        let .Event(current) = wire.read(next, "")? else { fail Error.InvalidMessage }
+        assert window.request(stream, current, { i => "r$i" })? == .Some(.Later)
+        let (updated, edits) = window.slide(stream, .Later, { i =>
+            calls += 1
+            record_at(i)?
+        })?
+        let _ = client.reply(wire.stream_payload(page, [edits])?)?
+        window = updated
+        assert_range(client, window)?
+        assert window.request(stream, event, { i => "r$i" })?.is_none()
+    }
+    assert calls == 8 && window.start() == 5 && window.end() == 11
+    let again = window.seed(stream, { i => record_at(i)? })?
+    let _ = client.accept(channels.Join { accept: true, response: wire.join_stream_payload(page, [again])? })?
+    assert_range(client, window)?
+    let reverse = client.scroll("observations", .Earlier)?
+    let .Event(before) = wire.read(reverse, "")? else { fail Error.InvalidMessage }
+    assert before.value.encode() == r#"{"id":"records-r5"}"#
+    assert window.request(stream, before, { i => "r$i" })? == .Some(.Earlier)
+    let (previous, rows) = window.slide(stream, .Earlier, { i => record_at(i)? })?
+    let _ = client.reply(wire.stream_payload(page, [rows])?)?
+    assert previous.start() == 2 && previous.end() == 8
+    assert_range(client, previous)?
+    let msg = client.scroll("observations", .First)?
+    assert msg.payload.get("value")?.encode() == r#"{"id":"records-r2","_overran":true}"#
+    let .Event(top) = wire.read(msg, "")? else { fail Error.InvalidMessage }
+    assert previous.request(stream, top, { i => "r$i" })? == .Some(.First)
+    let (first, reset) = previous.slide(stream, .First, { i => record_at(i)? })?
+    let _ = client.reply(wire.stream_payload(page, [reset])?)?
+    assert first.start() == 0 && first.len() == 3
+    assert_range(client, first)?
+}
+
+test "viewport callbacks require nonempty rows and the stream's real rendered binding" {
+    let stream = viewport_stream()?
+    let page = stream_fixture(stream)?
+    let wire = Projection.mount("weather", page)?
+    let client = TestClient.new("weather")?
+    assert (try client.scroll("observations", .Later)) is .Err(.NotJoined)
+    let join = wire.join_stream_payload(page, [stream.batch()])?
+    let _ = client.accept(channels.Join { accept: true, response: move join })?
+    assert (try client.scroll("missing", .Later)) is .Err(.UnknownTarget)
+    assert (try client.scroll("heading", .Earlier)) is .Err(.InvalidStream)
+    assert (try client.scroll("observations", .Later)) is .Err(.InvalidStream)
+    let items = stream.batch()
+    items.insert("n", html.strict"Snow"?)?
+    let _ = client.reply(wire.stream_payload(page, [items])?)?
+    let ready = client.scroll("observations", .Earlier)?
+    assert ready.payload.get("value")?.get("id")?.as_str() == .Some("records-n")
+    // A malformed insert after a successful deletion must leave the
+    // old row, edge and current binding intact for a retry.
+    let pending = stream.batch()
+    pending.delete("n")?
+    pending.insert("x", html.strict"Rain"?)?
+    let diff = wire.stream_reply(page, [pending])?.get("diff")?.encode()
+    let bad = std.json.Value.parse(std.text.replace(diff, "records-x", "records-x?"))?
+    assert (try client.apply(bad)) is .Err(.InvalidStream)
+    assert client.scroll("observations", .Earlier)?.payload == ready.payload
+    let _ = client.reply(wire.stream_payload(page, [stream.batch(true)])?)?
+    assert (try client.scroll("observations", .Earlier)) is .Err(.InvalidStream)
+    client.disconnect()
+    assert (try client.scroll("observations", .Earlier)) is .Err(.NotJoined)
+}
+
+test "window limits and invalid fields fail before partial cursor changes" {
+    assert (try Window.new(20, 0)) is .Err(.InvalidStream)
+    assert (try Window.new(20, 10, 1)) is .Err(.InvalidStream)
+    assert (try Window.new(20, std.u64.MAX)) is .Err(.InvalidStream)
+    assert (try Window.new(10, 3, 2, 10)) is .Err(.InvalidStream)
+    let beyond = Window.new(std.u64.MAX, 3, 2, std.u64.MAX - 1)?
+    assert beyond.end() == std.u64.MAX && !beyond.later()
+    let stream = viewport_stream()?
+    let large = Window.new(11, 4, 2)?
+    let calls = 0u64
+    let rejected = try large.seed(stream, { _ =>
+        calls += 1
+        fail Error.InvalidStream
+    })
+    assert rejected is .Err(.StreamCapacity) && calls == 0
+    let first = Window.new(11, 3, 2)?
+    let failed = try first.slide(stream, .Later, { i =>
+        if i == 5 { fail Error.InvalidMessage }
+        record_at(i) ?? fail Error.InvalidStream
+    })
+    assert failed is .Err(.InvalidMessage)
+    assert first.start() == 0 && first.len() == 3
+    let duplicate = try first.slide(stream, .Later, { _ => record_at(3) ?? fail Error.InvalidStream })
+    assert duplicate is .Err(.DuplicateItem)
+    let tiny = Stream.new("weather", "observations", "records", StreamOptions { bytes: 4 })?
+    let oversized = try first.seed(tiny, { i => record_at(i) ?? fail Error.InvalidMessage })
+    assert oversized is .Err(.StreamCapacity)
+    let duplicate_event = try Stream.new("logs", "days", "rows", StreamOptions {},
+        .Some(Viewport { top: "same", bottom: "same" }))
+    assert duplicate_event is .Err(.InvalidStream)
+    let event = Event {
+        kind: "js", name: "after", target: .Some("another"), meta: .Null,
+        value: std.json.Value.parse(r#"{"id":"records-r2"}"#)?,
+    }
+    assert (try first.request(stream, event, { i => "r$i" })) is .Err(.UnknownTarget)
+    event.target = .Some("observations")
+    event.value = std.json.Value.parse(r#"{"id":"records-r2","_overran":true}"#)?
+    assert (try first.request(stream, event, { i => "r$i" })) is .Err(.InvalidMessage)
+    let empty = Window.new(0)?
+    let seed = empty.seed(stream, { _ => fail Error.InvalidMessage })?
+    assert seed.len() == 0
+}

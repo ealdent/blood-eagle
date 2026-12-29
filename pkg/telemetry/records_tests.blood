@@ -1,0 +1,146 @@
+namespace telemetry
+
+test "store a worker refusal without inventing dispatch data or a retry delay" {
+    let queue = Buffer.new(2)?
+    defer queue.release()
+    let entry = Record {
+        level: .Warn, event: "endpoint.refused", method: "POST", pattern: "/books/{id}", status: 503,
+        context: .Refused { in_flight: 2, max_in_flight: 4, retry_after_secs: .None },
+    }
+    let invalid = entry.clone()
+    invalid.stage = "update"
+    assert queue.record(invalid.clone()) == .Invalid
+    invalid.stage = ""
+    invalid.id = 2
+    assert queue.record(invalid.clone()) == .Invalid
+    invalid.id = 0
+    invalid.worker_delay_ms = .Some(0)
+    assert queue.record(invalid.clone()) == .Invalid
+    invalid.worker_delay_ms = .None
+    invalid.failure = .Some(Failure { source: .Rejected, status: 503 })
+    assert queue.record(invalid.clone()) == .Invalid
+    invalid.failure = .None
+    invalid.status = 200
+    assert queue.record(invalid.clone()) == .Invalid
+    invalid.status = 503
+    invalid.input_bytes = 1
+    assert queue.record(move invalid) == .Invalid
+    assert queue.record(entry.clone()) == .Accepted
+    entry.context = .Refused { in_flight: 1, max_in_flight: 1, retry_after_secs: .Some(0) }
+    assert queue.record(move entry) == .Accepted
+    let saved = queue.take() ?? fail std.NotFound {}
+    assert saved.event == "endpoint.refused" && saved.level == .Warn && saved.status == 503
+    assert saved.method == "POST" && saved.pattern == "/books/{id}"
+    assert saved.id == 0 && saved.worker_delay_ms.is_none() && saved.stage.is_empty()
+    assert saved.context is .Refused { in_flight: 2, max_in_flight: 4, retry_after_secs: .None }
+    let second = queue.take() ?? fail std.NotFound {}
+    assert second.context is .Refused { in_flight: 1, max_in_flight: 1, retry_after_secs: .Some(0) }
+    assert queue.stats().invalid == 6 && queue.stats().drained == 2
+    queue.close()
+}
+
+test "the compact queue preserves inline metadata and distinguishes a zero delay" {
+    let queue = Buffer.new(3)?
+    defer queue.release()
+    let raw = std.json.Value.parse("{\"id\":3,\"token\":\"private\"}")?
+    let filtered = parameters(raw, .KeepOnly(["id"]))?
+    assert queue.record(Record {
+        level: .Warn, event: "done", stage: "edit", method: "PATCH", pattern: "/books/{id}",
+        status: 404, id: 8, failure: .Some(Failure { source: .Rejected, status: 403 }),
+        elapsed_ns: 334, input_bytes: 10, output_bytes: 22,
+        parameters: .Some(move filtered),
+    }) == .Accepted
+    assert queue.record(Record { event: "done", id: 9, worker_delay_ms: .Some(0) }) == .Accepted
+    assert queue.record(Record { event: "done", id: 10, worker_delay_ms: .Some(17) }) == .Accepted
+    queue.close()
+    let .Some(item) = queue.take() else { fail std.Malformed { at: 0 } }
+    assert item.failure == .Some(Failure { source: .Rejected, status: 403 })
+    assert item.event == "done" && item.level == .Warn && item.stage == "edit"
+    assert item.method == "PATCH" && item.pattern == "/books/{id}"
+    assert item.status == 404 && item.id == 8 && item.elapsed_ns == 334
+    assert item.input_bytes == 10 && item.output_bytes == 22
+    assert item.context == .Http && item.worker_delay_ms.is_none()
+    let .Some(data) = item.parameters else { fail std.Malformed { at: 1 } }
+    assert data.json() == "{\"id\":3,\"token\":\"[FILTERED]\"}"
+    assert queue.take() is .Some(Record { id: 9, worker_delay_ms: .Some(0), .. })
+    assert queue.take() is .Some(Record { id: 10, worker_delay_ms: .Some(17), .. })
+    assert queue.take().is_none()
+}
+
+test "mixed contexts are rejected before reserving a slot" {
+    let queue = Buffer.new(1)?
+    defer queue.release()
+    let context: Context = .Loss { missed: 5, at_ms: 200 }
+    assert queue.record(Record { event: "dropped", context, method: "GET" }) == .Invalid
+    assert queue.record(Record { event: "dropped", context, worker_delay_ms: .Some(0) }) == .Invalid
+    assert queue.record(Record {
+        event: "dropped", context, failure: .Some(Failure { source: .Routing, status: 405 }),
+    }) == .Invalid
+    assert queue.record(Record { event: "dropped", context }) == .Accepted
+    assert queue.stats().invalid == 3 && queue.stats().queued == 1
+    queue.close()
+    assert queue.take() is .Some(Record { context: .Loss { missed: 5, at_ms: 200 }, .. })
+}
+
+test "full and closed queues shed work and retain the previous accepted order" {
+    let queue = Buffer.new(2)?
+    defer queue.release()
+    assert queue.record(Record { event: "endpoint.start", id: 1 }) == .Accepted
+    assert queue.record(Record { event: "endpoint.stop", id: 1 }) == .Accepted
+    assert queue.record(Record { event: "endpoint.start", id: 2 }) == .Full
+    assert queue.record(Record { event: "" }) == .Invalid
+    assert queue.stats().queued == 2
+    queue.close()
+    assert queue.record(Record { event: "endpoint.start", id: 3 }) == .Closed
+    assert queue.take() is .Some(Record { event: "endpoint.start", .. })
+    assert queue.take() is .Some(Record { event: "endpoint.stop", .. })
+    assert queue.take().is_none()
+    let result = queue.stats()
+    assert result.accepted == 2 && result.drained == 2 && result.full == 1
+    assert result.invalid == 1 && result.closed == 1 && result.queued == 0
+}
+
+test "background drain and overlapping producers account for every event" {
+    provide { std.tasks.PoolTasks, std.Log.Null } {
+        let queue = Buffer.new(4)?
+        defer queue.release()
+        scope {
+            let writer = fork { queue.run() }
+            let producer = fork {
+                for i in 0..512 { let _ = queue.record(Record { event: "left", id: i }) }
+            }
+            for i in 0..512 { let _ = queue.record(Record { event: "right", id: i }) }
+            std.tasks.Task.join_ok<()>(move producer)
+            queue.close()
+            std.tasks.Task.join_ok<()>(move writer)
+        }
+        let counts = queue.stats()
+        assert counts.accepted > 0 && counts.accepted + counts.full == 1024
+        assert counts.drained == counts.accepted && counts.queued == 0
+    }
+}
+
+test "a pre-dispatch expiry rejects fields that only exist on completed requests" {
+    let queue = Buffer.new(1)?
+    defer queue.release()
+    let event = Record {
+        event: "late", method: "GET", pattern: "/files/{name}", status: 503,
+        context: .Expired { limit_ms: 50, retry_after_secs: 1 },
+    }
+    assert queue.record(event.clone()) == .Invalid
+    event.worker_delay_ms = .Some(49)
+    assert queue.record(event.clone()) == .Invalid
+    event.worker_delay_ms = .Some(50)
+    event.id = 32
+    assert queue.record(event.clone()) == .Invalid
+    event.id = 0
+    event.status = 200
+    assert queue.record(event.clone()) == .Invalid
+    event.status = 503
+    assert queue.record(move event) == .Accepted
+    let .Some(saved) = queue.take() else { assert false; return }
+    assert saved.worker_delay_ms == .Some(50) && saved.status == 503
+    assert saved.context is .Expired { limit_ms: 50, retry_after_secs: 1 }
+    assert queue.stats().invalid == 4
+    queue.close()
+}

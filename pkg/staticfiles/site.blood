@@ -1,0 +1,183 @@
+namespace staticfiles
+
+@derive(Copy)
+pub struct Options {
+    pub gzip: bool = true
+    pub variants: bool = true
+    pub max_bytes: u64 = 16_777_216
+    pub immutable_seconds: u64 = 31_536_000
+}
+
+/// Load once at startup for an immutable deployment. A fresh Site can replace
+/// a previous generation without modifying any in-flight request.
+pub struct Site {
+    priv root: str
+    priv manifest: assets.Manifest
+    priv options: Options
+    priv codings: Vec<str>
+    priv suffixes: Vec<str>
+}
+
+pub fn Site.new(
+    root: str, move manifest: assets.Manifest = assets.Manifest.empty(), options: Options = Options {},
+) -> Site {
+    let codings: Vec<str> = []
+    let suffixes: Vec<str> = []
+    // Site.new also accepts an application-built manifest. Only use
+    // validated names to construct response headers and filenames.
+    if options.variants && manifest.variants.len() <= contentcoding.MAX_ALTERNATIVES {
+        for variant in manifest.variants {
+            let .Some(suffix) = assets.sidecar_suffix(variant.coding) else { break }
+            if variant.coding == "gzip" { break }
+            codings.push(variant.coding.clone())
+            suffixes.push(move suffix)
+        }
+        if codings.len() != manifest.variants.len() { codings.clear(); suffixes.clear() }
+    }
+    Site { root: root.clone(), manifest, options, codings, suffixes }
+}
+
+pub fn Site.load(root: str, options: Options = Options {}) -> Site
+    needs { std.sys.Fs } fails { assets.Error, std.sys.IoError } {
+    Site.new(root, assets.read(root)?, options)
+}
+
+pub fn Site.url(site: Site, path: str) -> str { site.manifest.url(path) }
+pub fn Site.integrity(site: Site, path: str) -> Option<str> { site.manifest.integrity(path) }
+
+priv const MAX_PATH_BYTES: u64 = 8192
+
+// Only the path reaches serve. A browser never sends the fragment.
+priv fn path_length(target: str) -> u64 {
+    let bytes: [u8] = target
+    std.bytes.find_byte2(bytes, 0, bytes.len(), '?', '#')
+}
+
+priv fn publishable(move selected: Option<assets.Reference>) -> Option<assets.Reference> {
+    let .Some(entry) = move selected else { return .None }
+    let stop = path_length(entry.path)
+    if stop > MAX_PATH_BYTES { return .None }
+    // Blood's *path route rejects a segment ending in a dot or space,
+    // even if the OS permits such filenames. Reference paths are canonical.
+    let path: view str = entry.path[0..stop]
+    if path.contains("./") || path.contains("%20/") || path.ends_with(".") || path.ends_with("%20") {
+        return .None
+    }
+    .Some(move entry)
+}
+
+/// Supply the exact decoded relative manifest name.
+pub fn Site.reference(site: Site, name: str, version: bool = true) -> Option<assets.Reference> {
+    publishable(site.manifest.reference(name, version))
+}
+
+/// Supply an encoded logical path beginning with a slash, without a query.
+pub fn Site.reference_path(site: Site, path: str, version: bool = true) -> Option<assets.Reference> {
+    if path.len() > MAX_PATH_BYTES { return .None }
+    publishable(site.manifest.reference_path(path, version))
+}
+
+/// Resolve the encoded logical path and preserve its encoded query and
+/// fragment. Check both the input path and the generated fingerprint.
+pub fn Site.reference_target(site: Site, target: str, version: bool = true) -> Option<assets.Reference> {
+    if path_length(target) > MAX_PATH_BYTES { return .None }
+    publishable(site.manifest.reference_target(target, version))
+}
+
+priv fn key(path: str) -> Option<str> {
+    if !path.starts_with("/") || path.len() > MAX_PATH_BYTES { return .None }
+    let bytes = std.enc.percent_decode_bytes(path) ?? { return .None }
+    let decoded = std.bytes.to_str(bytes) ?? { return .None }
+    if decoded == "/" { return .Some("index.html") }
+    let name = decoded[1..decoded.len()]
+    let file = if name.ends_with("/") { "${name}index.html" } else { name.clone() }
+    if !assets.logical(file) || file == assets.MANIFEST_NAME || file.ends_with("/cache_manifest.json") ||
+        assets.sidecar(file) { return .None }
+    .Some(move file)
+}
+
+priv fn fresh(site: Site, name: str, suffix: str) -> bool needs { std.sys.Fs } {
+    let path = "${site.root}/$name"
+    let original = std.sys.Fs.stat(path) ?? { return false }
+    let zip = std.sys.Fs.stat("$path$suffix") ?? { return false }
+    original.kind == .File && zip.kind == .File && original.modified.ns <= zip.modified.ns
+}
+
+priv fn serve_variant(
+    site: Site, name: str, path: str, req: http.Request, options: http.FileOptions, suffix: str, coding: str,
+) -> http.Response needs { std.sys.Fs } {
+    let root = std.path.OsPath.from_str(site.root)
+    let compressed = if path.ends_with("/") { "${path}index.html$suffix" } else { "$path$suffix" }
+    let res = http.serve_file(root, compressed, req, options)
+    if res.status == 200 || res.status == 206 || res.status == 304 {
+        return vary(res.with_content_type(media_type(name)).with_header("Content-Encoding", coding))
+    }
+    vary(move res)
+}
+
+priv fn vary(move reply: http.Response) -> http.Response {
+    reply.with_header("Vary", "Accept-Encoding")
+}
+
+priv fn media_type(path: str) -> str {
+    if path.ends_with(".map") { return "application/json" }
+    if path.ends_with(".webmanifest") { return "application/manifest+json" }
+    let media = std.mime.from_path(path) ?? "application/octet-stream"
+    if media.starts_with("text/") { return "$media; charset=utf-8" }
+    media
+}
+
+/// Serve a raw URL path (the query is already stripped). Passing it separately
+/// permits mounting a site under a router prefix without mutating the request.
+pub fn Site.serve(site: Site, req: http.Request, path: str) -> http.Response needs { std.sys.Fs } {
+    if req.method() != .Get && req.method() != .Head { return http.Response.wrong_method("GET, HEAD") }
+    let .Some(name) = key(path) else { return http.Response.status(404) }
+    let root = std.path.OsPath.from_str(site.root)
+    let cache = if site.manifest.digests.contains(name) && site.options.immutable_seconds > 0 {
+        "public, max-age=${site.options.immutable_seconds}, immutable"
+    } else { "no-cache" }
+    let options = http.FileOptions { max_buffered_bytes: site.options.max_bytes, cache_control: .Some(cache) }
+    let prefs = contentcoding.headers_with(req.rx.view_of(), req.head.headers, site.codings)
+    let range = req.header("range").is_some()
+    let gzip = if site.options.gzip && prefs.prefers_gzip(range) && site.manifest.gzip.contains(name) {
+        prefs.gzip_weight(range)
+    } else { 0u64 }
+    let weights: [u64; 7] = [0; 7]
+    for i in 0..site.codings.len() {
+        let q = prefs.weight(i, range)
+        if q > 0 && site.manifest.variants[i].files.contains(name) { weights[i] = q }
+    }
+    // Try only the most preferred eligible files. A missing or older
+    // sidecar gives the next choice a chance. Declaration order wins ties.
+    loop {
+        let best = gzip
+        let next = site.codings.len()
+        for i in 0..site.codings.len() {
+            let q = weights[i]
+            if q > best || (q == best && q > 0 && next == site.codings.len()) {
+                best = q
+                next = i
+            }
+        }
+        if best == 0 { break }
+        if next < site.codings.len() {
+            if fresh(site, name, site.suffixes[next]) {
+                return serve_variant(site, name, path, req, options, site.suffixes[next], site.codings[next])
+            }
+            weights[next] = 0
+        } else {
+            if fresh(site, name, ".gz") { break }
+            gzip = 0
+        }
+    }
+    match encoding(prefs, gzip > 0, range) {
+        .Unacceptable => vary(http.Response.status(406)),
+        .Identity => vary(http.serve_file(root, path, req, options)),
+        .Gzip => serve_variant(site, name, path, req, options, ".gz", "gzip"),
+    }
+}
+
+pub fn Site.reply(site: Site, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let path = std.bytes.to_str(req.path()) ?? { return http.Response.status(400) }
+    site.serve(req, path)
+}

@@ -1,0 +1,348 @@
+namespace phxboard
+
+priv fn survey_fixture() -> (Board, phxview.TestClient) fails {
+    html.Error, phxview.Error, pulse.Error, std.json.Bad,
+} {
+    let board = mount("private", "csrf", "ticket")?
+    install_station(mut board, "weather-ticket", .Socket, .Nested, true)?
+    let parent = phxview.TestClient.new("private")?
+    let _ = parent.accept(channels.Join { accept: true, response: board.wire.join_payload(board.log)? })?
+    let params = std.json.Value.parse(r#"{"_csrf_token":"csrf"}"#)?
+    let (client, join) = parent.open_child("weather-private", params)?
+    let _ = client.joined(bind_weather(mut board, 7, "private", join)?)?
+    (move board, move client)
+}
+
+priv fn search_form(
+    client: phxview.TestClient, term: str, order: str = "log", token: str = "csrf",
+) -> channels.Message fails { phxview.Error } {
+    client.form("guide-search", [("_csrf_token", token.clone()), ("find", term.clone()), ("order", order.clone())])?
+}
+
+priv fn search_action(
+    client: phxview.TestClient, task: str, attempt: u64,
+) -> channels.Message fails { phxview.Error } {
+    client.form("guide-control", [("_csrf_token", "csrf"), ("task", task.clone()), ("attempt", "$attempt")])?
+}
+
+priv fn result_notice(attempt: u64) -> channels.Message {
+    channels.Message { topic: "lv:weather-private", event: "guide-results", payload: count_notice_body(attempt) }
+}
+
+priv fn submit_search(
+    mut board: Board, mut client: phxview.TestClient, jobs: pulse.Jobs<SurveyWork, SurveyAnswer>,
+    message: channels.Message, now: u64,
+) fails { pulse.Error, phxview.Error } {
+    let action = guide_submit(mut board, 7, "private", jobs, message, .None, now)?
+    let effects = client.action(action)?
+    if !(effects.reply is .Ok(_)) { fail pulse.Error.InvalidPatch }
+}
+
+priv fn search_state(board: Board) -> Guide fails { pulse.Error } {
+    let .Some(station) = board.station else { fail .MissingKey }
+    let .Some(saved) = station.session.state().guide else { fail .MissingKey }
+    saved.clone()
+}
+
+test "a newer query cancels a completed result, rejects stale messages and draws one child stream" {
+    let (board, client) = survey_fixture()?
+    let jobs = pulse.Jobs.new<SurveyWork, SurveyAnswer>(3, 20)?
+    defer jobs.release()
+    let before = board.log.snapshot()
+    let first = client.change_form("guide-form", "find", phxview.FormFill {
+        values: [("find", "pelican")],
+    })?
+    submit_search(mut board, mut client, jobs, first, 1)?
+    let prior = search_state(board)?.task ?? fail pulse.Error.MissingKey
+    assert jobs.step({ _, input => survey_run(input) })
+    assert jobs.state(prior) == .Ready
+    let next = client.submit_form("guide-form", phxview.FormFill { values: [("find", "egret")] })?
+    submit_search(mut board, mut client, jobs, next, 2)?
+    assert jobs.state(prior) == .Gone && jobs.len() == 1
+    assert (try guide_ready(mut board, 7, jobs, result_notice(1), 3)) is .Err(.InvalidPatch)
+    assert (try guide_ready(mut board, 8, jobs, result_notice(2), 3)) is .Err(.InvalidToken)
+    let old = search_action(client, "cancel", 1)?
+    assert (try guide_submit(mut board, 7, "private", jobs, old, .None, 4)) is .Err(.InvalidPatch)
+    let wanted = search_state(board)?.task ?? fail pulse.Error.MissingKey
+    let report = client.render_async(jobs, [prior, wanted], 1, { _, input => survey_run(input) }, { task =>
+        assert task == wanted
+        let ready = guide_ready(mut board, 7, jobs, result_notice(2), 5)?
+        assert ready.reply is .None && ready.pushes.len() == 1
+        move ready
+    })?
+    assert report.steps == 1 && report.delivered.len() == 1
+    let rows = client.stream("matches") ?? fail pulse.Error.MissingKey
+    assert rows.len() == 1 && rows.keys()[0] == "bird-3"
+    assert board.log.snapshot() == before && jobs.len() == 0
+    assert (try guide_ready(mut board, 7, jobs, result_notice(2), 6)) is .Err(.MissingKey)
+}
+
+test "manual collection, cancellation and expiry preserve the successful child window" {
+    let (board, client) = survey_fixture()?
+    let jobs = pulse.Jobs.new<SurveyWork, SurveyAnswer>(2, 10)?
+    defer jobs.release()
+    let all = client.submit_form("guide-form", phxview.FormFill { values: [("order", "reverse")] })?
+    submit_search(mut board, mut client, jobs, all, 1)?
+    let check = client.submit_form("guide-actions", phxview.FormFill { submitter: .Some(("task", "check")) })?
+    submit_search(mut board, mut client, jobs, check, 2)?
+    assert jobs.step({ _, input => survey_run(input) })
+    submit_search(mut board, mut client, jobs, check, 3)?
+    let rows = client.stream("matches") ?? fail pulse.Error.MissingKey
+    assert rows.len() == 3 && rows.keys()[0] == "bird-3"
+    let filtered = search_form(client, "egret")?
+    submit_search(mut board, mut client, jobs, filtered, 4)?
+    let stop = search_action(client, "cancel", 2)?
+    submit_search(mut board, mut client, jobs, stop, 5)?
+    assert jobs.len() == 0 && guide_status(search_state(board)?).contains("cancelled")
+    assert jobs.step({ _, input => survey_run(input) })
+    submit_search(mut board, mut client, jobs, filtered, 6)?
+    let late = search_action(client, "check", 3)?
+    submit_search(mut board, mut client, jobs, late, 16)?
+    assert jobs.len() == 0 && guide_status(search_state(board)?).contains("expired")
+    let retained = client.stream("matches") ?? fail pulse.Error.MissingKey
+    assert retained.len() == 3 && retained.keys()[0] == "bird-3"
+}
+
+test "a stale log snapshot and a departed child cannot publish rows" {
+    let (board, client) = survey_fixture()?
+    let jobs = pulse.Jobs.new<SurveyWork, SurveyAnswer>(2, 15)?
+    defer jobs.release()
+    let query = search_form(client, "egret")?
+    submit_search(mut board, mut client, jobs, query, 1)?
+    assert jobs.step({ _, input => survey_run(input) })
+    let _ = apply(mut board, .Delete("bird-3"))?
+    let stale = guide_ready(mut board, 7, jobs, result_notice(1), 2)?
+    let _ = client.action(stale)?
+    assert guide_status(search_state(board)?).contains("changed")
+    assert search_state(board)?.matches.stream().len() == 0
+    submit_search(mut board, mut client, jobs, query, 3)?
+    leave_survey(mut board, 8, "lv:weather-private", jobs)
+    assert jobs.len() == 1
+    leave_survey(mut board, 7, "lv:weather-private", jobs)
+    assert jobs.len() == 0 && guide_status(search_state(board)?).contains("cancelled")
+    assert (try guide_ready(mut board, 7, jobs, result_notice(2), 4)) is .Err(.InvalidToken)
+}
+
+test "invalid membership, CSRF, duplicate fields and unknown sorting cannot enqueue a guide task" {
+    let (board, client) = survey_fixture()?
+    let jobs = pulse.Jobs.new<SurveyWork, SurveyAnswer>(1, 100)?
+    defer jobs.release()
+    let denied = search_form(client, "duck", "log", "foreign")?
+    assert (try guide_submit(mut board, 7, "private", jobs, denied, .None, 1)) is .Err(.InvalidToken)
+    let foreign = search_form(client, "duck")?
+    assert (try guide_submit(mut board, 9, "private", jobs, foreign, .None, 2)) is .Err(.InvalidToken)
+    let repeated = client.form("guide-search", [("_csrf_token", "csrf"), ("find", "a"), ("find", "b"), ("order", "log")])?
+    assert (try guide_submit(mut board, 7, "private", jobs, repeated, .None, 3)) is .Err(.InvalidPatch)
+    let invalid = search_form(client, "duck", "foreign")?
+    assert (try guide_submit(mut board, 7, "private", jobs, invalid, .None, 4)) is .Err(.InvalidPatch)
+    assert jobs.len() == 0 && search_state(board)?.attempt == 0
+}
+
+test "a draft and filter change preserve a search while any saved star can invalidate it" {
+    let (board, client) = survey_fixture()?
+    let jobs = pulse.Jobs.new<SurveyWork, SurveyAnswer>(2, 20)?
+    defer jobs.release()
+    let request = search_form(client, "egret")?
+    submit_search(mut board, mut client, jobs, request, 1)?
+    let version = board.items_version
+    let _ = apply(mut board, .Check("Draft"))?
+    let _ = apply(mut board, .Filter(true))?
+    assert board.items_version == version
+    assert jobs.step({ _, input => survey_run(input) })
+    let ready = guide_ready(mut board, 7, jobs, result_notice(1), 2)?
+    let _ = client.action(ready)?
+    let rows = client.stream("matches") ?? fail pulse.Error.MissingKey
+    assert rows.len() == 1 && rows.keys()[0] == "bird-3"
+    assert board.log.state().model.draft == "Draft" && board.log.state().model.stars
+    submit_search(mut board, mut client, jobs, request, 3)?
+    let _ = apply(mut board, .Mark { key: "bird-2", starred: false })?
+    assert board.items_version != version && jobs.step({ _, input => survey_run(input) })
+    let _ = guide_ready(mut board, 7, jobs, result_notice(2), 4)?
+    assert guide_status(search_state(board)?).contains("changed")
+}
+
+test "queue pressure surfaces a recoverable failure on the child without consuming another task" {
+    let (board, client) = survey_fixture()?
+    let jobs = pulse.Jobs.new<SurveyWork, SurveyAnswer>(1, 20)?
+    defer jobs.release()
+    let occupied = jobs.start(.Count(count_snapshot(board, 17)), 1)?
+    let request = search_form(client, "egret")?
+    submit_search(mut board, mut client, jobs, request, 2)?
+    assert guide_status(search_state(board)?).contains("busy")
+    assert jobs.state(occupied) == .Queued && jobs.len() == 1
+    assert jobs.cancel(occupied) && jobs.step({ _, input => survey_run(input) })
+    submit_search(mut board, mut client, jobs, request, 3)?
+    assert jobs.step({ _, input => survey_run(input) })
+    let _ = guide_ready(mut board, 7, jobs, result_notice(2), 4)?
+    assert guide_status(search_state(board)?) == "1 saved sighting."
+}
+
+test "a failed search projection leaves the completed job and the exact loading frame available for retry" {
+    let (board, client) = survey_fixture()?
+    let jobs = pulse.Jobs.new<SurveyWork, SurveyAnswer>(1, 20)?
+    defer jobs.release()
+    let .Some(initial) = board.station else { fail pulse.Error.MissingKey }
+    assert initial.projection.layout_slots() > 0
+    let stale = initial.projection.clone()
+    let request = search_form(client, "egret")?
+    let started = guide_submit(mut board, 7, "private", jobs, request, .None, 1)?
+    let .Ok(reply) = started.reply else { fail pulse.Error.InvalidPatch }
+    assert reply.size() < 512
+    let _ = client.reply(reply)?
+    let ticket = search_state(board)?.task ?? fail pulse.Error.MissingKey
+    assert jobs.step({ _, input => survey_run(input) })
+
+    let broken = board.station.take() ?? fail pulse.Error.MissingKey
+    let before = broken.session.snapshot()
+    let bytes = broken.session.frame().bytes()
+    let active = std.mem.replace(mut broken.projection, move stale)
+    restore(mut board, move broken)
+    assert (try guide_ready(mut board, 7, jobs, result_notice(1), 2)) is .Err(.InvalidPatch)
+    assert jobs.state(ticket) == .Ready && search_state(board)?.task == .Some(ticket)
+    let unchanged = board.station.take() ?? fail pulse.Error.MissingKey
+    assert unchanged.session.snapshot() == before && unchanged.session.frame().bytes() == bytes
+    unchanged.projection = move active
+    restore(mut board, move unchanged)
+
+    let complete = guide_ready(mut board, 7, jobs, result_notice(1), 3)?
+    assert complete.pushes.len() == 1 && complete.pushes[0].payload.size() < 768
+    let _ = client.action(complete)?
+    let rows = client.stream("matches") ?? fail pulse.Error.MissingKey
+    assert rows.len() == 1 && rows.keys()[0] == "bird-3" && jobs.len() == 0
+}
+
+test "rapid searches retain one queue slot, skip obsolete inputs and reuse the slot after a cancellation" {
+    let (board, client) = survey_fixture()?
+    let jobs = pulse.Jobs.new<SurveyWork, SurveyAnswer>(1, 100)?
+    defer jobs.release()
+    for i in 1..23 {
+        let term = if i == 22 { "egret" } else { "pelican" }
+        let find = search_form(client, term)?
+        submit_search(mut board, mut client, jobs, find, i)?
+        let state = search_state(board)?
+        assert state.attempt == i && state.task.is_some() && jobs.len() == 1
+        assert state.matches.status().loading().is_some()
+    }
+    let last = search_state(board)?.task ?? fail pulse.Error.MissingKey
+    assert jobs.step({ ticket, input =>
+        assert ticket == last
+        survey_run(input)
+    })
+    assert !jobs.step({ _, input => survey_run(input) })
+    let ready = guide_ready(mut board, 7, jobs, result_notice(22), 23)?
+    let _ = client.action(ready)?
+    let rows = client.stream("matches") ?? fail pulse.Error.MissingKey
+    assert rows.len() == 1 && rows.keys()[0] == "bird-3"
+    let find = search_form(client, "pelican")?
+    submit_search(mut board, mut client, jobs, find, 24)?
+    let stop = search_action(client, "cancel", 23)?
+    submit_search(mut board, mut client, jobs, stop, 25)?
+    submit_search(mut board, mut client, jobs, find, 26)?
+    assert jobs.len() == 1 && search_state(board)?.attempt == 24
+    assert jobs.step({ _, input => survey_run(input) })
+    let accepted = guide_ready(mut board, 7, jobs, result_notice(24), 27)?
+    let _ = client.action(accepted)?
+    let recent = client.stream("matches") ?? fail pulse.Error.MissingKey
+    assert recent.len() == 1 && recent.keys()[0] == "bird-1"
+}
+
+test "a refused replacement preview keeps the prior task deliverable even at full capacity" {
+    let (board, client) = survey_fixture()?
+    let jobs = pulse.Jobs.new<SurveyWork, SurveyAnswer>(1, 100)?
+    defer jobs.release()
+    let .Some(initial) = board.station else { fail pulse.Error.MissingKey }
+    let stale = initial.projection.clone()
+    let query = search_form(client, "egret")?
+    submit_search(mut board, mut client, jobs, query, 1)?
+    let original = search_state(board)?.task ?? fail pulse.Error.MissingKey
+    assert jobs.step({ _, input => survey_run(input) })
+
+    let altered = board.station.take() ?? fail pulse.Error.MissingKey
+    let before = altered.session.snapshot()
+    let current = std.mem.replace(mut altered.projection, move stale)
+    restore(mut board, move altered)
+    let another = search_form(client, "pelican")?
+    assert (try guide_submit(mut board, 7, "private", jobs, another, .None, 2)) is .Err(.InvalidPatch)
+    assert jobs.state(original) == .Ready && jobs.len() == 1 && search_state(board)?.task == .Some(original)
+    let preserved = board.station.take() ?? fail pulse.Error.MissingKey
+    assert preserved.session.snapshot() == before
+    preserved.projection = move current
+    restore(mut board, move preserved)
+    let ready = guide_ready(mut board, 7, jobs, result_notice(1), 3)?
+    let _ = client.action(ready)?
+    let rows = client.stream("matches") ?? fail pulse.Error.MissingKey
+    assert rows.len() == 1 && rows.keys()[0] == "bird-3" && jobs.len() == 0
+}
+
+test "an expired queued search can start again without waiting for a worker or a second submit" {
+    let (board, client) = survey_fixture()?
+    let jobs = pulse.Jobs.new<SurveyWork, SurveyAnswer>(1, 5)?
+    defer jobs.release()
+    let initial = search_form(client, "egret")?
+    submit_search(mut board, mut client, jobs, initial, 1)?
+    let first = search_state(board)?.task ?? fail pulse.Error.MissingKey
+    let fresh = search_form(client, "pelican")?
+    submit_search(mut board, mut client, jobs, fresh, 6)?
+    let second = search_state(board)?.task ?? fail pulse.Error.MissingKey
+    assert first != second && jobs.state(first) == .Gone && jobs.state(second) == .Queued
+    assert jobs.step({ _, input => survey_run(input) })
+    let ready = guide_ready(mut board, 7, jobs, result_notice(2), 7)?
+    let _ = client.action(ready)?
+    let rows = client.stream("matches") ?? fail pulse.Error.MissingKey
+    assert rows.len() == 1 && rows.keys()[0] == "bird-1"
+}
+
+/// Hold the first worker until the child has issued all replacements.
+/// No timing dependency on typing speed, debounce or scheduler order.
+@timeout(ms: 20000)
+test "one survey worker running an older search publishes only its last replacement" {
+    provide { std.tasks.PoolTasks } {
+        let (board, client) = survey_fixture()?
+        let jobs = pulse.Jobs.new<SurveyWork, SurveyAnswer>(1, 100)?
+        defer jobs.release()
+        let pool = jobs.workers()
+        defer pulse.release_workers(move pool)
+        let started = std.sync.Channel.new<u64>(1)
+        defer std.sync.Channel.release(move started)
+        let resume = std.sync.Channel.new<u64>(1)
+        defer std.sync.Channel.release(move resume)
+        let notices = std.sync.Channel.new<pulse.Ticket>(4)
+        defer std.sync.Channel.release(move notices)
+
+        let first = search_form(client, "egret")?
+        submit_search(mut board, mut client, jobs, first, 1)?
+        let initial = search_state(board)?.task ?? fail pulse.Error.MissingKey
+        scope {
+            let worker = fork {
+                pulse.run_worker_ready(pool, { ticket, input =>
+                    if ticket == initial {
+                        assert started.try_send(1).is_ok()
+                        assert resume.recv_timeout(10000000000) is .Err(.Closed)
+                    }
+                    survey_run(input)
+                }, { ticket, _ => assert notices.try_send(ticket).is_ok() })
+            }
+            defer {
+                jobs.close()
+                resume.close()
+                std.tasks.Task.join_ok<()>(move worker)
+            }
+            assert started.recv_timeout(5000000000) is .Ok(1)
+            assert jobs.state(initial) == .Running
+            for i in 2..12 {
+                let term = if i == 11 { "pelican" } else { "egret" }
+                let query = search_form(client, term)?
+                submit_search(mut board, mut client, jobs, query, i)?
+            }
+            let newest = search_state(board)?.task ?? fail pulse.Error.MissingKey
+            assert jobs.state(newest) == .Queued && jobs.state(initial) == .Gone && jobs.len() == 1
+        }
+        let current = search_state(board)?.task ?? fail pulse.Error.MissingKey
+        let .Ok(ticket) = notices.try_recv() else { fail pulse.Error.MissingKey }
+        assert ticket == current && notices.try_recv().is_err()
+        let ready = guide_ready(mut board, 7, jobs, result_notice(11), 12)?
+        let _ = client.action(ready)?
+        let rows = client.stream("matches") ?? fail pulse.Error.MissingKey
+        assert rows.len() == 1 && rows.keys()[0] == "bird-1" && jobs.len() == 0
+    }
+}

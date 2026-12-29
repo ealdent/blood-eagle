@@ -1,0 +1,188 @@
+namespace generator
+
+priv fn examples(p: Project, f: Feature) -> str {
+    let entries: Vec<str> = []
+    for field in f.fields { entries.push("(\"${field.name}\", \"${field_examples(p, field)}\")") }
+    std.text.join(entries, ", ")
+}
+
+priv fn sql_kind(kind: str) -> str {
+    if kind.starts_with("Vec<") || kind == "std.json.Value" { return "TEXT" }
+    match kind { "str" => "TEXT", "f64" => "REAL", _ => "INTEGER" }
+}
+
+priv fn checks(p: Project, field: Field) -> str {
+    if map_field(field) { return object_check(field) }
+    if array_field(field) { return array_check(field) }
+    if special_checks(p, field) is .Some(code) { return code.replace("@field@", field.name) }
+    let check = match value_type(p, field) {
+        "bool" => r#"    c.one_of("@field@", ["true", "false"])
+    let v_@field@ = c.get("@field@") == .Some("true")
+"#,
+        "i64" => r#"    let v_@field@ = c.integer("@field@", std.i64.MIN, std.i64.MAX) ?? 0
+"#,
+        "f64" => r#"    let v_@field@ = std.json.decode<f64>(c.get("@field@") ?? "") ?? {
+        c.reject("@field@", "number", "Enter a decimal number.")
+        0.0
+    }
+"#,
+        _ => r#"    c.length("@field@", 1, 255)
+    let v_@field@ = c.get("@field@") ?? ""
+"#,
+    }
+    check.replace("@field@", field.name)
+}
+
+priv fn schema_ddl(p: Project, f: Feature, version: u64, pg_database: bool = false, prefix: str = "") -> str {
+    let table = sql_table(f)
+    let primary = sql_primary(f)
+    let columns: Vec<str> = []
+    if requested_scope(f) { columns.push("owner_subject TEXT NOT NULL") }
+    for field in f.fields {
+        let kind = if pg_database { postgres_kind(p, field) } else { sql_kind(value_type(p, field)) }
+        let required = if optional_field(field) { "" } else { " NOT NULL" }
+        columns.push("${field.name} $kind$required")
+    }
+    if timestamps(f) {
+        columns.push("inserted_at TEXT NOT NULL")
+        columns.push("updated_at TEXT NOT NULL")
+    }
+    let (before, checks, after) = constraint_sql(p, f, version, pg_database, prefix)
+    let body = std.text.join(columns, ", ")
+    let key = if pg_database { postgres_primary(p, primary) } else { id_column(p, primary) }
+    let counter = if pg_database { "BIGINT" } else { "INTEGER" }
+    let sql = "${before}CREATE TABLE $prefix$table ($key, $body, version $counter NOT NULL DEFAULT 1$checks)"
+    if requested_scope(f) {
+        if external_table(f) { sql.push("; CREATE UNIQUE INDEX ${table}_by_owner ON $prefix$table(owner_subject, $primary)") }
+        else { sql.push("; CREATE INDEX ${table}_by_owner ON $prefix$table(owner_subject, $primary)") }
+    }
+    sql.push(after)
+    sql
+}
+
+priv fn schema_text(p: Project, f: Feature, version: u64) -> str {
+    let records = ""
+    let names: Vec<str> = []
+    let required: Vec<str> = []
+    let validations = ""
+    let construction = ""
+    for field in f.fields {
+        let name = field.name
+        records.push("    $name: ${record_type(p, field)},\n")
+        names.push("\"$name\"")
+        if optional_field(field) {
+            validations.push(optional_checks(p, field))
+        } else {
+            required.push("\"$name\"")
+            validations.push(checks(p, field))
+        }
+        let value = if needs_copy(p, field) { "v_$name.clone()" } else { "v_$name" }
+        construction.push("            $name: $value,\n")
+    }
+    let database = if f.kind == "embedded" { "" } else {
+        let db = r#"@derive(std.Json, sql.Row, Eq, Show)
+priv struct @model@ {
+    id: @id_type@,
+@records@    version: i64,
+}
+
+"#
+        if sql_primary(f) != "id" {
+            db = db.replace("    id: @id_type@,", "    @sql.Row(column: \"${sql_primary(f)}\")\n    id: @id_type@,")
+        }
+        if external_table(f) { db } else {
+            db.push(r#"priv fn @key@_migration() -> sql.Migration {
+    sql.Migration {
+        version: @version@, name: "create_@table@",
+        up: "@ddl@",
+    }
+}
+
+"#)
+            if postgres(p) { db = postgres_migration(p, f, version, db) }
+            db.replace("@table@", sql_table(f)).replace("@version@", "$version").replace("@ddl@", schema_ddl(p, f, version))
+        }
+    }
+    let draft = if f.kind == "embedded" { f.model.clone() } else { "${f.model}Draft" }
+    let source = r#"namespace @app@
+
+@database@@derive(std.Json, Eq, Show)
+priv struct @draft@ {
+@records@}
+
+/// Editable data only. Keep IDs and optimistic locking outside the allowlist.
+priv fn validate_@key@(attrs: [(str, str)]) -> Result<@draft@, Vec<changes.Issue>> {
+    let keys: Vec<str> = [@keys@]
+    let c = changes.cast(attrs, keys)
+    c.trim(keys)
+    c.require(keys)
+@checks@    c.apply<@draft@>({ _ =>
+        @draft@ {
+@construction@        }
+    })
+}
+"#
+    if required.len() < names.len() {
+        let keys = std.text.join(required, ", ")
+        source = source.replace("    c.require(keys)", "    c.require([$keys])")
+    }
+    if timestamps(f) {
+        let access = if library(p) { "pub " } else { "" }
+        let fields = "    ${access}inserted_at: str,\n    ${access}updated_at: str,\n"
+        database = database.replace("@records@", "@records@$fields")
+    }
+    if library(p) {
+        let exposed = records.replace("    ", "    pub ")
+        database = database.replace("priv struct @model@", "pub struct @model@")
+            .replace("@records@", exposed).replace("    id: @id_type@,", "    pub id: @id_type@,")
+            .replace("    version: i64,", "    pub version: i64,")
+        source = source.replace("priv struct @draft@", "pub struct @draft@")
+            .replace("priv fn validate_", "pub fn validate_")
+        if f.kind == "embedded" { source = source.replace("@records@", exposed) }
+        else {
+            // Persisted drafts can only be created through the validator.
+            source = source.replace("@derive(std.Json, Eq, Show)", "@derive(Eq, Show)")
+            records = records.replace("    ", "    priv ")
+            source.push(draft_fields(p, f, exposed))
+        }
+    }
+    let out = source.replace("@database@", database).replace("@id_type@", id_type(p)).replace("@draft@", draft)
+        .replace("@records@", records).replace("@keys@", std.text.join(names, ", "))
+        .replace("@checks@", validations).replace("@construction@", construction)
+    let helpers = extended_helpers(f, draft)
+    if !helpers.is_empty() {
+        out = out.replace("@draft@", draft)
+        out.push(helpers)
+    }
+    if has_redacted(f) { out = mask_records(p, f, out) }
+    if needs_json_storage(f) { out = json_storage(p, f, draft, move out) }
+    template(out, p, f)
+}
+
+priv fn add_schema(mut plan: Plan, p: Project, f: Feature, version: u64) {
+    let key = snake(f.model)
+    let tests = r#"namespace @app@
+
+test "@model@ validates allowed fields, rejects duplicates and ignores protected attributes" {
+    let input: Vec<(str, str)> = [@examples@]
+    let result = validate_@key@(input)
+    assert result.is_ok()
+@bad@    input.push(("id", "999"))
+    input.push(("version", "123"))
+    assert validate_@key@(input) == result
+    input.push(("@first@", "again"))
+    assert validate_@key@(input).is_err()
+    assert validate_@key@([]).is_err()
+}
+"#
+    if all_optional(f) {
+        tests = tests.replace("validate_@key@([]).is_err()", "validate_@key@([]).is_ok()")
+    }
+    if has_redacted(f) {
+        tests = tests.replace("    assert result.is_ok()", "    assert result.is_ok()\n    if result is .Ok(sample) { assert std.text.show(sample).contains(\"[REDACTED]\") }")
+    }
+    let out = tests.replace("@examples@", examples(p, f)).replace("@first@", f.fields[0].name).replace("@bad@", invalid_samples(f))
+    out.push(field_fixtures(p, f))
+    plan.create(p.file("${key}_schema.blood"), schema_text(p, f, version))
+    plan.create(p.file("${key}_schema_tests.blood"), template(out, p, f))
+}

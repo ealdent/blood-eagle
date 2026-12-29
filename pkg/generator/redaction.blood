@@ -1,0 +1,150 @@
+namespace generator
+
+/// The prefix distinguishes this modifier from existing enum choices or
+/// table names called "redact". Keep old ledger declarations unambiguous.
+priv fn requested_field(spec: str) -> str fails { Error } {
+    if spec == "redact" { return "redact:str" }
+    if spec.starts_with("redact:") { return scalar(spec)? }
+    if spec.ends_with(":redact") || spec.ends_with(":redact:unique") {
+        let base = if spec.starts_with("optional:") { spec[9..].clone() } else { spec.clone() }
+        if base.starts_with("enum:") || base == "references:redact" || base == "references:redact:unique" {
+            fail reject("use redact:enum:... or redact:references:... to make the modifier unambiguous")
+        }
+        let tail = if spec.ends_with(":unique") { ":unique" } else { "" }
+        let kind = spec[0..spec.len() - 7 - tail.len()].clone()
+        return scalar("redact:$kind$tail")?
+    }
+    scalar(spec)?
+}
+
+priv fn redacted(field: Field) -> bool { field.kind.starts_with("redact:") }
+
+priv fn has_redacted(schema: Feature) -> bool {
+    for field in schema.fields { if redacted(field) { return true } }
+    false
+}
+
+/// Remove implicit JSON conversion when a type has hidden data. The
+/// request and response have different types at the HTTP boundary.
+priv fn mask_records(p: Project, f: Feature, generated: str) -> str {
+    let text = generated.replace("@derive(std.Json, sql.Row, Eq, Show)", "@derive(sql.Row, Eq, Show)")
+        .replace("@derive(std.Json, Eq, Show)", "@derive(Eq, Show)")
+    if needs_json_storage(f) || has_optional(f) { return json_displays(p, f, text) }
+    let masks = ""
+    for i in 0..f.fields.len() {
+        let field = f.fields[i]
+        if !redacted(field) { continue }
+        let helper = "mask_${snake(f.model)}_$i"
+        let kind = record_type(p, field)
+        for visibility in ["", "pub ", "priv "] {
+            let declaration = "    $visibility${field.name}: $kind,"
+            text = text.replace(declaration, "    @std.Show(show: $helper)\n$declaration")
+        }
+        masks.push("\npriv fn $helper(_value: $kind, mut out: str) { out.push(\"[REDACTED]\") }\n")
+    }
+    text.push(masks)
+    text
+}
+
+priv fn projected_json(p: Project, schema: Feature, source: str) -> str {
+    let fields = ""
+    let values = ""
+    for field in schema.fields {
+        if redacted(field) { continue }
+        let kind = record_type(p, field)
+        let name = field.name
+        let copy = if needs_copy(p, field) { ".clone()" } else { "" }
+        fields.push("    $name: $kind,\n")
+        values.push("        $name: row.$name$copy,\n")
+    }
+    if timestamps(schema) {
+        fields.push("    inserted_at: str,\n    updated_at: str,\n")
+        values.push("        inserted_at: row.inserted_at.clone(),\n        updated_at: row.updated_at.clone(),\n")
+    }
+    let projection = r#"/// Only this projection is JSON-encodable. The stored record can
+/// also contain fields designated as write-only.
+@derive(std.Json)
+priv struct @model@Output {
+    id: @id_type@,
+@fields@    version: i64,
+}
+
+priv fn @key@_output(row: @data@@model@) -> @model@Output {
+    @model@Output {
+        id: row.id@copy_id@,
+@values@        version: row.version,
+    }
+}
+
+"#
+    let page = r#"        let visible: Vec<@model@Output> = []
+        for row in entries { visible.push(@key@_output(row)) }
+        return http.Response.json(200, @model@Page { entries: visible, next })"#
+    let rendered = projection.replace("@fields@", fields).replace("@values@", values)
+    rendered.push("@input@")
+    source.replace("@input@", rendered)
+        .replace("entries: Vec<@data@@model@>", "entries: Vec<@model@Output>")
+        .replace("        return http.Response.json(200, @model@Page { entries, next })", page)
+        .replace("http.Response.json(200, row)", "http.Response.json(200, @key@_output(row))")
+        .replace("http.Response.json(200, changed)", "http.Response.json(200, @key@_output(changed))")
+        .replace("http.Response.json(201, created)", "http.Response.json(201, @key@_output(created))")
+}
+
+priv fn projected_payload(p: Project, schema: Feature, source: str) -> str {
+    let body = if split_layout(p) { "draft.fields()" } else { "move draft" }
+    let out = "                let fields = $body\n                let request = @model@Input {\n"
+    for field in schema.fields {
+        let copy = if needs_copy(p, field) { ".clone()" } else { "" }
+        if optional_field(field) {
+            out.push("                    ${field.name}: if fields.${field.name} is .Some(value) { .Set(value$copy) } else { .Clear },\n")
+        } else {
+            out.push("                    ${field.name}: .Set(fields.${field.name}$copy),\n")
+        }
+    }
+    out.push("                }\n                let result = http.call(.Post, prefix, headers, std.json.encode(request))")
+    source.replace("                let result = http.call(.Post, prefix, headers, std.json.encode(draft))", out)
+}
+
+/// Preserve a hidden field on an edit when the control was left blank.
+/// The repository checks the expected version on the subsequent write.
+priv fn retained_values(p: Project, schema: Feature, uploads: Vec<str> = []) -> str {
+    let names: Vec<str> = []
+    let changes = ""
+    for field in schema.fields {
+        let file = uploads.contains(field.name)
+        if !redacted(field) && !file { continue }
+        names.push("name == \"${field.name}\"")
+        let code = r#"        let v_@field@ = attrs.optional("@field@")? ?? ""
+        kept.push(("@field@", if v_@field@.is_empty() { @previous@ } else { v_@field@ }))
+"#
+        if optional_field(field) { code = code.replace("v_@field@.is_empty()", "v_@field@.trim().is_empty()") }
+        let previous = display(p, field)
+        if file && optional_field(field) {
+            previous = r#"if form.optional("_clear_@field@")?.is_some() { "" } else { @previous@ }"#.replace("@previous@", previous)
+        }
+        changes.push(code.replace("@previous@", previous).replace("@field@", field.name))
+    }
+    let body = r#"    let input = if id is .Some(n) {
+        let row = @store@.get(n)?
+        let kept: Vec<(str, str)> = []
+        for (name, value) in attrs.pairs {
+            if @hidden@ { continue }
+            kept.push((name.clone(), value.clone()))
+        }
+@changes@        kept
+    } else { attrs.pairs.clone() }
+    let draft = match @data@validate_@key@(input) {"#
+    body.replace("@hidden@", std.text.join(names, " || ")).replace("@changes@", changes)
+}
+
+priv fn visible_label(p: Project, schema: Feature, uploads: Vec<str>) -> str {
+    let selected = summary_field(p, schema.model)
+    let fallback = r#""Record ${row.id}""#
+    for field in schema.fields {
+        if redacted(field) || uploads.contains(field.name) { continue }
+        if !selected.is_empty() && selected != field.name { continue }
+        if optional_field(field) { return optional_display(p, field, fallback) }
+        return display(p, field)
+    }
+    fallback
+}

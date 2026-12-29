@@ -1,0 +1,193 @@
+namespace channels
+
+test "bounded event delivery counts every event and emits no client data" {
+    provide { Rooms } {
+        let h = Hub.new(Limits { peers: 1 })
+        assert !h.instrumented() && !h.inventory().enabled
+        assert !h.instrument(0) && !h.instrument(4097) && h.instrument(4)
+        assert (try h.connect(Connect { target: "denied" })).is_err()
+        let id = h.connect(Connect {
+            target: "sensitive-target", auth_token: .Some("sensitive-token"), transport: .WebSocket,
+        })?
+        assert (try h.connect(Connect { target: "other" })).is_err()
+        assert h.receive(id, r#"["1","1","room:sensitive-topic","phx_join",{}]"#, false) == .Accepted
+        assert h.receive(id, r#"["1","2","room:sensitive-topic","say",{"x":"sensitive-body"}]"#, false) == .Accepted
+        let batch = h.observations()
+        assert batch.dropped == 1 && batch.events.len() == 4 && batch.counts.dispatches == 1
+        assert batch.counts.connects == 1 && batch.counts.failures == 1 && batch.counts.overloads == 1
+        assert batch.events[0].operation == .Failure && batch.events[0].cause == .Denied
+        assert batch.events[1].transport == .WebSocket && batch.events[1].peer == id
+        assert batch.events[2].operation == .Overload && batch.events[2].cause == .Capacity
+        assert batch.events[3].operation == .Join && batch.events[3].channel > 0
+        assert !std.json.encode(batch.events).contains("sensitive")
+        let snapshot = h.inventory()
+        assert snapshot.connected == 1 && snapshot.channels == 1 && snapshot.memberships == 1
+        assert snapshot.sockets[0].id == id && snapshot.joins[0].channel == batch.events[3].channel
+        assert !std.json.encode(snapshot).contains("sensitive")
+        assert !h.has_observations() && !h.instrument()
+        assert h.disconnect(id)
+        let end = h.observations()
+        assert end.dropped == 0 && end.counts.dropped == 1
+        assert end.events[0].operation == .Leave && end.events[1].operation == .Disconnect
+        assert end.events[0].channel == batch.events[3].channel
+        assert h.inventory().memberships == 0 && h.inventory().channels == 0
+    }
+}
+
+test "inventory truncation preserves totals and channel IDs last until the final leave" {
+    provide { Rooms } {
+        let h = Hub.new(Limits {})
+        assert h.instrument()
+        let a = h.connect(Connect { target: "a" })?
+        let b = h.connect(Connect { target: "b", transport: .LongPoll })?
+        let packet = r#"["1","1","public","phx_join",{}]"#
+        assert h.receive(a, packet, false) == .Accepted
+        assert h.receive(b, packet, false) == .Accepted
+        let before = h.inventory()
+        assert before.joins[0].channel == before.joins[1].channel
+        let short = h.inventory(InventoryLimits { sockets: 1, memberships: 0 })
+        assert short.connected == 2 && short.sockets.len() == 1 && short.truncated
+        assert short.joins.is_empty() && short.memberships == 2
+        assert h.disconnect(a)
+        assert h.inventory().joins[0].channel == before.joins[0].channel
+        assert h.receive(b, packet, false) == .Accepted
+        assert h.inventory().joins[0].channel != before.joins[0].channel
+        assert h.observations().counts.leaves == 2
+    }
+}
+
+test "unobserved hubs keep their event queue empty" {
+    provide { Rooms } {
+        let h = Hub.new(Limits {})
+        let id = h.connect(Connect { target: "anonymous" })?
+        assert h.receive(id, r#"["1","1","public","phx_join",{}]"#, false) == .Accepted
+        assert h.disconnect(id)
+        assert !h.has_observations() && !h.instrument()
+        assert h.observations().counts.connects == 0
+    }
+}
+
+test "stale generations and each mailbox's first overload carry distinct reasons" {
+    provide { Rooms } {
+        let h = Hub.new(Limits { queue_packets: 1 })
+        assert h.instrument()
+        let id = h.connect(Connect { target: "slow" })?
+        assert h.receive(id, r#"["2","2","public","phx_join",{}]"#, false) == .Accepted
+        assert h.receive(id, r#"["1","3","public","say",{}]"#, false) == .Ignored
+        let _ = h.broadcast("public", .None, Push { event: "notice" })?
+        let _ = h.broadcast("public", .None, Push { event: "notice" })?
+        let snapshot = h.inventory()
+        assert snapshot.sockets[0].full && snapshot.sockets[0].queued_packets == 1
+        let batch = h.observations()
+        assert batch.counts.overloads == 1 && batch.counts.failures == 1
+        assert batch.events[2].cause == .Stale && batch.events[3].cause == .Mailbox
+        assert batch.events[3].peer == id && batch.events[3].operation == .Overload
+    }
+}
+
+test "returning an old batch cannot replace newer observations" {
+    let hub = Hub.new(Limits {})
+    assert hub.instrument()
+    hub.refusal(.WebSocket, .Origin)
+    let first = hub.observations()
+    hub.refusal(.LongPoll, .Denied)
+    hub.recycle(move first)
+    let second = hub.observations()
+    assert second.events.len() == 1 && second.events[0].cause == .Denied
+    let capacity = second.events.cap()
+    hub.recycle(move second)
+    assert !hub.has_observations()
+    assert capacity > 0 && hub.mail.watch.events.cap() == capacity
+    hub.refusal(.LongPoll, .Capacity, 0, true)
+    let last = hub.observations()
+    assert last.events.len() == 1 && last.counts.failures == 2 && last.counts.overloads == 1
+}
+
+test "exact inspection follows a socket beyond the row prefix and distinguishes a rejoin" {
+    provide { Rooms } {
+        let ordinary = Hub.new(Limits {})
+        assert ordinary.instrument()
+        let connected = ordinary.connect(Connect { target: "ordinary" })?
+        assert ordinary.receive(connected, r#"["1","1","public","phx_join",{}]"#, false) == .Accepted
+        assert ordinary.inspect_peer(connected).status == .Disabled && ordinary.mail.watch.join_ids.is_empty()
+        assert ordinary.inspect_membership(1).status == .Disabled && ordinary.mail.watch.owners.is_empty()
+        let h = Hub.new(Limits {})
+        assert h.inspect_peer(1).status == .Disabled
+        assert h.instrument(2, true)
+        let a = h.connect(Connect { target: "first" })?
+        let id = h.connect(Connect {
+            target: "sensitive-identity", auth_token: .Some("sensitive-token"), transport: .LongPoll,
+        })?
+        let join = r#"["sensitive-ref","1","room:sensitive-topic","phx_join",{"x":"sensitive-data"}]"#
+        assert h.receive(a, join, false) == .Accepted
+        assert h.receive(id, join, false) == .Accepted
+        let prefix = h.inventory(InventoryLimits { sockets: 1 })
+        assert prefix.truncated && prefix.sockets[0].id == a
+        let report = h.inspect_peer(id)
+        let .Some(row) = report.socket else { assert false; return }
+        assert report.status == .Connected && row.id == id && row.transport == .LongPoll
+        assert row.memberships == 1 && row.queued_bytes == h.queued_bytes(id) && row.queued_packets == 2
+        assert !report.truncated && report.joins.len() == 1 && report.pending_joins == 0
+        assert report.joins[0].channel == prefix.joins[0].channel && report.joins[0].membership != 0
+        assert !std.json.encode(report).contains("sensitive")
+        let number = report.joins[0].membership
+        assert std.json.encode(h.inspect_membership(number)) == std.json.encode(report)
+        assert h.inspect_membership(0).status == .Absent
+        let totals = h.inspect_peer(id, 0)
+        assert totals.truncated && totals.joins.is_empty()
+        assert h.receive(id, join, false) == .Accepted
+        let again = h.inspect_peer(id)
+        assert again.joins[0].membership != report.joins[0].membership
+        assert again.joins[0].channel == report.joins[0].channel
+        assert h.inspect_membership(number).status == .Absent
+        assert h.disconnect(a)
+        assert h.inspect_peer(a).status == .Absent
+        let moved = h.inspect_peer(id)
+        assert moved.joins[0].membership == again.joins[0].membership
+        assert h.disconnect(id)
+        assert h.inspect_membership(again.joins[0].membership).status == .Absent
+        assert h.mail.watch.join_ids.is_empty() && h.mail.watch.owners.is_empty()
+        let lost = h.inspect_peer(id)
+        assert lost.status == .Absent && lost.socket.is_none() && lost.joins.is_empty() && !lost.truncated
+    }
+}
+
+test "inspection counts pending joins separately without observing or completing them" {
+    provide { Later } {
+        let h = Hub.new(Limits {})
+        assert h.instrument(256, true)
+        let id = h.connect(Connect { target: "reader" })?
+        assert h.receive(id, PREPARING, false) == .Accepted
+        assert h.receive(id, r#"["other","3","local","phx_join",{}]"#, false) == .Accepted
+        let _ = h.observations()
+        let before = h.inspect_peer(id)
+        let .Some(row) = before.socket else { assert false; return }
+        assert row.memberships == 1 && before.joins.len() == 1 && before.pending_joins == 1
+        assert !before.truncated && !std.json.encode(before).contains("kept")
+        // The pending request reserved ticket 1 before the accepted
+        // generation 2. The first observed join still has number 1.
+        assert before.joins[0].membership == 1 && h.mail.watch.join_ids.lookup(2) == .Some(1)
+        assert h.inspect_membership(2).status == .Absent
+        assert std.json.encode(h.inspect_membership(1)) == std.json.encode(before)
+        assert h.waiting_for_join(id, joining(1)) && !h.has_observations()
+        assert h.cancel_pending_joins(.Some(id)) == 1 && h.inspect_peer(id).pending_joins == 0
+        assert h.disconnect(id)
+    }
+}
+
+test "a peer lookup caps selected rows even for unusually large membership limits" {
+    provide { Later } {
+        let h = Hub.new(Limits { membership: pubsub.Limits { per_subscriber: 300 } })
+        assert h.instrument(1, true)
+        let id = h.connect(Connect { target: "fast" })?
+        for i in 0u64..257 {
+            let packet = "[\"1\",\"1\",\"room:$i\",\"phx_join\",{}]"
+            assert h.receive(id, packet, false) == .Accepted
+            assert h.pop(id).is_some()
+        }
+        let report = h.inspect_peer(id, std.u64.MAX)
+        let .Some(row) = report.socket else { assert false; return }
+        assert row.memberships == 257 && report.truncated && report.joins.len() == 256
+        assert h.inspect_peer(id, 1).joins.len() == 1 && h.inspect_peer(id).joins.len() == 64
+    }
+}

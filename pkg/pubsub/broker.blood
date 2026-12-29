@@ -1,0 +1,361 @@
+namespace pubsub
+
+@derive(Copy, Eq, Show)
+pub enum InvalidBroker { Receivers, Selection, Mailbox }
+
+@derive(Copy, Eq, Show)
+pub enum Registration { Added, AlreadyJoined, InvalidTopic, InvalidReceiver, Closed }
+
+/// A gap reports how many selected messages this receiver missed. Messages
+/// already admitted remain in order before the gap. Rebuild state if needed.
+pub enum Delivery {
+    Message(Broadcast),
+    Gap(u64),
+    Empty,
+    Busy,
+    Invalid,
+    Closed,
+}
+
+@derive(Copy)
+pub struct MailboxStats {
+    pub reading: bool = false
+    /// Stopped until a successful handoff. Earlier messages can drain.
+    pub retired: bool = false
+    pub pending: u64 = 0
+    pub bytes: u64 = 0
+    pub gap: u64 = 0
+    pub accepted: u64 = 0
+    pub dropped: u64 = 0
+}
+
+/// Hold one immutable payload across task mailboxes for larger broadcasts.
+/// Direct messages retain the single-reader path and all control signals.
+priv enum Stored {
+    Direct(Delivery),
+    Shared { message: std.sync.Shared<Delivery>, bytes: u64 },
+}
+
+priv fn discard(move item: Stored) {
+    match move item {
+        .Shared { message, .. } => std.sync.Shared.release<Delivery>(move message),
+        .Direct(_) => (),
+    }
+}
+
+priv fn enqueue(slot: std.sync.Channel<Stored>, move packet: Stored) -> bool {
+    match slot.try_send(move packet) {
+        .Ok(_) => true,
+        .Err(.Full { item }) => { discard(move item); false },
+        .Err(.Closed { item }) => { discard(move item); false },
+    }
+}
+
+priv struct Routes {
+    bus: Bus
+    stats: Vec<MailboxStats>
+    closed: bool = false
+    attached: bool = false
+}
+
+/// A fixed number of independent task inboxes, each with dynamic exact
+/// topic subscriptions. No scheduler, socket or user callback is required.
+pub struct Broker {
+    priv selection: Selection
+    priv topics: Set<str>
+    priv mailbox: BufferLimits
+    priv receivers: Vec<std.sync.Channel<Stored>>
+    priv routes: std.sync.Mutex<Routes>
+}
+
+pub fn Broker.new(selection: Selection, receivers: u64 = 1,
+    mailbox: BufferLimits = BufferLimits { messages: 32, bytes: 65_536 }) -> Broker fails { InvalidBroker } {
+    if receivers == 0 || receivers > 64 { fail .Receivers }
+    if !bounded(mailbox) || receivers * mailbox.bytes > 16_777_216 { fail .Mailbox }
+    let .Some(topics) = allowed(selection) else { fail .Selection }
+    let limits = Limits {
+        topics: topics.len(), per_subscriber: topics.len(), subscribers: receivers, per_topic: receivers,
+    }
+    let slots = Vec.new_linear<std.sync.Channel<Stored>>()
+    let stats: Vec<MailboxStats> = []
+    for _ in 0..receivers {
+        // One additional slot is reserved for the ordered gap notification.
+        slots.push_linear(std.sync.Channel.new<Stored>(mailbox.messages + 1))
+        stats.push(MailboxStats {})
+    }
+    let routes = Routes { bus: Bus.new(limits), stats }
+    Broker {
+        selection: selection.clone(), topics, mailbox, receivers: move slots,
+        routes: std.sync.Mutex.new<Routes>(move routes),
+    }
+}
+
+pub fn Broker.selection(b: Broker) -> Selection { b.selection.clone() }
+
+/// Claim the lifetime of one owner attachment. A listener that succeeds
+/// must call close on registration failure or shutdown. No listener can
+/// take over the same queues after a previous owner exits.
+pub fn Broker.attach(b: Broker) -> bool {
+    std.sync.Mutex.with<Routes, bool>(b.routes, { mut routes =>
+        let available = !routes.attached && !routes.closed
+        if available { routes.attached = true }
+        available
+    })
+}
+
+pub fn Broker.subscribe(b: Broker, id: u64, topic: str) -> Registration {
+    if id >= b.receivers.len_linear() { return .InvalidReceiver }
+    if !b.topics.contains(topic) { return .InvalidTopic }
+    std.sync.Mutex.with<Routes, Registration>(b.routes, { mut routes =>
+        if routes.closed || routes.stats[id].retired { .Closed }
+        else if routes.bus.subscribe(topic, id) == .Added { .Added }
+        else { .AlreadyJoined }
+    })
+}
+
+pub fn Broker.unsubscribe(b: Broker, id: u64, topic: str) -> bool {
+    std.sync.Mutex.with<Routes, bool>(b.routes, { mut routes => routes.bus.unsubscribe(topic, id) })
+}
+
+/// Remove all subscriptions. Queued events remain assigned to this receiver.
+pub fn Broker.disconnect(b: Broker, id: u64) -> u64 {
+    std.sync.Mutex.with<Routes, u64>(b.routes, { mut routes => routes.bus.disconnect(id) })
+}
+
+pub fn Broker.stats(b: Broker, id: u64) -> Option<MailboxStats> {
+    if id >= b.receivers.len_linear() { return .None }
+    std.sync.Mutex.with<Routes, Option<MailboxStats>>(b.routes, { routes => .Some(routes.stats[id]) })
+}
+
+priv fn missed(slot: std.sync.Channel<Stored>, mut stats: MailboxStats, count: u64) {
+    if stats.gap == 0 { let _ = enqueue(slot, .Direct(.Gap(0))) }
+    stats.gap = stats.gap.saturating_add(count)
+    stats.dropped = stats.dropped.saturating_add(count)
+}
+
+priv fn available(stats: MailboxStats, limits: BufferLimits, size: u64) -> bool {
+    stats.gap == 0 && stats.pending < limits.messages && size <= limits.bytes - stats.bytes
+}
+
+priv fn distribute(b: Broker, ids: [u64], mut stats: Vec<MailboxStats>, size: u64, exclude: Option<u64>,
+    make: || -> Stored) -> Receipt {
+    let result = Receipt {}
+    for id in ids {
+        if exclude == .Some(id) { continue }
+        let slot = b.receivers.view_linear()[id]
+        if !available(stats[id], b.mailbox, size) || !enqueue(slot, make()) {
+            missed(slot, mut stats[id], 1)
+            result.refused += 1
+            continue
+        }
+        stats[id].pending += 1
+        stats[id].bytes += size
+        stats[id].accepted = stats[id].accepted.saturating_add(1)
+        result.delivered += 1
+    }
+    result
+}
+
+priv const SHARE_BYTES: u64 = 256
+
+// With a single recipient, or at least SHARE_BYTES, make runs at most
+// once. The routes lock keeps eligibility unchanged across both scans.
+// Unavailable and excluded receivers never request a body.
+priv fn fan_out(b: Broker, ids: [u64], mut stats: Vec<MailboxStats>, size: u64, exclude: Option<u64>,
+    make: || -> Delivery) -> Receipt {
+    if ids.len() > 1 && size >= SHARE_BYTES {
+        let count = 0u64
+        for id in ids {
+            if exclude == .Some(id) || !available(stats[id], b.mailbox, size) { continue }
+            count += 1
+            if count < 2 { continue }
+            let shared = std.sync.Shared.new<Delivery>(make())
+            defer std.sync.Shared.release<Delivery>(move shared)
+            return distribute(b, ids, mut stats, size, exclude, || -> Stored {
+                .Shared { message: shared.share(), bytes: size }
+            })
+        }
+    }
+    distribute(b, ids, mut stats, size, exclude, || -> Stored { .Direct(make()) })
+}
+
+/// Local server-only fan-out. This never forwards to clients or peers.
+pub fn Broker.publish(b: Broker, publication: Publication, exclude: Option<u64> = .None) -> Receipt {
+    std.sync.Mutex.with<Routes, Receipt>(b.routes, { mut routes =>
+        if routes.closed { return Receipt {} }
+        let ids = routes.bus.members(publication.topic)
+        fan_out(b, ids, mut routes.stats, publication.size(), exclude, || -> Delivery {
+            .Message(Broadcast { publication: publication.clone() })
+        })
+    })
+}
+
+priv fn staged_topic(item: Delivery) -> view str {
+    if item is .Message(post) { return post.publication.topic }
+    ""
+}
+
+priv fn transfer(b: Broker, move message: Broadcast, size: u64, exclude: Option<u64>) -> Receipt {
+    // A declined or unobserved body is released after unlocking.
+    let item = Delivery.Message(move message)
+    std.sync.Mutex.with<Routes, Receipt>(b.routes, { mut routes =>
+        if routes.closed { return Receipt {} }
+        let ids = routes.bus.members(staged_topic(item))
+        if ids.len() > 1 && size < SHARE_BYTES {
+            // Each short message has its own storage, as for publish.
+            return distribute(b, ids, mut routes.stats, size, exclude, || -> Stored {
+                .Direct(item.clone())
+            })
+        }
+        fan_out(b, ids, mut routes.stats, size, exclude, || -> Delivery {
+            std.mem.replace<Delivery>(mut item, .Empty)
+        })
+    })
+}
+
+/// Consume the publication. Single-reader and shared deliveries can
+/// reuse its byte buffer. The same per-inbox logical limits apply.
+pub fn Broker.publish_owned(b: Broker, move publication: Publication, exclude: Option<u64> = .None) -> Receipt {
+    // A producer may have reserved far more bytes than the message
+    // contains. Preserve the borrowed path's memory bound in that case.
+    if publication.body.cap() > publication.body.len() { return b.publish(publication, exclude) }
+    let size = publication.size()
+    transfer(b, Broadcast { publication: move publication }, size, exclude)
+}
+
+/// Drain a bounded owner batch. Membership is sampled at dispatch. Each
+/// mailbox sees earlier deliveries before any loss affecting its own topics.
+pub fn Broker.collect(b: Broker, mut feed: Feed) {
+    let count = if feed.batch == 0 { feed.events.len() } else { std.num.min(feed.batch, feed.events.len()) }
+    for _ in 0..count {
+        let .Some(event) = feed.events.pop_front() else { return }
+        let size = event.publication.size()
+        feed.bytes -= size
+        let _ = transfer(b, move event, size, .None)
+    }
+    // Keep all losses behind the entire admitted prefix. Capture keeps
+    // counting misses until this barrier can be released for every topic.
+    if !feed.events.is_empty() || feed.losses.is_empty() { return }
+    std.sync.Mutex.with<Routes, ()>(b.routes, { mut routes =>
+        if !routes.closed {
+            for topic in feed.losses.keys_view() {
+                let .Some(count) = feed.losses.get_view(topic) else { continue }
+                for id in routes.bus.members(topic) {
+                    missed(b.receivers.view_linear()[id], mut routes.stats[id], count)
+                }
+            }
+        }
+    })
+    feed.losses.clear()
+}
+
+priv fn receive_one(slot: std.sync.Channel<Stored>, timeout_ms: u64) -> Stored {
+    if timeout_ms != 0 {
+        return match slot.recv_timeout(timeout_ms * 1_000_000) {
+            .Ok(message) => move message,
+            .Err(.Closed) => .Direct(.Closed),
+            .Err(_) => .Direct(.Empty),
+        }
+    }
+    match slot.try_recv() {
+        .Ok(message) => move message,
+        .Err(.Closed) => .Direct(.Closed),
+        .Err(_) => .Direct(.Empty),
+    }
+}
+
+priv fn gap(packet: Stored) -> bool { packet is .Direct(.Gap(_)) }
+
+priv fn charge_for(packet: Stored) -> Option<u64> {
+    if packet is .Shared { bytes, .. } { return .Some(bytes) }
+    if packet is .Direct(next) && next is .Message(event) { return .Some(event.publication.size()) }
+    .None
+}
+
+/// Only one reader may wait, inspect or take ownership at a time for
+/// this inbox. Retain each message's budget until returning it or
+/// finishing its callback. Other inboxes and publishers remain free.
+priv fn visit<T: std.Storable>(b: Broker, id: u64, timeout_ms: u64, process: |move Stored| -> T) -> T {
+    if id >= b.receivers.len_linear() || timeout_ms > 30_000 { return process(.Direct(.Invalid)) }
+    let ready = std.sync.Mutex.with<Routes, Option<bool>>(b.routes, { mut routes =>
+        if routes.stats[id].reading { return .None }
+        routes.stats[id].reading = true
+        let stats = routes.stats[id]
+        .Some(stats.retired && stats.pending == 0 && stats.gap == 0)
+    })
+    let .Some(ended) = ready else { return process(.Direct(.Busy)) }
+    let next = if ended { Stored.Direct(.Closed) } else {
+        receive_one(b.receivers.view_linear()[id], timeout_ms)
+    }
+    let charge = charge_for(next)
+    // Borrow to inspect the gap, then move the whole envelope. A nested
+    // match with a catch-all binding copied the direct branch's payload
+    // on Blood 0.0.24, including for single-reader messages.
+    let result = if gap(next) {
+        discard(move next)
+        // Retire the gap before any new publication from the callback.
+        let lost = std.sync.Mutex.with<Routes, u64>(b.routes, { mut routes =>
+            let count = routes.stats[id].gap
+            routes.stats[id].gap = 0
+            count
+        })
+        process(.Direct(.Gap(lost)))
+    } else { process(move next) }
+    std.sync.Mutex.with<Routes, ()>(b.routes, { mut routes =>
+        routes.stats[id].reading = false
+        if charge is .Some(size) {
+            routes.stats[id].pending -= 1
+            routes.stats[id].bytes -= size
+        }
+    })
+    move result
+}
+
+priv fn owned(move packet: Stored) -> Delivery {
+    match move packet {
+        .Direct(item) => move item,
+        .Shared { message, .. } => match std.sync.Shared.try_unwrap<Delivery>(move message) {
+            .Ok(item) => move item,
+            .Err(shared) => {
+                defer std.sync.Shared.release<Delivery>(move shared)
+                std.sync.Shared.with<Delivery, Delivery>(shared, { item => item.clone() })
+            },
+        },
+    }
+}
+
+/// Return independent mutable ownership. Copy outside the routing lock
+/// only while another reader still holds a share of this message.
+pub fn Broker.receive(b: Broker, id: u64, timeout_ms: u64 = 0) -> Delivery {
+    visit<Delivery>(b, id, timeout_ms, owned)
+}
+
+/// Invoke read once with a borrowed delivery outside the routing lock.
+/// The callback may publish and read other inboxes on the same broker.
+pub fn Broker.with_delivery<T: std.Storable>(b: Broker, id: u64, read: (Delivery) -> T, timeout_ms: u64 = 0) -> T {
+    visit<T>(b, id, timeout_ms, |move packet: Stored| -> T {
+        match move packet {
+            .Direct(item) => read(item),
+            .Shared { message, .. } => {
+                defer std.sync.Shared.release<Delivery>(move message)
+                std.sync.Shared.with<Delivery, T>(message, { item => read(item) })
+            },
+        }
+    })
+}
+
+pub fn Broker.close(b: Broker) {
+    std.sync.Mutex.with<Routes, ()>(b.routes, { mut routes =>
+        if !routes.closed {
+            routes.closed = true
+            for slot in b.receivers.view_linear() { slot.close() }
+        }
+    })
+}
+
+pub fn Broker.release(move b: Broker) {
+    b.close()
+    let Broker { receivers, routes, .. } = move b
+    Vec.drain_with<std.sync.Channel<Stored>>(move receivers) { move slot => slot.close_drain({ move item => discard(move item) }) }
+    let _ = std.sync.Mutex.into_inner<Routes>(move routes)
+}

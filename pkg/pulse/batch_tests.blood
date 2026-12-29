@@ -1,0 +1,262 @@
+namespace pulse
+
+priv fn batch_likes(batch: Batch<str, u64>, extra: u64) -> Vec<Replacement<u64>> fails { html.Error } {
+    let count = batch.len()
+    let out: Vec<Replacement<u64>> = Vec.with_capacity(count)
+    for i in 0..count {
+        let prior = if batch.prior(i) is .Some(child) { child.state().to_owned() } else { 0u64 }
+        let component = likes(batch.assign(i).to_owned(), prior + extra)?
+        let edit = batch.replace(i, move component)
+        out.push(move edit)
+    }
+    out
+}
+
+test "one loader receives only the addressed children in request order and commits a single revision" {
+    let page = Session.mount<ComponentPage<str, str, u64>>(album()?, { data => cards(data.components)? })?
+    let browser = TestClient.mount(page)?
+    let calls = 0u64
+    let patch = page.dispatch_children(0, ["b", "a"], { batch =>
+        calls += 1
+        assert batch.len() == 2 && batch.key(0) == "b" && batch.key(1) == "a"
+        assert batch.assign(0) == "Two" && batch.assign(1) == "One"
+        batch_likes(batch, 1)?
+    }, [Command.title("All")])?
+    assert calls == 1 && patch.base == 0 && patch.version == 1
+    assert patch.changes.write.len() == 2 && patch.changes.write[0].key == "b"
+    assert patch.commands == [Command.title("All")]
+    browser.apply(patch)?
+    assert browser.keys()[0] == "a" && browser.keys()[1] == "b"
+    let .Some(two) = browser.markup("b") else { fail Error.MissingKey }
+    assert two == "<button>Two (2)</button>"
+    let .Some(one) = browser.markup("a") else { fail Error.MissingKey }
+    assert one == "<button>One (2)</button>"
+    let visible = page.dispatch_children(1, ["a"], { batch => batch_likes(batch, 1)? })?
+    assert visible.changes.write.len() == 1 && visible.changes.write[0].key == "a"
+    let .Some(other) = page.state().components.get("b") else { fail Error.MissingKey }
+    assert other.state() == 2
+    let invisible = page.dispatch_children(2, ["a"], { batch =>
+        [batch.replace(0, Component.render<u64>(4, { _ => html.strict"<button>One (3)</button>"? })?)]
+    })?
+    assert invisible.changes.is_empty() && invisible.version == 3
+    let .Some(changed) = page.state().components.get("a") else { fail Error.MissingKey }
+    assert changed.state() == 4
+}
+
+test "group refresh batches changed assigns once and retains moved children until removal" {
+    let group = Components.new<str, u64>(4)?
+    let calls = 0u64
+    let first = group.reconcile_many([card("a", "A"), card("b", "B"), card("c", "C")], { batch =>
+        calls += 1
+        assert batch.len() == 3 && batch.prior(0).is_none()
+        batch_likes(batch, 1)?
+    })?
+    assert calls == 1 && first == Lifecycle { mounted: ["a", "b", "c"] }
+    let _ = group.event("c", { title, _ => likes(title, 10)? })?
+    let next = group.reconcile_many([card("c", "C"), card("b", "Bee"), card("d", "D"), card("a", "A")], { batch =>
+        calls += 1
+        assert batch.len() == 2 && batch.key(0) == "b" && batch.key(1) == "d"
+        let .Some(old) = batch.prior(0) else { fail Error.MissingKey }
+        assert old.assign() == "B" && old.state() == 1
+        assert batch.prior(1).is_none()
+        batch_likes(batch, 2)?
+    })?
+    assert calls == 2 && next == Lifecycle { updated: ["b"], mounted: ["d"], retained: ["c", "a"] }
+    assert group.keys()[0] == "c" && group.keys()[3] == "a"
+    let .Some(c) = group.get("c") else { fail Error.MissingKey }
+    assert c.state() == 10
+    let .Some(b) = group.get("b") else { fail Error.MissingKey }
+    assert b.state() == 3 && b.assign() == "Bee"
+    let changed = group.reconcile_many([card("c", "C"), card("b", "Bee"), card("d", "Dee"), card("a", "A")], { batch =>
+        calls += 1
+        assert batch.len() == 1 && batch.key(0) == "d"
+        batch_likes(batch, 2)?
+    })?
+    assert calls == 3 && changed == Lifecycle { updated: ["d"], retained: ["c", "b", "a"] }
+    let removed = group.reconcile_many([card("d", "Dee"), card("b", "Bee")], { _ => fail Error.InvalidPatch })?
+    assert removed == Lifecycle { retained: ["d", "b"], removed: ["c", "a"] }
+    let .Some(d) = group.get("d") else { fail Error.MissingKey }
+    assert d.state() == 4 && group.len() == 2
+    let reset = group.reconcile_many([card("c", "C")], { batch =>
+        assert batch.prior(0).is_none()
+        batch_likes(batch, 0)?
+    })?
+    assert reset == Lifecycle { mounted: ["c"], removed: ["d", "b"] }
+}
+
+test "capacity, duplicate keys and bad batch replies preserve every prior child" {
+    let page = album()?
+    let before = cards(page.components)?
+    let calls = 0u64
+    let full = try page.components.reconcile_many([card("a","A"),card("b","B"),card("c","C")], { _ =>
+        calls += 1
+        []
+    })
+    assert full == .Err(.Full) && calls == 0
+    let duplicate = try page.components.reconcile_many([card("a", "A"), card("a", "A")], { _ =>
+        calls += 1
+        []
+    })
+    assert duplicate == .Err(.DuplicateKey("a")) && calls == 0
+    let invalid = try page.components.reconcile_many([card("bad key", "A")], { _ => [] })
+    assert invalid == .Err(.InvalidKey)
+    let wrong = try page.components.reconcile_many([card("b", "B"), card("c", "C")], { _ => [] })
+    assert wrong == .Err(.InvalidPatch)
+    let extra = try page.components.reconcile_many([card("a", "A")], { batch =>
+        [batch.replace(0, likes("A", 2) ?? fail Error.Full), batch.replace(0, likes("A", 3) ?? fail Error.Full)]
+    })
+    assert extra == .Err(.InvalidPatch)
+    let broken = try page.components.reconcile_many([card("b", "Bee"), card("c", "C")], { batch =>
+        let _ = batch_likes(batch, 1) ?? fail Error.InvalidKey
+        fail Error.Full
+    })
+    assert broken == .Err(.Full)
+    let order = try page.components.reconcile_many([card("a", "A"), card("b", "B")], { batch =>
+        [batch.replace(1, likes("A", 2) ?? fail Error.Full), batch.replace(0, likes("B", 3) ?? fail Error.Full)]
+    })
+    assert order == .Err(.InvalidPatch)
+    assert diff(before, cards(page.components)?).is_empty()
+    let .Some(a) = page.components.get("a") else { fail Error.MissingKey }
+    assert a.assign() == "One" && a.state() == 1
+}
+test "a bad final reply leaves every component, revision, byte counter and region untouched" {
+    let data = album()?
+    let cap = cards(data.components)?.bytes()
+    let page = Session.mount<ComponentPage<str, str, u64>>(move data, { source =>
+        let frame = Frame.new(Limits { max_bytes: cap })
+        source.components.render(mut frame)?
+        frame
+    })?
+    let before = page.snapshot()
+    let failed = try page.dispatch_children(0, ["a", "b"], { batch =>
+        let _ = batch_likes(batch, 1) ?? fail Error.InvalidKey
+        fail Error.Full
+    })
+    assert failed == .Err(.Full)
+    let malformed = try page.dispatch_children(0, ["a", "b"], { batch =>
+        [batch.replace(0, likes("One", 2) ?? fail Error.Full), batch.replace(0, likes("One", 3) ?? fail Error.Full)]
+    })
+    assert malformed == .Err(.InvalidPatch)
+    let oversized = try page.dispatch_children(0, ["a", "b"], { batch =>
+        [batch.replace(0, likes("One", 2) ?? fail Error.Full), batch.replace(1, likes("Two", 10) ?? fail Error.Full)]
+    })
+    assert oversized == .Err(.FrameTooLarge)
+    assert page.snapshot() == before && page.frame.bytes() == cap
+    let .Some(a) = page.state().components.get("a") else { fail Error.MissingKey }
+    let .Some(b) = page.state().components.get("b") else { fail Error.MissingKey }
+    assert a.state() == 1 && b.state() == 1
+    // The first region grows by one byte. The second shrinks by one byte.
+    let reply = page.dispatch_children(0, ["a", "b"], { batch =>
+        [batch.replace(0, likes("One", 10)?), batch.replace(1, likes("Tw", 2)?)]
+    })?
+    assert reply.version == 1 && reply.changes.write.len() == 2 && page.frame.bytes() == cap
+    let .Some(first) = page.state().components.get("a") else { fail Error.MissingKey }
+    let .Some(last) = page.state().components.get("b") else { fail Error.MissingKey }
+    assert first.state() == 10 && last.state() == 2
+}
+
+test "all targeted keys and regions are checked before invoking the loader" {
+    let page = Session.mount<ComponentPage<str, str, u64>>(album()?, { _ =>
+        let frame = Frame.new()
+        frame.add("a", html.strict"<button>One (1)</button>"?)?
+        frame.add("b", html.Html.empty())?
+        frame
+    })?
+    let calls = 0u64
+    let stale = try page.dispatch_children(5, ["a", "b"], { _ =>
+        calls += 1
+        []
+    })
+    assert stale == .Err(.Stale(0))
+    let missing = try page.dispatch_children(0, ["a", "c"], { _ =>
+        calls += 1
+        []
+    })
+    assert missing == .Err(.MissingKey)
+    let empty = try page.dispatch_children(0, [], { _ =>
+        calls += 1
+        []
+    })
+    assert empty == .Err(.MissingKey)
+    let duplicate = try page.dispatch_children(0, ["a", "a"], { _ =>
+        calls += 1
+        []
+    })
+    assert duplicate == .Err(.DuplicateKey("a"))
+    let full = try page.dispatch_children(0, ["a", "b", "c"], { _ =>
+        calls += 1
+        []
+    })
+    assert full == .Err(.Full)
+    let invalid = try page.dispatch_children(0, ["a", "b"], { _ =>
+        calls += 1
+        []
+    })
+    assert invalid == .Err(.InvalidPatch)
+    assert calls == 0 && page.version() == 0
+}
+
+test "batch reply restores each field range, component and byte counter before a retry" {
+    let page = Session.mount<ComponentPage<str, str, u64>>(album()?, { _ =>
+        // Identical HTML can have a different field split in the frame.
+        let frame = Frame.new()
+        let count = 1u64
+        frame.add_rendered("a", pulse.rendered"<button>One ($count)</button>"?)?
+        frame.add("b", html.strict"<button>Two (1)</button>"?)?
+        frame
+    })?
+    let original = page.snapshot()
+    let bytes = page.frame().bytes()
+    let slots = (page.frame().slots("a") ?? fail Error.MissingKey).to_vec()
+    let calls = 0u64
+    let refused = try page.dispatch_children_with(0, ["b", "a"], { batch =>
+        calls += 1
+        batch_likes(batch, 10) ?? fail Error.Full
+    }, { proposed, patch =>
+        assert proposed.version() == 1 && proposed.frame().bytes() == bytes + 2
+        assert !proposed.frame().has_slots() && patch.changes.write.len() == 2
+        assert patch.changes.write[0].key == "b" && patch.changes.write[1].key == "a"
+        assert patch.commands == [Command.announce("Updated")]
+        fail Error.InvalidPatch
+    }, [Command.announce("Updated")])
+    assert refused is .Err(.InvalidPatch) && calls == 1
+    assert page.snapshot() == original && page.frame().bytes() == bytes
+    assert (page.frame().slots("a") ?? fail Error.InvalidPatch).to_vec() == slots
+    assert page.frame().slots("b").is_none()
+    for key in page.state().components.keys() {
+        let entry = page.state().components.get(key) ?? fail Error.MissingKey
+        assert entry.state() == 1
+    }
+    let encoded = page.dispatch_children_with(0, ["a", "b"], { batch =>
+        batch_likes(batch, 2)?
+    }, { proposed, patch =>
+        assert proposed.state().model == "album"
+        std.json.encode(patch)
+    })?
+    assert page.version() == 1 && !page.frame().has_slots()
+    assert encoded.contains("One (3)") && encoded.contains("Two (3)")
+}
+
+test "batch reply rejects duplicate targets before loading and rolls back newly introduced fields" {
+    let page = Session.mount<ComponentPage<str, str, u64>>(album()?, { source => cards(source.components)? })?
+    let calls = 0u64
+    let encodes = 0u64
+    let failed = try page.dispatch_children_with(0, ["a", "a"], { _ =>
+        calls += 1
+        []
+    }, { _, _ => encodes += 1 })
+    assert failed is .Err(.DuplicateKey { .. }) && calls == 0 && encodes == 0
+    let denied = try page.dispatch_children_with(0, ["b"], { batch =>
+        let cell = Component.rendered<u64>(7, { n =>
+            pulse.rendered"<button>Two ($n)</button>" ?? fail Error.InvalidPatch
+        })?
+        [batch.replace(0, move cell)]
+    }, { proposed, _ =>
+        calls += 1
+        assert proposed.frame().slots("b").is_some()
+        fail Error.Busy
+    })
+    assert denied is .Err(.Busy) && calls == 1 && page.version() == 0
+    assert !page.frame().has_slots()
+    assert diff(page.frame(), cards(page.state().components)?).is_empty()
+}

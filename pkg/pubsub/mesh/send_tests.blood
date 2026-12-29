@@ -1,0 +1,152 @@
+namespace mesh
+
+priv fn live_sender() -> Link {
+    let link = fake_link(1)
+    link.order = .Some(Order.new(Origin { node: 1, incarnation: 1 }))
+    link
+}
+
+test "a progressing protected link may refill after each record without draining the last frame" {
+    let source = Origin { node: 2, incarnation: 56 }
+    let config = Config {
+        node: 2, port: 4000, peers: [], max_publication_bytes: 16_384,
+        queue: pubsub.BufferLimits { messages: 2, bytes: 16_426 },
+    }
+    config.validate()?
+    let link = live_sender()
+    let stats = Stats {}
+    let small = pubsub.Publication { topic: "room", event: "say", body: [1u8] }
+    let large = pubsub.Publication { topic: "room", event: "say", body: Vec.filled<u8>(16_343, 42u8) }
+    assert small.size() + HEADER_BYTES == 42 && large.size() + HEADER_BYTES == 16_384
+    assert enqueue(mut link, source, config, small, mut stats)
+    for seq in 2..260 {
+        assert enqueue(mut link, source, config, large, mut stats)
+        assert link.queued == 2 && link.tx.len() - link.sent == config.queue.bytes
+        assert link.tx.len() <= config.queue.bytes * 2
+        let tail = link.tx.view_range(link.tx.len() - 16_384, link.tx.len())
+        let .Some(frame) = decode(tail, 16_384)? else { assert false; return }
+        assert frame.sequence == seq && frame.length == 16_384
+        // One seal per turn consumes 16 KiB and always leaves a 42-byte tail.
+        sent(mut link, 16_384)
+    }
+    assert link.queued == 1 && stats.overflow == 0 && stats.queued == 259
+    sent(mut link, 42)
+    assert link.queued == 0 && link.tx.is_empty() && link.sent == 0
+}
+
+test "a partial frame consumes one live slot but only the bytes still waiting to send" {
+    let source = Origin { node: 2, incarnation: 56 }
+    let config = Config {
+        node: 2, port: 4000, peers: [], max_publication_bytes: 9,
+        queue: pubsub.BufferLimits { messages: 2, bytes: 43 },
+    }
+    config.validate()?
+    let packet = pubsub.Publication { topic: "room", event: "say", body: [1u8] }
+    let stats = Stats {}
+    for remaining in [1u64, 2u64] {
+        let link = live_sender()
+        assert enqueue(mut link, source, config, packet, mut stats)
+        sent(mut link, 42 - remaining)
+        assert link.queued == 1
+        assert enqueue(mut link, source, config, packet, mut stats) == (remaining == 1)
+        if !link.failed {
+            assert link.queued == 2
+            sent(mut link, 1)
+            assert link.queued == 1
+            sent(mut link, 42)
+            assert link.tx.is_empty()
+        }
+    }
+    config.queue.messages = 1
+    let link = live_sender()
+    assert enqueue(mut link, source, config, packet, mut stats)
+    sent(mut link, 41)
+    assert !enqueue(mut link, source, config, packet, mut stats)
+    assert link.failed && stats.overflow == 2
+}
+
+priv fn capture(mut link: Link, count: u64, mut wire: std.bytes.Bytes) {
+    wire.push_bytes(link.tx.view_range(link.sent, link.sent + count))
+    sent(mut link, count)
+}
+
+test "a completed snapshot releases its buffer without dropping a partially written live frame" {
+    let source = Origin { node: 2, incarnation: 56 }
+    let config = Config {
+        node: 2, port: 4000, peers: [], max_publication_bytes: 16,
+        queue: pubsub.BufferLimits { messages: 2, bytes: 84 },
+        snapshot: pubsub.BufferLimits { messages: 256, bytes: 2048 },
+    }
+    config.validate()?
+    let link = live_sender()
+    let stats = Stats {}
+    let packet = pubsub.Publication { topic: "room", event: "say", body: [1u8] }
+    let batch = Vec.filled<pubsub.Publication>(256, packet.clone())
+    let wire = std.bytes.Bytes.new()
+    hello(mut link.tx, source)
+    capture(mut link, 10, mut wire)
+    assert prefix(mut link, source, config, batch, mut stats)
+    for _ in 0..2 { assert enqueue(mut link, source, config, packet, mut stats) }
+    let waiting = link.snapshot_end - link.sent
+    capture(mut link, waiting - 1, mut wire)
+    assert link.queued == 2 && link.snapshot_end > 0
+    // The write crosses the last snapshot frame, one live message and
+    // two bytes of the next message's length prefix.
+    capture(mut link, 45, mut wire)
+    assert link.snapshot_end == 0 && link.queued == 1
+    assert link.tx.len() == 40 && link.tx.cap() == 40 && link.sent == 0
+    assert enqueue(mut link, source, config, packet, mut stats)
+    assert !prefix(mut link, source, config, batch, mut stats)
+    capture(mut link, 82, mut wire)
+    assert link.tx.is_empty() && link.queued == 0
+    let at = 0u64
+    for seq in 0..260 {
+        let .Some(frame) = decode(wire.view_range(at, wire.len()), 16)? else { assert false; return }
+        assert frame.sequence == seq && frame.origin == source
+        at += frame.length
+    }
+    assert at == wire.len() && stats.overflow == 0
+}
+
+test "partial writes interleaved with variable broadcasts preserve the wire sequence across compaction" {
+    let source = Origin { node: 2, incarnation: 56 }
+    let config = Config {
+        node: 2, port: 4000, peers: [], max_publication_bytes: 200,
+        queue: pubsub.BufferLimits { messages: 8, bytes: 256 },
+    }
+    config.validate()?
+    let link = live_sender()
+    let stats = Stats {}
+    let wire = std.bytes.Bytes.new()
+    heartbeat(mut link.tx, source, 1)
+    link.sent_sequence = 1
+    capture(mut link, 12, mut wire)
+    for seq in 2..1026 {
+        let packet = pubsub.Publication {
+            topic: "room", event: "say", binary: true, body: Vec.filled<u8>(seq * 31 % 182, 7u8),
+        }
+        let n = HEADER_BYTES + packet.size()
+        while link.tx.len() - link.sent + n > config.queue.bytes {
+            capture(mut link, 11 + seq % 19, mut wire)
+        }
+        assert enqueue(mut link, source, config, packet, mut stats)
+        assert link.tx.len() <= 2 * config.queue.bytes
+    }
+    let rest = link.tx.len() - link.sent
+    capture(mut link, rest, mut wire)
+    assert link.queued == 0 && link.tx.is_empty()
+    let at = 0u64
+    for seq in 1..1026 {
+        let .Some(frame) = decode(wire.view_range(at, wire.len()), 200)? else { assert false; return }
+        assert frame.sequence == seq && frame.origin == source
+        if seq == 1 { assert frame.content is .Heartbeat }
+        else {
+            let .Data(packet) = frame.content else { assert false; return }
+            assert packet.binary && packet.topic == "room" && packet.event == "say"
+            assert packet.body.len() == seq * 31 % 182
+            for b in packet.body { assert b == 7 }
+        }
+        at += frame.length
+    }
+    assert at == wire.len() && stats.overflow == 0 && stats.queued == 1024
+}

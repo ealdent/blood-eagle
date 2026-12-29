@@ -1,0 +1,87 @@
+namespace streaming
+
+priv const UPDATES: str = "report:updates"
+priv const BATCH_ROWS: u64 = 128
+
+priv fn rows(req: http.Request) -> u64 {
+    let query = std.bytes.to_str(req.query()) ?? { return 0 }
+    if query.is_empty() { return 10_000 }
+    if !query.starts_with("rows=") { return 0 }
+    std.num.parse_u64(query[5..query.len()]) ?? 0
+}
+
+priv layer Reports: streams.App needs { http.SseHub } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for feed in feeds() { b.add_stream(feed.method, feed.pattern, feed.id)? }
+        b.add_with_plan(.Get, "/reports", 8, .Worker { max_bytes: .Some(0) })?
+        b.add_with_plan(.Post, "/publish", 3, .Worker { max_bytes: .Some(4096) })?
+        b.add_with_plan(.Get, "/", 4, .Worker { max_bytes: .Some(0) })?
+        b.add_with_plan(.Get, "/download", 6, .Worker { max_bytes: .Some(0) })?
+        b.add_with_plan(.Get, "/download/sample", 9, .Worker { max_bytes: .Some(0) })?
+        b.add_with_plan(.Get, "/archive", 7, .Worker { max_bytes: .Some(0) })?
+        b.add_with_plan(.Get, "/*path", 5, .Worker { max_bytes: .Some(0) })?
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if http.unmatched_response(req) is .Some(res) { return .Reply(move res) }
+        if req.route_id == 1 {
+            let count = rows(req)
+            if count == 0 || count > 1_000_000 { return .Reply(http.Response.status(400)) }
+            return streams.stream("text/csv; charset=utf-8", count)
+        }
+        if req.route_id == 2 {
+            if req.method() == .Head {
+                return .Reply(http.Response.empty(200).with_content_type("text/event-stream"))
+            }
+            let hello = http.SseFrame { event: "ready", data: "{}" }
+            return streams.events(meta, UPDATES, [hello], streams.EventOptions { heartbeat_ms: 1000 })
+        }
+        .Reply(http.Response.status(404))
+    }
+
+    fn chunk(_meta: http.RequestMeta, cursor: streams.Cursor, mut out: std.bytes.Bytes) -> http.PullStep {
+        if cursor.offset == 0 { out.push_str("number,square\n") }
+        let start = cursor.chunks * BATCH_ROWS
+        let end = std.num.min(start + BATCH_ROWS, cursor.key)
+        for i in start..end {
+            let n = i + 1
+            out.push_str("$n,${n * n}\n")
+        }
+        if end == cursor.key { .Done } else { .More }
+    }
+}
+
+priv layer Files(site: staticfiles.Site, root: str, readers: filestream.Pool, report: html.Html): http.WorkerHandler needs { std.sys.Fs, http.SseHub } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.route_id == 3 {
+            let message = std.bytes.to_str(req.body_bytes()) ?? { return .Reply(http.Response.status(400)) }
+            let frame = http.SseFrame { event: "update", data: message }
+            let received = streams.publish(UPDATES, frame) ?? { return .Reply(http.Response.status(400)) }
+            return .Reply(http.Response.json(200, received))
+        }
+        if req.route_id == 6 {
+            // Only the application selects a logical filename and root.
+            let result = controller.download_file(req, root, "mark.svg", controller.Download {
+                filename: .Some("Eagle mark.svg"), max_bytes: 262144,
+            }) ?? http.Response.status(500)
+            return .Reply(move result)
+        }
+        if req.route_id == 9 {
+            let sample = controller.FileSection { offset: 1, length: .Some(8) }
+            let result = sample.download(req.method(), root, "mark.svg", controller.Download {
+                filename: .Some("sample.txt"), media: .Some("text/plain"), max_bytes: 8,
+            }) ?? http.Response.status(500)
+            return .Reply(move result)
+        }
+        if req.route_id == 7 {
+            let name = controller.disposition("archive.bin") ?? return .Reply(http.Response.status(500))
+            let opened = http.open_static_file(std.path.OsPath.from_str(root), "/archive.bin", req, http.FileOptions {
+                index: .None, redirect_trailing_slash: false, sniff_content_type: false,
+                cache_control: .Some("private, no-cache"),
+            })
+            return readers.send(meta, move opened, .Some(name))
+        }
+        if req.route_id == 8 { return .Reply(http.Response.html(200, report.clone())) }
+        .Reply(site.reply(req))
+    }
+}

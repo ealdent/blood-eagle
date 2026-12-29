@@ -1,0 +1,75 @@
+/// Optional cleanup for expired sessions. Collection transfers owned
+/// state to the application outside the directory lock. Queued sessions
+/// and usable sessions together never exceed the configured capacity.
+namespace pulse
+
+@derive(Copy, Eq, Show)
+pub enum IdlePolicy { Discard, Collect }
+
+/// A final snapshot of an idle session and the attached connection IDs
+/// at removal. No token or reusable access to the directory is needed.
+pub struct Expired<S> {
+    pub session: S
+    pub touched_ms: u64
+    pub peers: Vec<u64>
+}
+
+/// Caller has checked the deadline and excluded an active lease.
+priv fn remove_expired<S>(mut d: Directory<S>, key: str, policy: IdlePolicy) {
+    let removed = d.entries.remove(key)
+    if move removed is .Some(record) {
+        let Record { session, ids, touched, .. } = move record
+        d.metrics.clients -= ids.len()
+        d.metrics.sessions -= 1
+        d.metrics.expired = d.metrics.expired.wrapping_add(1)
+        if policy == .Discard { return }
+        if move session is .Some(value) {
+            d.waiting.push(Expired<S> { session: move value, touched_ms: touched, peers: move ids })
+        }
+    }
+}
+
+priv fn collect_due<S>(mut d: Directory<S>, now: u64) -> u64 {
+    let next = Expiry {}
+    let before = d.waiting.len()
+    // Map.remove fills the vacated slot from the end. Walk backwards so
+    // a replacement entry has already contributed its idle deadline.
+    let i = d.entries.len()
+    while i > 0 {
+        i -= 1
+        let record = d.entries.values_view()[i]
+        if record.session.is_none() { continue }
+        if expiry_keep(mut next, record.touched, now, d.idle_ms) { continue }
+        let key = d.entries.keys_view()[i].clone()
+        remove_expired(mut d, key, .Collect)
+    }
+    d.expiry = next
+    d.waiting.len() - before
+}
+
+/// Number of expired values already waiting. This does not run a sweep.
+pub fn Owners.pending_expired<S: std.Portable + std.Storable>(registry: Owners<S>) -> u64 {
+    registry.directory.with_mutex { d => d.waiting.len() }
+}
+
+/// Collect idle owners once, including values retained when a message
+/// arrived after expiry or another caller pruned with IdlePolicy.Collect.
+/// A callback's lease protects the owner until it returns.
+pub fn Owners.collect_expired<S: std.Portable + std.Storable>(
+    registry: Owners<S>, now_ms: u64,
+) -> Vec<Expired<S>> {
+    registry.directory.with_mutex { d =>
+        if expiry_due(d.expiry, now_ms, d.idle_ms) { let _ = collect_due(mut d, now_ms) }
+        std.mem.replace(mut d.waiting, [])
+    }
+}
+
+pub fn Registry.pending_expired<S: std.Portable + std.Storable>(registry: Registry<S>) -> u64 {
+    registry.owners.pending_expired()
+}
+
+pub fn Registry.collect_expired<S: std.Portable + std.Storable>(
+    registry: Registry<S>, now_ms: u64,
+) -> Vec<Expired<Session<S>>> {
+    registry.owners.collect_expired(now_ms)
+}

@@ -1,0 +1,158 @@
+namespace socket
+
+priv layer RecordControls(log: std.sync.Mutex<Vec<channels.WebSocketControl>>): channels.SocketHandler {
+    fn connect(_request: channels.Connect) -> Option<str> { .Some("reader") }
+    fn join(_id: u64, _identity: str, _message: channels.Message) -> channels.Join {
+        channels.Join { accept: true }
+    }
+    fn handle(_id: u64, _identity: str, _message: channels.Message) -> channels.Action { channels.Action {} }
+    fn handle_control(id: u64, event: channels.WebSocketControl, payload: [u8]) -> channels.ControlDecision {
+        assert id == 1 && payload.len() <= 125
+        std.sync.Mutex.with<Vec<channels.WebSocketControl>, ()>(log, { mut seen => seen.push(event) })
+        if payload.len() == 1 && payload[0] == 255 { .Close } else { .Keep }
+    }
+    fn leave(_id: u64, _identity: str, _topic: str) {}
+}
+
+priv fn probing() -> Options {
+    Options {
+        idle_ms: 100, poll_ms: 10, websocket_controls: true,
+        websocket_probe: .Some(Probe { after_ms: 20, timeout_ms: 10 }),
+    }
+}
+
+test "a probe requires finite intervals within idle expiry and space for a Ping" {
+    assert std.mem.size_of<ProbeState>() <= 8
+    let options = probing()
+    options.validate()?
+    for spec in [Probe { after_ms: 0 }, Probe { timeout_ms: 0 }, Probe { after_ms: 91, timeout_ms: 10 },
+        Probe { after_ms: std.u64.MAX, timeout_ms: 1 }] {
+        options.websocket_probe = .Some(spec)
+        assert (try options.validate()).err() == .Some(.InvalidTimeout)
+    }
+    options.websocket_probe = .Some(Probe { after_ms: 90, timeout_ms: 10 })
+    options.channels.queue_bytes = 6
+    options.validate()?
+    options.channels.queue_bytes = 5
+    assert (try options.validate()).err() == .Some(.InvalidLimit)
+    options.websocket_probe = .None
+    options.validate()?
+}
+
+priv fn control_policy(log: std.sync.Mutex<Vec<channels.WebSocketControl>>) {
+    provide { RecordControls(log), Access(true) } {
+        for enabled in [false, true] {
+            let server = start(Options { websocket_controls: enabled })
+            let peer = server.hub.connect(channels.Connect { target: "/", transport: .WebSocket }) ?? 0
+            assert peer == 1
+            let c = Client { fd: 1, token: 1, timer: 0, until_ms: 0 }
+            accept_socket(mut server, mut c, tick(1), peer)
+            c.rx.push_bytes(fragment(true, 9, [0,255]))
+            c.rx.push_bytes(fragment(true, 10, []))
+            c.rx.push_bytes(fragment(true, 10, [255]))
+            websocket_frames(mut server, mut c, tick(2))
+            assert c.tx.byte(0) == 138 && c.tx.byte(1) == 2 && c.tx.byte(2) == 0 && c.tx.byte(3) == 255
+            if enabled {
+                assert c.mode == .Closing && c.tx.len() == 8 && c.tx.byte(4) == 136
+                assert std.bytes.load_u16_be(c.tx.view_of(), 6) == 1008
+            } else {
+                assert c.mode == .WebSocket && c.tx.len() == 4
+                assert wake_at(c, server.options) == 60002
+            }
+            assert server.hub.queued_bytes(peer) == 0
+        }
+    }
+}
+
+test "control payloads stay private, automatic Pong still runs and the hook is optional" {
+    let log = std.sync.Mutex.new<Vec<channels.WebSocketControl>>([])
+    control_policy(log)
+    let seen = std.sync.Mutex.into_inner<Vec<channels.WebSocketControl>>(move log)
+    assert seen.len() == 3 && seen[0] == .Ping && seen[1] == .Pong && seen[2] == .Pong
+}
+
+priv fn probe_cycle(log: std.sync.Mutex<Vec<channels.WebSocketControl>>) {
+    provide { RecordControls(log), Access(true) } {
+        let server = start(probing())
+        let peer = server.hub.connect(channels.Connect { target: "/", transport: .WebSocket }) ?? 0
+        assert peer == 1
+        let c = Client { fd: 1, token: 1, timer: 0, until_ms: 0 }
+        accept_socket(mut server, mut c, tick(1), peer)
+        assert wake_at(c, server.options) == 21 && deadline(c) == 101
+        queue_probe(mut server, mut c, tick(20))
+        assert c.tx.is_empty()
+        queue_probe(mut server, mut c, tick(21))
+        queue_probe(mut server, mut c, tick(22))
+        assert c.tx.len() == 6 && c.tx.byte(0) == 137 && c.tx.byte(1) == 4
+        assert std.bytes.load_u32_be(c.tx.view_of(), 2) == 1
+        assert c.probe.waiting && wake_at(c, server.options) == 31 && deadline(c) == 31
+        c.tx.clear()
+        c.rx.push_bytes(fragment(true, 10, [0,0,0,2]))
+        c.rx.push_bytes(fragment(true, 9, [7]))
+        c.rx.push_bytes(fragment(true, 1, r#"[null,"p","phoenix","heartbeat",{}]"#))
+        websocket_frames(mut server, mut c, tick(23))
+        assert c.probe.waiting && deadline(c) == 31 && server.hub.queued_bytes(peer) > 0
+        assert c.tx.len() == 3 && c.tx.byte(0) == 138 && c.tx.byte(2) == 7
+        c.tx.clear()
+        c.rx.push_bytes(fragment(true, 10, [0,0,0,1]))
+        websocket_frames(mut server, mut c, tick(29))
+        assert !c.probe.waiting && deadline(c) == 129 && wake_at(c, server.options) == 49
+        queue_probe(mut server, mut c, tick(49))
+        assert c.tx.len() == 6 && std.bytes.load_u32_be(c.tx.view_of(), 2) == 2
+        c.rx.push_bytes(fragment(true, 10, [0,0,0,1]))
+        websocket_frames(mut server, mut c, tick(50))
+        assert c.probe.waiting && deadline(c) == 59
+    }
+}
+
+test "a pending Ping has one non-sliding timeout and only its own Pong clears it" {
+    let log = std.sync.Mutex.new<Vec<channels.WebSocketControl>>([])
+    probe_cycle(log)
+    let seen = std.sync.Mutex.into_inner<Vec<channels.WebSocketControl>>(move log)
+    assert seen.len() == 4 && seen[0] == .Pong && seen[1] == .Ping && seen[2] == .ProbeReply && seen[3] == .Pong
+}
+
+priv fn deny_controls(log: std.sync.Mutex<Vec<channels.WebSocketControl>>) {
+    provide { RecordControls(log), Access(false) } {
+        let server = start(probing())
+        server.guarded = true
+        let peer = server.hub.connect(channels.Connect { target: "/", transport: .WebSocket }) ?? 0
+        assert peer == 1
+        let c = Client { fd: 1, token: 1, timer: 0, until_ms: 0 }
+        accept_socket(mut server, mut c, tick(1), peer)
+        c.rx = fragment(true, 9, [8])
+        websocket_frames(mut server, mut c, tick(2))
+        assert c.revoked && c.mode == .Closing && c.tx.len() == 4
+        assert c.tx.byte(0) == 136 && std.bytes.load_u16_be(c.tx.view_of(), 2) == 1008
+    }
+}
+
+test "controls respect revocation, deadlines, drain and write budgets" {
+    let log = std.sync.Mutex.new<Vec<channels.WebSocketControl>>([])
+    deny_controls(log)
+    let seen = std.sync.Mutex.into_inner<Vec<channels.WebSocketControl>>(move log)
+    assert seen.is_empty()
+    provide { Accepted } {
+        let server = start(probing())
+        server.options.channels.queue_bytes = 6
+        let peer = server.hub.connect(channels.Connect { target: "/", transport: .WebSocket }) ?? 0
+        assert peer == 1
+        let c = Client { fd: 1, token: 1, timer: 0, until_ms: 0 }
+        accept_socket(mut server, mut c, tick(1), peer)
+        c.fragment_until = 10
+        assert wake_at(c, server.options) == 10
+        c.write_until = 8
+        assert wake_at(c, server.options) == 8
+        c.fragment_until = std.u64.MAX
+        c.write_until = std.u64.MAX
+        c.eof = true
+        assert wake_at(c, server.options) == 101
+        queue_probe(mut server, mut c, tick(21))
+        assert c.tx.is_empty()
+        c.eof = false
+        c.tx.push_str("a")
+        queue_probe(mut server, mut c, tick(21))
+        assert c.mode == .Closing && c.tx.len() == 5 && !c.probe.waiting
+        assert std.bytes.load_u16_be(c.tx.view_of(), 3) == 1013
+    }
+}

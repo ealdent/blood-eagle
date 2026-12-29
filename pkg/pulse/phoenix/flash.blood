@@ -1,0 +1,122 @@
+/// One short-lived notice for an authenticated owner. Only its opaque
+/// reference travels via LiveSocket or its document redirect cookie. The
+/// destination always receives the server's original value.
+namespace phxview
+
+pub const FLASH_COOKIE: str = "__phoenix_flash__"
+priv const FLASH_LIFETIME_MS: u64 = 60000
+
+priv struct Receipt<T> {
+    ticket: str
+    path: str
+    issued: u64
+    value: T
+}
+
+pub struct Flash<T> {
+    priv pending: Option<Receipt<T>>
+}
+
+pub fn Flash.new<T>() -> Flash<T> { Flash<T> { pending: .None } }
+
+/// Restrict tickets to a cookie-safe alphabet. The caller supplies a
+/// fresh unpredictable value such as 32 random bytes encoded as hex.
+priv fn valid_flash(ticket: str) -> bool {
+    if ticket.len() < 32 || ticket.len() > 256 { return false }
+    for i in 0..ticket.len() {
+        let c = ticket.byte(i)
+        if !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' ||
+            c == '-' || c == '_') { return false }
+    }
+    true
+}
+
+/// A fragment is visible on a LiveSocket join but absent from HTTP.
+/// Preserve the full query in both cases.
+priv fn flash_target(path: str) -> view str {
+    split_location(path).target
+}
+
+pub fn Flash.clear<T>(mut flash: Flash<T>) { flash.pending = .None }
+
+pub fn Flash.prune<T>(mut flash: Flash<T>, now_ms: u64) -> bool {
+    let .Some(entry) = flash.pending else { return false }
+    if now_ms >= entry.issued && now_ms - entry.issued < FLASH_LIFETIME_MS { return false }
+    flash.clear()
+    true
+}
+
+/// Prepare a notice for a native redirect. Use the same authenticated
+/// owner on both requests. A new notice supersedes any uncollected one.
+pub fn Flash.stage<T>(
+    mut flash: Flash<T>, ticket: str, move value: T, path: str, now_ms: u64,
+) fails { Error } {
+    if !valid_flash(ticket) { fail .InvalidTicket }
+    let local = html.Url.parse_local(path) ?? fail .InvalidRoute
+    if flash.pending is .Some(previous) {
+        if previous.ticket == ticket { fail .InvalidTicket }
+    }
+    flash.pending = .Some(Receipt<T> {
+        ticket: ticket.clone(), value, path: flash_target(local.into_str()).to_owned(), issued: now_ms,
+    })
+}
+
+/// Return as the entire event response. Push and replace navigate in
+/// the same live session. Redirect requests a full page over HTTP.
+pub fn Flash.redirect<T>(
+    mut flash: Flash<T>, ticket: str, move value: T, path: str, now_ms: u64,
+    how: pulse.Navigation = .Push,
+) -> std.json.Value fails { Error } {
+    let (key, options) = prepare_flash(mut flash, ticket, move value, path, now_ms, how)?
+    member(key, move options)
+}
+
+/// Decline a mount with a receipt for the destination. Validate every
+/// pending event before replacing a previously staged notice.
+pub fn Flash.redirect_join<T>(
+    mut flash: Flash<T>, ticket: str, move value: T, path: str, now_ms: u64,
+    how: pulse.Navigation = .Redirect, events: [pulse.Command] = [],
+) -> channels.Join fails { Error } {
+    let notices = join_events(events)?
+    let (key, options) = prepare_flash(mut flash, ticket, move value, path, now_ms, how)?
+    rejected_visit(key, move options, move notices)
+}
+
+/// The same one-use receipt on an unsolicited server redirect.
+pub fn Flash.push<T>(
+    mut flash: Flash<T>, ticket: str, move value: T, path: str, now_ms: u64,
+    how: pulse.Navigation = .Push,
+) -> channels.Push fails { Error } {
+    let (key, options) = prepare_flash(mut flash, ticket, move value, path, now_ms, how)?
+    channels.Push { event: move key, payload: channels.Payload.json(options) }
+}
+
+priv fn prepare_flash<T>(
+    mut flash: Flash<T>, ticket: str, move value: T, path: str, now_ms: u64, how: pulse.Navigation,
+) -> (str, std.json.Value) fails { Error } {
+    let command = pulse.Command.navigate(path, how) ?? fail .InvalidRoute
+    flash.stage(ticket, move value, command.value, now_ms)?
+    let key = if how == .Redirect { "redirect" } else { "live_redirect" }
+    (key, navigation(command, ticket)?)
+}
+
+/// Read once after authenticating the owner and authorizing the request.
+/// A wrong reference or destination does not discard the valid notice.
+pub fn Flash.take<T: std.Storable>(
+    mut flash: Flash<T>, ticket: str, path: str, now_ms: u64,
+) -> Option<T> {
+    if flash.prune(now_ms) { return .None }
+    let .Some(entry) = flash.pending else { return .None }
+    if entry.path != flash_target(path) || entry.ticket.len() != ticket.len() ||
+        !std.crypto.ct_eq(entry.ticket, ticket) { return .None }
+    let receipt = flash.pending.take()?
+    .Some(move receipt.value)
+}
+
+pub fn Flash.take_join<T: std.Storable>(
+    mut flash: Flash<T>, request: JoinRequest, now_ms: u64,
+) -> Option<T> {
+    if !request.navigating { return .None }
+    let .Some(ticket) = request.flash else { return .None }
+    flash.take(ticket, request.path, now_ms)
+}

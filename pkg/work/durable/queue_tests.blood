@@ -1,0 +1,178 @@
+namespace durable
+
+priv fn request(key: str) -> Request {
+    Request { key: key.clone(), payload: "refresh", retry_ms: 10, max_retry_ms: 15 }
+}
+
+priv fn take(mut q: Queue, now: u64, duration: u64) -> Lease needs { Journal } fails { Error } {
+    let .Ready(job) = q.poll(now, duration)? else { fail .Missing }
+    job.lease
+}
+
+test "equal due times use insertion order and only fresh submissions consume space" {
+    provide { Volatile } {
+        let q = Queue.open(2)?
+        let later = request("late")
+        later.available = 20
+        let first = q.submit(later.clone())?
+        assert q.submit(later.clone())? == first
+        later.payload = "different"
+        assert (try q.submit(move later)).err() == .Some(.Conflict)
+        let another = request("also")
+        another.available = 20
+        let second = q.submit(move another)?
+        assert (try q.submit(request("excess"))).err() == .Some(.Full)
+        q.close()
+        assert q.len()? == 2
+        assert q.next_due()? == .Some(20)
+        assert (try q.submit(request("extra"))).err() == .Some(.Closed)
+        assert q.poll(19, 100)? is .Idle
+        assert take(mut q, 20, 100)?.id == first
+        assert take(mut q, 20, 100)?.id == second
+        assert q.next_due()? == .Some(120)
+    }
+}
+
+test "lost leases, heartbeat fencing and retry exhaustion" {
+    provide { Volatile } {
+        let q = Queue.open(4)?
+        let id = q.submit(request("a"))?
+        let old = take(mut q, 1, 10)?
+        assert old == Lease { id, attempt: 1, until: 11 }
+        let longer = q.extend(old, 8, 12)?
+        assert longer.until == 20
+        assert q.next_due()? == .Some(20)
+        assert (try q.finish(old, .Complete, 9)).err() == .Some(.Stale)
+        assert (try q.finish(longer, .Complete, 20)).err() == .Some(.Stale)
+        assert q.poll(20, 10)? is .Idle
+        assert q.next_due()? == .Some(30)
+        let second = take(mut q, 30, 10)?
+        assert second.attempt == 2
+        assert (try q.extend(longer, 31, 40)).err() == .Some(.Stale)
+        assert q.finish(second, .Retry, 32)? == .Pending
+        assert q.next_due()? == .Some(47)
+        let third = take(mut q, 47, 10)?
+        assert third.attempt == 3
+        assert q.finish(third, .Retry, 55)? == .Exhausted
+        assert q.next_due()?.is_none()
+        assert q.submit(request("a"))? == id
+        assert q.prune(55, 1)? == 0
+        assert q.prune(56, 1)? == 1
+        let fresh = q.submit(request("a"))?
+        assert fresh > id
+        let now = take(mut q, 58, 10)?
+        assert (try q.finish(old, .Complete, 59)).err() == .Some(.Stale)
+        assert q.finish(now, .Complete, 60)? == .Completed
+    }
+}
+
+test "absolute deadlines bound leases and prevent a retry from outliving its input" {
+    provide { Volatile } {
+        let q = Queue.open(16)?
+        for i in 0..16 {
+            let r = request("task-$i")
+            r.deadline = 100
+            let _ = q.submit(move r)?
+        }
+        let first = take(mut q, 94, 1000)?
+        assert first.until == 100
+        assert (try q.extend(first, 95, 10)).err() == .Some(.Invalid)
+        assert q.finish(first, .Retry, 95)? == .Expired
+        let second = take(mut q, 96, 1000)?
+        assert q.cancel(second.id, 97)?
+        assert !q.cancel(second.id, 98)?
+        assert (try q.finish(second, .Complete, 99)).err() == .Some(.Stale)
+        assert q.poll(100, 10)? is .Idle
+        assert q.prune(101, 3)? == 3
+        assert q.prune(101, 16)? == 13
+        assert q.len()? == 0
+        for i in 0..16 {
+            let r = request("task-$i")
+            r.deadline = 100
+            let _ = q.submit(move r)?
+        }
+        assert q.poll(101, 50)? is .Continue
+        assert q.poll(101, 50)? is .Idle
+    }
+}
+
+test "renewing one lease repeatedly keeps storage for pending alarms bounded" {
+    provide { Volatile } {
+        let q = Queue.open(1)?
+        let _ = q.submit(request("lease"))?
+        let lease = take(mut q, 1, 10)?
+        for now in 2..256 { lease = q.extend(lease, now, 10)? }
+        assert q.schedule.len() <= 66
+        assert q.next_due()? == .Some(265)
+        assert q.finish(lease, .Discard, 256)? == .Exhausted
+    }
+}
+
+priv layer Uncertain(fail_remove: bool): Journal {
+    fn load(_limit: u64) -> Image { Image { jobs: [], last_id: 0 } }
+    fn save(_job: Job, _fresh: bool) fails { Error } {
+        if !fail_remove { fail .Storage }
+    }
+    fn remove(_ids: [u64]) fails { Error } { fail .Storage }
+}
+
+test "an uncertain commit takes the owner offline until a full reopen" {
+    provide { Uncertain(false) } {
+        let q = Queue.open(1)?
+        assert (try q.submit(request("first"))).err() == .Some(.Storage)
+        assert (try q.lookup("first")).err() == .Some(.Storage)
+        assert (try q.poll(0, 100)).err() == .Some(.Storage)
+        assert (try q.len()).err() == .Some(.Storage)
+    }
+    provide { Uncertain(true) } {
+        let q = Queue.open(1)?
+        let id = q.submit(request("task"))?
+        assert q.cancel(id, 10)?
+        assert (try q.prune(100, 10)).err() == .Some(.Storage)
+        assert (try q.submit(request("task"))).err() == .Some(.Storage)
+        assert (try q.next_due()).err() == .Some(.Storage)
+    }
+}
+
+priv layer Broken(mode: u64): Journal {
+    fn load(_limit: u64) -> Image {
+        let job = Job { id: 1, request: request("first"), at: 0 }
+        let second = job.clone()
+        second.id = 2
+        if mode == 0 { return Image { last_id: 0, jobs: [job] } }
+        if mode == 1 { return Image { last_id: 2, jobs: [job, second] } }
+        job.state = .Running
+        Image { last_id: 1, jobs: [job] }
+    }
+    fn save(_job: Job, _fresh: bool) {}
+    fn remove(_ids: [u64]) {}
+}
+
+test "reject duplicate keys and impossible journal states" {
+    for i in 0..3 {
+        provide { Broken(i) } {
+            assert (try Queue.open(2)).err() == .Some(.Storage)
+        }
+    }
+}
+
+priv fn send(owner: Owner) -> u64 needs { Journal } {
+    owner.submit(request("same")) ?? 0
+}
+
+@timeout(ms: 5000)
+test "simultaneous submissions share one ID" {
+    provide { Volatile, std.tasks.PoolTasks } {
+        let owner = Owner.open(1)?
+        defer owner.release()
+        scope {
+            let a = fork { send(owner) }
+            let b = fork { send(owner) }
+            assert std.tasks.Task.join_ok<u64>(move a) == 1
+            assert std.tasks.Task.join_ok<u64>(move b) == 1
+        }
+        owner.close()
+        assert send(owner) == 1
+        assert (try owner.submit(request("other"))).err() == .Some(.Closed)
+    }
+}

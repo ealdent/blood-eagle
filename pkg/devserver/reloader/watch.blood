@@ -1,0 +1,184 @@
+namespace reloader
+
+@derive(Copy)
+pub struct Config {
+    pub poll_ms: u64 = 200
+    pub settle_ms: u64 = 150
+    pub start_ms: u64 = 500
+    pub drain_ms: u64 = 5000
+}
+
+priv fn validate(name: str, config: Config) fails { Error } {
+    if name.is_empty() || name.len() > 128 || config.poll_ms < 20 || config.poll_ms > 60000 ||
+       config.settle_ms > 60000 || config.start_ms == 0 || config.start_ms > 10000 ||
+       config.drain_ms == 0 || config.drain_ms > 120000 { fail Error.Configuration }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' { continue }
+        if i == 0 || c < '0' || c > '9' { fail Error.Configuration }
+    }
+}
+
+priv fn start(mut active: Active, path: str, config: Config, check: Option<Readiness>,
+    signals: std.sys.SignalWatcher, mut running: Vec<Running>, watchers: [Watcher]) -> Launch needs {
+    std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals,
+} fails { std.sys.IoError } {
+    let server = spawn(path, ["serve"]) ?? {
+        std.sys.Stdio.eprintln("eagle: could not start $path")
+        return .Failed
+    }
+    let status = server.wait_within(config.start_ms * 1000000) ?? {
+        server.abort()
+        std.sys.Stdio.eprintln("eagle: could not monitor $path")
+        return .Failed
+    }
+    if status.is_some() {
+        std.sys.Stdio.eprintln("eagle: application exited during startup")
+        let _ = server.close_exit() ?? return .Failed
+        return .Failed
+    }
+    let id = server.pid()
+    install(mut active, move server)
+    if check is .Some(probe) {
+        let result = confirm(probe, mut active, signals, mut running, watchers)?
+        if result != .Ready {
+            stop(mut active, config.drain_ms)
+            return result
+        }
+    }
+    active.path = path.clone()
+    std.sys.Stdio.eprintln("eagle: serving with process $id")
+    .Ready
+}
+
+priv fn replace_server(mut active: Active, next: str, config: Config, check: Option<Readiness>,
+    signals: std.sys.SignalWatcher, mut running: Vec<Running>, watchers: [Watcher]) -> Launch needs {
+    std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals,
+} fails { std.sys.IoError } {
+    let old = active.path.clone()
+    stop(mut active, config.drain_ms)
+    let result = start(mut active, next, config, check, signals, mut running, watchers)?
+    if result != .Failed { return result }
+    if !old.is_empty() {
+        std.sys.Stdio.eprintln("eagle: restarting previous build")
+        let rollback = start(mut active, old, config, check, signals, mut running, watchers)?
+        if rollback != .Failed { return rollback }
+    }
+    std.sys.Stdio.eprintln("eagle: server down, waiting for a source change")
+    .Failed
+}
+
+/// Only serving signals a new application generation. Progress also
+/// reports failures and superseded builds without requesting a reload.
+pub service Changes {
+    fn serving(restored: bool)
+    fn check() fails { std.sys.IoError }
+    fn diagnostics() -> bool { false }
+    fn progress(_event: Progress) {}
+}
+
+pub layer Changes.Quiet: Changes {
+    fn serving(_restored: bool) {}
+    fn check() fails { std.sys.IoError } {}
+}
+
+/// Monitor one Blood application in the working directory. Give every
+/// generation a different path from the executable currently in use.
+pub fn run(name: str, config: Config = Config {}, watchers: Vec<Watcher> = [],
+    check: Option<Readiness> = .None) needs {
+    std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio
+} fails { Error, std.sys.IoError } {
+    if std.os.target() is .Windows || std.os.target() is .Wasm { fail Error.Unsupported }
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    provide { Changes.Quiet } { run_on_signals(name, signals, config, watchers, check)? }
+}
+
+/// Open the interrupt and termination watcher before starting other tasks.
+/// Its owner closes it when the session and any companion listeners end.
+pub fn run_on_signals(name: str, signals: std.sys.SignalWatcher, config: Config = Config {},
+    watchers: Vec<Watcher> = [], check: Option<Readiness> = .None) needs {
+    Changes, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio
+} fails { Error, std.sys.IoError } {
+    validate(name, config)?
+    validate_watchers(watchers)?
+    if check is .Some(probe) { probe.validate()? }
+    if std.os.target() is .Windows || std.os.target() is .Wasm { fail Error.Unsupported }
+    let watcher = Sources.new(".")?
+    std.sys.Fs.make_dir_all("build")?
+    let root = "./build/.eagle-watch-${std.sys.Process.pid()}"
+    std.sys.Fs.create_dir_mode(root, 448u32)?
+    defer std.sys.Fs.remove_tree(root) ?? ()
+    let entry = "$name.main"
+    let active = Active {}
+    let running = Vec.new_linear<Running>()
+    for _ in 0..watchers.len() { running.push_linear(Running {}) }
+    defer finish_session(move active, move running, config.drain_ms)
+    let pending = true
+    let ready = 0u64
+    let attempt = 0u64
+    std.sys.Stdio.eprintln("eagle: watching Blood sources, eagle.json and package.lock")
+    loop {
+        Changes.check()?
+        tick(mut running, watchers)
+        if reap(mut active)? {
+            std.sys.Stdio.eprintln("eagle: server exited, waiting for a source change")
+            active.path = ""
+            Changes.progress(Progress { phase: .Exited, attempt })
+        }
+        if pending && std.sys.Clock.now() >= ready {
+            let output = if active.path == "$root/a" { "$root/b" } else { "$root/a" }
+            attempt = attempt.saturating_add(1)
+            Changes.progress(Progress { phase: .Compiling, attempt, serving: active.child.is_some() })
+            let reader = Scanner {}
+            let status = build(entry, output, signals, mut running, watchers, Changes.diagnostics(), mut reader)?
+            if status == .Interrupted { return }
+            pending = watcher.poll()?
+            if pending {
+                Changes.progress(Progress { phase: .Superseded, attempt, serving: active.child.is_some() })
+                std.sys.Stdio.eprintln("eagle: sources changed during build, discarding stale output")
+                ready = std.sys.Clock.now() + config.settle_ms * 1000000
+            } else if status == .Success {
+                Changes.progress(Progress { phase: .Starting, attempt })
+                let result = replace_server(mut active, output, config, check, signals, mut running, watchers)?
+                if result == .Interrupted { return }
+                if result == .Ready {
+                    let restored = active.path != output
+                    let phase: Phase = if restored { .Restored } else { .Serving }
+                    Changes.progress(Progress { phase, attempt, serving: true })
+                    Changes.serving(restored)
+                } else {
+                    Changes.progress(Progress { phase: .StartupFailed, attempt })
+                }
+            } else {
+                if reap(mut active)? { active.path = "" }
+                Changes.progress(Progress {
+                    phase: .BuildFailed, attempt, serving: active.child.is_some(), location: reader.found,
+                })
+                if active.child.is_none() {
+                    std.sys.Stdio.eprintln("eagle: build failed, waiting for a source change")
+                } else {
+                    std.sys.Stdio.eprintln("eagle: build failed, keeping the running server")
+                }
+            }
+        }
+        // Keep child polling independent from a slow source scan interval.
+        let wait_ns = config.poll_ms * 1000000
+        if watchers.is_empty() {
+            if std.sys.Signals.wait(signals, .Some(wait_ns))?.is_some() { return }
+        } else {
+            let ready_at = std.sys.Clock.now() + wait_ns
+            loop {
+                tick(mut running, watchers)
+                let now = std.sys.Clock.now()
+                if now >= ready_at { break }
+                let delay = std.num.min(ready_at - now, 50000000u64)
+                if std.sys.Signals.wait(signals, .Some(delay))?.is_some() { return }
+            }
+        }
+        if watcher.poll()? {
+            ready = std.sys.Clock.now() + config.settle_ms * 1000000
+            pending = true
+        }
+    }
+}

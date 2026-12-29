@@ -1,0 +1,151 @@
+namespace routes
+
+/// A route checked against its own router. The path remains encoded while
+/// each parent checks its mount. Service-generated query bytes travel
+/// with it. Additional query fields and a fragment are appended last.
+pub struct Destination {
+    priv method: http.Method,
+    priv target: str,
+    // Includes the leading '?' when supplied by Links.from_target.
+    priv query_bytes: u64 = 0,
+}
+
+/// Check the pair once at construction, including a scope that has mounted
+/// an already forwarded table. A plain catch-all cannot serve as a mount.
+@budget(max_heap_allocs: 0)
+priv fn forwarding_pair(route: Route, table: [Route], slots: Index) -> bool {
+    if route.forward_prefix.is_empty() || route.pattern != route.forward_prefix || route.id == std.u32.MAX {
+        return false
+    }
+    let i = slots.find(route.id + 1) ?? return false
+    // For a virtual host, the global ID index stores the selected
+    // declaration's local slot. A neighboring ID may belong to another host.
+    if i >= table.len() || table[i].id != route.id + 1 { return false }
+    let rest = table[i]
+    if rest.forward_prefix != route.pattern || rest.method != route.method || rest.handler != route.handler {
+        return false
+    }
+    if route.pattern == "/" { return rest.pattern == "/*rest" }
+    rest.pattern.starts_with(route.pattern) && rest.pattern[route.pattern.len()..] == "/*rest"
+}
+
+pub fn Links.destination(
+    urls: Links, id: u32, params: Vec<(str, str)> = [],
+) -> Destination fails { LinkError } {
+    let i = urls.slots.find(id) ?? fail .UnknownRoute { id }
+    let item = urls.templates[i]
+    let target = interpolate(item, id, params)?
+    verify_target(urls.router, item.method, id, target)?
+    Destination { method: item.method, target }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn mount_slot(urls: Links, first_id: u32, method: http.Method) -> Option<(u32, u64)> {
+    if first_id.to_u64() + 2 * FORWARD_METHODS.len() > std.u32.MAX.to_u64() { return .None }
+    for i in 0..FORWARD_METHODS.len() {
+        if FORWARD_METHODS[i] != method { continue }
+        let id = first_id + (2 * i).to_u32()
+        if urls.slots.find(id) is .Some(slot) {
+            let item = urls.templates[slot]
+            if item.method == method && item.forward { return .Some((id, slot)) }
+        }
+        break
+    }
+    if method == .Head && urls.slots.find(first_id) is .Some(slot) {
+        let item = urls.templates[slot]
+        if item.method == .Get && item.forward { return .Some((first_id, slot)) }
+    }
+    .None
+}
+
+/// Use the same first_id that was supplied to Scope.forward. Resolve the
+/// entire path in the parent, including the child's encoded segments. A
+/// higher-priority sibling fails the check with a shadowing error.
+pub fn Links.forward(
+    urls: Links, first_id: u32, prefix_params: [(str, str)], move child: Destination,
+) -> Destination fails { LinkError } {
+    mount_path(urls, first_id, prefix_params, move child, "", 0)?
+}
+
+// A captured mount may be reused for a different output method. Make
+// sure the selected method pair actually belongs to the same prefix.
+@budget(max_heap_allocs: 0)
+priv fn checked_mount(
+    urls: Links, first_id: u32, method: http.Method, prepared: Option<view Mount>,
+) -> (u32, u64) fails { LinkError } {
+    let (id, index) = mount_slot(urls, first_id, method) ?? fail .UnknownRoute { id: first_id }
+    if prepared is .Some(mount) {
+        if urls.templates[index].pattern != urls.templates[mount.slot].pattern { fail .UnknownRoute { id: first_id } }
+    }
+    (id, index)
+}
+
+priv fn mount_path(
+    urls: Links, first_id: u32, prefix_params: [(str, str)], move child: Destination, origin: str, extra: u64,
+    prepared: Option<view Mount> = .None,
+) -> Destination fails { LinkError } {
+    let (id, index) = checked_mount(urls, first_id, child.method, prepared)?
+    let item = urls.templates[index]
+    // "/?tab=one" selects the bare mount. Remove only the child slash.
+    let root = child.target.len() == child.query_bytes + 1
+    let target = if item.pattern == "/" && !root {
+        if !prefix_params.is_empty() { fail .ExtraParam { id } }
+        if origin.is_empty() { move child.target } else {
+            let path = std.text.with_capacity(origin.len() + child.target.len() + extra)
+            path.push(origin)
+            path.push(child.target)
+            path
+        }
+    } else {
+        let start = if root { 1u64 } else { 0u64 }
+        let reserve = extra + child.target.len() - start
+        let path = if prepared is .Some(mount) {
+            let out = std.text.with_capacity(origin.len() + mount.text.len() + reserve)
+            if !origin.is_empty() { out.push(origin) }
+            out.push(mount.text)
+            out
+        } else {
+            interpolate(item, id, prefix_params, reserve, origin)?
+        }
+        path.push(child.target[start..])
+        path
+    }
+    let expected = if root { id } else { id + 1 }
+    verify_target(urls.router, child.method, expected, target[origin.len()..])?
+    Destination { method: child.method, target, query_bytes: child.query_bytes }
+}
+
+pub fn Destination.path(
+    move destination: Destination, query: Vec<(str, str)> = [], fragment: str = "", via: Publication = .Local,
+) -> str {
+    let existing = destination.query_bytes
+    let path = publish(move destination, via, trailer_space(query, fragment))
+    finish_path(move path, query, fragment, existing)
+}
+
+pub fn Destination.path_with<Q: http.Query>(
+    move destination: Destination, query: Q, fragment: str = "", via: Publication = .Local,
+) -> str {
+    let existing = destination.query_bytes
+    finish_query<Q>(publish(move destination, via, 16), query, fragment, existing)
+}
+
+/// The origin and the outer router come from the same configured binding.
+pub fn HostedLinks.forward_url(
+    urls: HostedLinks, name: str, first_id: u32, prefix_params: [(str, str)], move child: Destination,
+    query: Vec<(str, str)> = [], fragment: str = "",
+) -> str fails { OriginError, LinkError } {
+    let site = urls.origins.get_view_str(name) ?? fail OriginError.UnknownName
+    let mounted = mount_path(urls.tables[site.slot], first_id, prefix_params, move child, site.base.text,
+        trailer_space(query, fragment))?
+    mounted.path(query, fragment)
+}
+
+pub fn HostedLinks.forward_url_with<Q: http.Query>(
+    urls: HostedLinks, name: str, first_id: u32, prefix_params: [(str, str)], move child: Destination,
+    query: Q, fragment: str = "",
+) -> str fails { OriginError, LinkError } {
+    let site = urls.origins.get_view_str(name) ?? fail OriginError.UnknownName
+    let mounted = mount_path(urls.tables[site.slot], first_id, prefix_params, move child, site.base.text, 16)?
+    mounted.path_with<Q>(query, fragment)
+}

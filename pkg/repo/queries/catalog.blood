@@ -1,0 +1,113 @@
+/// Allowlisted filters, stable ordering and keyset pagination over Blood SQL tables.
+namespace queries
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Kind { Integer, Text, Real, Boolean }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Op { Equal, Different, Above, AtLeast, Below, AtMost, AnyOf, Missing, Present }
+
+/// The public name is independent of the underlying column. An empty column
+/// means use the public name. Omitted permissions grant no operations.
+@derive(Eq, Show, std.Json)
+pub struct Field {
+    pub name: str,
+    pub kind: Kind,
+    pub column: str = "",
+    pub sortable: bool = false,
+    pub allow: Vec<Op> = [],
+    pub groupable: bool = false,
+    pub aggregates: Vec<Aggregate> = [],
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Limits {
+    pub rows: u64 = 100,
+    pub filters: u64 = 16,
+    pub values: u64 = 128,
+    pub bytes: u64 = 4096,
+    /// Includes the deterministic primary key tie breaker.
+    pub keys: u64 = 4,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidLimits, InvalidField, UnknownColumn, DuplicateField, MissingKey,
+    EmptyScope, InvalidScope, TooManyFilters, TooManyValues, InvalidSize,
+    UnknownField, Denied, InvalidValue, InvalidOrder, InvalidCursor, InvalidAggregate, InvalidOutput,
+}
+
+priv struct Column {
+    rule: Field,
+    column: str,
+    nullable: bool,
+    key: bool,
+}
+
+/// Build once from application-owned metadata. Exposing query operations
+/// never changes the columns decoded into the application's row type.
+pub struct Source {
+    priv table: sql.Query,
+    priv table_name: str,
+    priv projection: sql.Query,
+    priv columns: Vec<Column>,
+    priv index: Map<str, u64>,
+    priv key: u64,
+    priv limits: Limits,
+}
+
+priv fn validate(limits: Limits) fails { Error } {
+    if limits.rows == 0 || limits.rows > 10000 || limits.filters > 128 || limits.values > 500 ||
+        limits.bytes > 1048576 || limits.keys == 0 || limits.keys > 8 { fail Error.InvalidLimits }
+}
+
+priv fn describe(definitions: [sql.ColumnDef], field: Field) -> Column fails { Error } {
+    if field.name.is_empty() || field.name.len() > 128 { fail Error.InvalidField }
+    check_aggregates(field)?
+    let name = if field.column.is_empty() { field.name.clone() } else { field.column.clone() }
+    for def in definitions {
+        if def.name == name {
+            if def.primary_key && (!field.sortable || def.nullable) { fail Error.MissingKey }
+            return Column { rule: field.clone(), column: name, nullable: def.nullable, key: def.primary_key }
+        }
+    }
+    fail Error.UnknownColumn
+}
+
+pub fn source<T: sql.Table>(fields: [Field], limits: Limits = Limits {}) -> Source fails { Error } {
+    validate(limits)?
+    let defs = T.column_defs()
+    let columns: Vec<Column> = []
+    let index: Map<str, u64> = Map.new()
+    let key: Option<u64> = .None
+    for field in fields {
+        if index.lookup(field.name).is_some() { fail Error.DuplicateField }
+        let col = describe(defs, field)?
+        for prior in columns {
+            if prior.column == col.column { fail Error.DuplicateField }
+        }
+        if col.key { key = .Some(columns.len()) }
+        index.insert(field.name.clone(), columns.len())
+        columns.push(move col)
+    }
+    Source {
+        table: T.table(), table_name: T.table_name(), projection: T.cols(), columns, index, limits,
+        key: key ?? fail Error.MissingKey,
+    }
+}
+
+/// Explicit opt-in for a table whose rows all have the same visibility.
+pub fn unrestricted() -> sql.Query { sql"1 = 1" }
+
+pub fn Source.fields(source: Source) -> Vec<Field> {
+    let result: Vec<Field> = []
+    for col in source.columns { result.push(col.rule.clone()) }
+    result
+}
+
+pub fn Source.limits(source: Source) -> Limits { source.limits }
+
+priv fn position(source: Source, field: str) -> u64 fails { Error } {
+    if field.len() > 128 { fail Error.UnknownField }
+    source.index.lookup(field) ?? fail Error.UnknownField
+}

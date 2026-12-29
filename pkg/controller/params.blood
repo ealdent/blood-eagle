@@ -1,0 +1,243 @@
+namespace controller
+
+/// Query and body fields stay separate. Duplicate values remain visible to
+/// callers. Explicitly choose one, many or an optional value.
+pub struct Params {
+    pub pairs: Vec<(str, str)> = [],
+}
+
+@derive(Copy)
+pub struct Limits {
+    pub bytes: u64 = 65536,
+    pub fields: u64 = 256,
+    pub name_bytes: u64 = 256,
+    pub files: u64 = 8,
+    pub header_bytes: u64 = 4096,
+    /// Per multipart file and field, in addition to the aggregate bytes cap.
+    pub file_bytes: u64 = std.u64.MAX,
+    pub field_bytes: u64 = std.u64.MAX,
+}
+
+priv fn add_field(mut params: Params, name: str, move value: str, limits: Limits) fails { Error } {
+    if name.is_empty() { fail Error.BadInput }
+    if name.len() > limits.name_bytes || params.pairs.len() >= limits.fields { fail Error.TooLarge }
+    params.pairs.push((name.clone(), value))
+}
+
+/// Empty slots still count towards the raw field bound. When limits
+/// allow decoding, report a malformed escape anywhere before inspecting
+/// names. A duplicate selector matters only after all fields are valid.
+priv fn decode(
+    raw: str, limits: Limits, mut output: Params, select: Option<view str>, scalar_only: bool = false,
+) -> Option<str> fails { Error } {
+    if raw.len() > limits.bytes { fail Error.TooLarge }
+    let separators = std.bytes.count_byte(raw, '&')
+    if separators > 0 && separators >= limits.fields { fail Error.TooLarge }
+    let first: Option<Error> = .None
+    let found: Option<str> = .None
+    let duplicate = false
+    let at = 0u64
+    while at < raw.len() {
+        let pair = try { std.url.next_param(raw, mut at)? } catch {
+            std.NotFound => break,
+            std.Malformed => fail Error.BadInput,
+        }
+        if first.is_some() { continue }
+        if limits.fields == 0 { first = .Some(.TooLarge) }
+        else if pair.key.is_empty() { first = .Some(.BadInput) }
+        else if pair.key.len() > limits.name_bytes { first = .Some(.TooLarge) }
+        else if select is .Some(key) {
+            if pair.key != key {
+                if scalar_only && pair.key.len() > key.len() && pair.key.byte(key.len()) == '[' && pair.key.starts_with(key) {
+                    first = .Some(.BadInput)
+                }
+                continue
+            }
+            if found.is_some() { duplicate = true }
+            else { found = .Some(move pair.value) }
+        } else {
+            // Bound the hint even when most slots are empty. Allocate only
+            // after the first valid pair and avoid growing a four-item vector.
+            if output.pairs.is_empty() && separators >= 4 {
+                output.pairs.reserve(std.num.min(separators + 1, 64u64))
+            }
+            output.pairs.push((move pair.key, move pair.value))
+        }
+    }
+    if first is .Some(reason) { fail reason }
+    if duplicate { fail Error.Duplicate }
+    move found
+}
+
+pub fn parse(raw: str, limits: Limits = Limits {}) -> Params fails { Error } {
+    let result = Params {}
+    let _ = decode(raw, limits, mut result, .None)?
+    move result
+}
+
+pub fn Params.optional(params: Params, key: str) -> Option<str> fails { Error } {
+    let found: Option<str> = .None
+    for (k, value) in params.pairs {
+        if k == key {
+            if found.is_some() { fail Error.Duplicate }
+            found = .Some(value.clone())
+        }
+    }
+    found
+}
+
+pub fn Params.require(params: Params, key: str) -> str fails { Error } {
+    params.optional(key)? ?? fail Error.Missing
+}
+
+pub fn Params.all(params: Params, key: str) -> Vec<str> {
+    let values: Vec<str> = []
+    for (k, value) in params.pairs {
+        if k == key { values.push(value.clone()) }
+    }
+    values
+}
+
+/// Strip exactly one HTML form namespace. Deeper fields keep their brackets.
+pub fn Params.nested(params: Params, group: str) -> Params {
+    let out = Params {}
+    let prefix = "$group["
+    for (key, value) in params.pairs {
+        if !key.starts_with(prefix) || !key.ends_with("]") { continue }
+        let close = key.find("]") ?? continue
+        if close <= prefix.len() { continue }
+        let name: str = key[prefix.len()..close].clone()
+        if close + 1 < key.len() {
+            let bytes: [u8] = key
+            if bytes[close + 1] != '[' { continue }
+            name.push(key[close + 1..key.len()])
+        }
+        out.pairs.push((name, value.clone()))
+    }
+    out
+}
+
+/// Treat blank optional fields as absent. Keep nonblank values unchanged.
+pub fn Params.scrub(params: Params, key: str) -> Option<str> fails { Error } {
+    let .Some(text) = params.optional(key)? else { return .None }
+    if text.trim().is_empty() { .None } else { .Some(text) }
+}
+
+pub fn query(req: http.Request, limits: Limits = Limits {}) -> Params fails { Error } {
+    parse(std.bytes.to_str(req.query()) ?? fail Error.BadInput, limits)?
+}
+
+priv fn media_type(req: http.Request) -> str {
+    let header = req.header("Content-Type") ?? ""
+    let end = header.find(";") ?? header.len()
+    std.text.ascii_lower_str(header[0..end].trim())
+}
+
+// The older form, JSON and merged readers take the first UTF-8 header.
+// Body-only writes require a single bounded Content-Type. All readers
+// can compare its media type without allocating a lowercased copy.
+priv fn body_header(req: http.Request, limits: Limits, strict: bool) -> [u8] from { req } fails { Error } {
+    if !strict {
+        let first = http.header(req.rx.view_of(), req.head, "Content-Type") ?? fail Error.Unsupported
+        return header_bytes(req, first) ?? fail Error.Unsupported
+    }
+    let lines = header_lines(req, "Content-Type", limits.header_bytes)? ?? fail Error.Unsupported
+    let raw = header_bytes(req, lines.first)?
+    if lines.second.is_some() { fail Error.Duplicate }
+    raw
+}
+
+priv fn media_name(header: [u8]) -> [u8] from { header } {
+    let end = std.bytes.find_byte(header, 0, header.len(), ';')
+    trim_media(header[0..end])
+}
+
+priv fn json_media(media: [u8], strict: bool) -> bool {
+    if same_media(media, "application/json") { return true }
+    let start = "application/".len()
+    let size = "+json".len()
+    if media.len() < start || !same_media(media[0..start], "application/") ||
+        !same_media(media[media.len() - size..], "+json") { return false }
+    if !strict { return true }
+    // A comma-joined list is not a JSON subtype even if its last member
+    // happens to end in +json.
+    if media.len() <= start + size { return false }
+    for byte in media[start..] { if !http.is_tchar(byte) { return false } }
+    true
+}
+
+pub fn form(req: http.Request, limits: Limits = Limits {}) -> Params fails { Error } {
+    let header = body_header(req, limits, false)?
+    if !same_media(media_name(header), "application/x-www-form-urlencoded") { fail Error.Unsupported }
+    decoded_form(req, limits)?
+}
+
+priv fn decoded_form(req: http.Request, limits: Limits) -> Params fails { Error } {
+    if req.body_bytes().len() > limits.bytes { fail Error.TooLarge }
+    parse(std.bytes.to_str(req.body_bytes()) ?? fail Error.BadInput, limits)?
+}
+
+pub fn json_body<T: std.Json>(req: http.Request, max_bytes: u64 = 65536) -> T fails { Error } {
+    let header = body_header(req, Limits {}, false)?
+    if !json_media(media_name(header), false) { fail Error.Unsupported }
+    decoded_json<T>(req, max_bytes)?
+}
+
+priv fn decoded_json<T: std.Json>(req: http.Request, max_bytes: u64) -> T fails { Error } {
+    if req.body_bytes().len() > max_bytes { fail Error.TooLarge }
+    req.json<T>() ?? fail Error.BadInput
+}
+
+/// Return a single scalar while validating the entire query, including
+/// the names and escapes of unrelated fields. For several keys use query.
+pub fn query_field(req: http.Request, key: str, limits: Limits = Limits {}) -> Option<str> fails { Error } {
+    let raw = std.bytes.to_str(req.query()) ?? fail Error.BadInput
+    let ignored = Params {}
+    decode(raw, limits, mut ignored, Option<view str>.Some(key[..]))?
+}
+
+priv fn accept_query(policy: AcceptPolicy, req: http.Request, formats: [Format], requested: Option<str>)
+    -> Format fails { Error } {
+    if requested.is_some() { return policy.negotiate("", formats, requested)? }
+    let lines = header_lines(req, "Accept", 8192)? ?? return built_in(policy, b"", formats)?
+    if lines.second.is_none() {
+        return built_in(policy, header_bytes(req, lines.first)?, formats)?
+    }
+    let header = header_text(lines, req, "Accept", 8192, true)?
+    built_in(policy, header, formats)?
+}
+
+/// Read the request's query at the usual limits and then its Accept lines.
+pub fn AcceptPolicy.accepts(policy: AcceptPolicy, req: http.Request, formats: [Format]) -> Format fails { Error } {
+    accept_query(policy, req, formats, query_field(req, "_format")?)?
+}
+
+pub fn AcceptPolicy.accepts_query(
+    policy: AcceptPolicy, req: http.Request, formats: [Format], params: Params,
+) -> Format fails { Error } {
+    accept_query(policy, req, formats, params.optional("_format")?)?
+}
+
+pub fn AcceptPolicy.accepts_params(
+    policy: AcceptPolicy, req: http.Request, formats: [Format], inputs: ActionParams,
+) -> Format fails { Error } {
+    accept_query(policy, req, formats, action_format(inputs)?)?
+}
+
+/// Use the previously decoded query with the request's Accept header.
+pub fn Params.accepts(params: Params, req: http.Request, formats: [Format]) -> Format fails { Error } {
+    let policy = AcceptPolicy.ServerOrder
+    policy.accepts_query(req, formats, params)?
+}
+
+pub fn accepts(req: http.Request, formats: [Format]) -> Format fails { Error } {
+    let policy = AcceptPolicy.ServerOrder
+    policy.accepts(req, formats)?
+}
+
+/// A POST controller may delegate to an update/delete action. The router has
+/// already selected the POST route. A query parameter never changes the verb.
+pub fn method(verb: http.Method, fields: Params) -> http.Method fails { Error } {
+    if verb != .Post { return verb }
+    posted_method(fields.optional("_method")?)?
+}

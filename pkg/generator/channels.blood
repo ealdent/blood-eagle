@@ -1,0 +1,217 @@
+namespace generator
+
+priv fn socket_feature(kind: str) -> bool {
+    kind == "socket" || kind == "channel" || kind == "presence"
+}
+
+priv fn socket_request(kind: str, args: [str]) -> Feature fails { Error } {
+    if args.len > 1 { fail reject("expected a single socket or channel name") }
+    let model = if args.len == 1 { args[0].clone() }
+        else if kind == "socket" { "User" }
+        else if kind == "presence" { "Room" }
+        else { fail reject("gen.channel requires a channel name") }
+    Feature { kind: kind.clone(), model }
+}
+
+/// New sockets preserve the endpoint's inline route policy. An older
+/// ledger still describes the worker-only adapter until explicitly changed.
+priv fn routed_socket(p: Project) -> bool {
+    if explicit_lane(p) || p.max_worker_delay_ms.is_some() || contains_kind(p, "https")
+        || contains_kind(p, "socket_vitals") || contains_kind(p, "socket_logger") || linked_web(p) { return true }
+    for item in p.features {
+        if item.kind == "socket" { return item.options.contains("routed") }
+    }
+    false
+}
+
+priv fn new_socket(runtime: u64, move socket: Feature) -> Feature {
+    let options: Vec<str> = []
+    if runtime != 0 { options.push("routed") }
+    for name in socket.options {
+        options.push(name.clone())
+        if name == "scope" {
+            options.push("session_reads")
+            options.push("session_grants")
+        }
+    }
+    socket.options = move options
+    move socket
+}
+
+priv fn append_socket(mut next: Project, f: Feature) {
+    // Enable the first worker pool on an existing declaration without
+    // rewriting any application-owned handler or shifting route IDs.
+    if f.options.contains("worker") && !channel_workers(next) && f.context.is_empty() &&
+        f.fields.is_empty() && f.plural.is_empty() {
+        for i in 0..next.features.len() {
+            if next.features[i].kind == f.kind && next.features[i].model == f.model {
+                next.features[i].options.push("worker")
+                next.features[i].options.push("limits")
+                return
+            }
+        }
+    }
+    if f.kind != "socket" && !contains_kind(next, "socket") {
+        let socket = Feature { kind: "socket", model: "User", options: if requested_scope(f) { ["scope"] } else { [] } }
+        next.features.push(new_socket(next.runtime, move socket))
+    }
+    if f.kind == "presence" && by_model(next, "channel", f.model).is_none() {
+        next.features.push(Feature { kind: "channel", model: f.model.clone() })
+    }
+    let feature = if f.kind == "socket" { new_socket(next.runtime, f.clone()) } else { f.clone() }
+    if feature.kind != "socket" {
+        feature.options = if f.options.contains("worker") { ["worker"] } else { [] }
+    }
+    if f.options.contains("worker") && !channel_workers(next) { feature.options.push("limits") }
+    next.features.push(move feature)
+}
+
+priv fn validate_socket(previous: Project, f: Feature) fails { Error } {
+    let expected = Feature { kind: f.kind.clone(), model: f.model.clone() }
+    if mount_request(f) { expected.options.push("mounts") }
+    if f.kind == "socket" && f.options.contains("routed") { expected.options.push("routed") }
+    if f.kind == "socket" && requested_scope(f) {
+        if !contains_kind(previous, "auth") { fail reject("scoped sockets need authentication") }
+        expected.options.push("scope")
+        if f.options.contains("session_reads") {
+            expected.options.push("session_reads")
+            if f.options.contains("session_grants") { expected.options.push("session_grants") }
+        }
+    }
+    if f.options.contains("worker") {
+        expected.options.push("worker")
+        if f.options.contains("limits") { expected.options.push("limits") }
+    }
+    if f != expected || !allowed_type(f.model) { fail reject("expected an UpperCamelCase socket or channel name") }
+    if f.kind == "socket" && contains_kind(previous, "socket") { fail reject("the application already has a socket") }
+    if f.kind != "socket" && !contains_kind(previous, "socket") { fail reject("a channel needs a socket") }
+    if f.kind == "presence" && by_model(previous, "channel", f.model).is_none() {
+        fail reject("presence needs a matching channel")
+    }
+    for other in previous.features {
+        if f.kind == other.kind && snake(f.model) == snake(other.model) { fail reject("duplicate ${f.kind}") }
+    }
+}
+
+priv fn add_socket(mut plan: Plan, p: Project, f: Feature) {
+    if scoped_socket(p) {
+        let key = snake(f.model)
+        plan.create(p.file("${key}_socket.blood"), guarded_source(p, f))
+        plan.create(p.file("${key}_socket_tests.blood"), guarded_test(p, f))
+        return
+    }
+    let source = r#"namespace @app@
+
+priv fn socket_label(text: str) -> bool {
+    if text.is_empty() || text.len() > 40 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' {
+            continue
+        }
+        return false
+    }
+    true
+}
+
+/// Public development rooms only. The display name is supplied by the
+/// client. Verify an application session here before exposing private data.
+priv fn @key@_socket_connect(req: channels.Connect) -> Option<str> {
+    let pos = req.target.find("?") ?? return .None
+    let pairs = http.parse_query_pairs(req.target[pos + 1..req.target.len()]) ?? return .None
+    let name: Option<str> = .None
+    for (key, value) in pairs {
+        if key != "name" { continue }
+        if name.is_some() || !socket_label(value) { return .None }
+        name = .Some(value.clone())
+    }
+    name
+}
+"#
+    let tests = r#"namespace @app@
+
+test "@model@ socket admits explicit display names and rejects ambiguous ones" {
+    provide { SocketRegistry } {
+        let hub = channels.Hub.new(channels.Limits {})
+        let base = "/socket/websocket?vsn=2.0.0"
+        assert (try hub.connect(channels.Connect { target: base.clone() })).is_err()
+        assert (try hub.connect(channels.Connect { target: "$base&name=a&name=b" })).is_err()
+        let id = hub.connect(channels.Connect { target: "$base&name=reader" })?
+        assert hub.connected(id)
+        assert hub.disconnect(id)
+    }
+}
+"#
+    let key = snake(f.model)
+    plan.create(p.file("${key}_socket.blood"), template(source, p, f))
+    plan.create(p.file("${key}_socket_tests.blood"), template(tests, p, f))
+}
+
+priv fn add_channel(mut plan: Plan, p: Project, f: Feature) {
+    let source = r#"namespace @app@
+
+@derive(std.Json)
+priv struct @model@Post {
+    author: str,
+    body: str,
+}
+
+priv fn @key@_matches(topic: str) -> bool {
+    let prefix = "@key@:"
+    topic.starts_with(prefix) && socket_label(topic[prefix.len()..topic.len()])
+}
+
+/// Check permissions here even when the socket identity has been verified.
+priv fn @key@_join(_id: u64, @principal@: str, message: channels.Message) -> channels.Join {
+    channels.Join { accept: @key@_matches(message.topic)@condition@ }
+}
+
+/// By default events run on the transport owner. Use the channel worker
+/// pool for slower events and keep direct callbacks short.
+priv fn @key@_event(_id: u64, identity: str, message: channels.Message) -> channels.Action {
+    let rejected = channels.Action { reply: .Error(channels.Payload.empty()) }
+    if message.event == "echo" {
+        if message.binary is .Some(bytes) {
+            return channels.Action { reply: .Ok(channels.Payload.binary(bytes.clone())) }
+        }
+        return channels.Action { reply: .Ok(channels.Payload.json(message.payload)) }
+    }
+    if message.event != "message" { return rejected }
+    let field = message.payload.get("body") ?? return rejected
+    let .Some(body) = field.as_str() else { return rejected }
+    if body.trim().is_empty() || body.len() > 2048 { return rejected }
+    let post = @model@Post { author: identity.clone(), body: body.clone() }
+    channels.Action {
+        reply: .Ok(channels.Payload.empty()),
+        broadcasts: [channels.Push { event: "message", payload: channels.Payload.json(post) }],
+    }
+}
+"#
+    let tests = r##"namespace @app@
+
+test "@model@ channel validates topics and sends a message to joined peers" {
+    assert @key@_matches("@key@:lobby") && !@key@_matches("@key@:")
+    provide { SocketRegistry } {
+        let hub = channels.Hub.new(channels.Limits {})
+        let one = hub.connect(channels.Connect { target: "/socket/websocket?name=one" })?
+        let two = hub.connect(channels.Connect { target: "/socket/websocket?name=two" })?
+        let join = r#"["1","1","@key@:lobby","phx_join",{}]"#
+        assert hub.receive(one, join, false) == .Accepted
+        assert hub.receive(two, join, false) == .Accepted
+        assert hub.joined(one, "@key@:lobby") && hub.joined(two, "@key@:lobby")
+        while hub.pop(two).is_some() {}
+        let post = r#"["1","2","@key@:lobby","message",{"body":"hello"}]"#
+        assert hub.receive(one, post, false) == .Accepted
+        assert hub.pop(two).is_some()
+        assert hub.disconnect(one) && hub.disconnect(two)
+    }
+}
+"##
+    let key = snake(f.model)
+    let scoped = scoped_socket(p)
+    let condition = if scoped { r#" && message.topic == "@key@:$identity""# } else { "" }
+    let code = source.replace("@principal@", if scoped { "identity" } else { "_identity" }).replace("@condition@", condition)
+    plan.create(p.file("${key}_channel.blood"), template(code, p, f))
+    let checks = if scoped { scoped_channel_test(false) } else { tests }
+    plan.create(p.file("${key}_channel_tests.blood"), template(checks, p, f))
+}

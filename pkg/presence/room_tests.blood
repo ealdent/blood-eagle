@@ -1,0 +1,204 @@
+namespace presence
+
+// Full-state assembly walks every device directly. Verify both targeted
+// APIs independently against it, including the order of repeated devices.
+priv fn verify_key(t: Tracker, peer: Replica, all: Map<str, Group>, key: str) {
+    let expected = all.get(key) ?? Group {}
+    let filtered = t.get_by_key("large", key)
+    peer.append_key("large", key, mut filtered)
+    assert std.json.encode(filtered) == std.json.encode(expected)
+
+    let selected: Map<str, Group> = Map.new()
+    if !expected.metas.is_empty() { selected.insert(key.clone(), move expected) }
+    let text = std.json.encode(selected)
+    let writer = StateWriter.new(text.len())
+    assert t.write_state("large", mut writer, .Some(key.clone()))
+    assert peer.write_state("large", mut writer, .Some(key.clone()))
+    assert writer.finish() == .Some(text.clone())
+}
+
+priv fn verify_keys(t: Tracker, peer: Replica) {
+    let all = t.list("large")
+    peer.append("large", mut all)
+    for name in all.keys_view() { verify_key(t, peer, all, name) }
+    verify_key(t, peer, all, "departed")
+}
+
+test "a shared one-byte tag never selects a different key across local and remote owners" {
+    let t = Tracker.new(Limits {})
+    assert t.set_origin(9, 1)
+    let peer = Replica.new(9, 1)
+    // 300 keys force collisions. Extra devices are separated in the map.
+    for id in 1..361 {
+        let k = id % 300
+        let change = t.track("large", id, "member-${k}🦅", Map.new())?
+        if id % 2 == 0 { peer.apply("large", change)? }
+        else { peer.apply_owned("large", move change)? }
+    }
+    verify_keys(t, peer)
+    for id in 1..361 {
+        if id % 6 == 0 {
+            peer.apply_owned("large", t.update("large", id, state("active"))?)?
+        } else if id % 3 == 0 {
+            peer.apply("large", t.untrack("large", id) ?? Diff {})?
+        }
+    }
+    verify_keys(t, peer)
+    let all = t.list("large")
+    let by_name = Diff { leaves: all }
+    peer.apply_owned("large", move by_name)?
+    assert peer.count() == 0 && peer.topics().is_empty()
+    verify_keys(t, peer)
+}
+
+test "threshold churn, ignored updates and tail swaps preserve alignment" {
+    let t = Tracker.new(Limits {})
+    assert t.set_origin(7, 3)
+    let peer = Replica.new(7, 3)
+    for id in 1..TAG_THRESHOLD {
+        let _ = t.track("large", id, "member-$id", Map.new())?
+    }
+    peer.apply("large", Diff { joins: t.list("large") })?
+    verify_keys(t, peer)
+    let delta = t.track("large", TAG_THRESHOLD, "departed", Map.new())?
+    peer.apply("large", delta)?
+    assert (try peer.apply("large", delta)).err() == .Some(.Conflict)
+    assert (try t.update("large", 0, Map.new())).err() == .Some(.Untracked)
+    peer.apply_owned("large", t.update("large", 1, state("away"))?)?
+    peer.apply_owned("large", t.untrack("large", TAG_THRESHOLD) ?? Diff {})?
+    verify_keys(t, peer)
+    for id in 1..TAG_THRESHOLD-1 {
+        peer.apply("large", t.untrack("large", id) ?? Diff {})?
+    }
+    verify_keys(t, peer)
+    let last = TAG_THRESHOLD - 1
+    peer.apply_owned("large", t.update("large", last, state("back"))?)?
+    for id in 1..TAG_THRESHOLD-1 {
+        peer.apply("large", t.track("large", id, "member-$id", Map.new())?)?
+    }
+    verify_keys(t, peer)
+    let _ = t.track("large", TAG_THRESHOLD, "departed", Map.new())?
+    assert t.forget("large", 1)
+    assert t.get_by_key("large", "member-1").metas.is_empty()
+    assert t.get_by_key("large", "departed").metas.len() == 1
+    verify_keys(t, peer)
+}
+
+test "wide public keys use at most one compact filter buffer per owner" {
+    let t = Tracker.new(Limits {})
+    assert t.set_origin(5, 1)
+    let prefix = std.text.repeat("p", 250)
+    let short: Set<u8> = Set.new()
+    let wide: Set<u8> = Set.new()
+    for i in 0..4096 {
+        let n = i + 10000
+        let _ = short.insert(key_tag("p$n"))
+        let _ = wide.insert(key_tag("$prefix$n"))
+        let _ = t.track("large", i + 1, "$prefix$n", Map.new())?
+        if i == TAG_THRESHOLD - 2 {
+            let .Some(small) = t.rooms.get_view("large") else { assert false; return }
+            assert small.tags.cap() == 0
+        }
+    }
+    // Guard against using only the constant part of a short subject.
+    assert short.len() >= 192 && wide.len() >= 192
+    let peer = Replica.new(5, 1, ReplicaLimits { per_topic: 4096 })
+    peer.apply_owned("large", Diff { joins: t.list("large") })?
+    let .Some(local) = t.rooms.get_view("large") else { assert false; return }
+    let .Some(remote) = peer.rooms.get_view("large") else { assert false; return }
+    for n in [10000u64, 12345, 14095] {
+        let key = "$prefix$n"
+        assert key.len() == 255
+        let group = t.get_by_key("large", key)
+        peer.append_key("large", key, mut group)
+        assert group.metas.len() == 2
+    }
+    assert local.tags.len() == 4096 && remote.tags.len() == 4096
+    // Compare backing storage with the space to keep another reference
+    // handle in every device. Capacity excludes allocator guard bytes.
+    let budget = 4096 * std.mem.size_of<str>()
+    assert local.tags.cap() + std.mem.size_of<Vec<u8>>() < budget
+    assert remote.tags.cap() + std.mem.size_of<Vec<u8>>() < budget
+    assert local.tags.cap() <= 8192 && remote.tags.cap() <= 8192
+}
+
+test "a quiet local and replicated room releases peak capacity without copying device metadata" {
+    let t = Tracker.new(Limits {})
+    assert t.set_origin(4, 9)
+    let peer = Replica.new(4, 9)
+    let value = std.text.repeat("r", 1420)
+    for id in 0..256 { let _ = t.track("large", id, "reader", state(value))? }
+    let state_before = t.list("large")
+    peer.apply("large", Diff { joins: state_before.clone() })?
+    // One key keeps the remote leave order identical to local removals.
+    let .Some(leaving) = state_before.remove("reader") else { assert false; return }
+    leaving.metas.truncate(224)
+    let diff = Diff {}
+    diff.leaves.insert("reader", move leaving)
+    for id in 0..223 { assert t.forget("large", id) }
+    assert t.rooms.values_view()[0].entries.capacity() >= 512
+    let start = std.perf.heap_bytes()
+    assert t.forget("large", 223)
+    let cost = std.perf.heap_bytes() - start
+    // Moving 32 remaining records must cost less than duplicating their
+    // application strings, even including the local subscription index.
+    assert cost < value.len() * 32
+    let stale = diff.clone()
+    peer.apply_owned("large", move diff)?
+    assert (try peer.apply("large", stale)).err() == .Some(.Conflict)
+    let local = t.rooms.values_view()[0]
+    let remote = peer.rooms.values_view()[0]
+    assert local.entries.len() == 32 && remote.entries.len() == 32
+    assert local.entries.capacity() <= 128 && remote.entries.capacity() <= 128
+    assert local.tags.cap() == 0 && remote.tags.cap() == 0
+    let groups: Map<str, Group> = Map.new()
+    peer.append("large", mut groups)
+    assert std.json.encode(groups) == std.json.encode(t.list("large"))
+
+    // A replacement link must rebuild the same order from disjoint
+    // pages. A replay must not repeat a device and departures must
+    // contain every surviving reference, including the moved tail.
+    let pages: Vec<str> = []
+    assert t.snapshot<Vec<str>>("large", 8192, mut pages, capture_page)
+    assert pages.len() > 1
+    let rebuilt = Replica.new(4, 9)
+    for page in pages {
+        let change = std.json.decode<Diff>(page)?
+        rebuilt.apply("large", change)?
+        assert (try rebuilt.apply_owned("large", move change)).err() == .Some(.Conflict)
+    }
+    let expected = std.json.encode(Diff { leaves: move groups })
+    assert rebuilt.count() == 32 && rebuilt.departure_json("large", expected.len()) == .Some(expected.clone())
+    let gone = rebuilt.departures()
+    assert gone.len() == 1 && std.json.encode(gone.get("large")?) == expected
+
+    for id in 0..40 {
+        peer.apply_owned("large", t.track("large", id, "other-$id", Map.new())?)?
+    }
+    assert t.rooms.values_view()[0].tags.len() == 72 && peer.rooms.values_view()[0].tags.len() == 72
+    peer.apply("large", t.update("large", 248, state("changed"))?)?
+    verify_keys(t, peer)
+}
+
+test "a remote replacement uses final size despite a temporary dip below the retention threshold" {
+    let t = Tracker.new(Limits {})
+    assert t.set_origin(6, 3)
+    let peer = Replica.new(6, 3)
+    for id in 0..256 { let _ = t.track("large", id, "first", Map.new())? }
+    peer.apply("large", Diff { joins: t.list("large") })?
+    let capacity = peer.rooms.values_view()[0].entries.capacity()
+    assert capacity >= 512
+    let removed = t.get_by_key("large", "first")
+    removed.metas.truncate(232)
+    for id in 0..232 { assert t.forget("large", id) }
+    for id in 0..40 { let _ = t.track("large", id, "second", Map.new())? }
+    let replacement = Diff {}
+    replacement.leaves.insert("first", move removed)
+    replacement.joins.insert("second", t.get_by_key("large", "second"))
+    peer.apply_owned("large", move replacement)?
+    assert peer.count() == 64 && peer.rooms.values_view()[0].entries.capacity() == capacity
+    assert peer.rooms.values_view()[0].tags.len() == TAG_THRESHOLD
+    verify_keys(t, peer)
+    peer.apply_owned("large", Diff { leaves: t.list("large") })?
+    assert peer.count() == 0 && peer.topics().is_empty()
+}

@@ -1,0 +1,105 @@
+namespace smtp
+
+priv fn receive(mut socket: http.Socket, mut buffer: std.bytes.Bytes, deadline: u64,
+    lost: mailer.DeliveryError) -> Reply
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { mailer.DeliveryError } {
+    buffer.clear()
+    let reply = Reply {}
+    loop {
+        if std.sys.Clock.now() >= deadline { fail lost }
+        let free = MAX_REPLY - buffer.len()
+        let n = socket.read(mut buffer, std.num.min(free, 1024u64), deadline) ?? fail lost
+        if n == 0 { fail lost }
+        let seen = scan(mut reply, buffer.view_of()) ?? fail lost
+        if seen.is_some() { return reply }
+    }
+}
+
+priv fn expect(code: u16, wanted: u16, lost: mailer.DeliveryError) fails { mailer.DeliveryError } {
+    if code == wanted { return () }
+    if code >= 500 { fail .Rejected }
+    if code >= 400 { fail .Unavailable }
+    fail lost
+}
+
+priv fn command(mut socket: http.Socket, mut buffer: std.bytes.Bytes, deadline: u64,
+    line: str, wanted: u16) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { mailer.DeliveryError } {
+    socket.write_all(line, deadline) ?? fail mailer.DeliveryError.Unavailable
+    let code = receive(mut socket, mut buffer, deadline, .Unavailable)?.code
+    if wanted == 250 && code == 251 && line.starts_with("RCPT TO:") { return () }
+    expect(code, wanted, .Unavailable)?
+}
+
+priv fn check_hello(hostname: str) fails { mailer.DeliveryError } {
+    if hostname != "[127.0.0.1]" {
+        if hostname.len() > 240 { fail .Rejected }
+        let host = mailer.Mailbox { address: "probe@$hostname" }
+        let _ = host.canonical() ?? fail mailer.DeliveryError.Rejected
+    }
+}
+
+/// Take an owned connected socket for one submission. The caller chooses
+/// the transport, e.g. a verified TLS connection to a trusted relay. No
+/// implicit authentication or downgrade. Deadline uses Clock.now() units.
+pub fn submit(move socket: http.Socket, message: mailer.Prepared, deadline: u64, hostname: str)
+    -> mailer.Outcome needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { mailer.DeliveryError } {
+    converse(move socket, message, deadline, hostname, .Implicit, b"")?
+}
+
+priv fn converse(move socket: http.Socket, message: mailer.Prepared, deadline: u64, hostname: str,
+    mode: Security, login: [u8]) -> mailer.Outcome
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } fails { mailer.DeliveryError } {
+    defer socket.close_before(deadline)
+    check_hello(hostname)?
+    let buffer = std.bytes.Bytes.with_capacity(1024)
+    // STARTTLS has already consumed the greeting. Never reuse extensions
+    // advertised before the authenticated handshake (RFC 3207, section 4).
+    if mode == .Implicit {
+        expect(receive(mut socket, mut buffer, deadline, .Unavailable)?.code, 220, .Unavailable)?
+    }
+    socket.write_all("EHLO $hostname\r\n", deadline) ?? fail mailer.DeliveryError.Unavailable
+    let options = receive(mut socket, mut buffer, deadline, .Unavailable)?
+    expect(options.code, 250, .Unavailable)?
+    if login.len > 0 {
+        if !socket.is_tls() || !options.auth_plain { fail .Rejected }
+        socket.write_all(login, deadline) ?? fail mailer.DeliveryError.Unavailable
+        let answer = receive(mut socket, mut buffer, deadline, .Unavailable)?
+        expect(answer.code, 235, .Rejected)?
+    }
+    let sender = message.sender()
+    command(mut socket, mut buffer, deadline, "MAIL FROM:<$sender>\r\n", 250)?
+    for recipient in message.recipients() {
+        command(mut socket, mut buffer, deadline, "RCPT TO:<$recipient>\r\n", 250)?
+    }
+    command(mut socket, mut buffer, deadline, "DATA\r\n", 354)?
+    // Every header starts with a field name or a folding space. Each
+    // body line is Base64 or a MIME boundary. Refuse a future encoder
+    // that could inject a terminator before dot transparency is supported.
+    let data: view str = message.wire()
+    if !data.ends_with("\r\n") || data.starts_with(".") || data.contains("\r\n.") { fail .Rejected }
+    socket.write_all(data, deadline) ?? fail mailer.DeliveryError.Unavailable
+    // From here a peer may have accepted the message even if we lose the
+    // connection. Distinguish an explicit refusal from an unknown outcome.
+    socket.write_all(".\r\n", deadline) ?? fail mailer.DeliveryError.Unconfirmed
+    let status = receive(mut socket, mut buffer, deadline, .Unconfirmed)?
+    expect(status.code, 250, .Unconfirmed)?
+    // Acceptance is final even if the peer closes before its QUIT reply.
+    command(mut socket, mut buffer, deadline, "QUIT\r\n", 221) ?? ()
+    .Accepted
+}
+
+/// An explicitly configured development relay. No address resolution,
+/// external transport, credentials, background tasks or automatic retries.
+pub layer Loopback(port: u16, timeout_ms: u64): mailer.Adapter
+    needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    fn deliver(move message: mailer.Prepared) -> mailer.Outcome fails { mailer.DeliveryError } {
+        if port == 0 || timeout_ms == 0 || timeout_ms > 60000 { fail .Unavailable }
+        let end = std.sys.Clock.now().saturating_add(timeout_ms * 1000000)
+        let limit = std.os.Timespec { sec: (timeout_ms / 1000).to_i64(),
+            nsec: ((timeout_ms % 1000) * 1000000).to_i64() }
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(limit))
+            ?? fail mailer.DeliveryError.Unavailable
+        let peer = http.Socket.from_fd(move fd) ?? fail mailer.DeliveryError.Unavailable
+        submit(move peer, message, end, "[127.0.0.1]")?
+    }
+}

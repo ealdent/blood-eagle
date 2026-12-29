@@ -1,0 +1,83 @@
+namespace layers
+
+priv layer Sink: channels.SocketHandler {
+    fn connect(req: channels.Connect) -> Option<str> { .Some(req.target.clone()) }
+    fn assign_socket(req: channels.Connect, _identity: str, mut setup: channels.SocketSetup) {
+        if req.target != "demo" { setup.assign<str>(req.target) }
+    }
+    fn join(_id: u64, _identity: str, _m: channels.Message) -> channels.Join { channels.Join { accept: true } }
+    fn handle(_id: u64, _identity: str, _m: channels.Message) -> channels.Action { channels.Action {} }
+    fn leave(_id: u64, _identity: str, _topic: str) {}
+}
+
+priv fn copy_body(mut dst: std.bytes.Bytes, packet: channels.Packet) {
+    dst.push_bytes(packet.bytes)
+}
+
+@derive(Copy, Eq)
+priv enum FanoutMode { Shared, Owned, Assigned }
+
+/// Deliver a whole broadcast, including each consumer's transfer into a
+/// reused output buffer. Keep joining, payload creation and I/O outside.
+priv fn drain_fanout(mut b: std.perf.Bencher, count: u64, size: u64, legacy: Option<u64> = .None,
+    mode: FanoutMode = .Shared) -> u64 {
+    provide { Sink } {
+        let hub = channels.Hub.new(channels.Limits {})
+        let ids: Vec<u64> = []
+        for i in 0..count {
+            let older = legacy is .Some(n) && i < n
+            let serializer: channels.Serializer = if older { .V1 } else { .V2 }
+            let target = if mode == .Assigned { "private-assignment-for-reader-$i" } else { "demo" }
+            let id = hub.connect(channels.Connect { target: move target, serializer }) ?? return 0
+            let join = if older { r#"{"topic":"groups","event":"phx_join","payload":{},"ref":"1"}"# }
+                else { r#"["1","1","groups","phx_join",{}]"# }
+            if hub.receive(id, join, false) != .Accepted { return 0 }
+            let _ = hub.pop(id)
+            ids.push(id)
+        }
+        hub.acknowledge()
+        let dst = std.bytes.Bytes.with_capacity(size + 256)
+        let payload = if legacy.is_some() {
+            let fields: Map<str, str> = Map.new()
+            fields.insert("body", std.text.join(Vec.filled<str>(size, "x"), ""))
+            channels.Payload.json(fields)
+        } else { channels.Payload.binary(Vec.filled<u8>(size, 42u8)) }
+        let event = channels.Push { event: "sample", payload }
+        let total = 0u64
+        while b.step() {
+            let receipt = hub.broadcast("groups", .None, event) ?? return 0
+            if receipt.delivered != count { return 0 }
+            for id in ids {
+                dst.clear()
+                if mode == .Owned {
+                    let .Some(packet) = hub.pop(id) else { return 0 }
+                    copy_body(mut dst, packet)
+                } else if !channels.Hub.write_next<std.bytes.Bytes>(mut hub, id, mut dst, copy_body) {
+                    return 0
+                }
+                total = total.wrapping_add(dst.len().black_box())
+            }
+            hub.acknowledge()
+        }
+        total
+    }
+}
+
+pub fn bench_drain_fanout_solo(mut b: std.perf.Bencher) -> u64 { drain_fanout(mut b, 1, 1024) }
+pub fn bench_drain_fanout_small(mut b: std.perf.Bencher) -> u64 { drain_fanout(mut b, 16, 32) }
+pub fn bench_drain_fanout_kib(mut b: std.perf.Bencher) -> u64 { drain_fanout(mut b, 16, 1024) }
+pub fn bench_drain_fanout_large(mut b: std.perf.Bencher) -> u64 { drain_fanout(mut b, 16, 16384) }
+
+pub fn bench_drain_json_v2(mut b: std.perf.Bencher) -> u64 { drain_fanout(mut b, 16, 1024, .Some(0)) }
+pub fn bench_drain_json_mixed(mut b: std.perf.Bencher) -> u64 { drain_fanout(mut b, 16, 1024, .Some(8)) }
+pub fn bench_drain_json_v1(mut b: std.perf.Bencher) -> u64 { drain_fanout(mut b, 16, 1024, .Some(16)) }
+
+/// Same recipients and output, taking an owned packet for each one.
+pub fn bench_drain_json_owned_v2(mut b: std.perf.Bencher) -> u64 { drain_fanout(mut b, 16, 1024, .Some(0), .Owned) }
+pub fn bench_drain_json_owned_mixed(mut b: std.perf.Bencher) -> u64 { drain_fanout(mut b, 16, 1024, .Some(8), .Owned) }
+pub fn bench_drain_json_owned_v1(mut b: std.perf.Bencher) -> u64 { drain_fanout(mut b, 16, 1024, .Some(16), .Owned) }
+
+/// Sixteen distinct private snapshots must still share one packet per serializer.
+pub fn bench_drain_json_assigned_mixed(mut b: std.perf.Bencher) -> u64 {
+    drain_fanout(mut b, 16, 1024, .Some(8), .Assigned)
+}

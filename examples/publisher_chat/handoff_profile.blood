@@ -1,0 +1,97 @@
+namespace publisher_chat
+
+// Standalone exercise for an application replacing a trusted inbox
+// consumer. Neither path includes publishing or creating the broker.
+@derive(std.Json)
+priv struct HandoffCost {
+    pending: u64
+    bytes_per_body: u64
+    shared: bool
+    handoff: bool
+    elapsed_ns: Vec<u64>
+    allocations: u64 = 0
+    heap_bytes: u64 = 0
+}
+
+priv fn manual_turnover(b: pubsub.Broker) -> Option<pubsub.MailboxStats> {
+    // Before handoff an application could stop producers, disconnect,
+    // read the backlog without copying each item, and subscribe again.
+    if b.disconnect(0) != 1 { return .None }
+    let .Some(old) = b.stats(0) else { return .None }
+    for _ in 0..old.pending {
+        if !b.with_delivery<bool>(0, { msg => msg is .Message(_) }) { return .None }
+    }
+    if old.gap != 0 && !b.with_delivery<bool>(0, { msg => msg is .Gap(_) }) { return .None }
+    if b.subscribe(0, "room:books") != .Added { return .None }
+    .Some(old)
+}
+
+priv fn handoff_turnover(b: pubsub.Broker) -> Option<pubsub.MailboxStats> {
+    let result = b.handoff(0, ["room:books"]) ?? return .None
+    let .Ready(old) = result else { return .None }
+    .Some(old)
+}
+
+priv fn measure_turnover(b: pubsub.Broker, packet: pubsub.Publication, index: u64, mut cost: HandoffCost) -> bool {
+    let inboxes = if cost.shared { 2u64 } else { 1u64 }
+    for _ in 0..cost.pending {
+        if b.publish(packet).delivered != inboxes { return false }
+    }
+    if cost.pending > 0 && b.publish(packet).refused != inboxes { return false }
+    let allocations = std.perf.heap_allocs()
+    let bytes = std.perf.heap_bytes()
+    let started = std.perf.now_ns()
+    let prior = if cost.handoff { handoff_turnover(b) } else { manual_turnover(b) }
+    let elapsed = std.perf.now_ns() - started
+    let heap = std.perf.heap_bytes() - bytes
+    let count = std.perf.heap_allocs() - allocations
+    let .Some(old) = prior else { return false }
+    if old.pending != cost.pending || old.bytes != cost.pending * packet.size() { return false }
+    if old.gap != (if cost.pending == 0 { 0u64 } else { 1u64 }) { return false }
+    if !(b.receive(0) is .Empty) { return false }
+    if cost.shared {
+        let status = b.handoff(1, ["room:books"]) ?? return false
+        let .Ready(other) = status else { return false }
+        if other.pending != old.pending || other.gap != old.gap || other.bytes != old.bytes { return false }
+    }
+    if index >= 8 {
+        cost.elapsed_ns.push(elapsed)
+        cost.allocations += count
+        cost.heap_bytes += heap
+    }
+    true
+}
+
+priv fn turnover_pair(mut samples: Vec<HandoffCost>, pending: u64, shared: bool) -> bool {
+    let inboxes = if shared { 2u64 } else { 1u64 }
+    let bytes_per_body = if shared { 32_768u64 } else { 32u64 }
+    let selection = pubsub.Selection { topics: ["room:books"] }
+    let limits = pubsub.BufferLimits { messages: if pending == 0 { 1u64 } else { pending }, bytes: 4_194_304 }
+    let broker = pubsub.Broker.new(selection, inboxes, limits) ?? return false
+    defer broker.release()
+    for id in 0..inboxes { if broker.subscribe(id, "room:books") != .Added { return false } }
+    let event = pubsub.Publication {
+        topic: "room:books", event: "message", body: Vec.filled<u8>(bytes_per_body, 7), binary: true,
+    }
+    let manual = HandoffCost { pending, bytes_per_body, shared, handoff: false, elapsed_ns: [] }
+    let handoff = HandoffCost { pending, bytes_per_body, shared, handoff: true, elapsed_ns: [] }
+    for i in 0..264 {
+        if i % 2 == 0 && !measure_turnover(broker, event, i, mut manual) { return false }
+        if !measure_turnover(broker, event, i, mut handoff) { return false }
+        if i % 2 != 0 && !measure_turnover(broker, event, i, mut manual) { return false }
+    }
+    samples.push(move manual)
+    samples.push(move handoff)
+    true
+}
+
+// Enter from main before opening a listener or creating worker tasks.
+priv fn handoff_profile() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let costs: Vec<HandoffCost> = []
+    for n in [0u64, 1u64, 32u64, 1024u64] {
+        if !turnover_pair(mut costs, n, false) { return 2 }
+    }
+    if !turnover_pair(mut costs, 32, true) { return 2 }
+    std.sys.Stdio.write_out(std.bytes.of_str(std.json.encode(costs)))?
+    0
+}

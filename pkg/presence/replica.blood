@@ -1,0 +1,194 @@
+namespace presence
+
+/// Give all references from this tracker a process namespace. Install it
+/// before the first device joins. Existing references must never be renamed.
+pub fn Tracker.set_origin(mut t: Tracker, node: u64, incarnation: u64) -> bool {
+    if node == 0 || incarnation == 0 || t.serial != 0 || !t.prefix.is_empty() { return false }
+    t.prefix = "$node.$incarnation."
+    true
+}
+
+pub fn Tracker.topics(t: Tracker) -> [str] from { t } { t.rooms.keys_view() }
+
+@derive(Copy)
+pub struct ReplicaLimits {
+    pub records: u64 = 4096
+    pub topics: u64 = 1024
+    pub per_topic: u64 = 1024
+    pub metadata_bytes: u64 = 2048
+}
+
+@derive(Copy, Eq, Show)
+pub enum InvalidDiff { Shape, Origin, Conflict, Capacity }
+
+/// One ordered origin. Keep separate replicas for different origins to make
+/// loss of a transport release only that origin's device references.
+pub struct Replica {
+    priv prefix: str
+    priv limits: ReplicaLimits
+    priv rooms: Map<str, Room<str>> = Map.new()
+    priv records: u64 = 0
+}
+
+pub fn Replica.new(node: u64, incarnation: u64, limits: ReplicaLimits = ReplicaLimits {}) -> Replica {
+    Replica { prefix: "$node.$incarnation.", limits }
+}
+
+pub fn Replica.count(r: Replica) -> u64 { r.records }
+
+/// Enumerate this owner's rooms without constructing departure diffs for
+/// topics that have no local subscribers.
+pub fn Replica.topics(r: Replica) -> [str] from { r } { r.rooms.keys_view() }
+
+pub fn Replica.append(r: Replica, topic: str, mut groups: Map<str, Group>) {
+    if r.rooms.get_view(topic) is .Some(room) {
+        for entry in room.entries.values_view() { include(mut groups, entry) }
+    }
+}
+
+priv fn reference_of(meta: Map<str, std.json.Value>) -> Option<view str> from { meta } {
+    let .Some(value) = meta.get_view("phx_ref") else { return .None }
+    let .Str { value: reference } = value else { return .None }
+    .Some(reference)
+}
+
+// Validate the wire groups in place. A leave supplies an identity to
+// remove and never needs an owned copy of its metadata.
+priv fn check_groups(
+    r: Replica, groups: Map<str, Group>, mut seen: Set<str>, single: bool,
+) -> u64 fails { InvalidDiff } {
+    let keys = groups.keys_view()
+    let values = groups.values_view()
+    let count = 0u64
+    for i in 0..keys.len() {
+        if keys[i].is_empty() || keys[i].len() > 255 || values[i].metas.is_empty() { fail .Shape }
+        for meta in values[i].metas {
+            if count >= r.limits.per_topic { fail .Capacity }
+            let reference = reference_of(meta) ?? fail .Shape
+            if !reference.starts_with(r.prefix) || reference.len() <= r.prefix.len() || reference.len() > 64 {
+                fail .Origin
+            }
+            if !single && !seen.insert(reference.to_owned()) { fail .Conflict }
+            // The tracker adds its reference and possibly a prior reference
+            // after checking the application's metadata budget.
+            if metadata_size(meta) > r.limits.metadata_bytes.saturating_add(192) { fail .Capacity }
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn one_device(groups: Map<str, Group>) -> bool {
+    groups.len() == 1 && groups.values_view()[0].metas.len() == 1
+}
+
+// Complete all fallible checks before changing the replica. A nonempty
+// result is a room slot ready for the infallible join inserts below.
+priv fn prepare(mut r: Replica, topic: str, diff: Diff) -> Option<u64> fails { InvalidDiff } {
+    if topic.is_empty() || topic.len() > 255 { fail .Shape }
+    let single = (diff.joins.is_empty() && one_device(diff.leaves)) ||
+        (diff.leaves.is_empty() && one_device(diff.joins))
+    let seen: Set<str> = Set.new()
+    let leaves = check_groups(r, diff.leaves, mut seen, single)?
+    let joins = check_groups(r, diff.joins, mut seen, single)?
+    if leaves == 0 && joins == 0 { fail .Shape }
+    let existing = 0u64
+    if r.rooms.get_view(topic) is .Some(room) {
+        existing = room.entries.len()
+        let keys = diff.leaves.keys_view()
+        for i in 0..keys.len() {
+            for meta in diff.leaves.values_view()[i].metas {
+                let .Some(old) = room.entries.get_view(reference_of(meta) ?? "") else { fail .Conflict }
+                if old.key != keys[i] { fail .Conflict }
+            }
+        }
+        for group in diff.joins.values_view() {
+            for meta in group.metas {
+                if room.entries.contains(reference_of(meta) ?? "") { fail .Conflict }
+            }
+        }
+    } else {
+        if leaves != 0 { fail .Conflict }
+        if r.rooms.len() >= r.limits.topics { fail .Capacity }
+    }
+    let next = r.records - leaves + joins
+    let size = existing - leaves + joins
+    if next > r.limits.records || size > r.limits.per_topic { fail .Capacity }
+    r.records = next
+    if size == 0 {
+        let _ = r.rooms.remove(topic)
+        return .None
+    }
+    let slot = r.rooms.ensure_str(topic, Room<str> { entries: Map.new() })
+    if leaves != 0 || joins > 1 {
+        r.rooms.with_value_mut(slot, { mut room =>
+            for group in diff.leaves.values_view() {
+                for meta in group.metas { let _ = remove_device(mut room, reference_of(meta) ?? "") }
+            }
+            // Count replacements as a single change. A large update
+            // should never rebuild a table just to grow it again.
+            if leaves != 0 { compact_room(mut room, size) }
+            if joins > 1 { reserve_devices(mut room, joins) }
+        })
+    }
+    if joins == 0 { .None } else { .Some(slot) }
+}
+
+priv fn add_join(mut room: Room<str>, key: str, move meta: DeviceFields) {
+    let reference = device_reference(meta)
+    add_device(mut room, move reference, Entry { key: key.clone(), meta })
+}
+
+/// Keep the supplied change for forwarding or local observation. The caller
+/// orders messages and discards duplicate sequence numbers before this step.
+pub fn Replica.apply(mut r: Replica, topic: str, diff: Diff) fails { InvalidDiff } {
+    let .Some(slot) = prepare(mut r, topic, diff)? else { return }
+    r.rooms.with_value_mut(slot, { mut room =>
+        let keys = diff.joins.keys_view()
+        for i in 0..keys.len() {
+            for meta in diff.joins.values_view()[i].metas {
+                let fields: DeviceFields = if meta.len() == 1 {
+                    .Only(DeviceRef { phx_ref: (reference_of(meta) ?? "").to_owned() })
+                } else { .Full(meta.clone()) }
+                add_join(mut room, keys[i], move fields)
+            }
+        }
+    })
+}
+
+/// Same validation as apply. Transfer each joined device directly from
+/// the decoded message when the transport has no other use for it.
+pub fn Replica.apply_owned(mut r: Replica, topic: str, move diff: Diff) fails { InvalidDiff } {
+    let .Some(slot) = prepare(mut r, topic, diff)? else { return }
+    let joins = move diff.joins
+    r.rooms.with_value_mut(slot, { mut room =>
+        joins.for_each_mut({ key, mut group =>
+            let fields = std.mem.take(mut group.metas)
+            for meta in move fields { add_join(mut room, key, store_replica_fields(move meta)) }
+        })
+    })
+}
+
+pub fn Replica.departures(move r: Replica) -> Map<str, Diff> {
+    let diffs: Map<str, Diff> = Map.new()
+    let rooms = move r.rooms
+    rooms.for_each_mut({ topic, mut room =>
+        let removed = Diff {}
+        room.entries.for_each_mut({ _, mut entry =>
+            let index = removed.leaves.ensure_str(entry.key, Group {})
+            removed.leaves.with_value_mut(index, { mut group =>
+                let fields = std.mem.replace<DeviceFields>(mut entry.meta, .Full(Map.new()))
+                group.metas.push(take_device_fields(move fields))
+            })
+        })
+        diffs.insert(topic.clone(), move removed)
+    })
+    diffs
+}
+
+/// Merge a single public key without materializing every other group.
+pub fn Replica.append_key(r: Replica, topic: str, key: str, mut group: Group) {
+    if r.rooms.get_view(topic) is .Some(room) {
+        append_matches(room.entries.values_view(), room.tags, key, mut group)
+    }
+}

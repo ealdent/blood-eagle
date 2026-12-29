@@ -1,0 +1,194 @@
+namespace http2
+
+priv const OWNER: u64 = 1
+
+priv fn respond(mut p: Peer, stream: u32, move response: http.Response, head: bool, now: http.Now, options: Options) {
+    if p.http1 {
+        reply_http1(mut p, move response, head, now, options)
+        return
+    }
+    let message = encode(move response, head, now.date, options.response_bytes)
+    write_message(mut p, stream, move message, options)
+}
+
+priv fn write_message(mut p: Peer, stream: u32, move message: http.H2Message, options: Options) {
+    try {
+        let http.H2Message { headers, body, .. } = move message
+        p.conn.send_headers(stream, move headers, body.is_empty(), mut p.tx)?
+        if !body.is_empty() { p.conn.send_data(stream, body.view_of(), true, mut p.tx)? }
+    } catch {
+        http.H2Error { stream: 0, .. } => p.closing = true,
+        http.H2Error { .. } => p.conn.reset(stream, .Internal, mut p.tx),
+    }
+    if p.tx.len() - p.offset > options.buffered_bytes { p.dead = true }
+}
+
+priv fn submit(mut p: Peer, mut tickets: Tickets, stream: u32, move req: http.Request, now: http.Now, options: Options)
+    needs { http.WorkerLane, endpoint.Application } {
+    let head = req.method() == .Head
+    if tickets.serial == std.u64.MAX {
+        respond(mut p, stream, http.Response.status(503), head, now, options)
+        return
+    }
+    tickets.serial += 1
+    let key = tickets.serial
+    let id = http.ConnId { slot: (key & 0xffffffff).to_u32(), gen: (key >> 32).to_u32() }
+    let meta = http.RequestMeta.from_request(req, id, key, now.ms.saturating_mul(1000000), .Worker {})
+    let body: http.CompletedBody = if req.body_bytes().len() == 0 { .Empty } else { .Buffered }
+    match http.WorkerLane.try_submit(OWNER, id, meta, move req, move body) {
+        .Ok(_) => {
+            tickets.locations.insert(key, Target { peer: p.token, stream })
+            p.pending.insert(stream, Pending { ticket: key, until: now.ms + options.response_ms, head })
+        },
+        .Err((reason, _)) => {
+            endpoint.Application.closed(.Overflow)
+            respond(mut p, stream, reason.to_response(), head, now, options)
+        },
+    }
+}
+
+priv fn collect(mut state: Loop, now: http.Now, options: Options) needs { http.WorkerLane } {
+    let outcomes: Vec<http.OffloadResult<http.Outcome>> = []
+    let _ = http.WorkerLane.drain_into(OWNER, mut outcomes)
+    for result in move outcomes {
+        if complete(mut state.tasks, mut state.clients, move result, now, options) is .Some(peer) {
+            let _ = state.awake.insert(peer)
+        }
+    }
+}
+
+priv fn complete(mut tasks: Tickets, mut clients: Map<u64, Peer>, move result: http.OffloadResult<http.Outcome>,
+    now: http.Now, options: Options) -> Option<u64> {
+    let .Some(destination) = tasks.locations.remove(result.conn.raw()) else { return .None }
+    let .Some(i) = clients.index_of_opt(destination.peer) else { return .None }
+    let peers = clients.values_view_mut()
+    let stream = destination.stream
+    let .Some(wait) = peers[i].pending.remove(stream) else { return .None }
+    if peers[i].dead || peers[i].closing { return .None }
+    peers[i].idle = now.ms + options.idle_ms
+    let answer = if wait.until <= now.ms { http.Response.status(504) } else {
+        match move result.value {
+            .Reply(response) => move response,
+            _ => http.Response.status(500),
+        }
+    }
+    respond(mut peers[i], stream, move answer, wait.head, now, options)
+    .Some(destination.peer)
+}
+
+/// Both identities in RequestMeta come from the same monotone
+/// ticket. They are independent of the peer and HTTP/2 stream slots.
+priv fn abandoned(wait: Pending) needs { endpoint.Application } {
+    endpoint.Application.abandoned(endpoint.Client.new(wait.ticket, wait.ticket))
+}
+
+priv fn abandon_all(p: Peer) needs { endpoint.Application } {
+    for wait in p.pending.values_view() { abandoned(wait) }
+}
+
+priv fn expire(mut p: Peer, now: http.Now, options: Options) needs { endpoint.Application } {
+    let timed_out: Vec<u32> = []
+    for i in 0..p.pending.len() {
+        if p.pending.values_view()[i].until <= now.ms {
+            timed_out.push(p.pending.keys_view()[i])
+        }
+    }
+    for stream in timed_out {
+        if p.pending.remove(stream) is .Some(wait) {
+            abandoned(wait)
+            respond(mut p, stream, http.Response.status(504), wait.head, now, options)
+        }
+        if p.dead || p.closing { break }
+    }
+}
+
+priv fn idle_timer_active(p: Peer) -> bool {
+    p.closing || (p.inputs.open.is_empty() && p.inputs.refusing.is_empty() && p.pending.is_empty() && p.polls.waiting.is_empty() && p.sources.open.is_empty())
+}
+
+priv fn deadline(p: Peer) -> u64 {
+    if idle_timer_active(p) {
+        return std.num.min(p.next.until, std.num.min(p.idle, p.stalled))
+    }
+    let due = std.num.min(input_deadline(p.inputs), std.num.min(p.stalled, p.sources.due))
+    for item in p.pending.values_view() { due = std.num.min(due, item.until) }
+    due
+}
+
+priv fn dispatch_action(mut p: Peer, mut tickets: Tickets, stream: u32, move action: endpoint.Routed, head: bool,
+    now: http.Now, options: Options, paths: socket.Paths) needs {
+    endpoint.Application, http.WorkerLane, http.Exchange, http.SseHub,
+} {
+    match move action {
+        .Early(response) => {
+            respond(mut p, stream, move response, head, now, options)
+        },
+        .Inline(req) => {
+            if paths.has_poll() && paths.transport(req.path()) == .Some(.LongPoll) {
+                p.polls.incoming.push((stream, move req))
+                return
+            }
+            let reply = endpoint.Application.reply(req)
+            respond(mut p, stream, move reply, req.method() == .Head, now, options)
+        },
+        .Stream(req) => begin_stream(mut p, mut tickets, stream, move req, now, options),
+        .Worker(req) => submit(mut p, mut tickets, stream, move req, now, options),
+    }
+}
+
+priv fn decode_frames(mut p: Peer, mut tickets: Tickets, router: http.Router, secure: bool,
+    now: http.Now, options: Options, paths: socket.Paths) needs { socket.Ingress, endpoint.Application, http.WorkerLane, http.Exchange, http.SseHub } {
+    let at = p.rx_at
+    p.again = false
+    for _ in 0..32 {
+        let before = at
+        let result = try receive_frame(mut p, mut tickets, mut at, router, secure, now, options, paths)
+        match result {
+            .Ok(true) => (),
+            .Ok(false) => { p.again = false; break },
+            .Err(error) => {
+                if error.stream == 0 || before == at { p.closing = true; break }
+                reset_input(mut p, error.stream)
+                close_stream(mut p.sources, mut tickets, error.stream, .IoError)
+                reset_poll(mut p.polls, error.stream)
+                if p.pending.remove(error.stream) is .Some(wait) { abandoned(wait) }
+            },
+        }
+        if p.dead || p.closing || p.tx.len() - p.offset > options.buffered_bytes { break }
+        p.again = at < p.rx.len()
+        if !p.again { break }
+    }
+    // The codec can consume a WINDOW_UPDATE without emitting an event.
+    if at > p.rx_at && p.sources.waiting_credit { p.sources.ready = true }
+    let remaining = p.rx.len() - at
+    if remaining > 131072 || p.tx.len() - p.offset > options.buffered_bytes { p.dead = true }
+    if p.again {
+        // Yield after the existing frame budget. Don't move the entire
+        // tail on each turn of a burst. No new bytes are read while
+        // again is set, and DATA offsets stay relative to the same rx.
+        p.rx_at = at
+    } else {
+        if at > 0 { p.rx.consume(at) }
+        p.rx_at = 0
+    }
+}
+
+priv fn receive_frame(mut p: Peer, mut tickets: Tickets, mut at: u64, router: http.Router,
+    secure: bool, now: http.Now, options: Options, paths: socket.Paths) -> bool needs {
+    socket.Ingress, endpoint.Application, http.WorkerLane, http.Exchange, http.SseHub,
+} fails { http.H2Error } {
+    // Keep the codec in charge of framing, padding, lengths and flow
+    // control. Only a complete DATA frame can bypass the owned event.
+    let before = at
+    let frame = p.conn.try_receive_data_slice(p.rx.view_of(), mut at, mut p.tx)?
+    if frame is .DataSlice { stream, start, stop, end_stream } {
+        extend_input(mut p, mut tickets, stream, .Received { start, stop }, end_stream, [],
+            router, now, options, paths)
+        return true
+    }
+    // A padding-only or discarded frame still consumes this turn's budget.
+    if at != before { return true }
+    let .Some(value) = p.conn.receive_stream(p.rx.view_of(), mut at, mut p.tx)? else { return false }
+    incoming(mut p, mut tickets, move value, router, secure, now, options, paths)
+    true
+}

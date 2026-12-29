@@ -1,0 +1,123 @@
+namespace pulse
+
+priv fn album() -> ComponentPage<str, str, u64> fails { html.Error, Error } {
+    let group = Components.new<str, u64>(2)?
+    let _ = group.reconcile([card("a", "One"), card("b", "Two")], { _, title, _ => likes(title, 1)? })?
+    ComponentPage<str, str, u64> { model: "album", components: group }
+}
+
+test "targeted component changes commit only that child and its one region" {
+    let page = Session.mount<ComponentPage<str, str, u64>>(album()?, { data => cards(data.components)? })?
+    let simulated = TestClient.mount(page)?
+    let reply = page.dispatch_child(0, "b", { title, old => likes(title, old + 1)? }, [Command.title("Two")])?
+    assert reply.changes.write == [Write { key: "b", markup: "<button>Two (2)</button>" }]
+    assert reply.commands == [Command.title("Two")]
+    simulated.apply(reply)?
+    assert page.state().model == "album"
+    let .Some(a) = page.state().components.get("a") else { fail Error.MissingKey }
+    let .Some(b) = page.state().components.get("b") else { fail Error.MissingKey }
+    assert a.state() == 1 && b.state() == 2
+    let .Some(body) = simulated.markup("b") else { fail Error.MissingKey }
+    assert body == page.snapshot().changes.write[1].markup
+    // An invisible state change still advances the revision.
+    let unchanged = page.dispatch_child(1, "b", { _, old =>
+        Component.render<u64>(old + 1, { _ => html.strict"<button>Two (2)</button>"? })?
+    })?
+    assert unchanged.changes.is_empty() && unchanged.version == 2
+    let .Some(updated) = page.state().components.get("b") else { fail Error.MissingKey }
+    assert updated.state() == 3
+}
+
+test "child events enforce the session version and byte budget before committing" {
+    let data = album()?
+    let cap = cards(data.components)?.bytes()
+    let session = Session.mount<ComponentPage<str, str, u64>>(move data, { source =>
+        let frame = Frame.new(Limits { max_bytes: cap })
+        source.components.render(mut frame)?
+        frame
+    })?
+    let before = session.snapshot()
+    let calls = 0u64
+    let stale = try session.dispatch_child(1, "a", { title, current =>
+        calls += 1
+        likes(title, current) ?? fail Error.InvalidKey
+    })
+    assert calls == 0 && stale == .Err(.Stale(0))
+    let oversized = try session.dispatch_child(0, "a", { title, _ => likes(title, 10) ?? fail Error.InvalidKey })
+    assert oversized == .Err(.FrameTooLarge)
+    let missing = try session.dispatch_child(0, "z", { title, _ => likes(title, 2) ?? fail Error.InvalidKey })
+    assert missing == .Err(.MissingKey)
+    let rejected = try session.dispatch_child(0, "a", { _, _ => fail Error.Full })
+    assert rejected == .Err(.Full)
+    assert session.snapshot() == before
+    let reply = session.dispatch_child(0, "a", { title, old => likes(title, old + 1)? })?
+    assert reply.version == 1 && reply.changes.write[0].markup == "<button>One (2)</button>"
+}
+
+test "a component that shares its region with other markup needs a normal transition" {
+    let session = Session.mount<ComponentPage<str, str, u64>>(album()?, { _ =>
+        let frame = Frame.new()
+        frame.add("b", html.Html.empty())?
+        frame
+    })?
+    let bad = try session.dispatch_child(0, "b", { title, n => likes(title, n + 1) ?? fail Error.InvalidKey })
+    assert bad == .Err(.InvalidPatch) && session.version() == 0
+}
+
+test "a targeted child encoder sees staged state and failure restores the body, fields and revision" {
+    let page = Session.mount<ComponentPage<str, str, u64>>(album()?, { data => cards(data.components)? })?
+    let version = page.dispatch_child_with(0, "b", { title, current =>
+        assert title == "Two"
+        staged_note(current + 10) ?? fail Error.InvalidPatch
+    }, { proposed, patch =>
+        let child = proposed.state().components.get("b") ?? fail Error.MissingKey
+        assert child.state() == 11 && child.assign() == "Two"
+        assert proposed.version() == 1 && patch.base == 0 && patch.version == 1
+        assert patch.changes.write == [Write { key: "b", markup: "<p>11</p>" }]
+        assert patch.commands == [Command.title("Checked")]
+        proposed.version()
+    }, [Command.title("Checked")])?
+    assert version == 1 && page.version() == version
+    let before = page.snapshot()
+    let bytes = page.frame().bytes()
+    let ranges = (page.frame().slots("b") ?? fail Error.InvalidPatch).to_vec()
+    let rejected = try page.dispatch_child_with(1, "b", { title, old =>
+        likes(title, old + 1) ?? fail Error.InvalidPatch
+    }, { proposed, _ =>
+        let child = proposed.state().components.get("b") ?? fail Error.MissingKey
+        assert child.state() == 12 && proposed.frame().slots("b").is_none()
+        if proposed.version() == 2 { fail Error.Full }
+        7u64
+    })
+    assert rejected is .Err(.Full)
+    assert page.frame().bytes() == bytes && page.snapshot() == before && page.state().model == "album"
+    assert (page.frame().slots("b") ?? fail Error.InvalidPatch).to_vec() == ranges
+    let restored = page.state().components.get("b") ?? fail Error.MissingKey
+    assert restored.state() == 11 && restored.assign() == "Two"
+    let sibling = page.state().components.get("a") ?? fail Error.MissingKey
+    assert sibling.state() == 1
+    let unchanged = page.dispatch_child_with(1, "b", { _, value =>
+        staged_note(value) ?? fail Error.InvalidPatch
+    }, { proposed, patch => patch.changes.is_empty() && proposed.version() == 2 })?
+    assert unchanged && page.version() == 2
+}
+
+test "a targeted child encoder skips stale, missing, oversized and rejected updates" {
+    let data = album()?
+    let cap = cards(data.components)?.bytes()
+    let session = Session.mount<ComponentPage<str, str, u64>>(move data, { page =>
+        let frame = Frame.new(Limits { max_bytes: cap })
+        page.components.render(mut frame)?
+        frame
+    })?
+    let before = session.snapshot()
+    let calls = 0u64
+    let stale = try session.dispatch_child_with(1, "a", { _, _ => fail Error.Full }, { _, _ => calls += 1 })
+    let absent = try session.dispatch_child_with(0, "z", { _, _ => fail Error.Full }, { _, _ => calls += 1 })
+    let denied = try session.dispatch_child_with(0, "a", { _, _ => fail Error.Full }, { _, _ => calls += 1 })
+    let huge = try session.dispatch_child_with(0, "a", { title, _ =>
+        likes(title, 999) ?? fail Error.InvalidPatch
+    }, { _, _ => calls += 1 })
+    assert stale is .Err(.Stale { current: 0 }) && absent is .Err(.MissingKey) && denied is .Err(.Full)
+    assert huge is .Err(.FrameTooLarge) && calls == 0 && session.snapshot() == before
+}

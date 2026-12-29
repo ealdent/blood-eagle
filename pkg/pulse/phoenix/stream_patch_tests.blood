@@ -1,0 +1,100 @@
+namespace phxview
+
+test "a single event can update regular bodies, stream rows, effects and a hook reply" {
+    let feed = Stream.new("weather", "observations", "queue")?
+    let session = stream_fixture(feed)?
+    let wire = Projection.mount("weather", session)?
+    let push = wire.clone()
+    let edits = feed.batch()
+    edits.insert("wind", html.strict"<p>Snow</p>"?)?
+    let patch = session.dispatch(0, { _ =>
+        let change = pulse.Transition.render<u64>(1, { _ =>
+            let frame = pulse.Frame.new()
+            frame.add("heading", html.strict"<h1>One reading</h1>"?)?
+            frame.add("observations", feed.placeholder())?
+            frame
+        })?
+        change.send(pulse.Command.title("Storm")).send(pulse.Command.announce("One reading"))
+    })?
+    let other = Stream.new("weather", "observations", "other")?
+    assert (try wire.reply_with_streams(session, patch, [other.batch()])) is .Err(.InvalidStream)
+    assert (try wire.reply_with_streams(session, patch, [edits.clone(), edits.clone()])) is .Err(.InvalidStream)
+    assert wire.version() == 0
+    let details = std.json.Value.parse(r#"{"saved":true}"#)?
+    let reply = wire.reply_with_streams(session, patch, [edits.clone()], .Some(details))?
+    let diff = reply.get("diff")?
+    assert diff.get("t")?.as_str() == .Some("Storm")
+    assert diff.get("e")?.encode() == r#"[["eagle:announce",{"value":"One reading"}]]"#
+    assert diff.get("r")?.encode() == r#"{"saved":true}"#
+    let parts = diff.get("c")?
+    assert parts.len() == 2
+    assert parts.get("1")?.get("0")?.as_str() == .Some("<h1>One reading</h1>")
+    assert parts.get("2")?.get("0")?.get("0")?.get("stream")?.encode() ==
+        r#"["queue",[["queue-wind",-1,null,false]],[]]"#
+    assert wire.version() == 1
+    assert (try wire.reply_with_streams(session, patch, [edits.clone()])) is .Err(.OutOfSync)
+    let invalid = patch.clone()
+    invalid.commands.push(pulse.Command.navigate("/weather")?)
+    assert (try push.push_with_streams(session, invalid, [edits.clone()])) is .Err(.Unsupported)
+    assert push.version() == 0
+    let emitted = push.push_with_streams(session, patch, [edits.clone()])?
+    assert push.version() == 1 && emitted.event == "diff"
+    let packet = channels.encode_push("lv:weather", .Some("1"), emitted)?
+    let decoded = channels.decode(packet.bytes.view_of(), false, packet.bytes.len())?
+    assert decoded.payload.get("c")?.encode() == parts.encode()
+    assert decoded.payload.get("e")?.encode() == diff.get("e")?.encode()
+    assert decoded.payload.get_view("r").is_none()
+    let same = session.sync(1)
+    let simple = wire.stream_reply(session, [edits.clone()])?
+    assert wire.reply_with_streams(session, same, [edits])?.encode() == simple.encode()
+}
+
+test "newly inserted streams seed exactly once and a failed edit leaves component IDs untouched" {
+    let queue = Stream.new("weather", "observations", "queue")?
+    let session = pulse.Session.mount<u64>(0, { _ =>
+        let frame = pulse.Frame.new()
+        frame.add("heading", html.strict"<h1>Weather</h1>"?)?
+        frame
+    })?
+    let wire = Projection.mount("weather", session)?
+    let patch = session.dispatch(0, { _ =>
+        pulse.Transition.render<u64>(1, { _ =>
+            let frame = pulse.Frame.new()
+            frame.add("observations", queue.placeholder())?
+            frame.add("heading", html.strict"<h1>Weather</h1>"?)?
+            frame
+        })?
+    })?
+    let invalid = queue.batch()
+    invalid.delete("gone")?
+    assert (try wire.reply_with_streams(session, patch, [invalid])) is .Err(.InvalidStream)
+    assert wire.version() == 0 && wire.id("observations").is_none()
+    let first = queue.batch()
+    first.insert("fir", html.strict"<p>Fir</p>"?)?
+    let corrupt = patch.clone()
+    corrupt.changes.write[0].markup = "<div>wrong</div>"
+    assert (try wire.reply_with_streams(session, corrupt, [first.clone()])) is .Err(.OutOfSync)
+    assert wire.version() == 0 && wire.id("observations").is_none()
+    let diff = wire.reply_with_streams(session, patch, [first])?.get("diff")?
+    assert diff.get("c")?.len() == 1
+    let added = diff.get("c")?.get("2")?
+    assert added.get("s")?.encode().contains("weather-observations")
+    assert added.get("0")?.get("0")?.get("k")?.get("0")?.get("1")?.as_str() == .Some("<p>Fir</p>")
+    assert wire.id("observations") == .Some(2)
+    let next = session.dispatch(1, { _ =>
+        pulse.Transition.render<u64>(2, { _ =>
+            let frame = pulse.Frame.new()
+            frame.add("heading", html.strict"<h1>Weather</h1>"?)?
+            frame.add("observations", queue.placeholder())?
+            frame
+        })?
+    })?
+    let moved = queue.batch()
+    moved.delete("fir")?
+    let result = wire.reply_with_streams(session, next, [moved])?.get("diff")?
+    assert result.get("0")?.get("k")?.get("1")?.as_u64() == .Some(0)
+    assert result.get("c")?.get("2")?.get_view("s").is_none()
+    assert result.get("c")?.get("2")?.get("0")?.get("0")?.get("stream")?.encode() ==
+        r#"["queue",[],["queue-fir"]]"#
+    assert wire.version() == 2 && wire.id("observations") == .Some(2)
+}

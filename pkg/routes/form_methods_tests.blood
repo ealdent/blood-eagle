@@ -1,0 +1,143 @@
+namespace routes
+
+priv fn book_forms() -> Vec<Route> {
+    [
+        Route { id: 0, method: .Post, pattern: "/books/{id}", handler: "form", max_body: .Some(32) },
+        Route { id: 1, method: .Patch, pattern: "/books/{id}", handler: "update" },
+        Route { id: 2, method: .Put, pattern: "/books/{id}", handler: "replace", max_body: .Some(3) },
+        Route { id: 4_000_000_000, method: .Delete, pattern: "/books/{id}", handler: "remove" },
+        Route { id: 3, method: .Delete, pattern: "/books/special", handler: "special" },
+        Route { id: 4, method: .Get, pattern: "/books/{id}", handler: "read" },
+        Route { id: 5, method: .Post, pattern: "/books", handler: "create" },
+    ]
+}
+
+priv layer BookForms(table: Vec<Route>, forms: FormMethods, verb: http.Method): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        register(mut b, table)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(reply) { return move reply }
+        if !forms.applies(req) {
+            if (try forms.select(req, verb)) is .Err(.Unbound) { return http.Response.empty(202) }
+            return http.Response.empty(500)
+        }
+        let original = req.route_id
+        let response = try { forms.run<http.Response>(mut req, verb, { action, matched =>
+            if matched.original_method != .Post || matched.original_id != original
+                || matched.id != action.route_id || matched.method != action.method()
+                || matched.method != verb || action.pattern != table[0].pattern {
+                return http.Response.empty(500)
+            }
+            let id = action.param(0) ?? "-"
+            let body = std.bytes.to_str(action.body_bytes()) ?? ""
+            let query = std.bytes.to_str(action.query()) ?? ""
+            let tag = action.header("X-Tag") ?? ""
+            let status: u16 = if body == "deny" { 403 } else { 200 }
+            http.Response.text(status, "${action.route_id}:$id?$query/$tag/$body")
+        })? } catch {
+            FormError.Shadowed => http.Response.text(400, "shadowed"),
+            err => http.Response.empty(err.status()),
+        }
+        if req.method() != .Post || req.route_id != original { return http.Response.empty(500) }
+        move response
+    }
+}
+
+test "POST selects one declared action, keeps captures and restores identity on success and rejection" {
+    let table = book_forms()
+    let forms = FormMethods.new(table, [FormPost { id: 0, targets: [1, 2, 4_000_000_000] }])?
+    assert forms.target(0, .Patch) == .Some(1) && forms.target(0, .Delete) == .Some(4_000_000_000)
+    assert forms.target(0, .Post).is_none() && forms.target(5, .Patch).is_none()
+    provide { BookForms(table, forms, .Patch) } {
+        let updated = http.call(.Post, "/books/a+b?id=other", "X-Tag: yes", "ok")
+        assert updated.status == 200 && std.bytes.eq(updated.body.as_bytes(), "1:a+b?id=other/yes/ok")
+        assert http.call(.Post, "/books/99", "", "deny").status == 403
+        assert http.call(.Post, "/books/99", "", std.text.repeat("x", 33)).status == 413
+        assert http.call(.Post, "/books").status == 202
+        assert http.call(.Patch, "/books/99").status == 202
+        assert http.call(.Get, "/books/99").status == 202
+    }
+    provide { BookForms(table, forms, .Put) } {
+        assert http.call(.Post, "/books/1", "", "abc").status == 200
+        assert http.call(.Post, "/books/1", "", "abcd").status == 413
+    }
+    provide { BookForms(table, forms, .Delete) } {
+        let deleted = http.call(.Post, "/books/1")
+        assert std.bytes.eq(deleted.body.as_bytes(), "4000000000:1?//")
+        // The native router chooses the literal path before checking POST.
+        assert http.call(.Post, "/books/special").status == 405
+    }
+    // Even if a stale transport table admitted that POST, the full form
+    // policy still refuses a path owned by a different DELETE action.
+    let stale: Vec<Route> = [table[0].clone()]
+    stale[0].max_body = .None
+    provide { BookForms(stale, forms, .Delete) } {
+        assert http.call(.Post, "/books/1", "", std.text.repeat("x", 33)).status == 413
+        let blocked = http.call(.Post, "/books/special")
+        assert blocked.status == 400 && std.bytes.eq(blocked.body.as_bytes(), "shadowed")
+    }
+    provide { BookForms(table, forms, .Post) } { assert http.call(.Post, "/books/1").status == 400 }
+    provide { BookForms(table, forms, .Get) } { assert http.call(.Post, "/books/1").status == 400 }
+}
+
+test "singleton create may share the path with explicitly selected update targets" {
+    let singleton = Resource { path: "/cart", controller: "cart", first_id: 100, singleton: true,
+        only: .Some([.Create, .Update]) }
+    let root = Scope {}
+    let table = root.resources(singleton)?
+    let actions = singleton.actions()?
+    let create = actions.id(.Create) ?? fail std.NotFound {}
+    let targets = actions.form_targets()
+    assert targets == [105, 106]
+    let forms = FormMethods.new(table, [FormPost { id: create, targets, allow_post: true }])?
+    assert forms.target(create, .Post) == .Some(create) && forms.target(create, .Delete).is_none()
+    provide { BookForms(table, forms, .Post) } {
+        let response = http.call(.Post, "/cart")
+        assert std.bytes.eq(response.body.as_bytes(), "102:-?//")
+    }
+    provide { BookForms(table, forms, .Delete) } { assert http.call(.Post, "/cart").status == 400 }
+}
+
+test "wildcards use the original matched spans including empty captures" {
+    let table: Vec<Route> = [
+        Route { id: 0, method: .Post, pattern: "/files/*file", handler: "form" },
+        Route { id: 2, method: .Delete, pattern: "/files/*file", handler: "delete" },
+    ]
+    let forms = FormMethods.new(table, [FormPost { id: 0, targets: [2] }])?
+    provide { BookForms(table, forms, .Delete) } {
+        assert http.call(.Post, "/files/").status == 200
+        assert http.call(.Post, "/files/root/part").status == 200
+    }
+}
+
+priv fn refused_post(table: [Route], posts: [FormPost], expected: str = "") -> bool fails { http.RouteConflict } {
+    let _ = FormMethods.new(table, posts) catch {
+        DeclarationError { path: _, reason } => return !reason.is_empty() && (expected.is_empty() || reason.contains(expected)),
+        err => fail err,
+    }
+    false
+}
+
+test "configuration refuses conflicting IDs, paths, execution lanes, encodings and forwards" {
+    let table = book_forms()
+    let binding = FormPost { id: 0, targets: [1] }
+    assert refused_post(table, [FormPost { id: 88, targets: [1] }], "POST ID 88")?
+    assert refused_post(table, [FormPost { id: 0, targets: [404] }], "target ID 404")?
+    assert refused_post(table, [FormPost { id: 1, targets: [2] }])?
+    assert refused_post(table, [FormPost { id: 0, targets: [] }])?
+    assert refused_post(table, [FormPost { id: 0, targets: [1, 1] }])?
+    assert refused_post(table, [binding.clone(), binding.clone()])?
+    for id in [0u32, 3u32, 4u32, 8u32] {
+        assert refused_post(table, [FormPost { id: 0, targets: [id] }])?
+    }
+    table[1].inline_handler = true
+    assert refused_post(table, [binding.clone()])?
+    table[1].inline_handler = false
+    table[1].encoding = .Encoded
+    assert refused_post(table, [binding.clone()])?
+    table[1].encoding = .Strict
+    table[1].forward_prefix = "/books"
+    assert refused_post(table, [binding])?
+}

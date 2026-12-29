@@ -1,0 +1,93 @@
+namespace endpoint
+
+priv fn documents() -> Vec<routes.Route> {
+    [routes.Route { id: 7, method: .Get, pattern: "/docs/{slug}", handler: "read" }]
+}
+
+// A local app uses the script only while handling this request. It never
+// needs the outer router's ID, parameter names or the incoming authority.
+priv layer Documents(script: routes.Script, pages: routes.Links, public: routes.Base): http.App {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        routes.register(mut builder, documents())?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(response) { return response }
+        assert req.param_count == 1 && req.param(0) == .Some("welcome")
+        assert std.bytes.eq(req.query(), "draft=1")
+        let local = pages.current(req, .Clear) ?? return http.Response.status(400)
+        let self_link = script.forward(move local) ?? return http.Response.status(409)
+        http.Response.text(200, self_link.path([], "", .Url(public)))
+    }
+}
+
+// The shareable service owns immutable routing and origin configuration.
+// Mutable dispatch state, the original request and the child script have
+// the lifetime of one worker call.
+priv layer Portal(move urls: routes.Links, move pages: routes.Links, move router: http.Router,
+    move public: routes.Base): Site {
+    fn enter(step: str, req: http.Request, mut tx: Exchange) -> bool {
+        assert step == "policy"
+        if req.param(1) == .Some("blocked") {
+            tx.reject(http.Response.empty(403))
+            return false
+        }
+        true
+    }
+    fn handle(route: routes.Route, req: http.Request, mut tx: Exchange) {
+        let mount = urls.mount(20, req) ?? { tx.reject(http.Response.empty(400)); return }
+        let root = routes.Script.root()
+        let script = root.enter(mount)
+        tx.response = provide { Documents(script, pages, public) } { route.forward_to(req, router) }
+    }
+    fn leave(step: str, mut tx: Exchange) {
+        tx.response = tx.response.with_added_header("X-Step", step)
+    }
+    fn before_send(req: http.Request, mut tx: Exchange) {
+        assert req.route_id == 21 && req.pattern == "/{lang}/org/{name}/*rest"
+        assert req.param_count == 3 && req.param(0) == .Some("fr")
+        assert tx.response.header("X-Step") == .Some("policy")
+        assert tx.response.header("X-Request-Id").is_none()
+        tx.stage = "portal"
+    }
+}
+
+priv layer PortalEvents: Observer {
+    fn finish(event: Event) {
+        assert event.stage == "portal" && event.route == "/{lang}/org/{name}/*rest"
+        if event.request_id == 1 { assert event.status == 200 }
+        else if event.request_id == 2 { assert event.status == 403 }
+        else { assert event.request_id == 3 && event.status == 404 }
+    }
+}
+
+priv fn portal_request(router: http.Router, path: str) -> http.Response needs { Application } {
+    let text = "GET https://internal.test$path HTTP/1.1\r\nHost: internal.test\r\nX-Forwarded-Prefix: /wrong\r\n\r\n"
+    let request = wire_request(text) ?? return http.Response.status(400)
+    let .Worker(req) = buffered_request(router, move request) else { return http.Response.status(500) }
+    dispatch_worker(req, 0)
+}
+
+test "a worker's mounted child publishes its self link and leaves one outer middleware and observer cycle" {
+    let scope = routes.Scope {
+        prefix: "/{lang}", through: [routes.Pipeline { name: "team", steps: ["policy"] }],
+    }
+    let table = scope.forward(routes.Forward {
+        first_id: 20, path: "/org/{name}", handler: "docs", methods: [.Get],
+    })?
+    let parent = routes.links(table)?
+    let public = routes.Base.parse("https://docs.example/portal")?
+    let pages = routes.links(documents())?
+    let child = routes.compile(documents())?
+    provide { Portal(move parent, move pages, move child, move public), PortalEvents, SharedSite(move table) } {
+        let builder = http.RouterBuilder.new()
+        Application.routes(mut builder)?
+        let router = builder.compile()?
+        let ok = portal_request(router, "/fr/org/A+B/docs/welcome?draft=1")
+        assert ok.status == 200 && ok.header("X-Request-Id") == .Some("1")
+        assert std.bytes.to_str(ok.body.as_bytes())? == "https://docs.example/portal/fr/org/A%2BB/docs/welcome"
+        let denied = portal_request(router, "/fr/org/blocked/docs/private")
+        assert denied.status == 403 && denied.header("X-Request-Id") == .Some("2")
+        let missing = portal_request(router, "/fr/org/C/not-found")
+        assert missing.status == 404 && missing.header("X-Request-Id") == .Some("3")
+    }
+}

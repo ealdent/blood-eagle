@@ -1,0 +1,123 @@
+namespace controller
+
+priv layer Demo: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/echo", 1)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let output = try { echo(req)? } catch {
+            err => problem(.Json, err.status()),
+        }
+        browser_headers(move output)
+    }
+}
+
+@derive(std.Json)
+priv struct Echo { name: str, path: str }
+
+priv fn echo(req: http.Request) -> http.Response fails { Error } {
+    let format = accepts(req, [.Json, .Text])?
+    let path = current_url(req, "https://demo.example")?
+    let name = match media_type(req) {
+        "application/x-www-form-urlencoded" => form(req)?.require("name")?,
+        "multipart/form-data" => multipart(req)?.fields.require("name")?,
+        _ => json_body<Echo>(req)?.name,
+    }
+    if format == .Json { http.Response.json(200, Echo { name, path }) }
+    else { http.Response.text(200, name) }
+}
+
+test "typed action and fallback, browser defaults and response helpers" {
+    let bad: Result<http.Response, Error> = .Err(.TooLarge)
+    let reply = action<Error>(move bad, { err => problem(.Html, err.status()) })
+    assert reply.status == 413 && reply.content_type.starts_with("text/html")
+    let good: Result<http.Response, Error> = .Ok(http.Response.no_content())
+    assert action<Error>(move good, { _ => http.Response.status(500) }).status == 204
+    let preset = http.Response.ok("ok").with_header("X-Frame-Options", "DENY")
+    let headers = browser_headers(move preset)
+    assert headers.header("X-Frame-Options") == .Some("DENY")
+    assert headers.header("X-Content-Type-Options") == .Some("nosniff")
+    let file = download("My résumé.txt", [65, 66], "text/plain")?
+    assert (file.header("Content-Disposition") ?? "").contains("r%C3%A9sum%C3%A9.txt")
+    assert (try download("bad/path", [])).is_err()
+}
+
+test "local redirects and external origins are explicit" {
+    assert redirect("/books/7#edit", 303)?.header("Location") == .Some("/books/7#edit")
+    for bad in ["", "//other", "https://other", "/\\other", "/bad\n", "relative"] {
+        assert (try redirect(bad)).is_err()
+    }
+    assert (try redirect("/valid", 200)).is_err()
+    let allowed: Vec<str> = ["https://demo.example"]
+    assert redirect_external("https://demo.example/ok", allowed)?.status == 302
+    assert (try redirect_external("https://other.example", allowed)).is_err()
+    assert (try redirect_external("https://user@demo.example", allowed)).is_err()
+}
+
+test "content type, query, format and body decoding through HTTP" {
+    provide { Demo } {
+        let json = http.call(.Post, "/echo?page=2", "Content-Type: application/json\r\n", r#"{"name":"A","path":"ignored"}"#)
+        assert json.status == 200
+        let echo = std.json.decode<Echo>(std.bytes.to_str(json.body.as_bytes())?)?
+        assert echo.path == "https://demo.example/echo?page=2"
+        let form = http.call(.Post, "/echo", "Accept: text/plain\r\nContent-Type: application/x-www-form-urlencoded; charset=utf-8\r\n", "name=A+B")
+        assert std.bytes.to_str(form.body.as_bytes())? == "A B"
+        assert http.call(.Post, "/echo", "", "name=x").status == 415
+        assert http.call(.Post, "/echo?_format=xml").status == 406
+        assert http.call(.Post, "/echo", "Content-Type: application/json\r\n", "{").status == 400
+        let multipart = http.call(.Post, "/echo", "Content-Type: multipart/form-data; boundary=b\r\n",
+            "--b\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\nValue\r\n--b--\r\n")
+        assert multipart.status == 200
+    }
+}
+
+priv layer QueryReplacement: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/search", 1)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let next = Params { pairs: [("q", "A & B"), ("tag", "first"), ("tag", "two#")] }
+        let clean = current_path(req, .Some(Params {})) ?? return http.Response.status(400)
+        let url = current_url(req, "https://public.example", .Some(next)) ?? return http.Response.status(400)
+        http.Response.ok("$clean $url")
+    }
+}
+
+test "replace or clear a request query without reusing request authority or prior parameters" {
+    provide { QueryReplacement } {
+        let res = http.call(.Get, "/search?offset=123", "Host: local.example\r\n")
+        assert res.status == 200
+        assert std.bytes.to_str(res.body.as_bytes())? == "/search https://public.example/search?q=A%20%26%20B&tag=first&tag=two%23"
+    }
+    assert !local_path("/%09example")
+}
+
+test "HTML problems show the error code and normalize invalid statuses to 500" {
+    let cases: Vec<(u16, str)> = [
+        (400, "Bad Request"), (401, "Unauthorized"), (403, "Forbidden"), (405, "Method Not Allowed"),
+        (413, "Content Too Large"), (422, "Unprocessable Content"), (429, "Too Many Requests"),
+        (499, "Request Error"), (500, "Internal Server Error"), (502, "Bad Gateway"),
+        (503, "Service Unavailable"), (504, "Gateway Timeout"), (599, "Server Error"),
+    ]
+    for (code, reason) in cases {
+        let response = problem(.Html, code)
+        assert response.status == code && response.content_type.starts_with("text/html")
+        let body = std.bytes.to_str(response.body.as_bytes())?
+        assert body.contains("<title>$code $reason · Blood Eagle</title>")
+        assert body.contains("<h1><span>$code · </span>")
+        assert body.contains("class=\"be-voyage\"") && !body.contains("<script")
+    }
+    for invalid in [399u16, 600u16] {
+        let response = problem(.Html, invalid)
+        assert response.status == 500
+        assert std.bytes.to_str(response.body.as_bytes())?.contains("500 Internal Server Error")
+    }
+}
+
+test "text and JSON problems keep Blood's wire responses" {
+    for code in [404u16, 422u16, 500u16, 503u16] {
+        let text = problem(.Text, code)
+        assert text.status == code && text.body == http.Response.status(code).body
+        let json = problem(.Json, code)
+        assert json.status == code && json.content_type.starts_with("application/json")
+        assert json.body == http.Response.status_json(code).body
+    }
+}

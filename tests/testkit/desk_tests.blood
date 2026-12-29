@@ -1,0 +1,99 @@
+namespace postage
+
+test "an editor can use a POST-only office while limiting child writes to protected quote actions" {
+    let (declarations, tariffs) = rates(table()?)?
+    let site = provide { std.sys.Host } { catalog(declarations)? }
+    defer site.keys.wipe()
+    let selected = endpointtest.Errors.new()
+    defer selected.release()
+    provide { std.sys.Host, Postage(site), Pricing(tariffs, site.share), endpointtest.Record(selected),
+              endpoint.Silent, endpoint.SharedSite(move declarations),
+              endpoint.Inline, Version, QuoteWorker(site), Processing, endpointtest.Dispatch } {
+        let client = testkit.Client.with_config(framing(), "127.0.0.1:4086", false)?
+        let desk = "/quote/desks/North%20%2B%20West"
+        let editor = "$desk/edit"
+        let wire = "$desk/quote"
+        let direct = testkit.html(client.get("/quote/edit")?, 200)?
+        assert direct.contains("href=\"$editor\"")
+        let page = testkit.html(client.get(editor)?, 200)?
+        assert page.contains("action=\"$wire\" method=\"post\"")
+        let token = csrf_field(page)?
+        let patch: Vec<(str, str)> = [("_method", "patch"), ("_csrf_token", token.clone()), ("units", "8")]
+        let fresh = testkit.Client.with_config(framing(), "127.0.0.1:4086", false)?
+        assert fresh.post_form(wire, patch)?.status == 403
+        assert client.get("/quote/desks/Unknown/edit")?.status == 404
+        assert client.post_form("/quote/desks/Unknown/quote", patch)?.status == 404
+        assert client.post_form("$desk/other", patch)?.status == 404
+        assert client.post_form(wire, [("_csrf_token", token.clone())])?.status == 400
+        assert client.cookie("units", "/quote").is_none()
+        let updated = client.post_form(wire, patch)?
+        assert testkit.redirected_to(updated, 303)? == "/quote/edit"
+        assert updated.header("X-Quote-Desk") == .Some(OFFICE)
+        assert updated.header("X-Received-Method") == .Some("POST")
+        assert updated.header("X-Quote-Guard") == .Some("quantity")
+        let event = selected.completion(updated)?
+        assert event.route_id == .Some(45) && event.method == .Patch
+        assert client.cookie("units", "/quote") == .Some("8")
+        let clear: Vec<(str, str)> = [("_method", "delete"), ("_csrf_token", token.clone())]
+        let removed = client.post_form(wire, clear)?
+        assert selected.completion(removed)?.route_id == .Some(47)
+        assert removed.header("X-Quote-Action") == .Some("DELETE")
+        assert client.cookie("units", "/quote").is_none()
+        let denied = client.post_form(wire, clear)?
+        assert denied.status == 404 && denied.header("X-Quote-Guard") == .Some("quantity")
+    }
+}
+
+test "a regional fetch and ordinary forms share the protected estimate without sharing a response shape" {
+    let (declarations, tariffs) = rates(table()?)?
+    let site = provide { std.sys.Host } { catalog(declarations)? }
+    defer site.keys.wipe()
+    let selected = endpointtest.Errors.new()
+    defer selected.release()
+    provide { std.sys.Host, Postage(site), Pricing(tariffs, site.share), endpointtest.Record(selected),
+              endpoint.Silent, endpoint.SharedSite(move declarations),
+              endpoint.Inline, Version, QuoteWorker(site), Processing, endpointtest.Dispatch } {
+        let client = testkit.Client.with_config(framing(), "127.0.0.1:4086", false)?
+        let desk = "/quote/desks/North%20%2B%20West"
+        let wire = "$desk/quote"
+        let page = client.get("$desk/edit")?
+        assert page.header("Cache-Control") == .Some("no-store")
+        let html = testkit.html(page, 200)?
+        let token = csrf_field(html)?
+        assert html.contains("<meta name=\"csrf-token\" content=\"$token\">")
+        assert !testkit.html(client.get("/quote/edit")?, 200)?.contains("csrf-token")
+        let update = r#"{"_method":"patch","units":6}"#
+        let missing = client.send(http.TestReq.post(wire).body_json(update))?
+        assert missing.status == 403 && !missing.has_header("X-Request-Id")
+        let denied = client.send(http.TestReq.post("/quote").header("X-CSRF-Token", token).body_json(update))?
+        assert denied.status == 415 && !denied.has_header("X-Quote-Guard")
+        let conflict = client.send(http.TestReq.post(wire).header("X-CSRF-Token", token)
+            .body_json(r#"{"_method":"put","_csrf_token":"other","units":3}"#))?
+        assert conflict.status == 403 && !conflict.has_header("X-Quote-Guard")
+        let repeated = client.send(http.TestReq.post(wire)
+            .header("X-CSRF-Token", token).header("x-csrf-token", token).body_json(update))?
+        assert repeated.status == 400 && !repeated.has_header("X-Request-Id")
+        let invalid = client.send(http.TestReq.post(wire).header("X-CSRF-Token", token)
+            .body_json(r#"{"_method":"patch","units":"seven"}"#))?
+        assert invalid.status == 422 && selected.completion(invalid)?.route_id == .Some(45)
+        assert client.cookie("units", "/quote").is_none()
+        let changed = client.send(http.TestReq.post("$wire?_method=DELETE&units=29")
+            .header("X-CSRF-Token", token).body_json(update))?
+        assert testkit.json<Estimate>(changed, 200)? == (Estimate { cents: 272 })
+        assert changed.header("X-Quote-Action") == .Some("PATCH")
+        assert changed.header("X-Received-Method") == .Some("POST")
+        assert changed.header("X-Quote-Guard") == .Some("quantity")
+        assert selected.completion(changed)?.route_id == .Some(45)
+        assert client.cookie("units", "/quote") == .Some("6")
+        let padding = ""
+        for _ in 0..256 { padding.push("x") }
+        let large = client.send(http.TestReq.post(wire).header("X-CSRF-Token", token)
+            .body_json("{\"_method\":\"delete\",\"padding\":\"$padding\"}"))?
+        assert large.status == 413 && !large.has_header("X-Request-Id")
+        assert client.cookie("units", "/quote") == .Some("6")
+        let cleared = client.send(http.TestReq.post(wire)
+            .body_json("{\"_csrf_token\":\"$token\",\"_method\":\"delete\"}"))?
+        assert cleared.status == 204 && selected.completion(cleared)?.route_id == .Some(47)
+        assert client.cookie("units", "/quote").is_none()
+    }
+}

@@ -1,0 +1,91 @@
+namespace controller
+
+@derive(Copy, Eq, Show)
+pub enum Disposition { Attachment, Inline }
+
+/// A presentation filename never selects a file. Non-ASCII names get
+/// an ASCII fallback and the original UTF-8 name as a filename* parameter.
+pub fn disposition(name: str, kind: Disposition = .Attachment) -> str fails { Error } {
+    if name.is_empty() || name == "." || name == ".." || name.len() > 255 {
+        fail Error.InvalidFilename
+    }
+    let raw: [u8] = name
+    let ascii = true
+    for b in raw {
+        if b < 32 || b == 127 || b == '/' || b == '\\' || b == '"' { fail Error.InvalidFilename }
+        if b > 127 { ascii = false }
+    }
+    let encoded: str = ""
+    std.url.encode_component(mut encoded, name)
+    let simple: str = if ascii { name.clone() } else { "download" }
+    let mode = if kind == .Attachment { "attachment" } else { "inline" }
+    "$mode; filename=\"$simple\"; filename*=UTF-8''$encoded"
+}
+
+priv fn validate_type(media: str) fails { Error } {
+    let bytes: [u8] = media
+    if bytes.is_empty() || http.field_value_end(bytes, 0, bytes.len()) != bytes.len() {
+        fail Error.InvalidMedia
+    }
+}
+
+/// Emit a buffered response. No path from the client is opened.
+pub fn download(name: str, move bytes: Vec<u8>, media: str = "application/octet-stream",
+    kind: Disposition = .Attachment) -> http.Response fails { Error } {
+    let header = disposition(name, kind)?
+    validate_type(media)?
+    http.Response.bytes(200, move bytes).with_content_type(media)
+        .with_header("Content-Disposition", header)
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+pub struct Download {
+    pub filename: Option<str> = .None
+    pub media: Option<str> = .None
+    pub kind: Disposition = .Attachment
+    pub max_bytes: u64 = 16_777_216
+}
+
+/// Interpret a logical filename literally. Only the adapter percent encodes
+/// it for the HTTP file API. An encoded path supplied here stays encoded.
+priv fn logical_path(path: str) -> (str, str) fails { Error } {
+    if path.is_empty() || path.len() > 4096 { fail Error.InvalidFilename }
+    let last: str = ""
+    let raw: str = ""
+    for part in path.split("/") {
+        if part.is_empty() || part.starts_with(".") || part.len() > 255 { fail Error.InvalidFilename }
+        let bytes: [u8] = part
+        for b in bytes {
+            if b < 32 || b == 127 || b == '\\' || b == ':' { fail Error.InvalidFilename }
+        }
+        last = part.clone()
+        raw.push("/")
+        std.url.encode_component(mut raw, part)
+    }
+    (move raw, move last)
+}
+
+priv fn file_details(path: str, options: Download) -> (str, str, str) fails { Error } {
+    let (raw, base) = logical_path(path)?
+    let name = options.filename ?? base
+    let header = disposition(name, options.kind)?
+    let media = options.media ?? (std.mime.from_path(name) ?? "application/octet-stream")
+    validate_type(media)?
+    (move raw, move header, media.clone())
+}
+
+/// Use from a worker after authorization. The application supplies a
+/// trusted root and a relative logical name independent of the request URI.
+/// The root must not be mutable by untrusted writers while serving.
+pub fn download_file(req: http.Request, root: str, path: str, options: Download = Download {})
+    -> http.Response needs { std.sys.Fs } fails { Error } {
+    let (raw, header, media) = file_details(path, options)?
+    let reply = http.serve_file(std.path.OsPath.from_str(root), raw, req, http.FileOptions {
+        index: .None, redirect_trailing_slash: false, sniff_content_type: false,
+        cache_control: .Some("private, no-cache"), max_buffered_bytes: options.max_bytes,
+    })
+    if reply.status == 200 || reply.status == 206 {
+        return reply.with_content_type(media).with_header("Content-Disposition", header)
+    }
+    reply
+}

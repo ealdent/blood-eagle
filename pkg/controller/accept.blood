@@ -1,0 +1,213 @@
+namespace controller
+
+/// Content negotiation is opt-in. The order supplied by the endpoint breaks ties by default.
+@derive(Copy, Eq, Show)
+pub enum Format { Html, Json, Text, Xml, Csv, Binary }
+
+pub fn Format.name(f: Format) -> str {
+    match f {
+        .Html => "html", .Json => "json", .Text => "txt", .Xml => "xml",
+        .Csv => "csv", .Binary => "bin",
+    }
+}
+
+pub fn Format.media(f: Format) -> str {
+    match f {
+        .Html => "text/html", .Json => "application/json", .Text => "text/plain",
+        .Xml => "application/xml", .Csv => "text/csv", .Binary => "application/octet-stream",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error {
+    BadInput, Missing, Duplicate, TooLarge, Unsupported, NotAcceptable,
+    InvalidLocation, InvalidFilename, InvalidMedia, InvalidStatus,
+}
+
+pub fn Error.status(err: Error) -> u16 {
+    match err {
+        .TooLarge => 413,
+        .Unsupported => 415,
+        .NotAcceptable => 406,
+        .InvalidLocation | .InvalidFilename | .InvalidMedia | .InvalidStatus => 500,
+        _ => 400,
+    }
+}
+
+// Match the whitespace accepted by std.text.trim for raw and wire callers.
+// std.bytes.trim_ascii additionally treats vertical tabs as spaces.
+priv fn trim_media(data: [u8]) -> [u8] from { data } {
+    let lo = 0u64
+    let hi = data.len()
+    while lo < hi && std.text.is_ascii_space(data[lo]) { lo += 1 }
+    while lo < hi && std.text.is_ascii_space(data[hi - 1]) { hi -= 1 }
+    data[lo..hi]
+}
+
+priv fn same_media(range: [u8], media: str) -> bool {
+    std.bytes.eq_ignore_ascii_case(range, 0, range.len(), media)
+}
+
+priv fn rank(range: [u8], format: Format) -> u8 {
+    if std.bytes.eq(range, b"*/*") { return 1 }
+    if same_media(range, format.media()) { return 3 }
+    let family = match format {
+        .Html | .Text | .Csv => "text/*",
+        .Json | .Xml | .Binary => "application/*",
+    }
+    if same_media(range, family) { 2 } else { 0 }
+}
+
+priv fn slot(format: Format) -> u64 {
+    match format {
+        .Html => 0, .Json => 1, .Text => 2, .Xml => 3, .Csv => 4, .Binary => 5,
+    }
+}
+
+// A quoted parameter may contain commas, semicolons and escaped quotes.
+// A dangling escape or unclosed quote makes the next boundary unknowable.
+priv fn delimiter(header: [u8], start: u64) -> u64 fails { Error } {
+    let at = start
+    let quoted = false
+    while at < header.len() {
+        let b = header[at]
+        if b == '"' {
+            quoted = !quoted
+        } else if quoted && b == '\\' {
+            at += 1
+        } else if !quoted && (b == ',' || b == ';') {
+            return at
+        }
+        at += 1
+    }
+    if quoted { fail Error.BadInput }
+    at
+}
+
+// Shared by built-in formats and application media types. Leave end at
+// the next comma. One range with repeated quality parameters is unusable.
+priv fn parameters(header: [u8], mut end: u64) -> u64 fails { Error } {
+    let q = 1000u64
+    let weighted = false
+    while end < header.len() && header[end] == ';' {
+        let next = end + 1
+        end = delimiter(header, next)?
+        let parameter = trim_media(header[next..end])
+        if parameter.len() >= 2 && (parameter[0] == 'q' || parameter[0] == 'Q') && parameter[1] == '=' {
+            q = if weighted { 0 } else { contentcoding.quality(parameter[2..]) }
+            weighted = true
+        }
+    }
+    q
+}
+
+/// ServerOrder preserves declaration order for equal-quality matches.
+/// ClientOrder breaks those ties by position in Accept. PreferHtml adds
+/// the mixed-wildcard convention on routes offering an HTML page.
+@derive(Copy, Eq, Show)
+pub enum AcceptPolicy { ServerOrder, ClientOrder, PreferHtml }
+
+priv const ACCEPT_RANGES: u64 = 64
+
+@derive(Copy)
+priv struct AcceptOrder {
+    policy: AcceptPolicy,
+    wildcard: Option<bool> = .None,
+    alternative: bool = false,
+}
+
+// Range and quality have already been separated outside quoted values.
+// Only a real mixed list can request the browser preference. A wildcard
+// parameter value, empty list item or second */* cannot trigger it.
+priv fn note_range(mut order: AcceptOrder, range: [u8], q: u64) {
+    if std.bytes.eq(range, b"*/*") {
+        if order.wildcard.is_none() { order.wildcard = .Some(q > 0) }
+        return
+    }
+    if order.alternative { return }
+    let slash = std.bytes.find_byte(range, 0, range.len(), '/')
+    if slash == range.len() { return }
+    let subtype = range[slash + 1..]
+    order.alternative = concrete(range[0..slash]) && (std.bytes.eq(subtype, b"*") || concrete(subtype))
+}
+
+priv fn prefer_html(order: AcceptOrder) -> bool {
+    order.alternative && order.wildcard == .Some(true)
+}
+
+// A range's quality is an integer from 0 through 1000. Break ties only
+// within one quality step. At most 64 positions puts the largest score
+// at 64,063, within the same u16 per-offer budget. Zero stays excluded.
+priv fn preference(mut order: AcceptOrder, range: [u8], q: u64, position: u64) -> u16 {
+    if order.policy == .ServerOrder { return q.to_u16() }
+    if order.policy == .PreferHtml { note_range(mut order, range, q) }
+    if q == 0 { return 0 }
+    (q * ACCEPT_RANGES + ACCEPT_RANGES - position).to_u16()
+}
+
+/// Honor an explicit supported format, otherwise the most specific range per
+/// representation wins. A zero-quality exact match overrides a wildcard.
+pub fn negotiate(header: str, offered: [Format], requested: Option<str> = .None) -> Format fails { Error } {
+    let policy = AcceptPolicy.ServerOrder
+    policy.negotiate(header, offered, requested)?
+}
+
+/// Choose explicitly for callers that already have the complete header.
+/// An explicit format, quality zero and more specific ranges retain priority.
+pub fn AcceptPolicy.negotiate(
+    policy: AcceptPolicy, header: str, offered: [Format], requested: Option<str> = .None,
+) -> Format fails { Error } {
+    if requested is .Some(name) {
+        for candidate in offered {
+            if candidate.name() == name { return candidate }
+        }
+        fail Error.NotAcceptable
+    }
+    built_in(policy, header, offered)?
+}
+
+priv fn built_in(policy: AcceptPolicy, header: [u8], offered: [Format]) -> Format fails { Error } {
+    if offered.is_empty() { fail Error.NotAcceptable }
+    if header.is_empty() || std.bytes.eq(header, b"*/*") { return offered[0] }
+    if header.len() > 8192 { fail Error.TooLarge }
+    // Retain the best range for each format. Never allocate an array per
+    // parameter or a lowercased copy of each media range.
+    let priority: [u8; 6] = [0; 6]
+    let quality: [u16; 6] = [0; 6]
+    let order = AcceptOrder { policy }
+    let start = 0u64
+    let seen = 0u64
+    while start <= header.len() {
+        if seen == ACCEPT_RANGES { fail Error.TooLarge }
+        seen += 1
+        let end = delimiter(header, start)?
+        let range = trim_media(header[start..end])
+        if seen == 1 && end == header.len() {
+            for candidate in offered {
+                if same_media(range, candidate.media()) { return candidate }
+            }
+        }
+        let q = preference(mut order, range, parameters(header, mut end)?, seen)
+        for candidate in offered {
+            let index = slot(candidate)
+            let score = rank(range, candidate)
+            if score > priority[index] {
+                priority[index] = score
+                quality[index] = q
+            }
+        }
+        start = end + 1
+    }
+    if prefer_html(order) && quality[slot(.Html)] > 0 { return .Html }
+    let best = 0u16
+    let selected = offered[0]
+    for candidate in offered {
+        let q = quality[slot(candidate)]
+        if q > best {
+            selected = candidate
+            best = q
+        }
+    }
+    if best == 0 { fail Error.NotAcceptable }
+    selected
+}

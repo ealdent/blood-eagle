@@ -1,0 +1,151 @@
+/// Count the saved sightings in a bounded worker. A ticket never reaches
+/// the browser. The return address refers to the authorized membership
+/// that requested the work and cannot be reused after leaving the view.
+namespace phxboard
+
+priv struct Tally {
+    attempt: u64 = 0
+    total: u64 = 0
+    status: str = ""
+    table: html.Html = html.Html.empty()
+    groups: Vec<Group> = []
+    window: Option<phxview.Window> = .None
+    source: u64 = 0
+}
+
+priv struct CountInput {
+    attempt: u64
+    next: u64
+    names: Vec<str>
+    target: Option<publisher.Target> = .None
+}
+
+priv struct CountResult {
+    next: u64
+    total: u64
+    tally: Tally
+}
+
+priv struct Group { name: str, total: u64 = 1 }
+
+priv fn count_snapshot(
+    board: Board, attempt: u64, move target: Option<publisher.Target> = .None,
+) -> CountInput {
+    let log = board.log.state()
+    let names: Vec<str> = Vec.with_capacity(log.items.len())
+    log.items.for_each { _, bird => names.push(bird.species.clone()) }
+    CountInput { attempt, next: log.model.next, names, target }
+}
+
+priv fn count_table(groups: Map<str, Group>) -> html.Html fails { html.Error } {
+    if groups.len() == 0 { return html.Html.empty() }
+    let rows = html.Buffer.with_capacity(groups.len() * 80)
+    for group in groups.values_view() {
+        rows.open("tr", [])
+        rows.element("th", [("scope", "row")], group.name)
+        rows.element("td", [], "${group.total}")
+        rows.close("tr")
+    }
+    let body = rows.finish_strict()?
+    html.strict"""
+        <table aria-labelledby="count-heading">
+          <thead><tr><th scope="col">Species</th><th scope="col">Sightings</th></tr></thead>
+          <tbody>$body</tbody>
+        </table>
+        """?
+}
+
+priv fn count_species(input: CountInput) -> CountResult {
+    let groups = Map.with_capacity<str, Group>(input.names.len())
+    for name in input.names {
+        let key = std.text.lower(name)
+        if groups.index_of_str_opt(key) is .Some(i) {
+            let rows = groups.values_view_mut()
+            rows[i].total += 1
+        } else {
+            groups.insert(move key, Group { name: name.clone() })
+        }
+    }
+    let label = if input.names.len() == 1 { "sighting" } else { "sightings" }
+    let status = "${groups.len()} distinct species across ${input.names.len()} $label."
+    let result = Tally { attempt: input.attempt, source: input.next, total: input.names.len(), status }
+    if groups.len() > GROUP_SIZE {
+        let page = try phxview.Window.new(groups.len(), GROUP_SIZE, GROUP_PAGES)
+        if page is .Ok(window) {
+            result.window = .Some(window)
+            result.groups = groups.values_view().to_vec()
+            return CountResult { next: input.next, total: input.names.len(), tally: move result }
+        }
+    }
+    result.table = count_table(groups) ?? {
+        result.status = "Could not render the counts. Try again."
+        html.Html.empty()
+    }
+    CountResult { next: input.next, total: input.names.len(), tally: move result }
+}
+
+priv fn count_notice_body(attempt: u64) -> std.json.Value {
+    let body = std.json.object()
+    body.push("attempt", std.json.Value.from_u64(attempt))
+    body.finish()
+}
+
+priv fn announce_count(bus: publisher.Publisher, input: CountInput) {
+    let .Some(address) = input.target else { return }
+    let notice = channels.Push {
+        event: "species-counted", payload: channels.Payload.json(count_notice_body(input.attempt)),
+    }
+    // A full publisher can decline this wake-up. The result remains in
+    // the bounded inbox for Check result, cancellation or expiration.
+    let _ = bus.info(address, move notice)
+}
+
+priv fn tally_panel(data: Summary) -> html.Html fails { html.Error } {
+    let target = "#${data.root}-tally"
+    let action = html.Url.parse_local(summary_path(data.root))?
+    let counts = data.tally
+    let pages = group_navigation(data)?
+    let busy = if counts_pending(counts) { "true" } else { "false" }
+    let table = if counts.result.value() is .Some(saved) { saved.table.clone() } else { html.Html.empty() }
+    let controls = if counts_pending(counts) {
+        html.strict"""
+            <button type="submit" name="tally" value="check">Check result</button>
+            <button type="submit" name="tally" value="start">Restart count</button>
+            <button type="submit" name="tally" value="cancel">Cancel count</button>
+            """?
+    } else {
+        html.strict"""
+            <button type="submit" name="tally" value="start">Count species</button>
+            """?
+    }
+    html.strict"""
+        <section id="species-counts" aria-labelledby="count-heading">
+          <h2 id="count-heading" tabindex="-1">Species counts</h2>
+          <p>Count all saved sightings. Capitalization does not affect grouping.</p>
+          <form id="species-form" aria-busy="$busy" action="$action" method="post" phx-submit="count-species" phx-target="$target">
+            <input type="hidden" name="_csrf_token" value="${data.csrf}">
+            <input type="hidden" name="attempt" value="${counts.attempt}">
+            $controls
+          </form>
+          <p role="status" aria-atomic="true">${counts_status(counts)}</p>
+          $table$pages
+        </section>
+        """?
+}
+
+priv fn native_count(board: Board, form: controller.Params, mode: Mode) -> http.Response {
+    let token = form.require("_csrf_token") ?? return http.Response.empty(403)
+    if !equal_token(board.log.state().model.csrf, token) { return http.Response.empty(403) }
+    let action = form.require("tally") ?? ""
+    if (action != "start" && action != "page") || !form.all("mark").is_empty() {
+        return http.Response.text(409, "Return to Summary to count sightings.")
+    }
+    let result = count_species(count_snapshot(board, 0))
+    // Native pages rebuild their snapshot on demand. An edit or reorder
+    // in another request invalidates that page number.
+    result.tally.source = board.log.version()
+    if action == "page" {
+        group_page(mut result.tally, form, false) ?? return http.Response.text(409, "The species list changed. Count again.")
+    }
+    http.Response.html(200, summary_page(board, mode, saved_count(result.tally)) ?? return unavailable())
+}

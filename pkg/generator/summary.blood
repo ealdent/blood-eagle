@@ -1,0 +1,129 @@
+namespace generator
+
+/// A list projection is a separate domain result. Keep the full list,
+/// lookup and JSON record contracts for callers that need every column.
+priv fn summary_field(p: Project, model: str) -> str {
+    for context in p.features {
+        if context.kind == "context" && context.model == model { return context.summary_field.clone() }
+    }
+    ""
+}
+
+priv fn validate_summary(schema: Feature, context: Feature) fails { Error } {
+    let name = context.summary_field
+    for field in schema.fields {
+        if field.name != name { continue }
+        if redacted(field) || encoded_field(field) || field_type(field) == "binary" {
+            fail reject("a summary needs a public scalar field")
+        }
+        return
+    }
+    fail reject("unknown summary field $name on ${schema.model}")
+}
+
+priv fn request_summary(p: Project, f: Feature) fails { Error } {
+    if f.summary_field.is_empty() { return }
+    if f.kind != "context" && f.kind != "html" && f.kind != "resource" && f.kind != "pulse" {
+        fail reject("request a summary when generating the context or browser list")
+    }
+    if by_model(p, "context", f.model) is .Some(store) && store.summary_field != f.summary_field {
+        fail reject("existing context for ${f.model} has a different summary")
+    }
+}
+
+priv fn index_row(p: Project, f: Feature) -> str {
+    if summary_field(p, f.model).is_empty() { "@data@@model@" } else { "@data@@model@Summary" }
+}
+
+priv fn list_sources(p: Project, f: Feature, in_trace: bool) -> str {
+    if f.kind == "json" { return "" }
+    let projected = !summary_field(p, f.model).is_empty()
+    let entry = if in_trace {
+        "        routes.Source { stage: \"@stage@\", file: \"@storage@\", symbol: \"@symbol@\" },\n"
+    } else {
+        "            item.sources.push(routes.Source { stage: \"@stage@\", file: \"@storage_file@\", symbol: \"@symbol@\" })\n"
+    }
+    let out = ""
+    if projected {
+        out.push(entry.replace("@stage@", "summary").replace("@symbol@", "@model@Summary"))
+    }
+    if !f.labels.is_empty() {
+        let name = if projected { "load_@key@_summary_parents" } else { "load_@key@_parents" }
+        out.push(entry.replace("@stage@", "preload").replace("@symbol@", name))
+    }
+    out
+}
+
+priv fn summary_record(p: Project, f: Feature, schema: Feature) -> (str, str) {
+    let access = if library(p) { "pub " } else { "" }
+    let declaration = if library(p) { "pub" } else { "priv" }
+    let body = "@derive(sql.Row, Eq)\n$declaration struct @model@Summary {\n"
+    if sql_primary(schema) != "id" { body.push("    @sql.Row(column: \"@primary@\")\n") }
+    body.push("    ${access}id: @id_type@,\n")
+    let columns: Vec<str> = []
+    for field in schema.fields {
+        if field.name == f.summary_field || f.preload.contains(field.name) {
+            columns.push(field.name.clone())
+            body.push("    $access${field.name}: ${record_type(p, field)},\n")
+        }
+    }
+    body.push("    ${access}version: i64,\n}\n\n")
+    (body, std.text.join(columns, ", "))
+}
+
+priv fn summary_context(source: str, p: Project, f: Feature, schema: Feature) -> str {
+    if f.summary_field.is_empty() {
+        return source.replace("@summary_type@", "").replace("@summary_service@", "")
+            .replace("@summary_command@", "").replace("@summary_reply@", "")
+            .replace("@summary_method@", "").replace("@summary_dispatch@", "")
+    }
+    let (record, columns) = summary_record(p, f, schema)
+    let service = "    fn summaries(after: @key_type@) -> Vec<@model@Summary> fails { Failure }\n"
+    let command = "Summaries(@key_type@), "
+    let reply = "Summaries(Vec<@model@Summary>), "
+    let method = r#"    fn summaries(after: @key_type@) -> Vec<@model@Summary> fails { Failure } {
+        let .Summaries(entries) = submit_@key@(sender, @owner_arg@.Summaries(after))? else { fail Failure.Unavailable }
+        entries
+    }
+
+"#
+    let dispatch = r#"        .Summaries(after) => {
+            let page = sql"SELECT @primary@, @selection@, version FROM @table@ WHERE @predicate@@primary@ > @sql_after@ ORDER BY @primary@ LIMIT @page_fetch@".query_as<@model@Summary>() ?? fail Failure.Unavailable
+            .Summaries(page)
+        },
+"#.replace("@selection@", columns)
+    if !f.preload.is_empty() {
+        // Reuse the full list's transaction, visibility checks, parent
+        // lookups and cursor logic with the selected child and parent columns.
+        record.push(association_source(p, f, schema, true).replace("@columns@", columns)
+            .replace("@model@", "@model@Summary").replace("@key@", "@key@_summary"))
+        service.push("    fn summaries_with_parents(after: @key_type@) -> @model@SummaryWithParents fails { Failure }\n")
+        command.push("SummaryWithParents(@key_type@), ")
+        reply.push("SummaryParents(@model@SummaryWithParents), ")
+        dispatch.push("        .SummaryWithParents(after) => .SummaryParents(load_@key@_summary_parents(@subject_arg@after) ?? fail Failure.Unavailable),\n")
+        method.push(r#"    fn summaries_with_parents(after: @key_type@) -> @model@SummaryWithParents fails { Failure } {
+        let .SummaryParents(page) = submit_@key@(sender, @owner_arg@.SummaryWithParents(after))? else { fail Failure.Unavailable }
+        page
+    }
+
+"#)
+    }
+    source.replace("@summary_type@", record).replace("@summary_service@", service)
+        .replace("@summary_command@", command).replace("@summary_reply@", reply)
+        .replace("@summary_method@", method).replace("@summary_dispatch@", dispatch)
+}
+
+priv fn summary_tests(tests: str, f: Feature) -> str {
+    let sample = "                assert @store@.list(@first_page@)? == [first.clone()]"
+    let checks = r#"                let summaries = @store@.summaries(@first_page@)?
+                assert summaries.len() == 1 && summaries[0].id == first.id && summaries[0].version == first.version
+                assert summaries[0].@label@ == first.@label@
+                assert @store@.summaries(@first_key@)?.is_empty()"#.replace("@label@", f.summary_field)
+    if !f.preload.is_empty() {
+        checks.push(r#"
+                let compact = @store@.summaries_with_parents(@first_page@)?
+                assert compact.entries == summaries && compact.next.is_none()"#)
+        for name in f.preload { checks.push("\n                assert compact.by_$name.len() == 1") }
+    }
+    tests.replace(sample, "$sample\n$checks")
+}

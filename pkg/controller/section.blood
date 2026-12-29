@@ -1,0 +1,83 @@
+namespace controller
+
+/// A new representation selected by the application. Length counts
+/// bytes from offset. Omit length for the rest of the opened file.
+@derive(Copy, Eq, Show)
+pub struct FileSection {
+    pub offset: u64 = 0
+    pub length: Option<u64> = .None
+}
+
+priv fn section_size(section: FileSection, total: u64) -> Option<u64> {
+    if total > std.sys.MAX_FILE_LEN || section.offset > total { return .None }
+    let available = total - section.offset
+    let len = section.length ?? available
+    if len > available { return .None }
+    .Some(len)
+}
+
+// The trusted file service reads Range and preconditions from its
+// request. Only the method applies to this independent representation.
+// Give the service a root target with no fields or query.
+priv fn section_request(method: http.Method) -> http.Request {
+    let rx = std.bytes.Bytes.new()
+    rx.push_byte('/')
+    let empty = std.bytes.Span { off: 1, len: 0 }
+    let head = http.RequestHead {
+        method, target: std.bytes.Span { off: 0, len: 1 }, path_len: 1, minor: 1,
+        headers: empty, header_count: 0, header_mask: 0,
+        content_length: 0, chunked: false, keep_alive: false,
+    }
+    http.Request.from_wire(http.WireRequest { head, body: empty }, move rx)
+}
+
+priv fn selected_bytes(move file: std.os.Fd, offset: u64, len: u64, is_head: bool)
+    -> http.Response needs { std.sys.Fs } {
+    defer std.sys.Fs.close_quiet(move file)
+    if len == 0 { return http.Response.empty(200) }
+    if is_head {
+        return http.Response { status: 200, content_type: "", headers: "", body: .SizedEmpty(len) }
+    }
+    let bytes = std.bytes.Bytes.with_capacity(std.num.min(len, 65_536u64))
+    let done = 0u64
+    while done < len {
+        let want = std.num.min(len - done, 65_536u64)
+        let n = std.sys.Fs.read_at(file, offset + done, want, mut bytes) ?? return http.Response.status(500)
+        if n == 0 || n > want { return http.Response.status(500) }
+        done += n
+    }
+    http.Response.bytes(200, std.bytes.Bytes.into_vec(move bytes))
+}
+
+/// Serve only the authorized part, even if the client asked for another
+/// range. A missing section returns 404 without disclosing the file size.
+pub fn FileSection.download(section: FileSection, method: http.Method, root: str, path: str,
+    options: Download = Download {}) -> http.Response needs { std.sys.Fs } fails { Error } {
+    let (raw, header, media) = file_details(path, options)?
+    let opened = http.open_static_file(std.path.OsPath.from_str(root), raw, section_request(method), http.FileOptions {
+        index: .None, redirect_trailing_slash: false, sniff_content_type: false,
+    })
+    match move opened {
+        .Reply(reply) => move reply,
+        .File { head, file, offset, len } => {
+            if head.status != 200 || offset != 0 || len != head.total_len {
+                std.sys.Fs.close_quiet(move file)
+                return http.Response.status(500)
+            }
+            let .Some(size) = section_size(section, len) else {
+                std.sys.Fs.close_quiet(move file)
+                return http.Response.empty(404)
+            }
+            if size > options.max_bytes {
+                std.sys.Fs.close_quiet(move file)
+                return http.Response.empty(413)
+            }
+            let reply = selected_bytes(move file, section.offset, size, head.is_head)
+            if reply.status != 200 { return move reply }
+            reply.with_content_type(media).with_header("Content-Disposition", header)
+                .with_header("X-Content-Type-Options", "nosniff")
+                .with_header("Cache-Control", "private, no-store")
+                .with_header("Accept-Ranges", "none")
+        },
+    }
+}

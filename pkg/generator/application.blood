@@ -1,0 +1,287 @@
+namespace generator
+
+priv fn site_text(p: Project) -> str {
+    let app = p.name
+    let helper = if p.welcome.is_some() {
+        r#"priv struct PublicPages {
+    home: controller.Document,
+    missing: str,
+    wrong_method: str,
+}
+
+priv fn public_pages() -> PublicPages fails { html.Error } {
+    let home = views.welcome(views.Welcome { name: "@app@", source: "@source@" })?
+    PublicPages {
+        home: controller.Document.html(move home),
+        missing: views.not_found()?.into_str(),
+        wrong_method: views.error_page(405)?.into_str(),
+    }
+}
+
+priv layer PublicErrors(pages: PublicPages): errorview.View {
+    fn body(problem: errorview.Problem) -> Option<str> {
+        if problem.format != .Html { return .None }
+        match problem.status {
+            404 => .Some(pages.missing.clone()),
+            405 => .Some(pages.wrong_method.clone()),
+            _ => .None,
+        }
+    }
+}
+
+priv fn home(req: http.Request, pages: PublicPages) -> http.Response {
+    let format = controller.accepts(req, [.Text, .Html]) ?? .Text
+    let response = if format == .Html {
+        pages.home.reply(req)
+    } else {
+        http.Response.ok("Welcome to @app@!\n")
+    }
+    controller.vary_accept(move response)
+}
+
+"#.replace("@source@", p.file("app.blood"))
+    } else { "" }
+    let unmatched = if p.welcome.is_some() {
+        r#"    fn unmatched(req: http.Request, mut tx: endpoint.Exchange) {
+        provide { PublicErrors(pages) } { errorview.render(req, mut tx, .Text) }
+    }
+
+"#
+    } else { "" }
+    let home = if p.welcome.is_some() { "home(req, pages)" } else { r#"http.Response.ok("Welcome to @app@!\n")"# }
+    let presentation = if p.welcome.is_some() { "html,text" } else { "text" }
+    let template = r#"namespace @app@
+
+/// User-owned application routes. Generator additions are wired in registry.blood.
+priv fn declarations() -> Vec<routes.Route> fails { routes.DeclarationError } {
+    let table: Vec<routes.Route> = [
+        routes.Route {
+            id: 1, method: .Get, pattern: "/", handler: "home",
+            middleware: ["headers"], presentation: "@presentation@",
+            source: "app.blood", focused_test: "welcome",
+        },
+        routes.Route {
+            id: 2, method: .Get, pattern: "/health", handler: "health",
+            inline_handler: true, max_body: .Some(0), source: "app.blood", focused_test: "welcome",
+        },
+    ]
+    table.append_move(generated_routes()?)
+    table
+}
+
+@helper@priv shareable service Features {
+    fn respond(route: routes.Route, req: http.Request) -> http.Response
+}
+
+priv layer Web@state@: endpoint.Site needs { Features } {
+    fn enter(step: str, _req: http.Request, mut tx: endpoint.Exchange) -> bool {
+        if step == "headers" { return true }
+        tx.response = http.Response.status(500)
+        false
+    }
+
+    fn handle(route: routes.Route, req: http.Request, mut tx: endpoint.Exchange) {
+        tx.stage = route.handler.clone()
+        tx.response = match route.id {
+            1 => @home@,
+            2 => http.Response.ok("ok"),
+            _ => Features.respond(route, req),
+        }
+    }
+
+@unmatched@    fn leave(step: str, mut tx: endpoint.Exchange) {
+        if step == "headers" { tx.response = tx.response.with_header("X-Content-Type-Options", "nosniff") }
+    }
+}
+"#
+    let state = if p.welcome.is_some() { "(move pages: PublicPages)" } else { "" }
+    if p.route_workers.is_some() { template.push(route_partition()) }
+    template.replace("@state@", state).replace("@presentation@", presentation).replace("@helper@", helper)
+        .replace("@unmatched@", unmatched).replace("@home@", home).replace("@app@", app)
+}
+
+priv fn test_site(p: Project) -> str {
+    if p.welcome.is_some() { "Web(public_pages()?)" } else { "Web" }
+}
+
+priv fn home_tests(p: Project) -> str {
+    let extra = if p.welcome.is_some() {
+        r#"        let page = http.call(.Get, "/", "Accept: text/html")
+        assert page.status == 200 && page.header("ETag").is_some()
+        assert page.headers.contains("Vary: Accept\r\n") && page.headers.contains("Vary: Accept-Encoding\r\n")
+        assert std.bytes.to_str(page.body.as_bytes())?.contains("be-voyage")
+        let missing = http.call(.Get, "/missing", "Accept: text/html")
+        assert missing.status == 404 && std.bytes.to_str(missing.body.as_bytes())?.contains("Page not found")
+"#
+    } else { "" }
+    let template = r#"namespace @app@
+
+priv layer Isolated: Features {
+    fn respond(_route: routes.Route, _req: http.Request) -> http.Response { http.Response.status(404) }
+}
+
+test "welcome and health routes respond through the HTTP adapter" {
+    let table = declarations()?
+    provide { Isolated, @web@, endpoint.Silent, endpoint.Adapter(move table) } {
+        let home = http.call(.Get, "/")
+        assert home.status == 200
+        assert std.bytes.to_str(home.body.as_bytes())? == "Welcome to @app@!\n"
+        assert home.header("X-Content-Type-Options") == .Some("nosniff")
+@extra@        assert http.call(.Get, "/health").status == 200
+        assert http.call(.Post, "/health").status == 405
+    }
+}
+"#
+    template.replace("@extra@", extra).replace("@web@", test_site(p)).replace("@app@", p.name)
+}
+
+priv fn entry_text(p: Project) -> str {
+    let export = if contains_kind(p, "replies") {
+        "documented_api(move table)"
+    } else if typed_docs(p) {
+        r#"routes.openapi_with(table, "@app@", "0.1.0", project_schemas())"#
+    } else {
+        r#"routes.openapi(table, "@app@", "0.1.0")"#
+    }
+    let template = r#"namespace @app@
+
+@derive(@copy@std.Json)
+priv struct Config {
+    port: u16,
+    workers: u64,
+    max_in_flight: u64,
+@timeout_field@}
+
+priv fn setting(name: str, fallback: u64) -> Option<u64> needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var(name) else { return .Some(fallback) }
+    let value = std.num.parse_u64(raw) ?? return .None
+    .Some(value)
+}
+
+priv fn config() -> Option<Config> needs { std.sys.Env, std.tasks.Tasks } {
+    let defaults = endpoint.defaults()
+    let port = setting("BLOOD_PORT", 4000) ?? return .None
+    let workers = setting("BLOOD_WORKERS", defaults.workers) ?? return .None
+    let capacity = setting("BLOOD_MAX_IN_FLIGHT", std.num.max(defaults.max_in_flight, workers)) ?? return .None
+    if port == 0 || port > 65535 || workers == 0 || workers > http.WorkerPool.max_workers()
+        || capacity < workers || capacity > endpoint.MAX_IN_FLIGHT { return .None }
+@timeout_check@    .Some(Config { port: port.to_u16(), workers, max_in_flight: capacity@timeout_value@ })
+}
+
+priv fn method(name: str) -> Option<http.Method> {
+    let verbs: Vec<http.Method> = [.Get, .Post, .Put, .Patch, .Delete, .Head, .Options, .Trace, .Query, .Connect]
+    for verb in verbs {
+        if http.method_name(verb) == name { return .Some(verb) }
+    }
+    .None
+}
+
+priv fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: @app@ [serve|config|routes|inspect METHOD PATH|openapi]")
+    2
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, routes.DeclarationError, http.RouteConflict } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let mode = args.get(0) ?? "serve"
+        let table = declarations()?
+        if mode == "inspect" && args.len() == 3 {
+            let verb = method(args[1]) ?? return usage()
+            let info = routes.inspect(table, verb, args[2])?
+            std.sys.Stdio.write_out("$info\n")?
+            return 0
+        }
+        if args.len() > 1 { return usage() }
+        if mode == "routes" {
+            let rows = routes.inventory(table)?
+            std.sys.Stdio.write_out("$rows\n")?
+            return 0
+        }
+        if mode == "openapi" {
+            let doc = @export@?
+            std.sys.Stdio.write_out("$doc\n")?
+            return 0
+        }
+        let .Some(settings) = config() else {
+            std.sys.Stdio.eprintln("invalid BLOOD_PORT, BLOOD_WORKERS or BLOOD_MAX_IN_FLIGHT@timeout_error@")
+            return 2
+        }
+        if mode == "config" {
+            std.sys.Stdio.write_out("${std.json.encode(settings)}\n")?
+            return 0
+        }
+        if mode != "serve" { return extra_command(mode) }
+        serve(settings, move table)
+    }
+}
+"#
+    let check = r#"    let response_ms: Option<u64> = .None
+    if SOCKET_RESPONSE_MS > 0 {
+        let wait = setting("BLOOD_RESPONSE_MS", SOCKET_RESPONSE_MS) ?? return .None
+        if wait == 0 || wait > 300000 { return .None }
+        response_ms = .Some(wait)
+    }
+"#
+    if postgres(p) {
+        let field = if p.database_prefix.is_empty() { "" } else { "    database_prefix: str = \"${p.database_prefix}\",\n" }
+        template = template.replace("priv struct Config {\n", "priv struct Config {\n    database: str = \"postgres\",\n$field")
+    }
+    if p.route_workers is .Some(capped) { template = route_settings(template, capped) }
+    if reserves_vitals(p) { template = reserved_settings(template) }
+    if p.database_workers is .Some(limit) { template = pooled_settings(template, limit) }
+    if p.max_worker_delay_ms is .Some(delay) {
+        let age = r#"    let max_worker_delay_ms = setting("BLOOD_MAX_WORKER_DELAY_MS", @delay@) ?? return .None
+    if max_worker_delay_ms > 60000 { return .None }
+@timeout_check@"#
+        template = template.replace("    max_in_flight: u64,", "    max_in_flight: u64,\n    max_worker_delay_ms: u64,")
+            .replace("@timeout_check@", age.replace("@delay@", "$delay"))
+            .replace("max_in_flight: capacity", "max_in_flight: capacity, max_worker_delay_ms")
+            .replace("BLOOD_MAX_IN_FLIGHT@timeout_error@", "BLOOD_MAX_IN_FLIGHT or BLOOD_MAX_WORKER_DELAY_MS@timeout_error@")
+    }
+    if p.linked_reads == .Some(true) {
+        template = template.replace("priv struct Config {\n", "priv struct Config {\n    linked_reads: bool = true,\n")
+    }
+    if p.database_wait_ms is .Some(wait) {
+        template = template.replace("priv struct Config {\n", "priv struct Config {\n    database_wait_ms: u64 = $wait,\n")
+    }
+    if mounted_socket(p) {
+        let command = r#"        if mode == "transports" {
+            if args.len() == 1 { return socket_inspection("", "")? }
+            if args.len() != 3 || (args[1] != "WS" && method(args[1]).is_none())
+                || !args[2].starts_with("/") { return usage() }
+            return socket_inspection(args[1], args[2])?
+        }
+        let table = declarations()?"#
+        template = template.replace("        let table = declarations()?", command)
+            .replace("inspect METHOD PATH|openapi", "inspect METHOD PATH|transports [VERB PATH]|openapi")
+    }
+    if p.runtime >= 2 {
+        let examples = r#"        if mode == "routes.examples" && args.len() == 2 {
+            let origin = routes.Origin.parse(args[1]) ?? return usage()
+            let links = routes.links(table)?
+            let rows = resource_urls(links, origin) ?? return startup_failed("a resource link does not resolve")
+            std.sys.Stdio.write_out("$rows\n")?
+            return 0
+        }
+"#
+        template = template.replace("        if mode == \"inspect\"", "${examples}        if mode == \"inspect\"")
+            .replace("routes|inspect METHOD", "routes|routes.examples ORIGIN|inspect METHOD")
+    }
+    if p.runtime >= 3 {
+        let capacity = r#"        if mode == "inspect.capacity" && args.len() == 3 {
+            let verb = method(args[1]) ?? return usage()
+            return inspect_capacity(table, verb, args[2])?
+        }
+"#
+        template = template.replace("        if mode == \"inspect\"", "${capacity}        if mode == \"inspect\"")
+            .replace("|inspect METHOD PATH", "|inspect METHOD PATH|inspect.capacity METHOD PATH")
+    }
+    let modern = p.runtime >= 1
+    template.replace("@export@", export).replace("@app@", p.name)
+        .replace("@copy@", if p.runtime >= 2 && !postgres(p) { "Copy, " } else { "" })
+        .replace("@timeout_field@", if modern { "    response_ms: Option<u64>,\n" } else { "" })
+        .replace("@timeout_check@", if modern { check } else { "" })
+        .replace("@timeout_value@", if modern { ", response_ms" } else { "" })
+        .replace("@timeout_error@", if modern { " or socket BLOOD_RESPONSE_MS" } else { "" })
+}

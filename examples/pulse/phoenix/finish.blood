@@ -1,0 +1,117 @@
+/// A one-time summary travels as an opaque receipt. Its contents stay
+/// under the same authenticated log owner as the underlying sightings.
+namespace phxboard
+
+priv fn print_path(root: str) -> str { "/log/$root/print" }
+
+priv struct Finish {
+    destination: str
+    message: str
+    how: pulse.Navigation
+}
+
+priv fn finish_review(board: Board, form: controller.Params) -> Finish fails { pulse.Error } {
+    let model = board.log.state().model
+    let token = form.require("_csrf_token") ?? fail .InvalidToken
+    if !equal_token(model.csrf, token) { fail .InvalidToken }
+    let action = form.require("destination") ?? fail .InvalidPatch
+    let report = summarize(board)
+    let message = "Review complete. ${report.stars} of ${report.total} sightings starred."
+    match action {
+        "log" => Finish { destination: path(model.root, model.stars), message, how: .Push },
+        "print" => Finish { destination: print_path(model.root), message, how: .Redirect },
+        _ => fail .InvalidPatch,
+    }
+}
+
+priv fn receipt_cookie(ticket: str, seconds: u64) -> Option<str> {
+    http.Cookie.format(phxview.FLASH_COOKIE, ticket, http.CookieOptions {
+        path: "/", http_only: false, secure: false, same_site: .Strict, max_age: .Some(seconds),
+    })
+}
+
+priv fn native_finish(
+    mut board: Board, form: controller.Params, ticket: str, now: u64,
+) -> http.Response {
+    let summary = match (try finish_review(board, form)) {
+        .Ok(details) => details.clone(),
+        .Err(.InvalidToken) => return http.Response.empty(403),
+        .Err(_) => return http.Response.text(400, "Invalid destination"),
+    }
+    let cookie = receipt_cookie(ticket, 60) ?? return unavailable()
+    board.flash.stage(ticket, summary.message.clone(), summary.destination, now) ?? return unavailable()
+    http.Response.empty(303)
+        .with_header("Location", summary.destination)
+        .with_header("Set-Cookie", cookie)
+}
+
+priv fn finish_response(
+    mut board: Board, event: phxview.Event, ticket: str, now: u64,
+) -> channels.Payload fails { pulse.Error } {
+    let form = controller.parse(event.value.as_str() ?? "", text_limits()) ?? fail .InvalidPatch
+    let Finish { destination, message, how } = finish_review(board, form)?
+    let result = board.flash.redirect(ticket, move message, destination, now, how) ?? fail .InvalidPatch
+    channels.Payload.json(result)
+}
+
+priv fn install_notice(mut board: Board, text: str) fails { pulse.Error } {
+    if board.log.state().model.notice == text { return }
+    apply_detached(mut board, .Notice { text: text.clone(), dismiss: false }) ?? fail .InvalidPatch
+}
+
+priv fn dismiss_shortcut(root: str) -> phxview.Control {
+    phxview.Control {
+        event: "dismiss-review", trigger: .Keydown, target_id: "$root-navigation", key: "Escape",
+    }
+}
+
+priv fn review_notice(state: Log) -> html.Html fails { html.Error, phxview.Error } {
+    if state.notice.is_empty() { return html.Html.empty() }
+    let alert = views.notice(.Success, state.notice)?
+    let destination = html.Url.parse_local(path(state.root, state.stars))?
+    let shortcut = dismiss_shortcut(state.root).attributes()?
+    // A shared phx-value-key would overwrite the pressed key. Put the
+    // flash name on the click command alone.
+    let value = std.json.object()
+    value.push("key", .Str { value: "review" })
+    let dismiss = phxview.Actions.new()
+    dismiss.push("lv:clear-flash", "", value.finish())?
+    let click = dismiss.encode()
+    html.strict"""
+        <div id="review-notice">
+          $alert
+          <a href="$destination" class="native-mark">Dismiss</a>
+          <button id="review-dismiss" type="button" class="pulse-mark" phx-click="$click" $shortcut
+            aria-keyshortcuts="Escape" title="Press Escape to dismiss">Dismiss</button>
+        </div>
+        """?
+}
+
+priv fn print_page(board: Board, notice: str) -> html.Html fails { html.Error } {
+    let state = board.log.state()
+    let report = summarize(board)
+    let summary = html.Url.parse_local(summary_path(report.root))?
+    let message = if notice.is_empty() { html.Html.empty() } else { views.notice(.Success, notice)? }
+    let details = html.Html.empty()
+    if board.station is .Some(station) {
+        let saved = saved_details(station.session.state().notes)
+        if !saved.is_empty() { details = html.strict"<p id=\"printed-survey\">$saved</p>"? }
+    }
+    let items = html.Buffer.with_capacity(state.items.len() * 64)
+    state.items.for_each { _, bird =>
+        let mark = if bird.starred { html.strict"<strong>Starred</strong>"? } else { html.Html.empty() }
+        items.html(html.strict"<li>${bird.species} $mark</li>"?)
+    }?
+    let list = items.finish_strict()?
+    let head = html.strict"<link rel=\"stylesheet\" href=\"/log.css\">"?
+    let body = html.strict"""
+        <main id="print-log">
+          <h1>Field log</h1>
+          $message$details
+          <p>${report.total} sightings · ${report.stars} starred</p>
+          <ol>$list</ol>
+          <a href="$summary">Back to summary</a>
+        </main>
+        """?
+    views.document(views.Page { title: "Print · Field log", head }, body)?
+}

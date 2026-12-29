@@ -1,0 +1,99 @@
+namespace publisher
+
+priv layer PrivateGroup: channels.SocketHandler {
+    fn connect(req: channels.Connect) -> Option<str> { .Some(req.target.clone()) }
+    fn join(_id: u64, _name: str, m: channels.Message) -> channels.Join {
+        if m.topic == "public" { return channels.Join { accept: true } }
+        channels.Join { accept: true, info_groups: ["local"] }
+    }
+    fn handle(_id: u64, _name: str, _m: channels.Message) -> channels.Action { channels.Action {} }
+    fn leave(_id: u64, _name: str, _topic: str) {}
+}
+
+priv layer PrivateRefresh: channels.Inbox {
+    fn handle_info(_id: u64, _name: str, m: channels.Message) -> Option<channels.Action> {
+        assert m.topic == "room" && m.join_ref == .Some("1") && m.reply_ref.is_none()
+        if m.event == "binary" {
+            assert m.binary == .Some([0u8, 255u8]) && m.payload is .Null
+            return .Some(channels.Action {})
+        }
+        if m.event == "last" { return .Some(channels.Action { close: true }) }
+        .Some(channels.Action { pushes: [channels.Push { event: "refresh" }] })
+    }
+    fn socket_id(_name: str) -> Option<str> { .None }
+}
+
+test "group notification uses one bounded FIFO command across multiple private handlers" {
+    provide { PrivateGroup, channels.Guard.Allow, PrivateRefresh, channels.Calls.Ignore } {
+        let p = Publisher.new(Config { messages: 2, bytes: 30, batch: 1 })?
+        defer p.release()
+        assert p.notify("local", event("go")) == .Closed
+        let h = channels.Hub.new(channels.Limits {})
+        assert h.replicate(1, 11) && h.attach(2, 22)
+        assert start(p, Owner { first: 1 }, true, .None)
+        let a = room(mut h)
+        let b = room(mut h)
+        let c = room(mut h)
+        assert p.notify("", event("go")) == .Invalid
+        assert p.notify("local", event("phx_reply")) == .Invalid
+        assert p.notify("local", event("exceeds the configured byte budget")) == .TooLarge
+        assert p.notify("local", event("go")) == .Queued(1)
+        assert p.stats().bytes == 9 && p.pending() == 1
+        assert p.notify("local", event("last")) == .Queued(2)
+        assert p.notify("local", event("go")) == .Full
+        assert h.disconnect(c)
+        drain(p, mut h)
+        assert p.stats().applied == 1 && p.stats().notified == 2 && p.pending() == 1
+        assert p.stats().delivered == 0 && !h.has_publications()
+        assert text(mut h, a) == r#"["1",null,"room","refresh",{}]"#
+        assert text(mut h, b) == r#"["1",null,"room","refresh",{}]"#
+        assert p.notify("local", event("late")) == .Queued(3)
+        drain(p, mut h)
+        assert text(mut h, a).contains("phx_close") && text(mut h, b).contains("phx_close")
+        drain(p, mut h)
+        assert p.stats().applied == 3 && p.stats().notified == 4 && p.pending() == 0
+        assert h.pop(a).is_none() && h.pop(b).is_none() && !h.has_publications()
+        assert p.notify("local", event("bye")) == .Queued(4)
+        p.close()
+        assert p.notify("local", event("go")) == .Closed && p.stats().discarded == 1
+    }
+}
+
+test "queued private groups recheck authorization, mailbox capacity and owner size limits" {
+    provide { PrivateGroup, PrivateRefresh, channels.Calls.Ignore } {
+        let p = Publisher.new()?
+        defer p.release()
+        assert start(p, Owner { first: 1 }, false, .None)
+        let h = channels.Hub.new(channels.Limits { queue_packets: 1, message_bytes: 128 })
+        let a = room(mut h)
+        let b = room(mut h)
+        assert p.notify("local", event("go")) == .Queued(1)
+        provide { Revoked } { drain(p, mut h) }
+        assert p.stats().filtered == 2 && p.stats().notified == 0
+        assert h.push(a, "room", event("waiting"))?
+        assert !h.push(a, "room", event("overload"))?
+        assert p.notify("local", event("go")) == .Queued(2)
+        let big = channels.Push { event: "big", payload: channels.Payload.binary([1u8; 128].to_vec()) }
+        assert p.notify("local", move big) == .Queued(3)
+        provide { channels.Guard.Allow } { drain(p, mut h) }
+        assert p.stats().applied == 2 && p.stats().notified == 1 && p.stats().failed == 1
+        assert p.stats().refused == 1 && p.stats().filtered == 2
+        assert text(mut h, b).contains("refresh") && h.pop(b).is_none()
+    }
+}
+
+test "a binary notification reaches all subscribed handlers from one owned mailbox entry" {
+    provide { PrivateGroup, channels.Guard.Allow, PrivateRefresh, channels.Calls.Ignore } {
+        let p = Publisher.new(Config { messages: 1, bytes: 13 })?
+        defer p.release()
+        let h = channels.Hub.new(channels.Limits {})
+        assert start(p, Owner { first: 1 }, false, .None)
+        let a = room(mut h)
+        let b = room(mut h)
+        let event = channels.Push { event: "binary", payload: channels.Payload.binary([0u8, 255u8]) }
+        assert p.notify("local", move event) == .Queued(1) && p.stats().bytes == 13
+        drain(p, mut h)
+        assert p.stats().applied == 1 && p.stats().notified == 2 && p.stats().bytes == 0
+        assert h.pop(a).is_none() && h.pop(b).is_none()
+    }
+}

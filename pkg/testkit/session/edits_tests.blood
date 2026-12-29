@@ -1,0 +1,179 @@
+namespace sessiontest
+
+test "edit a live test session without consuming its pending messages or replacing its CSRF token" {
+    provide { std.sys.Random.Live } {
+        let keys = session.Keys.fresh()?
+        defer keys.wipe()
+        let cfg = session.Config { path: "/demo" }
+        provide { Preview(cfg, keys), http.Exchange.FromApp } {
+            let client = testkit.Client.new("localhost", true, 100)?
+            init(mut client, cfg, keys, [("user", "Eva"), ("old", "value")],
+                [("notice", "Welcome"), ("other", "keep"), ("unused", "remove")])?
+            let before = existing(client, cfg, keys)? ?? fail session.Error.Unavailable
+            assert existing(client, cfg, keys, "/outside")?.is_none()
+            edit(mut client, cfg, keys, [
+                .Put { key: "tab", value: "books" },
+                .Delete("old"),
+                .Flash { key: "notice", message: "New" },
+                .Dismiss("unused"),
+                .Flash { key: "notice", message: "Updated" },
+            ])?
+            let after = existing(client, cfg, keys, "/demo/home")? ?? fail session.Error.Unavailable
+            assert after.csrf() == before.csrf()
+            assert after.get("tab") == .Some("books") && after.get("old").is_none()
+            assert after.flash("other") == .Some("keep") && after.flash("unused").is_none()
+            assert testkit.text(client.get("/demo/home")?, 200)? == "Eva, Updated"
+            assert testkit.text(client.get("/demo/home")?, 200)? == "Eva, no notice"
+            edit(mut client, cfg, keys, [
+                .Flash { key: "other", message: "Remove" },
+                .ClearFlash,
+                .Flash { key: "notice", message: "Restored" },
+            ])?
+            let visible = existing(client, cfg, keys)? ?? fail session.Error.Unavailable
+            assert visible.flashes().len() == 1 && visible.flash("notice") == .Some("Restored")
+        }
+    }
+}
+
+test "strict inspection rejects expired or invalid cookies and failed edits leave the previous fixture" {
+    provide { std.sys.Random.Live } {
+        let keys = session.Keys.fresh()?
+        defer keys.wipe()
+        let cfg = session.Config { path: "/demo", max_age_secs: 5 }
+        provide { Preview(cfg, keys), http.Exchange.FromApp } {
+            let client = testkit.Client.new("localhost", true, 100)?
+            assert existing(client, cfg, keys)?.is_none()
+            client.set_cookie("${cfg.name}=invalid; Path=/demo; Secure", "/demo")?
+            assert peek(client, cfg, keys)?.is_some() && existing(client, cfg, keys)?.is_none()
+            let missing = try {
+                edit(mut client, cfg, keys, [.Put { key: "user", value: "Anne" }])?
+                false
+            } catch { testkit.Error.InvalidCookie => true, err => fail err }
+            assert missing && client.cookie(cfg.name, "/demo") == .Some("invalid")
+            init(mut client, cfg, keys, [("user", "Eva")])?
+            let before = client.cookie(cfg.name, "/demo")
+            edit(mut client, cfg, keys, [])?
+            assert client.cookie(cfg.name, "/demo") == before
+            let large = std.text.join(Vec.filled<str>(5000, "x"), "")
+            let failed = try {
+                edit(mut client, cfg, keys, [.Delete("user"), .Put { key: "note", value: large }])?
+                false
+            } catch { session.Error.TooLarge => true, err => fail err }
+            assert failed && client.cookie(cfg.name, "/demo") == before
+            assert testkit.text(client.get("/demo/home")?, 200)? == "Eva, no notice"
+            client.now_secs = 106
+            assert existing(client, cfg, keys)?.is_none()
+        }
+    }
+}
+
+// The real application guard still checks both the request origin and
+// the session token. Setup edits must not disable either check.
+priv layer Acknowledge(config: session.Config, keys: session.Keys): http.App
+    needs { session.Store, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post, "/demo/ack", 1)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(reply) { return reply }
+        let state = session.load_stored(req, config, keys, 100) ?? return http.Response.status(500)
+        state.protect(config, req) ?? return http.Response.status(403)
+        let name = state.get("user") ?? return http.Response.status(401)
+        let notice = state.flash("notice") ?? "no notice"
+        let reply = http.Response.text(200, "$name, $notice")
+        state.commit_stored(config, keys, 100, move reply) ?? http.Response.status(500)
+    }
+}
+
+test "update a stored fixture in place and submit through the real CSRF guard" {
+    provide { std.sys.Random.Live } {
+        let keys = session.Keys.fresh()?
+        defer keys.wipe()
+        let cfg = session.Config { path: "/demo", origin: .Some("https://localhost") }
+        let table = std.sync.Shared.new_mutex(session.Table.new(session.Limits { sessions: 1 })?)
+        defer std.sync.Shared.release_mutex(move table)
+        provide { session.Memory(table), Acknowledge(cfg, keys), http.Exchange.FromApp } {
+            let client = testkit.Client.new("localhost:443", true, 100)?
+            init_stored(mut client, cfg, keys, [("user", "Lin")], [("notice", "Welcome")])?
+            client.change_origin("localhost", true)?
+            let before = existing_stored(client, cfg, keys)? ?? fail session.Error.Unavailable
+            let previous = client.cookie(cfg.name, "/demo") ?? fail session.Error.Unavailable
+            edit_stored(mut client, cfg, keys, [.Put { key: "language", value: "fr" }])?
+            let current = session.existing_stored(cfg, keys, "${cfg.name}=$previous", 100)?
+                ?? fail session.Error.Unavailable
+            assert current.get("language") == .Some("fr") && current.csrf() == before.csrf()
+            assert current.flash("notice") == .Some("Welcome")
+            let csrf = before.csrf()
+            before.put("stale", "yes")
+            let conflict = try {
+                let _ = before.stored_header(cfg, keys, 100)?
+                false
+            } catch { session.StoreError.Conflict => true, err => fail err }
+            assert conflict
+            let rejected = client.send(http.TestReq.post("/demo/ack"))?
+            assert rejected.status == 403
+            let refused = client.send(http.TestReq.post("/demo/ack")
+                .header("Origin", "https://other.example").header("X-CSRF-Token", csrf))?
+            assert refused.status == 403
+            // A cookie can reach another port. The configured Origin
+            // guard must still reject a write, even with the right token.
+            client.change_origin("localhost:8443", true)?
+            assert existing_stored(client, cfg, keys, "/demo/ack")?.is_some()
+            let other = client.send(http.TestReq.post("/demo/ack")
+                .header("Origin", "https://localhost:8443").header("X-CSRF-Token", csrf))?
+            assert other.status == 403
+            client.change_origin("localhost:443", true)?
+            let accepted = client.send(http.TestReq.post("/demo/ack")
+                .header("Origin", "https://localhost").header("X-CSRF-Token", csrf))?
+            assert testkit.text(accepted, 200)? == "Lin, Welcome"
+            let used = existing_stored(client, cfg, keys)? ?? fail session.Error.Unavailable
+            assert used.flash("notice").is_none() && used.get("stale").is_none()
+            used.discard()
+            let _ = used.stored_header(cfg, keys, 100)?
+            assert existing_stored(client, cfg, keys)?.is_none()
+            let revoked = try {
+                edit_stored(mut client, cfg, keys, [.ClearFlash])?
+                false
+            } catch { testkit.Error.InvalidCookie => true, err => fail err }
+            assert revoked
+        }
+    }
+}
+
+priv layer Unavailable: session.Store needs { session.Store } {
+    fn fetch(_id: str, _now: u64) -> Option<session.Record> fails { session.StoreError } {
+        fail session.StoreError.Unavailable
+    }
+    ..
+}
+
+test "store failures cannot partially publish an edit or alter the browser" {
+    provide { std.sys.Random.Live } {
+        let keys = session.Keys.fresh()?
+        defer keys.wipe()
+        let cfg = session.Config {}
+        let table = std.sync.Shared.new_mutex(session.Table.new(session.Limits { record_bytes: 1024 })?)
+        defer std.sync.Shared.release_mutex(move table)
+        provide { session.Memory(table), Preview(cfg, keys), http.Exchange.FromApp } {
+            let client = testkit.Client.new("localhost", true, 100)?
+            init_stored(mut client, cfg, keys, [("user", "Lin")])?
+            let before = client.cookie(cfg.name)
+            provide { Unavailable } {
+                let offline = try {
+                    edit_stored(mut client, cfg, keys, [.Delete("user")])?
+                    false
+                } catch { session.StoreError.Unavailable => true, err => fail err }
+                assert offline && client.cookie(cfg.name) == before
+            }
+            let large = std.text.join(Vec.filled<str>(1200, "y"), "")
+            let full = try {
+                edit_stored(mut client, cfg, keys, [.Delete("user"), .Flash { key: "note", message: large }])?
+                false
+            } catch { session.StoreError.Capacity => true, err => fail err }
+            assert full && client.cookie(cfg.name) == before
+            let saved = existing_stored(client, cfg, keys)? ?? fail session.Error.Unavailable
+            assert saved.get("user") == .Some("Lin") && saved.flashes().is_empty()
+        }
+    }
+}

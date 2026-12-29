@@ -1,0 +1,90 @@
+namespace multiplex
+
+priv fn report_routes() -> Vec<routes.Route> {
+    let items = table()
+    items.push(routes.Route {
+        id: 7, method: .Post, pattern: "/publish/{topic}", handler: "publish", max_body: .Some(16384),
+    })
+    items
+}
+
+priv layer Reports: streams.App needs { http.SseHub } {
+    let block: str = std.text.repeat("0123456789abcdef", 2048)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add_stream(.Get, "/export/{count}", 10)?
+        b.add_stream(.Get, "/events/{topic}", 11)?
+    }
+
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if req.header("X-Preview") == .Some("deny") { return .Reply(http.Response.status(403)) }
+        .Proceed
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let arg = req.param(0) ?? ""
+        if meta.route_id == 11 {
+            let initial = http.SseFrame { id: "1", event: "ready", data: arg.clone() }
+            return streams.events(meta, arg, [initial], streams.EventOptions {
+                heartbeat_ms: 100, write_timeout_ms: 500, max_queue_bytes: 32768,
+            })
+        }
+        if arg == "wait" { return streams.stream("text/plain", 0) }
+        let count = std.num.parse_u64(arg) ?? return .Reply(http.Response.status(400))
+        if count == 0 || count > 256 { return .Reply(http.Response.status(400)) }
+        streams.stream("application/octet-stream", count)
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        head.headers.set("X-Example", "reports") ?? { head.status = 500 }
+    }
+
+    fn chunk(_meta: http.RequestMeta, cursor: streams.Cursor, mut out: std.bytes.Bytes) -> http.PullStep {
+        if cursor.key == 0 { return .Wait }
+        out.push_str(block)
+        if cursor.chunks + 1 == cursor.key { .Done } else { .More }
+    }
+}
+
+/// Both the HTTP workers and the streaming exchange borrow this listener's hub.
+priv fn reports(port: u16, args: Vec<str>, options: http2.Options, limits: endpoint.Limits, admission: Admission, probe: bool) -> u8 needs {
+    endpoint.Observer, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, endpoint.InvalidLimits, socket.Configuration } {
+    provide { http.SseHub.Memory(http.SseHubConfig { max_pending_per_conn: 32 }), Demo(probe && admission == .Off), Reports,
+        streams.Inline(streams.Limits { concurrent: 4 }) } {
+        if admission != .Off { return serve_linked(args, port, options, limits, report_routes(), admission)? }
+        if args.len() == 1 && args[0] == "--channels" {
+            tcp_rooms(port, options, limits, true)?
+            return 0
+        }
+        if args.is_empty() {
+            http2.serve_streams(port, report_routes(), options, limits)?
+            return 0
+        }
+        let protocol: https.Protocol = if options.negotiate { .Negotiate } else { .Http2 }
+        let identity = https.load("localhost", args[0], args[1], protocol) ?? return 2
+        let owner = if options.negotiate { secure.Owner.negotiated(move identity) } else { secure.Owner.new(move identity, true) }
+        defer owner.close()
+        encrypted_reports(owner, port, options, limits, args.len() == 3 && args[2] == "--channels")?
+        0
+    }
+}
+
+priv fn encrypted_reports(owner: secure.Owner, port: u16, options: http2.Options, limits: endpoint.Limits, rooms: bool) needs {
+    endpoint.Site, endpoint.Observer, http.Exchange, http.SseHub, std.sys.Net, std.sys.Poll,
+    std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks
+} fails { std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, endpoint.InvalidLimits, socket.Configuration } {
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    let listener = http.listen(port)?
+    defer std.sys.Net.close_quiet(move listener)
+    provide { secure.Encrypted(owner), endpoint.SharedSite(report_routes()) } {
+        if rooms {
+            provide { chat.Rooms(""), channels.Guard.Allow, socket.Attachment.None } {
+                http2.serve_channels_streams_using_on(listener, signals, options, socket.Options { poll_ms: 1000 }, limits)?
+            }
+        } else {
+            http2.serve_streams_using_on(listener, signals, true, options, limits)?
+        }
+    }
+}

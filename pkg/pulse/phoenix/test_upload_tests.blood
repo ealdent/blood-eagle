@@ -1,0 +1,104 @@
+namespace phxview
+
+priv fn test_file(name: str, size: u64) -> pulse.File {
+    pulse.File { name: name.clone(), media: "text/plain", size }
+}
+
+test "a native upload follows the negotiated chunk size and a fresh join invalidates the selection" {
+    let session = mounted()?
+    let p = Projection.mount("shelf", session)?
+    let client = TestClient.new("shelf")?
+    let entries = [(4u64, test_file("list.txt", 3))]
+    assert (try client.files("list", entries)) is .Err(.NotJoined)
+    let join = channels.Join { accept: true, response: p.join_payload(session)? }
+    let _ = client.accept(join)?
+    let upload = client.files("list", entries)?
+    let input = slot()?
+    let change = upload.change(client, "select", [("next", "3")])?
+    let .Event(event) = p.read(change, "", true)? else { fail Error.InvalidMessage }
+    assert event.target.is_none() && event.meta.get("_target")?.as_str() == .Some("list")
+    input.select(7, event, 1)?
+    let grant = input.allow(7, upload.preflight(client)?, "ticket", 2)?
+    let reply = grant.reply(std.json.Value.parse(r#"{"diff":{}}"#)?)?
+    let broken = std.json.Value.parse(r#"{"ref":"list","config":{"chunk_size":2},"entries":{"5":"other"}}"#)?
+    assert (try upload.accept(client, broken)) is .Err(.InvalidTicket)
+    assert (try upload.join(client, 4)) is .Err(.InvalidTicket)
+    let decoded = client.reply(channels.Payload.json(reply))?
+    upload.accept(client, decoded)?
+    assert (try upload.accept(client, reply)) is .Err(.Occupied)
+    assert (try upload.provider(client, 4)) is .Err(.Unsupported)
+    assert (try upload.chunk(client, 4, b"abc")) is .Err(.InvalidMessage)
+    input.join(7, upload.join(client, 4)?, 3)?
+    let count = upload.send_chunks(client, 4, b"abc", { message =>
+        let _ = input.chunk(7, message, 4)?
+    })?
+    assert count == 2 && input.state().received == 3
+    input.progress(7, upload.progress(client, 4)?, 5)?
+    let text = input.consume(7, 6, { _, bytes => std.bytes.to_str(bytes)? })?
+    assert text == "abc" && input.reserved() == 0
+    let _ = client.accept(join)?
+    assert (try upload.progress(client, 4)) is .Err(.OutOfSync)
+    assert (try upload.change(client, "select", [])) is .Err(.OutOfSync)
+}
+
+test "a native component upload targets the same CID, accepts out of order delivery and stops on errors" {
+    let session = mounted()?
+    let p = Projection.mount("shelf", session)?
+    let client = TestClient.new("shelf")?
+    let _ = client.accept(channels.Join { accept: true, response: p.join_payload(session)? })?
+    let one = test_file("list.txt", 3)
+    let two = test_file("other.txt", 2)
+    assert (try client.files("list", [(1, one.clone())], "missing")) is .Err(.UnknownTarget)
+    assert (try client.files("list", [(1, one.clone()), (1, two.clone())])) is .Err(.DuplicateItem)
+    let upload = client.files("list", [(1, one), (0, two)], "first")?
+    let input = multi(p, "first")?
+    let change = upload.change(client, "select", [], "form[list]")?
+    let .Event(event) = p.read(change, "", true)? else { fail Error.InvalidMessage }
+    assert event.target == .Some("first") && event.meta.get("_target")?.as_str() == .Some("form[list]")
+    input.select(p, 7, event, 1)?
+    let grant = input.allow(p, 7, upload.preflight(client)?, ["one", "zero"], 2)?
+    let reply = grant.reply(std.json.Value.parse(r#"{"diff":{}}"#)?)?
+    let decoded = client.reply(channels.Payload.json(reply))?
+    upload.accept(client, decoded)?
+    input.join(p, 7, upload.join(client, 0)?, 3)?
+    assert input.chunk(p, 7, upload.chunk(client, 0, b"de")?, 4)?.complete
+    input.progress(p, 7, upload.progress(client, 0)?, 4)?
+    input.join(p, 7, upload.join(client, 1)?, 5)?
+    let calls = 0u64
+    let short = try upload.send_chunks(client, 1, b"ab", { _ => calls += 1 })
+    assert short is .Err(.InvalidMessage) && calls == 0
+    let broken = try upload.send_chunks(client, 1, b"abc", { _ => calls += 1; fail Error.Unsupported })
+    assert broken is .Err(.Unsupported) && calls == 1
+    let count = upload.send_chunks(client, 1, b"abc", { message =>
+        let _ = input.chunk(p, 7, message, 6)?
+    })?
+    assert count == 2
+    input.progress(p, 7, upload.progress(client, 1)?, 7)?
+    assert input.consume(p, 7, 8, { files => files.len() })? == 2
+}
+
+test "the native upload client carries external metadata without issuing a file-channel join" {
+    let session = mounted()?
+    let p = Projection.mount("shelf", session)?
+    let client = TestClient.new("shelf")?
+    let _ = client.accept(channels.Join { accept: true, response: p.join_payload(session)? })?
+    let upload = client.files("list", [(0, test_file("list.txt", 3))], "first")?
+    let input = provider_set(p)?
+    let change = upload.change(client, "select", [])?
+    let .Event(event) = p.read(change, "", true)? else { fail Error.InvalidMessage }
+    input.select(p, 7, event, 1)?
+    let target = Destination { uploader: "FieldLog" }
+    let grant = input.allow_external(p, 7, upload.preflight(client)?, ["permit"], 2, target, { key, _, _ =>
+        public_target(key)
+    })?
+    let reply = grant.reply(std.json.Value.parse(r#"{"diff":{}}"#)?)?
+    let decoded = client.reply(channels.Payload.json(reply))?
+    upload.accept(client, decoded)?
+    assert (try upload.join(client, 0)) is .Err(.Unsupported)
+    assert (try upload.chunk(client, 0, b"abc")) is .Err(.Unsupported)
+    let (uploader, data) = upload.provider(client, 0)?
+    assert uploader == "FieldLog" && data.get("path")?.as_str() == .Some("/staging/0")
+    let _ = input.confirm_external(p, "0", "permit", 3, { _, file => file.size })?
+    input.progress(p, 7, upload.progress(client, 0)?, 4)?
+    assert input.consume_external(p, 7, 5, { files => files.len() })? == 1
+}

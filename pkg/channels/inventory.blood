@@ -1,0 +1,132 @@
+namespace channels
+
+@derive(Copy)
+pub struct InventoryLimits {
+    pub sockets: u64 = 256
+    pub memberships: u64 = 1024
+}
+
+@derive(Copy, std.Json)
+pub struct SocketInfo {
+    pub id: u64
+    pub transport: Transport
+    pub memberships: u64
+    pub queued_packets: u64
+    pub queued_bytes: u64
+    pub full: bool
+}
+
+@derive(Copy, std.Json)
+pub struct Membership {
+    pub peer: u64
+    pub channel: u64
+}
+
+@derive(std.Json)
+pub struct Inventory {
+    pub enabled: bool = false
+    pub connected: u64 = 0
+    pub subscribed: u64 = 0
+    pub channels: u64 = 0
+    pub memberships: u64 = 0
+    pub remote_nodes: u64 = 0
+    pub sockets: Vec<SocketInfo> = []
+    pub joins: Vec<Membership> = []
+    pub truncated: bool = false
+}
+
+/// Read-only, bounded snapshot. Links between sockets and channels use
+/// opaque process-local IDs. A channel gets a new ID after its last leave.
+pub fn Hub.inventory(h: Hub, limits: InventoryLimits = InventoryLimits {}) -> Inventory {
+    if !h.instrumented() { return Inventory {} }
+    let snapshot = Inventory {
+        enabled: true,
+        connected: h.count(),
+        subscribed: h.bus.subscriber_count(),
+        channels: h.bus.topic_count(),
+        memberships: h.mail.watch.memberships,
+        remote_nodes: h.remote_count(),
+    }
+    let ids = h.mail.peers.keys_view()
+    let peers = h.mail.peers.values_view()
+    let rows = std.num.min(ids.len(), limits.sockets)
+    snapshot.sockets.reserve(rows)
+    if rows == ids.len() { snapshot.joins.reserve(std.num.min(snapshot.memberships, limits.memberships)) }
+    for i in 0..rows {
+        let id = ids[i]
+        let peer = peers[i]
+        snapshot.sockets.push(socket_info(id, peer))
+        for topic in peer.joins.keys_view() {
+            if snapshot.joins.len() >= limits.memberships { break }
+            let channel = h.mail.watch.topics.lookup(topic) ?? 0
+            snapshot.joins.push(Membership { peer: id, channel })
+        }
+    }
+    snapshot.truncated = snapshot.sockets.len() < snapshot.connected || snapshot.joins.len() < snapshot.memberships
+    snapshot
+}
+
+/// A membership number changes on rejoin even when another reader
+/// keeps the same channel alive. Both numbers are local to this hub.
+@derive(Copy, std.Json)
+pub struct JoinInfo {
+    pub channel: u64
+    pub membership: u64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum PeerStatus { Disabled, Absent, Connected }
+
+@derive(std.Json)
+pub struct PeerInspection {
+    pub status: PeerStatus
+    pub socket: Option<SocketInfo> = .None
+    pub pending_joins: u64 = 0
+    pub joins: Vec<JoinInfo> = []
+    pub truncated: bool = false
+}
+
+priv fn socket_info(id: u64, peer: Peer) -> SocketInfo {
+    SocketInfo {
+        id, transport: peer.transport, memberships: peer.joins.len(),
+        queued_packets: peer.queue.len(), queued_bytes: peer.bytes, full: peer.full,
+    }
+}
+
+/// Look up one local socket directly, independent of inventory row limits.
+/// A row limit of zero still returns counts. Only committed joins have
+/// public numeric rows. Pending requests never disclose their tickets.
+pub fn Hub.inspect_peer(h: Hub, id: u64, limit: u64 = 64) -> PeerInspection {
+    if !h.mail.watch.peer_details { return PeerInspection { status: .Disabled } }
+    let .Some(peer) = h.mail.peers.get_view(id) else { return PeerInspection { status: .Absent } }
+    let rows = std.num.min(peer.joins.len(), std.num.min(limit, 256u64))
+    let result = PeerInspection {
+        status: .Connected, socket: .Some(socket_info(id, peer)),
+        truncated: rows < peer.joins.len(),
+    }
+    if h.preparing.requests.get_view(id) is .Some(pending) { result.pending_joins = pending.len() }
+    let topics = peer.joins.keys_view()
+    let bindings = peer.joins.values_view()
+    result.joins.reserve(rows)
+    for i in 0..rows {
+        let channel = h.mail.watch.topics.lookup(topics[i]) ?? 0
+        let membership = h.mail.watch.join_ids.lookup(bindings[i].generation) ?? 0
+        result.joins.push(JoinInfo { channel, membership })
+    }
+    result
+}
+
+/// Resolve a committed membership number to its socket without scanning
+/// the sampled inventory. Include only the matched join, even on a socket
+/// with many joins. A zero limit still returns socket and pending counts.
+pub fn Hub.inspect_membership(h: Hub, number: u64, limit: u64 = 1) -> PeerInspection {
+    if !h.mail.watch.peer_details { return PeerInspection { status: .Disabled } }
+    let .Some(owner) = h.mail.watch.owners.lookup(number) else { return PeerInspection { status: .Absent } }
+    let result = h.inspect_peer(owner.peer, 0)
+    if limit != 0 && result.socket is .Some(info) {
+        result.joins.reserve(1)
+        result.joins.push(JoinInfo { channel: owner.channel, membership: number })
+        result.truncated = info.memberships > 1
+    }
+    result
+}

@@ -1,0 +1,68 @@
+namespace portal
+
+/// An account provider whose revocation store is temporarily unavailable.
+priv layer OfflineAccounts: auth.Accounts {
+    fn request(_email: str, _now: u64, _register: bool) -> Option<auth.Delivery> fails { auth.Error } { fail .Storage }
+    fn consume(_token: str, _now: u64) -> auth.Grant fails { auth.Error } { fail .Storage }
+    fn resume(_token: str, _now: u64) -> auth.Scope fails { auth.Error } { fail .Storage }
+    fn renew(_token: str, _now: u64) -> auth.Grant fails { auth.Error } { fail .Storage }
+    fn logout(_token: str) -> bool fails { auth.Error } { fail .Storage }
+    fn logout_all(_token: str, _now: u64) -> u64 fails { auth.Error } { fail .Storage }
+    fn change_email(_token: str, _email: str, _now: u64) -> auth.Delivery fails { auth.Error } { fail .Storage }
+    fn confirm_email(_token: str, _proof: str, _now: u64) -> auth.Grant fails { auth.Error } { fail .Storage }
+    fn set_password(_token: str, _password: str, _now: u64) -> auth.Grant fails { auth.Error } { fail .Storage }
+    fn sign_in(_email: str, _password: str, _now: u64) -> auth.Grant fails { auth.Error } { fail .Storage }
+}
+
+priv layer AccountActions(move links: routes.Links, move config: session.Config, move keys: session.Keys): Features
+    needs { auth.Accounts, AccountsUserNotifier, std.sys.Clock, std.sys.Random } {
+    fn respond(route: routes.Route, req: http.Request) -> http.Response {
+        user_auth(route.handler, req, links, config, keys)
+    }
+}
+
+test "revocation failures do not report a successful sign-out or discard the retry cookie" {
+    provide { std.sys.Host } {
+        let table = user_auth_routes()?
+        let links = routes.links(table)?
+        let cfg = session.Config { secure: false, origin: .Some("http://127.0.0.1:4000") }
+        let keys = session.Keys.fresh()?
+        let now = std.sys.Clock.wall().ns.to_u64() / 1000000000
+        let state = session.open(cfg, keys, "", now)?
+        state.put("account_token", "local-test-session")
+        let header = state.header(cfg, keys, now)? ?? fail session.Error.Unavailable
+        let pair = header.split(";")[0]
+        let headers = "Content-Type: application/x-www-form-urlencoded\r\nCookie: $pair\r\n"
+        let body = "_csrf_token=${state.csrf()}"
+        provide { OfflineAccounts, AccountsUserOutbox("build/unused"), AccountActions(move links, move cfg, move keys),
+                  Web(public_pages()?), endpoint.Silent, endpoint.Adapter(move table) } {
+            for path in ["/users/log-out", "/users/log-out-all"] {
+                let response = http.call(.Post, path, headers, body)
+                assert response.status == 503
+                assert response.header("Location").is_none()
+                assert response.header("Set-Cookie").is_none()
+            }
+        }
+    }
+}
+
+test "failed grant replacement retains the previous browser state for retry" {
+    provide { std.sys.Host, OfflineAccounts } {
+        let keys = session.Keys.fresh()?
+        let state = session.open(session.Config { secure: false }, keys, "", 100)?
+        state.put("account_token", "prior-test-session")
+        let before = state.csrf()
+        let actor = auth.Scope {
+            user: auth.User { id: 1, email: "reader@example.test", subject: "local-subject" },
+            authenticated_at: 100, expires_at: 200,
+        }
+        let grant = auth.Grant { token: "replacement-test-session", scope: actor }
+        let result = save_user_grant(mut state, move grant) catch {
+            auth.Error.Storage => http.Response.status(503),
+            _ => http.Response.status(500),
+        }
+        assert result.status == 503
+        assert state.get("account_token") == .Some("prior-test-session")
+        assert state.csrf() == before
+    }
+}

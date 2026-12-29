@@ -1,0 +1,106 @@
+namespace controller
+
+priv fn input_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Post, "/books/{id}", 71)?
+    b.add(.Get, "/books/{id}", 72)?
+    b.add(.Patch, "/books/{id}", 73)?
+    b.add(.Delete, "/books/{id}", 74)?
+    b.add(.Put, "/books/{id}", 75)?
+    b.add(.Post, "/small/{id}", 77)?
+}
+
+priv fn inspect_inputs(req: http.Request, router: http.Router) -> http.Response fails { Error } {
+    let limits = if req.route_id == 77 {
+        Limits { fields: 4, name_bytes: 8, bytes: 120, field_bytes: 5 }
+    } else { Limits {} }
+    let data = action_params(req, router, limits)?
+    let id = data.require("id")?
+    if id.source != .Path { fail Error.BadInput }
+    let key = data.query.optional("show")? ?? "book"
+    let selected = data.require(key)?
+    let origin = match selected.source { .Body => "body", .Path => "path", .Query => "query" }
+    let value = selected.value.encode()
+    let tag = data.query.optional("tag")? ?? "-"
+    let output = "$origin $value $tag"
+    if !data.files.is_empty() {
+        let file = data.files[0]
+        let bytes = file.bytes(req.body_bytes())?
+        let text = std.bytes.to_str(bytes) ?? fail Error.BadInput
+        output.push(" file=$text")
+    }
+    http.Response.text(200, move output)
+}
+
+priv layer InputsApp(router: http.Router): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        input_routes(mut b)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.header("X-Wrong-Route").is_some() { req.pattern = "/wrong" }
+        if req.header("X-Missing-Capture").is_some() { req.param_count = 0 }
+        try { inspect_inputs(req, router)? } catch {
+            Error.Duplicate => http.Response.status(409),
+            Error.Missing => http.Response.status(422),
+            reason => http.Response.status(reason.status()),
+        }
+    }
+}
+
+priv fn input_router() -> http.Router fails { http.RouteConflict } {
+    let b = http.RouterBuilder.new()
+    input_routes(mut b)?
+    b.compile()?
+}
+
+test "action lookup keeps complete path, form and query sources and selects one root" {
+    let router = input_router()?
+    provide { InputsApp(router) } {
+        let header = "Content-Type: application/x-www-form-urlencoded\r\n"
+        let item = http.call(.Post, "/books/A+%2BB?show=id&id=q", header, "id=shadow&id=duplicate")
+        assert item.status == 200
+        assert std.bytes.to_str(item.body.as_bytes())? == "path \"A++B\" -"
+        let details = http.call(.Patch, "/books/3?book%5Bowner%5D=query&tag=first+one",
+            header, "book[title]=A+B&book[tags][]=+&book[tags][]=&tag=hidden")
+        assert details.status == 200
+        assert std.bytes.to_str(details.body.as_bytes())? == "body {\"title\":\"A B\",\"tags\":[\" \",\"\"]} first one"
+        let from_query = http.call(.Delete, "/books/3?book=first+two", header, "other=1")
+        assert std.bytes.to_str(from_query.body.as_bytes())? == "query \"first two\" -"
+        assert http.call(.Post, "/books/3?book=q", header, "book=1&book=2").status == 409
+        assert http.call(.Get, "/books/3?book=first&book=last", "").status == 409
+        assert http.call(.Get, "/books/3", "").status == 422
+        assert http.call(.Get, "/books/3?book=ok", "X-Wrong-Route: yes").status == 400
+        assert http.call(.Get, "/books/3?book=ok", "X-Missing-Capture: yes").status == 400
+    }
+}
+
+test "typed JSON wins as a whole even when false, null or blank" {
+    let router = input_router()?
+    provide { InputsApp(router) } {
+        let header = "Content-Type: application/merge-patch+json\r\n"
+        for value in ["false", "null", "\"\"", "1.20", "[]", "{\"title\":\"\"}"] {
+            let reply = http.call(.Put, "/books/3?book=q", header, "{\"book\":$value}")
+            assert reply.status == 200
+            assert std.bytes.to_str(reply.body.as_bytes())? == "body $value -"
+        }
+        let list = http.call(.Post, "/books/3?show=_json", header, "[1,false]")
+        assert std.bytes.to_str(list.body.as_bytes())? == "body [1,false] -"
+        assert http.call(.Post, "/books/3?book=q", header, "{\"book\":{\"a\":1,\"a\":2}}").status == 409
+        assert http.call(.Post, "/books/3?book=q", header, "{").status == 400
+        assert http.call(.Post, "/books/3?book=q", "Content-Type: text/plain", "a").status == 415
+        assert http.call(.Post, "/small/3", header, "{\"book\":[1,2,3,4,5]}").status == 413
+        assert http.call(.Post, "/small/3", header, "{\"book\":\"sunset\"}").status == 413
+        assert http.call(.Post, "/small/123456?book=ok", header, "{}").status == 413
+        assert http.call(.Post, "/small/3?book=123456", header, "{}").status == 413
+    }
+}
+
+test "multipart keeps the file index and text even with the same control name" {
+    let router = input_router()?
+    provide { InputsApp(router) } {
+        let header = "Content-Type: multipart/form-data; boundary=demo\r\n"
+        let body = "--demo\r\nContent-Disposition: form-data; name=book; filename=page\r\n\r\nabc\r\n--demo\r\nContent-Disposition: form-data; name=book\r\n\r\nTitle\r\n--demo--\r\n"
+        let reply = http.call(.Post, "/books/3?book=q", header, body)
+        assert reply.status == 200
+        assert std.bytes.to_str(reply.body.as_bytes())? == "body \"Title\" - file=abc"
+    }
+}

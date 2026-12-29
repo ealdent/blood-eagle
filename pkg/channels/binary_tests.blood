@@ -1,0 +1,71 @@
+namespace channels
+
+test "owned binary dispatch keeps the complete wire charge and only exposes the body" {
+    let input: Vec<u8> = [0, 0, 1, 2, 4, '2', 195, 169, 'e', 'c', 'h', 'o']
+    for size in [0u64, 1, 255, 32_768] {
+        let raw = input.clone()
+        raw.push_bytes(Vec.filled<u8>(size, 255))
+        let borrowed = prepare(raw, true, raw.len(), .V2, 0)?
+        let owned = prepare_binary(raw.clone(), raw.len())?
+        assert owned.size == raw.len() && owned.serializer == .V2 && owned.json_value_bound() == 0
+        assert owned.header.topic == "é" && owned.header.event == "echo"
+        assert owned.header.join_ref.is_none() && owned.header.reply_ref == .Some("2")
+        let .Binary(body) = owned.body else { assert false; return }
+        let .Binary(other) = borrowed.body else { assert false; return }
+        assert body == other
+        assert body.len() == size
+        if size > 0 { assert body[0] == 255 && body[size - 1] == 255 }
+        assert (try prepare_binary(raw.clone(), raw.len() - 1)).err() == .Some(.TooLarge)
+        assert (try prepare_binary(raw.clone(), raw.len(), .V1)).err() == .Some(.Payload)
+    }
+}
+
+test "owned and borrowed binary admission reject the same invalid envelopes" {
+    let valid: Vec<u8> = [0,1,1,1,1,'1','2','r','e']
+    for i in 0..valid.len() {
+        let prefix = valid.view_of()[0..i]
+        assert (try prepare_binary(prefix.to_vec(), 128)).err() == .Some(.Shape)
+        assert (try prepare(prefix, true, 128)).err() == .Some(.Shape)
+    }
+    for i in 5..valid.len() {
+        let bytes = valid.clone()
+        bytes[i] = 255
+        assert (try prepare_binary(bytes.clone(), 128)).err() == .Some(.Metadata)
+        assert (try decode(bytes, true, 128)).err() == .Some(.Metadata)
+    }
+    assert (try prepare_binary([0,0,0,0,1,'e'], 128)).err() == .Some(.Metadata)
+    assert (try prepare_binary([0,0,0,1,0,'r'], 128)).err() == .Some(.Metadata)
+}
+
+test "transport-owned packets keep denial, size, serializer and generation fences" {
+    provide { Rooms } {
+        let h = Hub.new(Limits { message_bytes: 48, json_values: 6 })
+        assert h.instrument()
+        let reader = h.connect(Connect { target: "reader" })?
+        let legacy = h.connect(Connect { target: "old", serializer: .V1 })?
+        let join = std.bytes.of_str(r#"["1","1","public","phx_join",{}]"#)
+        assert h.receive_packet(reader, Packet { binary: false, bytes: move join }) == .Accepted
+        assert next_text(mut h, reader).contains("ok")
+        let _ = h.observations()
+        let input: Vec<u8> = [0,1,1,6,3,'1','2','p','u','b','l','i','c','n','o','p',0,255]
+        let full = input.clone()
+        full.push_bytes(Vec.filled<u8>(32, 99))
+        assert full.len() == 50
+        let ready = prepare_binary(full.clone(), 64)?
+        assert h.receive_prepared(reader, move ready) == .TooLarge
+        assert h.receive_packet(reader, Packet { binary: true, bytes: move full }) == .TooLarge
+        assert h.receive_packet(reader, Packet { binary: true, bytes: [] }) == .Malformed
+        assert h.receive_packet(legacy, Packet { binary: true, bytes: input.clone() }) == .Malformed
+        let errors = h.observations()
+        assert errors.events.len() == 4 && errors.counts.failures == 4
+        assert errors.events[0].cause == .MessageBytes && errors.events[1].cause == .MessageBytes
+        assert errors.events[2].cause == .Invalid && errors.events[3].cause == .Invalid
+        assert h.queued_bytes(reader) == 0 && h.queued_bytes(legacy) == 0
+        assert h.receive_packet(reader, Packet { binary: true, bytes: input.clone() }) == .Accepted
+        assert next_text(mut h, reader).contains("error")
+        assert h.receive(reader, r#"["3","3","public","phx_join",{}]"#, false) == .Accepted
+        assert h.receive_packet(reader, Packet { binary: true, bytes: move input }) == .Ignored
+        assert h.disconnect(reader)
+        assert h.receive_packet(reader, Packet { binary: true, bytes: [] }) == .Offline
+    }
+}

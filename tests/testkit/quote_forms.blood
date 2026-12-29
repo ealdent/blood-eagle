@@ -1,0 +1,161 @@
+namespace postage
+
+priv const FORM_ENTRY: u32 = 48
+priv const EDITOR: u32 = 44
+
+priv fn quote_resource() -> routes.Resource {
+    routes.Resource { first_id: 40, path: "/quote", controller: "quote", singleton: true,
+        only: .Some([.Update, .Delete]) }
+}
+
+priv fn quote_routes() -> Vec<routes.Route> fails { routes.DeclarationError } {
+    let gated = routes.Scope {
+        through: [routes.Pipeline { name: "edit", steps: ["quantity"] }], max_body: .Some(256),
+    }
+    let table = gated.resources(quote_resource())?
+    table.push(routes.Route { id: EDITOR, method: .Get, pattern: "/quote/edit", handler: "quote.edit" })
+    table.push(routes.Route { id: FORM_ENTRY, method: .Post, pattern: "/quote", handler: "quote.form",
+        max_body: .Some(512) })
+    move table
+}
+
+// Loopback HTTP only. Each server process gets a fresh encryption key.
+priv fn cookies() -> session.Config { session.Config { name: "_postage", path: "/quote", secure: false } }
+
+priv fn seconds() -> u64 needs { std.sys.Clock } fails { session.Error } {
+    let now = std.sys.Clock.wall().ns
+    if now < 0 { fail session.Error.Unavailable }
+    now.to_u64() / 1000000000
+}
+
+priv fn editor(site: Catalog, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Random }
+    fails { session.Error, views.Error, html.Error, routes.LinkError, routes.FormError, views.TemplateError } {
+    let regional = req.route_id == DESK_EDITOR
+    if regional {
+        let office = site.shops.capture<str>(req, "office") ?? return http.Response.empty(400)
+        if office != OFFICE { return http.Response.empty(404) }
+    }
+    let now = seconds()?
+    let config = cookies()
+    let state = session.load(req, config, site.keys, now)?
+    let update = site.actions.id(.Update) ?? fail session.Error.Configuration
+    let remove = site.actions.id(.Delete) ?? fail session.Error.Configuration
+    let number = std.num.parse_u64(http.Cookie.get(req.header("Cookie") ?? "", "units") ?? "") ?? 0
+    let quoted = number > 0 && number <= 1000
+    let units = if quoted { "$number" } else { "" }
+    let summary = if quoted { html.strict"<output>${cents(number)} cents</output>"? }
+        else { html.strict"<p>No estimate yet.</p>"? }
+    let field = views.Field {
+        path: views.Path.root("units")?, label: "Units", value: units, required: true,
+    }
+    let input = field.input(.Number)?
+    let deletion = edit_link(site, remove, regional)?
+    let discard = views.Link { href: move deletion.path, label: "Clear estimate" }
+    let clear = discard.detached_action("clear-estimate", deletion.method, state.csrf())?
+    let change = edit_link(site, update, regional)?
+    let edit = views.form(views.Form {
+        action: move change.path, method: change.method, csrf: state.csrf(),
+    }, html.strict"$input<button type=\"submit\">Update estimate</button>${clear.control}"?)?
+    let settings = views.Link {
+        href: site.shops.path(PREFERENCES_PAGE)?, label: "Delivery preferences",
+    }.action()?
+    let packet = html.Url.parse_local(site.shops.path(PROOFS_PAGE)?)?
+    let collect = html.Url.parse_local(site.shops.path(PICKUP_PAGE)?)?
+    let compare = html.Url.parse_local(site.shops.path(DELIVERY_PAGE, [])?)?
+    let split = html.Url.parse_local(site.shops.path(PARCEL_PAGE, [])?)?
+    let desk = if regional { html.strict"<p>Send this estimate through the $OFFICE desk.</p>"? }
+        else {
+            views.Link {
+                href: site.shops.path(DESK_EDITOR, [("office", OFFICE)])?, label: "Open the regional desk",
+            }.action()?
+        }
+    let page = site.layout.render(QuotePage {
+        summary, edit, clear: move clear.form, desk, settings,
+        split, delivery: move compare, pickup: move collect, packet,
+    })?
+    let content = if regional {
+        let head = views.csrf_meta(state.csrf())?
+        views.document(views.Page { title: "Regional estimate", head }, page)?
+    } else { move page }
+    let reply = controller.browser_headers(http.Response.html(200, move content))
+    state.commit(config, site.keys, now, move reply)?
+}
+
+@derive(Copy)
+priv enum QuoteBodies { Forms, FormsAndJson }
+
+// Check the original verb and token before selecting the action. A native
+// verb cannot be changed. Only the desk enables JSON writes.
+priv fn submitted(site: Catalog, req: http.Request, accepted: QuoteBodies) -> http.Method needs { std.sys.Clock }
+    fails { controller.Error, session.Error } {
+    let config = cookies()
+    let saved = session.existing(config, site.keys, req.header("Cookie") ?? "", seconds()?)?
+    let state = saved ?? fail session.Error.Forbidden
+    let _ = controller.single_header(req, "X-CSRF-Token", 128)?
+    if accepted is .FormsAndJson {
+        let body = controller.body_params(req, controller.Limits { bytes: 512 })?
+        state.protect(config, req, body.csrf_field()?)?
+        return body.body_method(req.method())?
+    }
+    let data = controller.form_data(req, controller.Limits { bytes: 512 })?
+    state.protect(config, req, data.csrf_field()?)?
+    if req.method() == .Post { return data.form_method()? }
+    req.method()
+}
+
+priv fn dispatch_quote(site: Catalog, forms: routes.FormMethods, mut req: http.Request, received_ns: u64,
+    accepted: QuoteBodies = .Forms)
+    -> http.Response needs { std.sys.Clock, endpoint.Application } {
+    let method = try { submitted(site, req, accepted)? } catch {
+        session.Error.Forbidden => return http.Response.empty(403),
+        session.Error.Unavailable | session.Error.Configuration | session.Error.TooLarge => return http.Response.empty(500),
+        err => return http.Response.empty(err.status()),
+    }
+    if req.method() != .Post { return endpoint.dispatch_worker(req, received_ns) }
+    try {
+        forms.run<http.Response>(mut req, method, { action, _selection =>
+            endpoint.dispatch_worker(action, received_ns)
+        })?
+    } catch {
+        err => http.Response.empty(err.status()),
+    }
+}
+
+priv layer QuoteWorker(site: Catalog): http.WorkerHandler needs { endpoint.Application, std.sys.Clock } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.route_id == DESK_POST {
+            return .Reply(regional_write(site, req, meta.start_ns))
+        }
+        if !site.forms.applies(req) && site.actions.lookup(req.route_id).is_none() {
+            return .Reply(endpoint.dispatch_worker(req, meta.start_ns))
+        }
+        let response = dispatch_quote(site, site.forms, mut req, meta.start_ns)
+        .Reply(response.with_header("X-Received-Method", http.method_name(req.method())))
+    }
+}
+
+priv fn write_quote(site: Catalog, route: routes.Route, req: http.Request)
+    -> http.Response fails { controller.Error, routes.LinkError } {
+    let cookie = "units=; Path=/quote; Max-Age=0; HttpOnly; SameSite=Lax"
+    // The worker has already checked the verb and token. This action
+    // reads the original buffered body under its own size limit.
+    let update = route.handler == "quote.update"
+    let cap = route.max_body ?? 256
+    let data = controller.body_params(req, controller.Limits { bytes: cap })?
+    let units: u64 = 0
+    if update {
+        units = if data.json.is_some() {
+            let item = data.require("units")?
+            item.value.as_u64() ?? fail controller.Error.BadInput
+        } else {
+            std.num.parse_u64(data.form.require("units")?) ?? fail controller.Error.BadInput
+        }
+        if units == 0 || units > 1000 { fail controller.Error.BadInput }
+        cookie = "units=$units; Path=/quote; HttpOnly; SameSite=Lax"
+    }
+    let reply = if data.json.is_none() {
+        controller.redirect(site.shops.path(EDITOR, [])?, 303)?
+    } else if update { estimate(units) } else { http.Response.empty(204) }
+    reply.with_header("Set-Cookie", cookie)
+        .with_header("X-Quote-Action", http.method_name(req.method()))
+}

@@ -1,0 +1,110 @@
+/// Exclusive stable journal for one durable.Queue.
+namespace jobstore
+
+pub struct Store {
+    priv db: std.sync.Shared<std.sync.Mutex<kv.KvDb>>
+}
+
+pub fn Store.open(directory: str) -> Store needs { std.sys.Fs } fails { durable.Error } {
+    let file = kv.KvDb.open(directory) ?? fail durable.Error.Storage
+    Store { db: std.sync.Shared.new_mutex(move file) }
+}
+
+pub fn Store.close(move store: Store) needs { std.sys.Fs } fails { durable.Error } {
+    let Store { db } = move store
+    match move std.sync.Shared.try_unwrap_mutex(move db) {
+        .Ok(file) => kv.KvDb.close(move file) ?? fail durable.Error.Storage,
+        .Err(other) => {
+            std.sync.Shared.release_mutex_with(move other) { move file => kv.KvDb.close_quiet(move file) }
+            fail durable.Error.Storage
+        },
+    }
+}
+
+pub fn Store.release(move store: Store) needs { std.sys.Fs } {
+    let Store { db } = move store
+    std.sync.Shared.release_mutex_with(move db) { move file => kv.KvDb.close_quiet(move file) }
+}
+
+@derive(std.Json)
+priv struct Record {
+    id: u64
+    request: durable.Request
+    state: str
+    attempts: u64
+    started: u64
+    at: u64
+}
+
+priv fn encode(job: durable.Job) -> str {
+    let state = match job.state {
+        .Pending => "pending", .Running => "running", .Completed => "completed",
+        .Delivering => "delivering", .Review => "review",
+        .Expired => "expired", .Exhausted => "exhausted", .Cancelled => "cancelled",
+    }
+    std.json.encode(Record {
+        id: job.id, request: job.request.clone(), state, attempts: job.attempts, started: job.started, at: job.at,
+    })
+}
+
+priv fn decode(key: str, value: str) -> durable.Job fails { durable.Error } {
+    let record = std.json.decode<Record>(value) ?? fail durable.Error.Storage
+    if key != "v1/${record.id}" || std.json.encode(record) != value { fail durable.Error.Storage }
+    let state: durable.State = match record.state {
+        "pending" => .Pending, "running" => .Running, "completed" => .Completed,
+        "delivering" => .Delivering, "review" => .Review,
+        "expired" => .Expired, "exhausted" => .Exhausted, "cancelled" => .Cancelled,
+        _ => fail durable.Error.Storage,
+    }
+    durable.Job {
+        id: record.id, state, attempts: record.attempts, started: record.started, at: record.at, request: record.request,
+    }
+}
+
+priv fn load_image(db: kv.KvDb, limit: u64) -> durable.Image needs { std.sys.Fs } fails { durable.Error } {
+    let image = durable.Image { last_id: 0, jobs: [] }
+    let invalid = false
+    let _ = db.scan_prefix_each_while(b"") { k, v =>
+        if k.len() > 23 || v.len() > 524288 { invalid = true; return false }
+        let key = std.bytes.to_str(k) ?? { invalid = true; return false }
+        let value = std.bytes.to_str(v) ?? { invalid = true; return false }
+        if key == "counter/v1" {
+            let n = std.num.parse_u64(value) ?? { invalid = true; return false }
+            if n == 0 || value != "$n" { invalid = true; return false }
+            image.last_id = n
+        } else {
+            if image.jobs.len() == limit { invalid = true; return false }
+            let job = decode(key, value) ?? { invalid = true; return false }
+            image.jobs.push(move job)
+        }
+        true
+    } ?? fail durable.Error.Storage
+    if invalid { fail durable.Error.Storage }
+    move image
+}
+
+pub layer Disk(store: Store): durable.Journal needs { std.sys.Fs } {
+    fn load(limit: u64) -> durable.Image fails { durable.Error } {
+        store.db.with_mutex { db => load_image(db, limit)? }
+    }
+
+    fn save(job: durable.Job, fresh: bool) fails { durable.Error } {
+        let batch = kv.WriteBatch.new()
+        if fresh { batch.put("counter/v1", "${job.id}") }
+        let value = encode(job)
+        if value.len() > 524288 { fail durable.Error.Storage }
+        batch.put("v1/${job.id}", value)
+        store.db.with_mutex { mut db =>
+            db.write_batch_with(batch, .Stable) ?? fail durable.Error.Storage
+        }
+    }
+
+    fn remove(ids: [u64]) fails { durable.Error } {
+        if ids.is_empty() { return }
+        let batch = kv.WriteBatch.new()
+        for id in ids { batch.delete("v1/$id") }
+        store.db.with_mutex { mut db =>
+            db.write_batch_with(batch, .Stable) ?? fail durable.Error.Storage
+        }
+    }
+}

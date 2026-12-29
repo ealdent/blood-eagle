@@ -1,0 +1,138 @@
+namespace session
+
+/// Conflict is a stale update. Capacity means that no record was evicted
+/// to admit a new write. Never turn an unavailable store into a fresh login.
+@derive(Copy, Eq, Show)
+pub enum StoreError { Conflict, Capacity, Unavailable }
+
+pub struct Version {
+    pub id: str,
+    pub revision: u64,
+}
+
+/// The application seals the value before calling the store. Treat both IDs
+/// and values as private. Expiration is in trusted Unix seconds.
+pub struct Record {
+    pub version: Version,
+    pub expires_at: u64,
+    pub value: str,
+}
+
+pub shareable service Store {
+    /// Return None for missing, revoked or expired IDs.
+    fn fetch(id: str, now: u64) -> Option<Record> fails { StoreError }
+    /// Insert only if absent. A replacement must atomically check the old
+    /// live revision, remove its key on rotation and publish the new record.
+    fn save(previous: Option<Version>, move next: Record, now: u64) fails { StoreError }
+    /// Discard any revision of that ID. Removing a missing key succeeds.
+    fn remove(id: str) fails { StoreError }
+}
+
+priv fn store_scope(config: Config) -> str {
+    "stored/${purpose(config)}"
+}
+
+priv fn row_scope(scope: str, version: Version) -> str {
+    "$scope/record/${version.id}/${version.revision}"
+}
+
+priv fn resume_stored(scope: str, key: [u8], raw: str, now: u64, policy: token.Policy, rotated: bool)
+    -> Option<Session> needs { Store } fails { StoreError } {
+    let .Ok(id) = try token.verify<str>(key, scope, raw, now, policy) else { return .None }
+    let .Some(row) = Store.fetch(id, now)? else { return .None }
+    if row.version.id != id || row.version.revision == 0 || row.expires_at <= now { fail StoreError.Unavailable }
+    let context = row_scope(scope, row.version)
+    let data = token.decrypt<Data>(key, context, row.value, now, policy) ?? fail StoreError.Unavailable
+    let state = restore(move data, rotated)
+    state.stored = scope.clone()
+    state.version = .Some(move row.version)
+    state.rotating = rotated
+    .Some(move state)
+}
+
+/// Read an existing server-backed session without creating a replacement.
+/// Only authenticated IDs reach the store. A missing or expired row is a
+/// miss. Store failures still propagate to the caller.
+pub fn existing_stored(config: Config, keys: Keys, cookie: str, now: u64) -> Option<Session>
+    needs { Store } fails { Error, StoreError } {
+    validate(config)?
+    if keys.current.len() < 32 { fail Error.Configuration }
+    let .Some(value) = http.Cookie.get(cookie, config.name) else { return .None }
+    if value.len() > config.max_cookie_bytes { return .None }
+    let scope = store_scope(config)
+    let policy = token.Policy { max_age_secs: config.max_age_secs }
+    let found = resume_stored(scope, keys.current, value, now, policy, false)?
+    if found.is_some() { return move found }
+    for key in keys.previous {
+        let previous = resume_stored(scope, key, value, now, policy, true)?
+        if previous.is_some() { return move previous }
+    }
+    .None
+}
+
+/// The cookie carries a signed random ID. Only authenticated IDs reach the
+/// store. The payload uses a separate purpose bound to the ID and revision.
+pub fn open_stored(config: Config, keys: Keys, cookie: str, now: u64) -> Session
+    needs { Store, std.sys.Random } fails { Error, StoreError } {
+    if existing_stored(config, keys, cookie, now)? is .Some(state) { return move state }
+    let state = fresh()?
+    state.stored = store_scope(config)
+    move state
+}
+
+pub fn load_stored(req: http.Request, config: Config, keys: Keys, now: u64) -> Session
+    needs { Store, std.sys.Random } fails { Error, StoreError } {
+    open_stored(config, keys, req.header("Cookie") ?? "", now)?
+}
+
+priv fn stored_line(config: Config, value: str, age: u64) -> str fails { Error } {
+    let line = http.Cookie.format(config.name, value, options(config, age)) ?? fail Error.Configuration
+    if line.len() > config.max_cookie_bytes { fail Error.TooLarge }
+    line
+}
+
+/// Consume the request snapshot. Prepare the complete cookie before changing
+/// the store. A conflict must not return a successful Set-Cookie line.
+/// Pass a final status to carry flash only through 300–308 responses.
+pub fn Session.stored_header(move s: Session, config: Config, keys: Keys, now: u64,
+    flash_status: Option<u16> = .None) -> Option<str>
+    needs { Store, std.sys.Random } fails { Error, StoreError } {
+    validate(config)?
+    if s.stored != store_scope(config) || keys.current.len() < 32 { fail Error.Configuration }
+    if !s.dirty { return .None }
+    if s.discarded {
+        let line = stored_line(config, "", 0)?
+        if s.version is .Some(old) { Store.remove(old.id)? }
+        return .Some(line)
+    }
+    if replacement_flash(s, flash_status) is .Some(messages) { s.data.flash = move messages }
+    let id = if s.rotating { random_id()? } else if s.version is .Some(old) { old.id.clone() } else { random_id()? }
+    let revision = if s.version is .Some(old) {
+        if old.revision == std.u64.MAX { fail StoreError.Conflict }
+        old.revision + 1
+    } else { 1u64 }
+    let version = Version { id, revision }
+    let raw = token.sign<str>(keys.current, s.stored, version.id, now) ?? fail Error.Unavailable
+    let line = stored_line(config, raw, config.max_age_secs)?
+    let context = row_scope(s.stored, version)
+    let value = try { token.encrypt<Data>(keys.current, context, s.data, now)? } catch {
+        token.Error.TooLarge => fail Error.TooLarge,
+        _ => fail Error.Unavailable,
+    }
+    let expires_at = now.saturating_add(config.max_age_secs)
+    if expires_at <= now { fail Error.Configuration }
+    Store.save(s.version, Record { version, expires_at, value }, now)?
+    .Some(line)
+}
+
+pub fn Session.commit_stored(move s: Session, config: Config, keys: Keys, now: u64, move response: http.Response,
+    flash: FlashPolicy = .Staged)
+    -> http.Response needs { Store, std.sys.Random } fails { Error, StoreError } {
+    if response.header("Cache-Control").is_none() {
+        response = response.with_header("Cache-Control", "private, no-store")
+    }
+    if s.stored_header(config, keys, now, flash_status(flash, response.status))? is .Some(line) {
+        return response.with_added_header("Set-Cookie", line)
+    }
+    move response
+}

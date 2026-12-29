@@ -1,0 +1,88 @@
+namespace testkit
+
+test "one accepted request carries effective headers while plain sends remain temporary" {
+    provide { HeaderApp, http.Exchange.FromApp } {
+        let client = Client.new("shelf.example")?
+        let first = http.TestReq.get("/echo").host("SHELF.example").bearer("one")
+            .header("Accept", "text/plain").header("Accept-Language", "fr").header("X-Private", "omit")
+        let echoed = client.send_and_recycle(move first)?
+        assert text(echoed, 200)? == "text/plain|fr|Bearer one|omit|-|-|"
+        assert text(client.get("/echo")?, 200)? == "text/plain|fr|Bearer one|-|-|-|"
+
+        let changed = client.send_and_recycle(http.TestReq.get("/echo").header("accept-language", "es"))?
+        assert text(changed, 200)? == "text/plain|es|Bearer one|-|-|-|"
+        let once = client.send(http.TestReq.get("/echo").bearer("other"))?
+        assert text(once, 200)? == "text/plain|es|Bearer other|-|-|-|"
+        assert text(client.get("/echo")?, 200)? == "text/plain|es|Bearer one|-|-|-|"
+
+        let clear = client.send_and_recycle(http.TestReq.get("/echo"), [])?
+        assert text(clear, 200)? == "text/plain|es|Bearer one|-|-|-|"
+        assert text(client.get("/echo")?, 200)? == "-|-|-|-|-|-|"
+    }
+}
+
+test "carried header groups replace all inherited values and preserve duplicates" {
+    provide { HeaderApp, http.Exchange.FromApp } {
+        let client = Client.new()?
+        let first = http.TestReq.get("/tags").header("X-Tag", "a").header("x-tag", "").header("x-tag", "b")
+        assert text(client.send_and_recycle(move first, ["X-Tag", "x-TAG"])?, 200)? == "a,,b"
+        let same = client.send_and_recycle(http.TestReq.get("/tags"), ["x-tag", "X-Tag"])?
+        assert text(same, 200)? == "a,,b" && text(client.get("/tags")?, 200)? == "a,,b"
+        let changed = http.TestReq.get("/tags").header("X-TAG", "z")
+        assert text(client.send_and_recycle(move changed, ["x-tag"])?, 200)? == "z"
+        assert text(client.get("/tags")?, 200)? == "z"
+    }
+}
+
+test "an error response carries headers only on explicit completion policy" {
+    provide { HeaderApp, http.Exchange.FromApp } {
+        let client = Client.with_config(http.Config { max_body: 4 })?
+        let _ = client.send_and_recycle(http.TestReq.get("/echo").bearer("valid"))?
+        let denied = client.send_and_recycle(http.TestReq.put("/update").body_text("x").bearer("missing"))?
+        assert denied.status == 415
+        let too_big = client.send_and_recycle(http.TestReq.put("/update").body_text("hello").bearer("large"))?
+        assert too_big.status == 413
+        assert text(client.get("/echo")?, 200)? == "-|-|Bearer valid|-|-|-|"
+        let response = client.send_and_recycle(http.TestReq.put("/update").body_text("x").bearer("next"), ["Authorization"], .Completed)?
+        assert response.status == 415
+        assert text(client.get("/echo")?, 200)? == "-|-|Bearer next|-|-|-|"
+    }
+}
+
+priv layer Signed: http.Exchange needs { http.Exchange } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.route_id != 11 { return .Reply(http.Response.empty(404)) }
+        if req.header("X-Bad-Cookie").is_some() {
+            return .Reply(http.Response.empty(200).with_header("Set-Cookie", "broken"))
+        }
+        if req.header("X-Expire").is_some() {
+            return .Reply(http.Response.empty(401).with_header("Set-Cookie", "sid=; Path=/; Max-Age=0"))
+        }
+        .Reply(http.Response.empty(303).with_header("Location", "/echo")
+            .with_header("Set-Cookie", "sid=abc; Path=/; HttpOnly"))
+    }
+    ..
+}
+
+test "redirects commit headers, invalid input never dispatches and rejection cookies still apply" {
+    provide { HeaderApp, http.Exchange.FromApp, Signed } {
+        let client = Client.new()?
+        assert (try client.send_and_recycle(http.TestReq.get("/echo"), ["Cookie"])) is .Err(.InvalidRequest)
+        let alien = http.TestReq.get("/echo").host("alien.test")
+        assert (try client.send_and_recycle(move alien)) is .Err(.InvalidTarget)
+        let remote = http.TestReq.get("//alien.test/echo")
+        assert (try client.send_and_recycle(move remote)) is .Err(.InvalidTarget)
+        let invalid = http.TestReq.get("/echo").header("X-Name", "bad\nvalue")
+        assert (try client.send_and_recycle(move invalid)) is .Err(.InvalidRequest)
+        assert client.cookie("sid").is_none()
+
+        let redirect = client.send_and_recycle(http.TestReq.get("/echo").bearer("issued"))?
+        assert redirected_to(redirect, 303)? == "/echo" && client.cookie("sid") == .Some("abc")
+        let broken = http.TestReq.get("/echo").bearer("broken").header("X-Bad-Cookie", "1")
+        assert (try client.send_and_recycle(move broken, ["Authorization"], .Completed)) is .Err(.InvalidCookie)
+        assert client.defaults.len() == 1 && client.defaults[0].1 == "Bearer issued"
+        let failed = client.send_and_recycle(http.TestReq.get("/echo").bearer("bad").header("X-Expire", "1"))?
+        assert failed.status == 401 && client.cookie("sid").is_none()
+        assert client.defaults.len() == 1 && client.defaults[0].1 == "Bearer issued"
+    }
+}

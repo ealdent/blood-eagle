@@ -1,0 +1,165 @@
+namespace phxview
+
+priv layer ShelfHandler: channels.SocketHandler {
+    fn connect(req: channels.Connect) -> Option<str> { .Some(req.target.clone()) }
+    fn join(_id: u64, _identity: str, msg: channels.Message) -> channels.Join {
+        if msg.topic != "lv:shelf" || msg.payload.get_view("reject").is_some() { return page_fallback(.Stale) }
+        let page = mounted() ?? return page_fallback()
+        let wire = Projection.mount("shelf", page) ?? return page_fallback()
+        let response = wire.join_payload(page, "New") ?? return page_fallback()
+        channels.Join { accept: true, response, info_groups: ["readers"] }
+    }
+    fn handle(_id: u64, _identity: str, msg: channels.Message) -> channels.Action {
+        if msg.event != "event" { return channels.Action { reply: .Error(channels.Payload.empty()) } }
+        let page = mounted() ?? return channels.Action {}
+        let wire = Projection.mount("shelf", page) ?? return channels.Action {}
+        let patch = step_forward(mut page) ?? return channels.Action {}
+        patch.commands.push(pulse.Command.announce("Two"))
+        let reply = wire.reply_payload(page, patch) ?? return channels.Action {}
+        channels.Action { reply: .Ok(move reply), channel_error: true }
+    }
+    fn leave(_id: u64, _identity: str, _topic: str) {}
+}
+
+priv layer ShelfAlerts: channels.Inbox {
+    fn socket_id(_identity: str) -> Option<str> { .None }
+    fn handle_info(_peer: u64, _identity: str, msg: channels.Message) -> Option<channels.Action> {
+        if msg.event != "book" { return .None }
+        let diff = member("t", string("Available"))
+        let alert = channels.Push { event: "diff", payload: channels.Payload.json(diff) }
+        .Some(channels.Action { pushes: [alert] })
+    }
+}
+
+priv fn next_delivery(mut hub: channels.Hub, peer: u64) -> channels.Message fails { Error } {
+    let packet = hub.pop(peer) ?? fail Error.InvalidMessage
+    channels.decode(packet.bytes, packet.binary, packet.bytes.len(), hub.serializer(peer)) ?? fail Error.InvalidMessage
+}
+
+test "channel packets read a private group push and an error before rejoining on the same socket" {
+    provide { ShelfHandler, ShelfAlerts, channels.Guard.Allow } {
+        let hub = channels.Hub.new(channels.Limits {})
+        let peer = hub.connect(channels.Connect { target: "reader" })?
+        let client = TestClient.new("shelf")?
+        assert hub.receive(peer, r#"["1","1","lv:shelf","phx_join",{"reject":true}]"#, false) == .Accepted
+        let denial = client.channel_join(next_delivery(mut hub, peer)?, "1")?
+        assert denial.reply is .Error(_) && denial.page_fallback && !client.connected()
+
+        assert hub.receive(peer, r#"["2","2","lv:shelf","phx_join",{}]"#, false) == .Accepted
+        let first = next_delivery(mut hub, peer)?
+        assert (try client.channel_join(first, "1")) is .Err(.OutOfSync)
+        assert (try client.channel_join(first, "2", .V1)) is .Err(.OutOfSync)
+        let joined = client.channel_join(first, "2")?
+        assert joined.reply is .Ok(_) && client.connected() && client.title() == "New"
+        assert (try client.channel_join(first, "2")) is .Err(.Occupied)
+        let receipt = hub.notify("readers", channels.Push { event: "book" })?
+        assert receipt.delivered == 1
+        let alert = next_delivery(mut hub, peer)?
+        let _ = client.channel_push(alert)?
+        assert client.title() == "Available"
+
+        assert hub.receive(peer, r#"["2","3","lv:shelf","event",{}]"#, false) == .Accepted
+        let response = next_delivery(mut hub, peer)?
+        assert (try client.channel_reply(response, "4")) is .Err(.OutOfSync)
+        assert (try client.channel_push(response)) is .Err(.OutOfSync)
+        assert client.markup("first") == .Some("<p>&lt;One&gt;</p>")
+        let answer = client.channel_reply(response, "3")?
+        assert answer.event("eagle:announce").is_some() && client.markup("first") == .Some("<p>Two</p>")
+        let error = next_delivery(mut hub, peer)?
+        let ended = client.channel_push(error)?
+        assert ended.closed && ended.channel_error && !client.connected()
+        assert (try client.event("click", "next")) is .Err(.NotJoined)
+        assert hub.connected(peer) && !hub.joined(peer, "lv:shelf")
+
+        assert hub.receive(peer, r#"["4","4","lv:shelf","phx_join",{}]"#, false) == .Accepted
+        let _ = client.channel_join(next_delivery(mut hub, peer)?, "4")?
+        assert (try client.channel_push(alert)) is .Err(.OutOfSync)
+        assert (try client.channel_push(error)) is .Err(.OutOfSync)
+        assert (try client.channel_reply(response, "3")) is .Err(.OutOfSync)
+        assert client.connected() && client.title() == "New"
+        assert hub.receive(peer, r#"["4","5","lv:shelf","phx_leave",{}]"#, false) == .Accepted
+        let _ = client.channel_reply(next_delivery(mut hub, peer)?, "5")?
+        let closed = client.channel_push(next_delivery(mut hub, peer)?)?
+        assert closed.closed && !closed.channel_error && !client.connected()
+        assert hub.pop(peer).is_none() && hub.disconnect(peer)
+    }
+}
+
+test "channel packets match legacy replies by reference and support explicit disconnect" {
+    provide { ShelfHandler } {
+        let hub = channels.Hub.new(channels.Limits {})
+        let peer = hub.connect(channels.Connect { target: "reader", serializer: .V1 })?
+        let client = TestClient.new("shelf")?
+        let frame = r#"{"topic":"lv:shelf","event":"phx_join","ref":"1","payload":{}}"#
+        assert hub.receive(peer, frame, false) == .Accepted
+        let joined = next_delivery(mut hub, peer)?
+        assert (try client.channel_join(joined, "1")) is .Err(.OutOfSync)
+        let _ = client.channel_join(joined, "1", .V1)?
+        let request = r#"{"topic":"lv:shelf","event":"unknown","ref":"2","payload":{}}"#
+        assert hub.receive(peer, request, false) == .Accepted
+        let refused = client.channel_reply(next_delivery(mut hub, peer)?, "2")?
+        assert refused.reply is .Error(_) && client.connected()
+        client.disconnect()
+        assert !client.connected() && client.title() == "New"
+        assert (try client.patch("/books")) is .Err(.NotJoined)
+        assert hub.disconnect(peer)
+    }
+}
+
+test "channel packets reject the wrong root and malformed effects before applying the title" {
+    let session = mounted()?
+    let wire = Projection.mount("shelf", session)?
+    let client = TestClient.new("shelf")?
+    let join = channels.Message { topic: "lv:shelf", event: "phx_join", join_ref: .Some("a"), reply_ref: .Some("a") }
+    let accepted = channels.encode_reply(join, true, wire.join_payload(session, "New")?)?
+    let decoded = channels.decode(accepted.bytes, false, accepted.bytes.len())?
+    let _ = client.channel_join(decoded, "a")?
+    let diff = channels.Message {
+        topic: "lv:dock", event: "diff", join_ref: .Some("a"),
+        payload: std.json.Value.parse(r#"{"t":"Old", "e":[["missing"]]}"#)?,
+    }
+    assert (try client.channel_push(diff)) is .Err(.OutOfSync)
+    diff.topic = "lv:shelf"
+    assert (try client.channel_push(diff)) is .Err(.InvalidMessage)
+    diff.event = "phx_reply"
+    diff.reply_ref = .Some("b")
+    diff.payload = std.json.Value.parse(r#"{"status":"ok","response":{"diff":{"t":"Old","e":true}}}"#)?
+    assert (try client.channel_reply(diff, "b")) is .Err(.InvalidMessage)
+    assert client.title() == "New" && client.connected()
+    diff.event = "live_patch"
+    diff.reply_ref = .None
+    diff.payload = std.json.Value.parse(r#"{"to":"/books","kind":"replace"}"#)?
+    let visit = client.channel_push(diff)?.visit ?? fail Error.InvalidMessage
+    assert visit.kind == .Patch(.Replace) && client.connected()
+    diff.event = "live_redirect"
+    let _ = client.channel_push(diff)?
+    assert !client.connected() && (try client.channel_push(diff)) is .Err(.NotJoined)
+    diff.event = "phx_reply"
+    diff.reply_ref = .Some("c")
+    diff.payload = std.json.Value.parse(r#"{"status":"ok","response":{"diff":{"t":"Late"}}}"#)?
+    assert (try client.channel_reply(diff, "c")) is .Err(.NotJoined)
+    diff.payload = std.json.Value.parse(r#"{"status":"ok","response":{}}"#)?
+    assert client.channel_reply(diff, "c")?.reply is .Ok(_)
+    assert client.title() == "New" && !client.connected()
+    diff.event = "phx_close"
+    assert (try client.channel_push(diff)) is .Err(.OutOfSync)
+    diff.reply_ref = .Some("a")
+    diff.payload = std.json.object().finish()
+    assert client.channel_push(diff)?.closed
+}
+
+test "direct callback tests report channel errors and refuse membership mutations they cannot apply" {
+    let session = mounted()?
+    let wire = Projection.mount("shelf", session)?
+    let client = TestClient.new("shelf")?
+    let join = channels.Join { accept: true, response: wire.join_payload(session)?, info_groups: ["readers"] }
+    let snapshot = channels.Join { accept: true, response: wire.join_payload(session)?, presence_snapshot: true }
+    assert (try client.joined(snapshot)) is .Err(.Unsupported)
+    let _ = client.joined(join)?
+    let invalid = channels.Action { close: true, channel_error: true }
+    assert (try client.action(invalid)) is .Err(.InvalidMessage)
+    let update = channels.Action { update_info_groups: .Some(["new"]) }
+    assert (try client.action(update)) is .Err(.Unsupported)
+    let stop = client.action(channels.Action { channel_error: true })?
+    assert stop.closed && stop.channel_error && !client.connected()
+}

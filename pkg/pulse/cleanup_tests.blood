@@ -1,0 +1,83 @@
+namespace pulse
+
+test "an idle session detected during a visit is collected once and still occupies its slot" {
+    let pool = Owners.new<str>(1, 10, 2, .Collect)?
+    defer pool.release()
+    pool.open("one", 0, "draft")?
+    pool.join("one", 12, 1, { _, _ => () })?
+    pool.join("one", 34, 2, { _, _ => () })?
+    assert pool.collect_expired(11).is_empty()
+    assert (try pool.handle("one", 12, 12, { mut s => s.len() })) == .Err(.Gone)
+    assert pool.metrics().expired == 1 && pool.pending_expired() == 1
+    assert pool.metrics().sessions == 0 && pool.metrics().clients == 0
+    assert pool.leave("one", 34).is_none()
+    assert (try pool.open("two", 13, "new")) == .Err(.Full)
+    assert pool.prune(100) == 0
+    let separate = pool.share()
+    defer separate.release()
+    let expired_items = separate.collect_expired(100)
+    assert expired_items.len() == 1 && expired_items[0].session == "draft"
+    assert expired_items[0].peers == [12u64, 34u64]
+    assert expired_items[0].touched_ms == 2
+    assert pool.collect_expired(101).is_empty() && pool.pending_expired() == 0
+    pool.open("two", 102, "new")?
+    assert expired_items[0].session == "draft"
+}
+
+test "an idle sweep collects only released leases and preserves the earliest survivor deadline" {
+    let pool = Owners.new<u64>(4, 10, 1, .Collect)?
+    defer pool.release()
+    for i in 0..4 { pool.open("$i", 2 * i, i)? }
+    assert pool.prune(10) == 1 && pool.pending_expired() == 1
+    assert (try pool.open("fifth", 12, 4)) == .Err(.Full)
+    let other = pool.share()
+    defer other.release()
+    let result = try pool.with("2", 11, { mut s =>
+        let items = other.collect_expired(14)
+        assert items.len() == 2 && items[0].session == 0 && items[1].session == 1
+        assert other.pending_expired() == 0
+        assert other.metrics().in_flight == 1 && other.metrics().sessions == 2
+        other.open("fifth", 14, 4)?
+        assert s == 2
+        fail Error.InvalidPatch
+    })
+    assert result is .Err(.InvalidPatch)
+    let returned = pool.collect_expired(14)
+    assert returned.len() == 1 && returned[0].session == 2
+    assert pool.collect_expired(15).is_empty()
+    assert pool.prune(16) == 1 && pool.pending_expired() == 1
+    let next = pool.collect_expired(17)
+    assert next.len() == 1 && next[0].session == 3
+    assert pool.retire("fifth", 18, { _, _ => () })? == 4
+    assert pool.collect_expired(100).is_empty()
+    assert pool.metrics().expired == 4 && pool.metrics().closed == 1
+}
+
+test "default owners retain automatic capacity and can also collect a deliberate sweep" {
+    let pool = Registry.new<u64>(1, 10)?
+    defer pool.release()
+    pool.open("first", 0, counter(7)?)?
+    pool.open("second", 10, counter(8)?)?
+    assert pool.pending_expired() == 0 && pool.metrics().expired == 1
+    let completed = pool.collect_expired(20)
+    assert completed.len() == 1 && completed[0].session.state() == 8
+    assert completed[0].peers.is_empty() && completed[0].touched_ms == 10
+    pool.open("third", 21, counter(9)?)?
+    assert pool.prune(31) == 1 && pool.pending_expired() == 0
+    assert pool.collect_expired(32).is_empty() && pool.metrics().expired == 3
+}
+
+test "retained cleanup never consumes an explicit close or an authorized retirement" {
+    let pool = Registry.new<u64>(2, 10, 1, .Collect)?
+    defer pool.release()
+    pool.open("first", 0, counter(1)?)?
+    pool.open("next", 1, counter(2)?)?
+    assert pool.close("first")?
+    let last = pool.retire("next", 10, { _, _ => () })?
+    assert last.state() == 2
+    assert pool.collect_expired(12).is_empty()
+    pool.open("again", 13, counter(3)?)?
+    assert (try pool.retire("again", 23, { _, _ => () })) is .Err(.Gone)
+    assert pool.pending_expired() == 1 && pool.collect_expired(24).len() == 1
+    assert pool.metrics().expired == 1 && pool.metrics().closed == 2
+}

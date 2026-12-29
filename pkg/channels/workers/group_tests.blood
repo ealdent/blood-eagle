@@ -1,0 +1,209 @@
+namespace channelwork
+
+priv layer BackgroundPanels: channels.SocketHandler {
+    fn connect(req: channels.Connect) -> Option<str> { .Some(req.target.clone()) }
+    fn join(_id: u64, _identity: str, _m: channels.Message) -> channels.Join {
+        channels.Join { accept: true, info_groups: ["books"] }
+    }
+    fn handle(_id: u64, _identity: str, m: channels.Message) -> channels.Action {
+        let names: Vec<str> = if m.event == "pause" { [] }
+            else if m.event == "invalid" { ["books", "books"] }
+            else { ["books"] }
+        channels.Action { update_info_groups: .Some(move names) }
+    }
+    fn leave(_id: u64, _identity: str, _topic: str) {}
+}
+
+priv layer InboxRevoked: channels.Guard {
+    fn active(_identity: str) -> bool { false }
+    fn resume(_identity: str, _request: channels.Connect) -> bool { false }
+}
+
+priv const ENTER_PANEL: str = r#"["1","1","room:local","phx_join",{}]"#
+
+// A separately assembled attachment may have captured the base handler.
+// Such a path cannot notify Dispatch when the owner changes a private list.
+priv fn nested_pause(mut h: channels.Hub, peer: u64) {
+    provide { BackgroundPanels } {
+        assert h.receive(peer, r#"["1","2","room:local","pause",{}]"#, false) == .Accepted
+    }
+}
+
+priv fn late_notice(pool: Pool, nested: bool) needs {
+    std.sys.Clock, channels.SocketHandler, channels.Guard, channels.Inbox,
+} fails { channels.Access, channels.Invalid } {
+    let h = channels.Hub.new(channels.Limits {})
+    provide { Dispatch(pool), DispatchInbox(pool, InboxRules { choose: chosen }) } {
+        let peer = h.connect(channels.Connect { target: "reader" })?
+        assert h.receive(peer, ENTER_PANEL, false) == .Accepted && h.pop(peer).is_some()
+        let .Some(address) = h.member_reference(peer, "room:local") else { assert false; return }
+        let job = channels.Push { event: "deferred" }
+        assert h.notify("books", job)?.delivered == 1
+        let .Ok(.Channel(running)) = pool.ready.try_recv() else { assert false; return }
+        assert running.input.inbox == .Some(.Notify)
+        assert h.notify("books", job)?.delivered == 1
+        assert h.info(peer, address, job) == .Accepted
+        assert h.cast(peer, address, job) == .Accepted
+        assert h.notify("books", job)?.refused == 1
+        let before = pool.stats()
+        assert before.pending == 4 && before.input_bytes > 0
+        let context = Context {
+            peer, generation: running.message.generation, deadline_ms: running.deadline_ms, state: pool.state.share(),
+        }
+        defer { release_registry(move context.state) }
+        // A rejected replacement must neither interrupt the current
+        // callback nor free a reservation for a still-authorized notice.
+        assert h.receive(peer, r#"["1","bad","room:local","invalid",{}]"#, false) == .Accepted
+        assert has_text(mut h, "error") && h.current_notification(peer, running.message)
+        assert !context.cancelled() && pool.stats().cancelled == 0 && pool.stats().pending == 4
+        if nested { nested_pause(mut h, peer) }
+        else { assert h.receive(peer, r#"["1","2","room:local","pause",{}]"#, false) == .Accepted }
+        assert h.notify("books", job)?.delivered == 0
+        assert h.receive(peer, r#"["1","3","room:local","resume",{}]"#, false) == .Accepted
+        assert !h.current_notification(peer, running.message)
+        if !nested {
+            assert context.cancelled() && pool.stats().cancelled == 2
+            assert pool.stats().pending == 3 && pool.stats().input_bytes == before.input_bytes - running.input.bytes
+            assert h.notify("books", job)?.delivered == 1
+            assert h.notify("books", job)?.refused == 1
+        }
+        finish_notice(pool, mut h, .Ready(channels.Action { close: true }))
+        if nested { assert h.notify("books", job)?.delivered == 1 }
+        assert h.pop(peer).is_none() && pool.stats().cancelled == 2 && pool.stats().pending == 3
+        let .Ok(.Channel(direct)) = pool.ready.try_recv() else { assert false; return }
+        assert direct.input.inbox == .Some(.Info) && direct.message.revision == 2
+        let values: Map<str, std.json.Value> = Map.new()
+        values.insert("seen", .Bool { value: true })
+        finish_notice(pool, mut h, .Ready(channels.Action { update_state: .Some(move values) }))
+        let .Ok(.Channel(cast)) = pool.ready.try_recv() else { assert false; return }
+        assert cast.input.inbox == .Some(.Cast) && cast.message.state.contains("seen")
+        finish_notice(pool, mut h, .Ready(channels.Action {}))
+        let .Ok(.Channel(current)) = pool.ready.try_recv() else { assert false; return }
+        assert current.input.inbox == .Some(.Notify) && current.message.revision == 3
+        assert current.message.state.contains("seen") && h.current_notification(peer, current.message)
+        finish_notice(pool, mut h, .Ready(channels.Action { pushes: [channels.Push { event: "current" }] }))
+        assert has_text(mut h, "current") && h.pop(peer).is_none()
+        assert pool.stats().pending == 0 && pool.stats().input_bytes == 0
+        assert pool.state.with_mutex { state => state.reserved.topics.is_empty() && state.reserved.peers.is_empty() }
+    }
+}
+
+test "old private selections cannot close a rejoined group or block a fresh message on the same channel" {
+    provide { std.sys.Host, BackgroundPanels, channels.Guard.Allow, LocalNotices } {
+        for nested in [false, true] {
+            let pool = Pool.new(Config {
+                client_events: false, workers: 1, max_in_flight: 4, per_channel: 4,
+                per_peer: 4, per_topic: 4, max_input_bytes: 512,
+            })?
+            defer pool.release()
+            late_notice(pool, nested)?
+        }
+    }
+}
+
+priv fn replace_from_worker(pool: Pool) needs {
+    std.sys.Clock, channels.SocketHandler, channels.Guard, channels.Inbox,
+} fails { channels.Access, channels.Invalid } {
+    let h = channels.Hub.new(channels.Limits {})
+    provide { Dispatch(pool), DispatchInbox(pool, InboxRules { choose: chosen }) } {
+        let peer = h.connect(channels.Connect { target: "reader" })?
+        assert h.receive(peer, ENTER_PANEL, false) == .Accepted && h.pop(peer).is_some()
+        let .Some(address) = h.member_reference(peer, "room:local") else { assert false; return }
+        let job = channels.Push { event: "deferred" }
+        assert h.notify("books", job)?.delivered == 1
+        assert pool.ready.try_recv().is_ok()
+        assert h.notify("books", job)?.delivered == 1
+        assert h.info(peer, address, job) == .Accepted
+        let changed = channels.Action {
+            update_info_groups: .Some(["books"]), pushes: [channels.Push { event: "changed" }],
+        }
+        finish_notice(pool, mut h, .Ready(move changed))
+        assert has_text(mut h, "changed") && pool.stats().completed == 1 && pool.stats().cancelled == 1
+        let .Ok(.Channel(direct)) = pool.ready.try_recv() else { assert false; return }
+        assert direct.input.inbox == .Some(.Info) && direct.message.revision == 1
+        assert h.notify("books", job)?.delivered == 1
+        finish_notice(pool, mut h, .Ready(channels.Action {}))
+        let .Ok(.Channel(current)) = pool.ready.try_recv() else { assert false; return }
+        assert current.input.inbox == .Some(.Notify) && h.current_notification(peer, current.message)
+        finish_notice(pool, mut h, .Ready(channels.Action {}))
+        assert pool.stats().pending == 0 && pool.stats().completed == 3 && pool.stats().input_bytes == 0
+    }
+}
+
+test "a worker action changing its private groups retires only the older waiting notices" {
+    provide { std.sys.Host, BackgroundPanels, channels.Guard.Allow, LocalNotices } {
+        let pool = Pool.new(Config { max_input_bytes: 512 })?
+        defer pool.release()
+        replace_from_worker(pool)?
+    }
+}
+
+priv fn independent_notice(pool: Pool) needs {
+    std.sys.Clock, channels.SocketHandler, channels.Guard, channels.Inbox,
+} fails { channels.Access, channels.Invalid } {
+    let h = channels.Hub.new(channels.Limits {})
+    provide { Dispatch(pool), DispatchInbox(pool, InboxRules { choose: chosen }) } {
+        let a = h.connect(channels.Connect { target: "a" })?
+        let b = h.connect(channels.Connect { target: "b" })?
+        for peer in [a, b] {
+            assert h.receive(peer, ENTER_PANEL, false) == .Accepted && h.pop(peer).is_some()
+        }
+        let .Some(address) = h.member_reference(a, "room:local") else { assert false; return }
+        let push = channels.Push { event: "deferred" }
+        assert h.cast(a, address, push) == .Accepted
+        let result = h.notify("books", push)?
+        assert result.refused == 1 && result.delivered == 1
+        let .Ok(.Channel(first)) = pool.ready.try_recv() else { assert false; return }
+        let .Ok(.Channel(second)) = pool.ready.try_recv() else { assert false; return }
+        assert first.peer == a && first.input.inbox == .Some(.Cast)
+        assert second.peer == b && second.input.inbox == .Some(.Notify)
+        assert h.pop(a).is_none() && h.pop(b).is_none()
+    }
+}
+
+test "one saturated group recipient cannot block another recipient on the same topic" {
+    provide { std.sys.Host, BackgroundPanels, channels.Guard.Allow, LocalNotices } {
+        let pool = Pool.new(Config { client_events: false, workers: 1, max_in_flight: 2, per_channel: 1 })?
+        defer pool.release()
+        independent_notice(pool)?
+    }
+}
+
+priv fn stale_inbox(pool: Pool, revoked: bool) needs {
+    std.sys.Clock, channels.SocketHandler, channels.Guard, channels.Inbox,
+} fails { channels.Access } {
+    let h = opened()?
+    let .Some(address) = h.member_reference(1, "room:local") else { assert false; return }
+    provide { Dispatch(pool), DispatchInbox(pool, InboxRules { choose: chosen }) } {
+        let job = channels.Push { event: "deferred" }
+        assert h.info(1, address, job) == .Accepted
+        assert h.cast(1, address, job) == .Accepted
+        assert pool.ready.try_recv().is_ok()
+        let result = channels.Action { pushes: [channels.Push { event: "late" }], close: true }
+        if revoked {
+            provide { InboxRevoked } {
+                finish_notice(pool, mut h, .Ready(move result))
+                assert h.info(1, address, job) == .Ignored
+            }
+        } else {
+            assert h.receive(1, r#"["1","2","room:local","phx_leave",{}]"#, false) == .Accepted
+            assert h.pop(1).is_some() && h.pop(1).is_some()
+            assert pool.stats().pending == 1
+            assert h.receive(1, ENTER_PANEL, false) == .Accepted && h.pop(1).is_some()
+            finish_notice(pool, mut h, .Ready(move result))
+            assert h.info(1, address, job) == .Ignored
+        }
+        assert h.pop(1).is_none() && pool.ready.try_recv().is_err()
+        assert pool.stats().pending == 0 && pool.stats().cancelled == 2 && pool.stats().input_bytes == 0
+    }
+}
+
+test "departure and revocation discard private work even if a client reuses the wire reference" {
+    provide { std.sys.Host, Reader, channels.Guard.Allow, LocalNotices } {
+        for revoked in [true, false] {
+            let pool = Pool.new(Config { max_input_bytes: 512 })?
+            defer pool.release()
+            stale_inbox(pool, revoked)?
+        }
+    }
+}

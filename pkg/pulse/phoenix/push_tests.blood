@@ -1,0 +1,283 @@
+namespace phxview
+
+test "server pushes share a projection revision with ordinary replies and reject navigation" {
+    let session = mounted()?
+    let p = Projection.mount("shelf", session)?
+    let edit = step_forward(mut session)?
+    let invalid = edit.clone()
+    invalid.commands.push(pulse.Command.navigate("/books")?)
+    assert (try p.push(session, invalid)) is .Err(.Unsupported)
+    assert p.version() == 0
+    let pushed = p.push(session, edit)?
+    assert pushed.event == "diff" && p.version() == 1
+    assert (try p.push(session, edit)) is .Err(.OutOfSync)
+    let second = step_forward(mut session)?
+    let response = p.reply(session, second)?
+    assert response.get("diff")?.get("0")?.get("k")?.get("kc")?.as_u64() == .Some(2)
+    assert p.version() == 2
+}
+
+test "a server patch changes history before the diff and never replays on join" {
+    let session = mounted()?
+    let p = Projection.mount("shelf", session)?
+    let client = TestClient.new("shelf")?
+    assert (try client.pushes([])) is .Err(.NotJoined)
+    client.mount(p.join(session, "Library")?.get("rendered")?)?
+    assert p.pushes(session, session.sync(0))?.is_empty()
+    let edit = step_forward(mut session)?
+    edit.commands.push(pulse.Command.navigate("/library?order=first#top", .Replace)?)
+    edit.commands.push(pulse.Command.title("First"))
+    let conflict = edit.clone()
+    conflict.commands.push(pulse.Command.navigate("/other")?)
+    assert (try p.pushes(session, conflict)) is .Err(.InvalidCommand)
+    let invalid = edit.clone()
+    invalid.commands[0].value = "//elsewhere"
+    assert (try p.pushes(session, invalid)) is .Err(.InvalidCommand)
+    assert p.version() == 0
+    let packets = p.pushes(session, edit)?
+    assert packets.len() == 2 && packets[0].event == "live_patch" && packets[1].event == "diff"
+    let visit = client.pushes(packets.view_of())? ?? fail Error.InvalidMessage
+    assert visit.kind == .Patch(.Replace) && visit.path == "/library?order=first#top"
+    assert visit.flash.is_none() && client.title() == "First"
+    assert client.markup("first") == .Some("<p>Two</p>") && p.version() == 1
+    assert (try p.pushes(session, edit)) is .Err(.OutOfSync)
+    assert p.join(session, "First")?.get_view("live_patch").is_none()
+    let next = step_forward(mut session)?
+    assert client.pushes(p.pushes(session, next)?.view_of())?.is_none()
+    assert client.id("third").is_some()
+}
+
+test "navigation outside a pending event uses a bare target and a single-use flash" {
+    let session = mounted()?
+    let p = Projection.mount("shelf", session)?
+    let client = TestClient.new("shelf")?
+    client.mount(p.join(session, "Books")?.get("rendered")?)?
+    let patch = client.pushes([push_patch("/books/new")?])? ?? fail Error.InvalidMessage
+    assert patch.kind == .Patch(.Push) && patch.path == "/books/new"
+    let join = client.pushes([push_navigate("/saved", .Replace)?])? ?? fail Error.InvalidMessage
+    assert join.kind == .Navigate(.Replace) && join.path == "/saved"
+    let full = client.pushes([push_redirect("/signed-out")?])? ?? fail Error.InvalidMessage
+    assert full.kind == .Redirect && full.path == "/signed-out"
+    assert (try push_patch("https://elsewhere")) is .Err(.InvalidCommand)
+    assert (try push_redirect("//elsewhere")) is .Err(.InvalidCommand)
+    assert (try push_navigate("/books", .Traverse)) is .Err(.InvalidCommand)
+    let doubled = [push_patch("/first")?, push_patch("/second")?]
+    assert (try client.pushes(doubled)) is .Err(.InvalidMessage)
+    let flash = Flash.new<u64>()
+    let notice = flash.push(receipt_a(), 7, "/done", 88, .Replace)?
+    let visit = client.pushes([move notice])? ?? fail Error.InvalidMessage
+    assert visit.kind == .Navigate(.Replace) && visit.path == "/done"
+    let ticket = visit.flash ?? fail Error.InvalidTicket
+    assert flash.take(ticket, visit.path, 90) == .Some(7)
+    assert flash.take(ticket, visit.path, 91).is_none()
+}
+
+test "a document redirect flushes pending events and omits the departing view render" {
+    let session = mounted()?
+    let p = Projection.mount("shelf", session)?
+    let client = TestClient.new("shelf")?
+    client.mount(p.join(session, "Books")?.get("rendered")?)?
+    let edit = step_forward(mut session)?
+    edit.commands.push(pulse.Command.navigate("/print", .Redirect)?)
+    edit.commands.push(pulse.Command.event("finished", 4u64))
+    let packets = p.pushes(session, edit)?
+    assert packets.len() == 2 && packets[0].event == "diff" && packets[1].event == "redirect"
+    let events = client.push(packets[0])?
+    assert events.len() == 1 && events.get("e")?.len() == 1
+    let visit = client.pushes(packets.view_of())? ?? fail Error.InvalidMessage
+    assert visit.kind == .Redirect && visit.path == "/print"
+    assert client.markup("first") == .Some("<p>&lt;One&gt;</p>") && p.version() == 1
+}
+
+test "a rejected stream edit leaves the same page available for a corrected navigation batch" {
+    let feed = Stream.new("weather", "observations", "records")?
+    let session = stream_fixture(feed)?
+    let wire = Projection.mount("weather", session)?
+    let client = TestClient.new("weather")?
+    let seed = feed.batch()
+    seed.insert("rain", html.strict"<p>Rain</p>"?)?
+    let initial = wire.join_stream_payload(session, [seed])?
+    let _ = client.accept(channels.Join { accept: true, response: move initial })?
+    let patch = session.dispatch_region(0, "heading", { _ =>
+        pulse.Component.render<u64>(1, { _ => html.strict"<h1>Today</h1>"? })?
+    }, [pulse.Command.navigate("/weather/today")?])?
+    let rows = feed.batch(true)
+    rows.insert("sun", html.strict"<p>Sun</p>"?)?
+    let doubled = [rows.clone(), rows.clone()]
+    assert (try wire.pushes(session, patch, doubled)) is .Err(.InvalidStream)
+    assert wire.version() == 0
+    let packets = wire.pushes(session, patch, [rows])?
+    let destination = client.pushes(packets.view_of())? ?? fail Error.InvalidMessage
+    assert destination.kind == .Patch(.Push) && destination.path == "/weather/today"
+    let current = client.stream("observations") ?? fail Error.InvalidStream
+    assert current.len() == 1 && current.keys()[0] == "sun"
+    assert client.markup("heading") == .Some("<h1>Today</h1>") && wire.version() == 1
+}
+
+test "a targeted server update renders against current state and retires stale component IDs" {
+    let session = mounted()?
+    let p = Projection.mount("shelf", session)?
+    let client = TestClient.new("shelf")?
+    client.mount(p.join(session)?.get("rendered")?)?
+    let original = p.id("first") ?? fail Error.UnknownTarget
+    let second = p.id("second") ?? fail Error.UnknownTarget
+    let pushed = p.send_update(mut session, original, { key, current =>
+        if key != "first" { fail Error.UnknownTarget }
+        pulse.Component.render<u64>(current + 1, { _ => html.strict"<p>Two</p>" ?? fail Error.InvalidMessage })?
+    }, [pulse.Command.announce("New count")])?
+    let effects = client.action(channels.Action { pushes: [move pushed] })?
+    assert effects.event("eagle:announce").is_some()
+    assert client.markup("first") == .Some("<p>Two</p>")
+    assert client.markup("second") == .Some("<strong>Fixed</strong>")
+    assert session.version() == 1 && p.version() == 1 && p.id("second") == .Some(second)
+    let remove = step_forward(mut session)?
+    let stale = try {
+        let _ = p.send_update(mut session, original, { _, _ => fail Error.InvalidCommand })?
+        false
+    } catch { Error.OutOfSync => true, _ => ? }
+    assert stale
+    let _ = client.pushes([p.push(session, remove)?])?
+    let restore = step_forward(mut session)?
+    let _ = client.pushes([p.push(session, restore)?])?
+    assert p.id("first").is_some() && p.id("first") != .Some(original)
+    let late = try {
+        let _ = p.send_update(mut session, original, { _, _ => fail Error.InvalidCommand })?
+        false
+    } catch { Error.UnknownTarget => true, _ => ? }
+    assert late
+    assert p.version() == 3 && session.version() == 3
+}
+
+test "a failed targeted push retains the previous model, markup and projection for retry" {
+    let session = mounted()?
+    let p = Projection.mount("shelf", session)?
+    let before = session.snapshot()
+    let markup = p.encode_join(session)?
+    let cid = p.id("first") ?? fail Error.UnknownTarget
+    let invalid = pulse.Command.navigate("/unsupported")?
+    let denied = try {
+        let _ = p.send_update(mut session, cid, { _, _ =>
+            pulse.Component.render<u64>(14, { _ => html.Html.empty() })
+        }, [move invalid])?
+        false
+    } catch { Error.Unsupported => true, _ => ? }
+    assert denied
+    assert session.state() == 0 && session.snapshot() == before && p.encode_join(session)? == markup
+    let rejected = try {
+        let _ = p.send_update(mut session, cid, { _, _ => fail pulse.Error.Stale { current: 2 } })?
+        false
+    } catch { pulse.Error.Stale { current } => current == 2, _ => ? }
+    assert rejected
+    assert p.version() == 0 && session.version() == 0
+    let push = p.send_update(mut session, cid, { _, _ =>
+        pulse.Component.render<u64>(1, { _ => html.Html.empty() })
+    })?
+    assert push.event == "diff" && session.state() == 1 && p.version() == 1
+}
+
+priv fn station_page() -> pulse.Session<pulse.ComponentPage<str, str, u64>> fails { pulse.Error, html.Error } {
+    let children = pulse.Components.new<str, u64>(2)?
+    let _ = children.reconcile([
+        pulse.Assign<str> { key: "first", value: "North" },
+        pulse.Assign<str> { key: "second", value: "South" },
+    ], { _, site, _ =>
+        pulse.Component.rendered<u64>(0, { n => pulse.rendered"<p>$site $n</p>"? })?
+    })?
+    let data = pulse.ComponentPage<str, str, u64> { model: "page", components: move children }
+    pulse.Session.mount<pulse.ComponentPage<str, str, u64>>(move data, { page =>
+        let frame = pulse.Frame.new()
+        frame.add("title", html.strict"<h1>${page.model}</h1>"?)?
+        page.components.render(mut frame)?
+        frame
+    })?
+}
+
+test "a targeted stateful child update encodes local state without replacing its parent or siblings" {
+    let session = station_page()?
+    let p = Projection.mount("stations", session)?
+    let client = TestClient.new("stations")?
+    client.mount(p.join(session)?.get("rendered")?)?
+    let cid = p.id("first") ?? fail Error.UnknownTarget
+    let heading = p.id("title") ?? fail Error.UnknownTarget
+    let wrong = try {
+        let _ = p.send_child_update(mut session, heading, { _, _, _ => fail Error.InvalidMessage })?
+        false
+    } catch { pulse.Error.MissingKey => true, _ => ? }
+    assert wrong
+    let original = session.snapshot()
+    let denied = try {
+        let _ = p.send_child_update(mut session, cid, { _, _, _ =>
+            pulse.Component.render<u64>(10, { _ => html.Html.empty() })
+        }, [pulse.Command.navigate("/later")?])?
+        false
+    } catch { Error.Unsupported => true, _ => ? }
+    assert denied && session.snapshot() == original && p.version() == 0
+    let message = p.send_child_update(mut session, cid, { key, site, n =>
+        assert key == "first" && n == 0 && site == "North"
+        pulse.Component.rendered<u64>(n + 1, { value => pulse.rendered"<p>$site $value</p>"? })?
+    }, [pulse.Command.announce("Counted")])?
+    let effects = client.action(channels.Action { pushes: [move message] })?
+    assert effects.event("eagle:announce").is_some()
+    assert client.markup("first") == .Some("<p>North 1</p>")
+    assert client.markup("second") == .Some("<p>South 0</p>")
+    assert client.markup("title") == .Some("<h1>page</h1>")
+    assert session.version() == 1 && p.version() == 1
+    let first = session.state().components.get("first") ?? fail Error.UnknownTarget
+    let other = session.state().components.get("second") ?? fail Error.UnknownTarget
+    assert first.state() == 1 && other.state() == 0
+}
+
+priv fn changed_stations(
+    batch: pulse.Batch<str, u64>,
+) -> Vec<pulse.Replacement<u64>> fails { html.Error, Error } {
+    let out: Vec<pulse.Replacement<u64>> = Vec.with_capacity(batch.len())
+    for i in 0..batch.len() {
+        let prior = batch.prior(i) ?? fail Error.UnknownTarget
+        let site = batch.assign(i).to_owned()
+        let next = pulse.Component.rendered<u64>(prior.state() + i + 1, { n =>
+            pulse.rendered"<p>$site $n</p>"?
+        })?
+        out.push(batch.replace(i, move next))
+    }
+    out
+}
+
+test "batch reply limits IDs and commits exactly one pushed revision for a targeted update" {
+    let session = station_page()?
+    let p = Projection.mount("stations", session)?
+    let client = TestClient.new("stations")?
+    client.mount(p.join(session)?.get("rendered")?)?
+    let first = p.id("first") ?? fail Error.UnknownTarget
+    let second = p.id("second") ?? fail Error.UnknownTarget
+    let calls = 0u64
+    let unknown = try {
+        let _ = p.send_child_updates(mut session, [first, 99], { _ => calls += 1; [] })?
+        false
+    } catch { Error.UnknownTarget => true, _ => ? }
+    let excess = try {
+        let _ = p.send_child_updates(mut session, [first, first, second], { _ => calls += 1; [] })?
+        false
+    } catch { pulse.Error.Full => true, _ => ? }
+    assert unknown && excess && calls == 0
+    let original = p.join(session)?.encode()
+    let denied = try {
+        let _ = p.send_child_updates(mut session, [second, first], { batch =>
+            calls += 1
+            changed_stations(batch)?
+        }, [pulse.Command.navigate("/later")?])?
+        false
+    } catch { Error.Unsupported => true, _ => ? }
+    assert denied && calls == 1 && session.version() == 0 && p.version() == 0
+    assert p.join(session)?.encode() == original
+    let push = p.send_child_updates(mut session, [second, first], { batch =>
+        calls += 1
+        assert batch.key(0) == "second" && batch.key(1) == "first"
+        changed_stations(batch)?
+    }, [pulse.Command.announce("Refreshed")])?
+    let effects = client.action(channels.Action { pushes: [move push] })?
+    assert effects.event("eagle:announce").is_some() && calls == 2
+    assert client.markup("first") == .Some("<p>North 2</p>")
+    assert client.markup("second") == .Some("<p>South 1</p>")
+    assert client.markup("title") == .Some("<h1>page</h1>")
+    assert session.version() == 1 && p.version() == 1
+}

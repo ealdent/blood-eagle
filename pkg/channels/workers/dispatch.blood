@@ -1,0 +1,201 @@
+namespace channelwork
+
+priv fn submit(mut state: Registry, ready: std.sync.Channel<Work>, config: Config,
+    peer: u64, identity: str, message: channels.Message, deadline_ms: u64, join_key: u64,
+    mut input: Input, prepared: str) -> bool {
+    let key = if join_key == 0 { message.generation } else { join_key }
+    if join_key != 0 && state.stats.joining >= config.max_joins { return false }
+    if state.closed || key == 0 { return false }
+    if join_key == 0 && !state.replies.slots.is_empty() { reclaim_calls(mut state, key, config, input.bytes) }
+    if state.stats.pending >= config.max_in_flight { return false }
+    let count = 0u64
+    if config.per_peer != 0 {
+        count = state.reserved.peers.lookup(peer) ?? 0
+        if count >= config.per_peer {
+            state.stats.peer_rejected = state.stats.peer_rejected.saturating_add(1)
+            return false
+        }
+    }
+    // Preserve this index only until admission commits under the same
+    // registry lock. Rejections never create an empty reservation.
+    let topic_index: Option<u64> = if config.per_topic == 0 { .None }
+        else { state.reserved.topics.index_of_opt(message.topic) }
+    if topic_index is .Some(slot) && state.reserved.topics.values_view()[slot] >= config.per_topic {
+        state.stats.topic_rejected = state.stats.topic_rejected.saturating_add(1)
+        return false
+    }
+    let bytes = input.bytes
+    if !room_for_input(mut state.stats, config, bytes) { return false }
+    if state.active.index_of_opt(key) is .Some(i) {
+        if join_key != 0 { return false }
+        let lanes = state.active.values_view_mut()
+        if lanes[i].head.peer != peer || lanes[i].cancelled || lanes[i].waiting.len() + 1 >= config.per_channel { return false }
+        if config.per_topic != 0 && lanes[i].head.message.topic != message.topic { return false }
+        // Waiting work reads the previous action's state only on promotion.
+        let pending = build_job(peer, identity, message, deadline_ms, 0, true, mut input, prepared)
+        if pending.input.call != 0 { lanes[i].queued_calls = true }
+        if pending.input.inbox == .Some(.Notify) { lanes[i].queued_notices = true }
+        lanes[i].waiting_bytes += bytes
+        lanes[i].waiting.push_back(move pending)
+    } else {
+        let job = build_job(peer, identity, message, deadline_ms, join_key, false, mut input, prepared)
+        let head = target(job)
+        if ready.try_send(.Channel(move job)).is_err() { return false }
+        state.active.insert(key, Lane { head })
+        if join_key != 0 { state.stats.joining += 1 }
+    }
+    if config.per_peer != 0 { state.reserved.peers.insert(peer, count + 1) }
+    if config.per_topic != 0 {
+        if topic_index is .Some(slot) {
+            let counts = state.reserved.topics.values_view_mut()
+            counts[slot] += 1
+        } else {
+            state.reserved.topics.insert(message.topic.clone(), 1)
+        }
+    }
+    state.due = std.num.min(state.due, deadline_ms)
+    charge_input(mut state.stats, bytes)
+    state.stats.pending += 1
+    state.stats.peak = std.num.max(state.stats.pending, state.stats.peak)
+    state.stats.submitted = state.stats.submitted.saturating_add(1)
+    true
+}
+
+priv fn offer(pool: Pool, peer: u64, identity: str, message: channels.Message, now_ms: u64,
+    join_key: u64 = 0, inbox: Option<channels.InboxKind> = .None, prepared: str = "") -> bool {
+    let until = now_ms.saturating_add(pool.config.timeout_ms)
+    let input = if pool.config.max_input_bytes == 0 { Input {} } else { compact(identity, message, prepared) }
+    input.inbox = inbox
+    pool.state.with_mutex { mut state =>
+        let accepted = submit(mut state, pool.ready, pool.config, peer, identity, message, until, join_key, mut input, prepared)
+        if !accepted { state.stats.rejected = state.stats.rejected.saturating_add(1) }
+        accepted
+    }
+}
+
+/// Waiting work returns its credit immediately. A submitted head returns
+/// it only when its worker reports completion, including after cancellation.
+priv fn release_jobs(mut reserved: Reservations, mut stats: Stats, head: Target, count: u64, bytes: u64) {
+    if count == 0 { return }
+    stats.pending -= count
+    stats.input_bytes -= bytes
+    if !reserved.peers.is_empty() && reserved.peers.index_of_opt(head.peer) is .Some(slot) {
+        let totals = reserved.peers.values_view_mut()
+        totals[slot] -= count
+        if totals[slot] == 0 { let _ = reserved.peers.remove(head.peer) }
+    }
+    if !reserved.topics.is_empty() && reserved.topics.index_of_opt(head.message.topic) is .Some(slot) {
+        let totals = reserved.topics.values_view_mut()
+        totals[slot] -= count
+        if totals[slot] == 0 { let _ = reserved.topics.remove(head.message.topic) }
+    }
+}
+
+priv fn cancel_lane(mut lane: Lane, mut stats: Stats, mut reserved: Reservations, mut replies: Replies) {
+    let waiting = lane.waiting.len()
+    release_jobs(mut reserved, mut stats, lane.head, waiting, lane.waiting_bytes)
+    lane.waiting_bytes = 0
+    stats.cancelled = stats.cancelled.saturating_add(waiting)
+    if !lane.expired && !lane.applying { stats.cancelled = stats.cancelled.saturating_add(1) }
+    retire_calls(mut replies, mut lane)
+    lane.waiting = std.VecDeque.new()
+    lane.cancelled = true
+}
+
+/// An inner attachment can close a membership using its own handler.
+/// Reconcile only after an admission was cancelled or a member departed.
+priv fn reconcile(pool: Pool, hub: channels.Hub) {
+    pool.state.with_mutex { mut state =>
+        let lanes = state.active.values_view_mut()
+        for lane in mut lanes {
+            if lane.cancelled { continue }
+            let alive = if lane.head.joining {
+                hub.waiting_for_join(lane.head.peer, lane.head.message)
+            } else { hub.current(lane.head.peer, lane.head.message) }
+            if !alive { cancel_lane(mut lane, mut state.stats, mut state.reserved, mut state.replies) }
+        }
+    }
+}
+
+/// Scope cancellation to the server-issued lifetime. A stale result
+/// can arrive after another join on the same socket and topic.
+priv fn cancel_generation(pool: Pool, key: u64) {
+    pool.state.with_mutex { mut state =>
+        if state.active.index_of_opt(key) is .Some(index) {
+            let lanes = state.active.values_view_mut()
+            if !lanes[index].cancelled { cancel_lane(mut lanes[index], mut state.stats, mut state.reserved, mut state.replies) }
+        }
+    }
+}
+
+priv fn selected_join(config: Config, topic: str) -> bool {
+    for pattern in config.join_topics {
+        if pattern == topic { return true }
+        if pattern.ends_with("*") && topic.starts_with(pattern[0..pattern.len() - 1]) { return true }
+    }
+    false
+}
+
+/// Provide alongside Attached(pool) inside pool.with_workers. Install
+/// the application's final SocketHandler before this delegating layer.
+pub layer Dispatch(pool: Pool): channels.SocketHandler needs { channels.SocketHandler, std.sys.Clock } {
+    fn start_connect(request: channels.Connect, ticket: u64) -> channels.ConnectStart {
+        if pool.config.max_connects == 0 {
+            return channels.SocketHandler.start_connect(request, ticket)
+        }
+        let now = std.sys.Clock.now() / 1_000_000
+        if offer_connect(pool, request, ticket, now) { .Deferred } else { .Busy }
+    }
+    fn connect(request: channels.Connect) -> Option<str> {
+        channels.SocketHandler.connect(request)
+    }
+    fn assign_socket(request: channels.Connect, identity: str, mut setup: channels.SocketSetup) {
+        channels.SocketHandler.assign_socket(request, identity, mut setup)
+    }
+    fn after_connect(socket: channels.Connection) {
+        channels.SocketHandler.after_connect(socket)
+    }
+    fn handle_control(id: u64, event: channels.WebSocketControl, payload: [u8]) -> channels.ControlDecision {
+        channels.SocketHandler.handle_control(id, event, payload)
+    }
+    fn disconnected(socket: channels.Connection, reason: channels.Disconnection) {
+        channels.SocketHandler.disconnected(socket, reason)
+    }
+    fn start_join(id: u64, identity: str, message: channels.Message, ticket: u64) -> channels.JoinStart {
+        if !selected_join(pool.config, message.topic) {
+            return channels.SocketHandler.start_join(id, identity, message, ticket)
+        }
+        let now = std.sys.Clock.now() / 1_000_000
+        if offer(pool, id, identity, message, now, ticket) { .Deferred } else { .Busy }
+    }
+    fn cancel_join(id: u64, topic: str, ticket: u64) {
+        if selected_join(pool.config, topic) { cancel_generation(pool, ticket) }
+        else { channels.SocketHandler.cancel_join(id, topic, ticket) }
+    }
+    fn join(id: u64, identity: str, message: channels.Message) -> channels.Join {
+        channels.SocketHandler.join(id, identity, message)
+    }
+    fn after_join(id: u64, identity: str, message: channels.Message) {
+        channels.SocketHandler.after_join(id, identity, message)
+    }
+    fn handle(id: u64, identity: str, message: channels.Message) -> channels.Action {
+        if !pool.config.client_events ||
+            (!pool.config.events.is_empty() && !pool.config.events.contains(message.event)) {
+            return channels.SocketHandler.handle(id, identity, message)
+        }
+        let now = std.sys.Clock.now() / 1_000_000
+        if !offer(pool, id, identity, message, now) { return refused("busy") }
+        channels.Action {}
+    }
+    fn cancel_notifications(id: u64, generation: u64) {
+        retire_notices(pool, id, generation)
+        channels.SocketHandler.cancel_notifications(id, generation)
+    }
+    fn terminate(id: u64, identity: str, topic: str, last: channels.Departure) {
+        cancel_generation(pool, last.generation)
+        channels.SocketHandler.terminate(id, identity, topic, last)
+    }
+    fn leave(id: u64, identity: str, topic: str) {
+        channels.SocketHandler.leave(id, identity, topic)
+    }
+}

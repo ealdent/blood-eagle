@@ -1,0 +1,279 @@
+namespace telemetry
+
+/// Fixed-size metadata for a request, a socket observation or a listener.
+/// The producer supplies static event and stage names. Only the consumer
+/// formats fields. No additional per-record string fields are required.
+@derive(Copy, Eq)
+pub enum Transport { WebSocket, LongPoll, Application }
+
+@derive(Copy, Eq)
+pub enum Context {
+    Http,
+    /// The listener refused to admit this request to a worker queue.
+    Refused { in_flight: u64, max_in_flight: u64, retry_after_secs: Option<u64> },
+    /// An admitted request expired before a dispatch ID was assigned.
+    Expired { limit_ms: u64, retry_after_secs: u64 },
+    Socket { peer: u64, channel: u64, transport: Transport, at_ms: u64 },
+    Loss { missed: u64, at_ms: u64 },
+    Drain { total: u64, released: u64, forced: u64, groups: u32, elapsed_ms: u64 },
+}
+
+/// Only the category and the status chosen before final rendering.
+@derive(Copy, Eq)
+pub enum FailureSource { Routing, Rejected, Fallback }
+
+@derive(Copy, Eq)
+pub struct Failure {
+    pub source: FailureSource
+    pub status: u16
+}
+
+/// Include only public static names. Never pass a raw request target,
+/// an untrusted event name or a user identifier in a label.
+pub struct Record {
+    pub event: str
+    pub level: std.log.Level = .Info
+    pub id: u64 = 0
+    pub method: str = ""
+    pub pattern: str = ""
+    pub stage: str = ""
+    pub status: u16 = 0
+    pub failure: Option<Failure> = .None
+    pub elapsed_ns: u64 = 0
+    pub worker_delay_ms: Option<u64> = .None
+    pub input_bytes: u64 = 0
+    pub output_bytes: u64 = 0
+    pub parameters: Option<Parameters> = .None
+    pub context: Context = .Http
+}
+
+@derive(Copy, Eq, Show)
+pub enum Admission { Accepted, Full, Closed, Invalid }
+
+@derive(Copy, std.Json)
+pub struct Stats {
+    pub queued: u64
+    pub accepted: u64
+    pub full: u64
+    pub closed: u64
+    pub invalid: u64
+    pub drained: u64
+}
+
+priv fn bounded(item: Record) -> bool {
+    if item.event.is_empty() || item.event.len() > 128 || item.stage.len() > 128 { return false }
+    if item.context == .Http { return item.method.len() <= 32 && item.pattern.len() <= 1024 }
+    if item.failure.is_some() { return false }
+    if item.context is .Refused { .. } {
+        return item.id == 0 && !item.method.is_empty() && item.method.len() <= 32 &&
+            item.pattern.len() <= 1024 && item.stage.is_empty() && item.status == 503 &&
+            item.elapsed_ns == 0 && item.worker_delay_ms.is_none() && item.input_bytes == 0 &&
+            item.output_bytes == 0 && item.parameters.is_none()
+    }
+    if item.context is .Expired { limit_ms, .. } {
+        return item.id == 0 && !item.method.is_empty() && item.method.len() <= 32 &&
+            item.pattern.len() <= 1024 && item.stage.is_empty() && item.status == 503 &&
+            item.elapsed_ns == 0 && limit_ms != 0 && (item.worker_delay_ms ?? 0) >= limit_ms &&
+            item.input_bytes == 0 && item.output_bytes == 0 && item.parameters.is_none()
+    }
+    // A signal must not carry HTTP fields. Packing only stores one kind.
+    item.id == 0 && item.method.is_empty() && item.pattern.is_empty() && item.status == 0 &&
+        item.elapsed_ns == 0 && item.worker_delay_ms.is_none() && item.input_bytes == 0 &&
+        item.output_bytes == 0 && item.parameters.is_none()
+}
+
+/// The public record is convenient for producers. In the queue, use the
+/// worker-delay tag to distinguish requests and signals. This keeps the
+/// original per-slot reservation even when a listener logs socket events.
+priv struct Request {
+    event: str
+    level: std.log.Level
+    stage: str
+    id: u64
+    method: str
+    pattern: str
+    status: u16
+    failure: Option<Failure>
+    elapsed_ns: u64
+    input_bytes: u64
+    output_bytes: u64
+    parameters: Option<Parameters>
+}
+
+priv enum Stored {
+    Inline(Request),
+    Worker { request: Request, wait: u64 },
+    Expired { event: str, level: std.log.Level, method: str, pattern: str, wait: u64, limit_ms: u64, retry_after_secs: u64 },
+    Refused { event: str, level: std.log.Level, method: str, pattern: str, context: Context },
+    Signal { event: str, level: std.log.Level, stage: str, context: Context },
+}
+
+@inline
+priv fn pack(move item: Record) -> Stored {
+    let Record { event, level, stage, context, id, method, pattern, status, failure, elapsed_ns,
+        worker_delay_ms, input_bytes, output_bytes, parameters } = move item
+    if context is .Refused { .. } { return .Refused { event, level, method, pattern, context } }
+    if context is .Expired { limit_ms, retry_after_secs } {
+        return .Expired { event, level, method, pattern, wait: worker_delay_ms ?? 0, limit_ms, retry_after_secs }
+    }
+    if context != .Http { return .Signal { event, level, stage, context } }
+    let request = Request { event, level, stage, id, method, pattern, status, failure, elapsed_ns,
+        input_bytes, output_bytes, parameters }
+    if worker_delay_ms is .Some(wait) { return .Worker { request, wait } }
+    .Inline(move request)
+}
+
+@inline
+priv fn to_record(move data: Request, worker_delay_ms: Option<u64>) -> Record {
+    let Request { event, level, stage, id, method, pattern, status, failure, elapsed_ns,
+        input_bytes, output_bytes, parameters } = move data
+    Record { event, level, stage, id, method, pattern, status, failure, elapsed_ns,
+        worker_delay_ms, input_bytes, output_bytes, parameters }
+}
+
+@inline
+priv fn unpack(move packed: Stored) -> Record {
+    match move packed {
+        .Inline(request) => to_record(move request, .None),
+        .Worker { request, wait } => to_record(move request, .Some(wait)),
+        .Expired { event, level, method, pattern, wait, limit_ms, retry_after_secs } => Record {
+            event, level, method, pattern, status: 503, worker_delay_ms: .Some(wait),
+            context: .Expired { limit_ms, retry_after_secs },
+        },
+        .Refused { event, level, method, pattern, context } => Record {
+            event, level, method, pattern, status: 503, context,
+        },
+        .Signal { event, level, stage, context } => Record { event, level, stage, context },
+    }
+}
+
+/// An application owns one bounded buffer and starts one consumer in
+/// its scope. Close admission and join the consumer before release.
+pub struct Buffer {
+    priv entries: std.sync.Channel<Stored>
+    priv accepted: std.sync.Atomic<u64>
+    priv full: std.sync.Atomic<u64>
+    priv closed: std.sync.Atomic<u64>
+    priv invalid: std.sync.Atomic<u64>
+    priv drained: std.sync.Atomic<u64>
+}
+
+pub fn Buffer.new(capacity: u64) -> Buffer fails { Invalid } {
+    if capacity == 0 || capacity > 65536 { fail .Capacity }
+    Buffer {
+        entries: std.sync.Channel.new<Stored>(capacity),
+        accepted: std.sync.Atomic.new<u64>(0),
+        full: std.sync.Atomic.new<u64>(0),
+        closed: std.sync.Atomic.new<u64>(0),
+        invalid: std.sync.Atomic.new<u64>(0),
+        drained: std.sync.Atomic.new<u64>(0),
+    }
+}
+
+pub fn Buffer.close(queue: Buffer) { queue.entries.close() }
+
+pub fn Buffer.release(move queue: Buffer) {
+    let Buffer { entries, .. } = move queue
+    entries.release()
+}
+
+pub fn Buffer.stats(queue: Buffer) -> Stats {
+    Stats {
+        queued: queue.entries.len(),
+        accepted: queue.accepted.load(.Relaxed),
+        full: queue.full.load(.Relaxed),
+        closed: queue.closed.load(.Relaxed),
+        invalid: queue.invalid.load(.Relaxed),
+        drained: queue.drained.load(.Relaxed),
+    }
+}
+
+pub fn Buffer.record(queue: Buffer, move item: Record) -> Admission {
+    if !bounded(item) { let _ = queue.invalid.fetch_add(1, .Relaxed); return .Invalid }
+    match queue.entries.try_send(pack(move item)) {
+        .Ok(_) => { let _ = queue.accepted.fetch_add(1, .Relaxed); .Accepted },
+        .Err(.Full(_)) => { let _ = queue.full.fetch_add(1, .Relaxed); .Full },
+        .Err(.Closed(_)) => { let _ = queue.closed.fetch_add(1, .Relaxed); .Closed },
+    }
+}
+
+pub fn Buffer.take(queue: Buffer) -> Option<Record> {
+    match queue.entries.try_recv() {
+        .Ok(item) => { let _ = queue.drained.fetch_add(1, .Relaxed); .Some(unpack(move item)) },
+        .Err(_) => .None,
+    }
+}
+
+/// Pass borrowed fields to the active Blood log sink. Queue admission
+/// never consults a sink, which might itself be busy writing a line.
+pub fn Record.emit(item: Record) needs { std.Log } {
+    match item.context {
+        .Http => {
+            if item.parameters is .Some(data) { emit_fields(item, data.json()) }
+            else { emit_fields(item, "") }
+        },
+        .Refused { in_flight, max_in_flight, retry_after_secs } => {
+            let fields: [std.log.Field; 6] = [
+                .Str("method", item.method), .Str("route", item.pattern), .Uint("status", item.status.to_u64()),
+                .Uint("in_flight", in_flight), .Uint("max_in_flight", max_in_flight),
+                .Uint("retry_after_secs", retry_after_secs ?? 0),
+            ]
+            let count: u64 = if retry_after_secs.is_some() { 6 } else { 5 }
+            std.Log.log(item.level, "eagle", item.event, fields[0..count])
+        },
+        .Expired { limit_ms, retry_after_secs } => std.Log.log(item.level, "eagle", item.event, [
+            .Str("method", item.method), .Str("route", item.pattern), .Uint("status", item.status.to_u64()),
+            .Uint("worker_delay_ms", item.worker_delay_ms ?? 0), .Uint("limit_ms", limit_ms),
+            .Uint("retry_after_secs", retry_after_secs),
+        ]),
+        .Socket { peer, channel, transport, at_ms } => {
+            let kind = match transport {
+                .WebSocket => "websocket", .LongPoll => "longpoll", .Application => "application",
+            }
+            std.Log.log(item.level, "eagle", item.event, [
+                .Str("transport", kind), .Uint("peer_id", peer), .Uint("channel_id", channel),
+                .Str("cause", item.stage), .Uint("observed_ms", at_ms),
+            ])
+        },
+        .Loss { missed, at_ms } => std.Log.log(item.level, "eagle", item.event, [
+            .Uint("missed", missed), .Uint("observed_ms", at_ms),
+        ]),
+        .Drain { total, released, forced, groups, elapsed_ms } => std.Log.log(item.level, "eagle", item.event, [
+            .Str("phase", item.stage), .Uint("total", total), .Uint("released", released),
+            .Uint("forced", forced), .Uint("groups", groups.to_u64()), .Uint("elapsed_ms", elapsed_ms),
+        ]),
+    }
+}
+
+priv fn emit_fields(item: Record, params: str) needs { std.Log } {
+    let (origin, status) = match item.failure {
+        .None => ("", 0u16),
+        .Some(reason) => {
+            let source = match reason.source {
+                .Routing => "routing", .Rejected => "rejected", .Fallback => "fallback",
+            }
+            (source, reason.status)
+        },
+    }
+    let fields: [std.log.Field; 13] = [
+        .Uint("request_id", item.id), .Str("method", item.method),
+        .Str("route", item.pattern), .Str("stage", item.stage),
+        .Uint("status", item.status.to_u64()), .Uint("elapsed_ns", item.elapsed_ns),
+        .Bool("worker_timed", item.worker_delay_ms.is_some()), .Uint("worker_delay_ms", item.worker_delay_ms ?? 0),
+        .Uint("input_bytes", item.input_bytes), .Uint("output_bytes", item.output_bytes),
+        .Str("parameters", params),
+        .Str("failure_source", origin), .Uint("failure_status", status.to_u64()),
+    ]
+    let count: u64 = if item.failure.is_some() { 13 } else { 11 }
+    std.Log.log(item.level, "eagle", item.event, fields[0..count])
+}
+
+/// Consume until the producer closes admission and all accepted entries
+/// have reached the selected log sink.
+pub fn Buffer.run(queue: Buffer) needs { std.Log } {
+    loop {
+        let item = queue.entries.recv() ?? break
+        unpack(move item).emit()
+        let _ = queue.drained.fetch_add(1, .Relaxed)
+    }
+}

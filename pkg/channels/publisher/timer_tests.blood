@@ -1,0 +1,193 @@
+namespace publisher
+
+priv layer Timed: channels.Inbox {
+    fn socket_id(_identity: str) -> Option<str> { .None }
+    fn handle_info(_id: u64, _identity: str, m: channels.Message) -> Option<channels.Action> {
+        let fields: Map<str, std.json.Value> = Map.new()
+        fields.insert("from", .Str { value: m.event.clone() })
+        let push = channels.Push { event: m.event.clone(), payload: channels.Payload.json(m.state) }
+        .Some(channels.Action { pushes: [push], update_state: .Some(move fields), channel_error: m.event == "end" })
+    }
+}
+
+priv fn invalid_timers(config: Config) -> bool {
+    let p = Publisher.new(config) ?? return true
+    p.release()
+    false
+}
+
+test "timer configuration, owner binding, limits and independent ordinary admission" {
+    provide { Public } {
+        assert invalid_timers(Config { timers: 4097 })
+        assert invalid_timers(Config { timers: 1, timer_bytes: 0 })
+        assert invalid_timers(Config { timer_batch: 0 })
+        assert invalid_timers(Config { timer_batch: 65 })
+        let p = Publisher.new(Config { timers: 2, messages: 1 })?
+        defer p.release()
+        let off = Publisher.new()?
+        defer off.release()
+        let other = Publisher.new(Config { timers: 2 })?
+        defer other.release()
+        let h = channels.Hub.new(channels.Limits {})
+        let id = room(mut h)
+        assert start(p, Owner { first: 1 }, false, .None)
+        assert start(off, Owner { first: 2 }, false, .None)
+        assert start(other, Owner { first: 3 }, false, .None)
+        let .Some(to) = p.target(id, call_target()) else { assert false; return }
+        assert schedule(off, to, event("note"), 10, 0) is .Disabled
+        assert schedule(other, to, event("note"), 10, 0) is .Invalid
+        assert schedule(p, to, event("note"), 0, 0) is .Invalid
+        assert schedule(p, to, event("note"), 86_400_001, 0) is .Invalid
+        assert schedule(p, to, event("note"), 1, std.u64.MAX) is .Invalid
+        assert schedule(p, to, event("phx_leave"), 1, 0) is .Invalid
+        let .Armed(first) = schedule(p, to, event("first"), 10, 0) else { assert false; return }
+        assert first.ticket() == 1
+        assert schedule(p, to, event("second"), 5, 0) is .Armed(_)
+        assert schedule(p, to, event("full"), 1, 0) is .Full
+        assert p.pending() == 0 && p.timer_stats().pending == 2
+        assert p.push(to, event("now")) == .Queued(1)
+        assert !other.cancel_timer(first)
+        assert p.cancel_timer(first) && !p.cancel_timer(first)
+        let .Armed(next) = schedule(p, to, event("third"), 86_400_000, 0) else { assert false; return }
+        assert next.ticket() == 3 && next.slot == first.slot
+        assert !p.cancel_timer(first) && p.timer_stats().pending == 2
+        p.close()
+        p.close()
+        assert schedule(p, to, event("closed"), 1, 0) is .Closed && !p.cancel_timer(next)
+        let final = p.timer_stats()
+        assert final.pending == 0 && final.bytes == 0 && final.cancelled == 1
+        assert final.discarded == 2 && final.armed == 3 && p.stats().discarded == 1
+    }
+}
+
+test "a timer is charged for the target and event until it is claimed cancelled or discarded" {
+    let p = Publisher.new(Config { timers: 10, timer_bytes: 20 })?
+    defer p.release()
+    assert start(p, Owner { first: 1 }, false, .None)
+    let .Some(to) = p.target(1, call_target()) else { assert false; return }
+    let wanted = size(to) + event("a").size()
+    assert wanted <= 20 && wanted * 2 > 20
+    assert schedule(p, to, event("too many bytes"), 100, 0) is .TooLarge
+    let .Armed(first) = schedule(p, to, event("a"), 100, 0) else { assert false; return }
+    assert p.timer_stats().bytes == wanted
+    assert schedule(p, to, event("a"), 100, 0) is .Full
+    assert p.cancel_timer(first) && p.timer_stats().bytes == 0
+    assert schedule(p, to, event("b"), 100, 0) is .Armed(_)
+}
+
+test "deadline delivery is batched, reads current state and never spins on an idle timer" {
+    provide { Public, channels.Guard.Allow, Timed, channels.Calls.Ignore } {
+        let p = Publisher.new(Config { timers: 4, timer_batch: 1 })?
+        defer p.release()
+        let hub = channels.Hub.new(channels.Limits {})
+        let id = room(mut hub)
+        assert start(p, Owner { first: 1 }, false, .None)
+        let .Some(to) = p.target(id, call_target()) else { assert false; return }
+        let .Armed(later) = schedule(p, to, event("later"), 40, 10) else { assert false; return }
+        assert schedule(p, to, event("first"), 5, 20) is .Armed(_)
+        assert schedule(p, to, event("middle"), 10, 0) is .Armed(_)
+        assert cleanup_due(p, hub) && until_timer(p, 5) == 5_000_015
+        deliver_timers(p, mut hub, 5_000_019)
+        assert !cleanup_due(p, hub) && until_timer(p, 5_000_019) == 1
+        assert hub.pop(id).is_none()
+        assert p.info(to, event("now")) == .Queued(1)
+        drain(p, mut hub)
+        assert text(mut hub, id).contains("now")
+        deliver_timers(p, mut hub, 30_000_000)
+        assert p.timer_stats().notified == 1 && until_timer(p, 30_000_000) == 0
+        assert text(mut hub, id).contains(r#""first",{"from":"now"}"#)
+        deliver_timers(p, mut hub, 30_000_000)
+        assert text(mut hub, id).contains(r#""middle",{"from":"first"}"#)
+        deliver_timers(p, mut hub, 40_000_010)
+        assert text(mut hub, id).contains(r#""later",{"from":"middle"}"#)
+        assert until_timer(p, 40_000_010) == std.u64.MAX && !p.cancel_timer(later)
+        let stats = p.timer_stats()
+        assert stats.notified == 3 && stats.peak == 3 && stats.bytes == 0 && stats.pending == 0
+    }
+}
+
+test "departures eagerly release earlier generations even after same-reference rejoin" {
+    provide { Public, channels.Guard.Allow, Timed } {
+        let p = Publisher.new(Config { timers: 12 })?
+        defer p.release()
+        let h = channels.Hub.new(channels.Limits {})
+        let first = room(mut h)
+        let other = room(mut h)
+        assert start(p, Owner { first: 1 }, false, .None)
+        let .Some(old) = p.target(first, call_target()) else { assert false; return }
+        let message = call_target()
+        message.generation = 2
+        let .Some(keep) = p.target(other, message) else { assert false; return }
+        for _ in 0..6 {
+            assert schedule(p, old, event("stale"), 60_000, 0) is .Armed(_)
+            assert schedule(p, keep, event("valid"), 10, 0) is .Armed(_)
+        }
+        deliver_timers(p, mut h, 0)
+        assert p.timer_stats().pending == 12 && !cleanup_due(p, h)
+        assert h.receive(first, r#"["1","1","room","phx_join",{}]"#, false) == .Accepted
+        let _ = h.pop(first)
+        let _ = h.pop(first)
+        assert cleanup_due(p, h)
+        deliver_timers(p, mut h, 1)
+        assert p.timer_stats().pending == 6 && p.timer_stats().stale == 6
+        assert schedule(p, old, event("stale"), 60_000, 3) is .Armed(_)
+        deliver_timers(p, mut h, 4)
+        assert p.timer_stats().pending == 6 && p.timer_stats().stale == 7
+        deliver_timers(p, mut h, 10_000_000)
+        for _ in 0..6 { assert text(mut h, other).contains("valid") }
+        assert h.pop(first).is_none() && p.timer_stats().pending == 0
+        assert p.timer_stats().notified == 6 && p.timer_stats().bytes == 0
+    }
+}
+
+test "revocation and an earlier timed channel error fence other callbacks in the same turn" {
+    provide { Public, Timed } {
+        let p = Publisher.new(Config { timers: 4 })?
+        defer p.release()
+        let h = channels.Hub.new(channels.Limits {})
+        let id = room(mut h)
+        assert start(p, Owner { first: 1 }, false, .None)
+        let .Some(to) = p.target(id, call_target()) else { assert false; return }
+        assert schedule(p, to, event("blocked"), 1, 0) is .Armed(_)
+        provide { Revoked } { deliver_timers(p, mut h, 2_000_000) }
+        assert p.timer_stats().stale == 1 && h.pop(id).is_none()
+        assert schedule(p, to, event("end"), 1, 2_000_000) is .Armed(_)
+        assert schedule(p, to, event("late"), 2, 2_000_000) is .Armed(_)
+        provide { channels.Guard.Allow } { deliver_timers(p, mut h, 4_000_000) }
+        assert text(mut h, id).contains("end") && text(mut h, id).contains("phx_error")
+        assert h.pop(id).is_none() && h.connected(id) && !h.joined(id, "room")
+        assert p.timer_stats().notified == 1 && p.timer_stats().stale == 2
+    }
+}
+
+priv fn schedule_many(p: Publisher, to: Target) -> u64 {
+    let n = 0u64
+    for _ in 0..32 {
+        if schedule(p, to, event("queued"), 1, 0) is .Armed(_) { n += 1 }
+    }
+    n
+}
+
+test "concurrent timers share one hard ceiling and shutdown closes in-flight producers" {
+    provide { std.tasks.PoolTasks } {
+        let p = Publisher.new(Config { timers: 24 })?
+        defer p.release()
+        assert start(p, Owner { first: 9 }, false, .None)
+        let .Some(to) = p.target(1, call_target()) else { assert false; return }
+        scope {
+            let a = fork { schedule_many(p, to) }
+            let b = fork { schedule_many(p, to) }
+            let c = fork { schedule_many(p, to) }
+            let first = std.tasks.Task.join_ok<u64>(move a) + std.tasks.Task.join_ok<u64>(move b)
+            assert first + std.tasks.Task.join_ok<u64>(move c) == 24
+        }
+        assert p.timer_stats().peak == 24 && p.timer_stats().rejected == 72
+        scope {
+            let runner = fork { schedule_many(p, to) }
+            p.close()
+            assert std.tasks.Task.join_ok<u64>(move runner) == 0
+        }
+        let stats = p.timer_stats()
+        assert stats.pending == 0 && stats.bytes == 0 && stats.discarded == 24 && stats.rejected == 104
+    }
+}

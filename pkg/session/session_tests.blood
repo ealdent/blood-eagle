@@ -1,0 +1,133 @@
+namespace session
+
+priv fn fixture(n: u8) -> Vec<u8> { Vec.filled(32, n) }
+
+priv fn cookie(s: Session, cfg: Config, keys: Keys, now: u64) -> str needs { std.sys.Random } fails { Error } {
+    let header = s.header(cfg, keys, now)? ?? fail Error.Unavailable
+    let end = header.find(";") ?? header.len()
+    header[0..end].clone()
+}
+
+test "encrypted session, one-use flash, idle read, renewal, expiry and discard" {
+    provide { std.sys.Random.Live } {
+        let keys = Keys.new(fixture(7))?
+        defer keys.wipe()
+        let cfg = Config { max_age_secs: 60 }
+        let first = open(cfg, keys, "", 10)?
+        let csrf = first.csrf()
+        first.put("account", "reader@example.test")
+        first.put_flash("notice", "Saved")
+        let set = first.header(cfg, keys, 10)? ?? ""
+        assert set.contains("Secure") && set.contains("HttpOnly") && set.contains("SameSite=Lax")
+        assert !set.contains("reader") && !set.contains("Saved")
+        let second = open(cfg, keys, cookie(first, cfg, keys, 10)?, 11)?
+        assert second.get("account") == .Some("reader@example.test")
+        assert second.csrf() == csrf
+        assert second.flash("notice") == .Some("Saved")
+        let clean = cookie(second, cfg, keys, 11)?
+        let third = open(cfg, keys, clean, 12)?
+        assert third.flash("notice") == .None
+        assert third.header(cfg, keys, 12)? == .None
+        assert open(cfg, keys, clean, 71)?.get("account") == .None
+        third.renew()?
+        assert third.csrf() != csrf
+        third.delete("account")
+        assert third.get("account") == .None
+        third.discard()
+        let reply = third.commit(cfg, keys, 13, http.Response.no_content())?
+        assert (reply.header("Set-Cookie") ?? "").contains("Max-Age=0")
+    }
+}
+
+test "old keys are read once and renewed with the current key" {
+    provide { std.sys.Random.Live } {
+        let original = Keys.new(fixture(1))?
+        let rolling = Keys.new(fixture(2), [fixture(1)])?
+        let rotated = Keys.new(fixture(2))?
+        let cfg = Config {}
+        let a = open(cfg, original, "", 1)?
+        a.put("id", "7")
+        let old_cookie = cookie(a, cfg, original, 1)?
+        let b = open(cfg, rolling, old_cookie, 2)?
+        assert b.get("id") == .Some("7")
+        let renewed = cookie(b, cfg, rolling, 2)?
+        assert open(cfg, rotated, renewed, 3)?.get("id") == .Some("7")
+        assert open(cfg, rotated, old_cookie, 3)?.get("id") == .None
+        assert open(cfg, original, renewed, 3)?.get("id") == .None
+        assert open(cfg, original, "_eagle=invalid", 3)?.get("id") == .None
+    }
+}
+
+test "session rejects invalid configuration and oversized cookies" {
+    assert (try Keys.new([1])).is_err()
+    assert (try validate(Config { name: "__Host-session", secure: false })).is_err()
+    assert (try validate(Config { secure: false, same_site: .None })).is_err()
+    assert (try validate(Config { path: "relative" })).is_err()
+    assert (try validate(Config { origin: .Some("https://site.example/extra") })).is_err()
+    provide { std.sys.Random.Live } {
+        let cfg = Config { max_cookie_bytes: 256 }
+        let keys = Keys.fresh()?
+        let state = open(cfg, keys, "", 0)?
+        let value: str = ""
+        for _ in 0..200 { value.push("word") }
+        state.put("long", value)
+        assert (try state.header(cfg, keys, 1)) == .Err(Error.TooLarge)
+    }
+}
+
+priv layer Site: http.App needs { std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/form", 1)?
+        b.add(.Post, "/form", 2)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let cfg = Config { origin: .Some("https://site.example") }
+        let keys = Keys.new(fixture(7)) ?? return http.Response.status(500)
+        let state = load(req, cfg, keys, 100) ?? return http.Response.status(500)
+        if (try state.protect(cfg, req)).is_err() { return http.Response.status(403) }
+        state.commit(cfg, keys, 100, http.Response.ok(state.csrf())) ?? http.Response.status(500)
+    }
+}
+
+test "browser checks the original verb, session token and optional allowed origin" {
+    provide { std.sys.Random.Live, Site } {
+        let res = http.call(.Get, "/form")
+        assert res.status == 200
+        let csrf = std.bytes.to_str(res.body.as_bytes())?
+        let line = res.header("Set-Cookie") ?? ""
+        let part = line[0..(line.find(";") ?? line.len())]
+        let headers = "Cookie: $part\r\nX-CSRF-Token: $csrf\r\n"
+        assert http.call(.Post, "/form", headers).status == 200
+        assert http.call(.Post, "/form", "Cookie: $part\r\n").status == 403
+        assert http.call(.Post, "/form", "X-CSRF-Token: $csrf\r\n").status == 403
+        assert http.call(.Post, "/form", "${headers}Origin: https://other.example\r\n").status == 403
+        assert http.call(.Post, "/form", "${headers}Origin: https://site.example\r\n").status == 200
+    }
+}
+
+test "read, merge, dismiss and retain individual flash keys across two redirects" {
+    provide { std.sys.Random.Live } {
+        let keys = Keys.new(fixture(5))?
+        defer keys.wipe()
+        let cfg = Config {}
+        let a = open(cfg, keys, "", 10)?
+        a.merge_flash([("notice", "old"), ("notice", "Saved"), ("warning", "expired"), ("other", "skip")])
+        let b = open(cfg, keys, cookie(a, cfg, keys, 10)?, 11)?
+        assert b.flash("notice") == .Some("Saved")
+        let initial = b.flashes()
+        b.merge_flash([("warning", "new"), ("info", "Next page")])
+        assert initial.lookup_str("warning") == .Some("expired")
+        assert b.flashes().lookup_str("warning") == .Some("new")
+        assert b.take_flash("warning") == .Some("new")
+        assert b.take_flash("warning").is_none() && !b.keep_flash("warning")
+        assert b.keep_flash("info") && b.keep_flash("notice")
+        let c = open(cfg, keys, cookie(b, cfg, keys, 11)?, 12)?
+        assert c.flashes().len() == 2
+        assert c.flash("info") == .Some("Next page") && c.flash("notice") == .Some("Saved")
+        assert c.flash("warning").is_none() && c.flash("other").is_none()
+        let d = open(cfg, keys, cookie(c, cfg, keys, 12)?, 13)?
+        assert d.flashes().len() == 0
+        assert !d.keep_flash("absent") && d.take_flash("absent").is_none()
+        assert d.header(cfg, keys, 14)? == .None
+    }
+}

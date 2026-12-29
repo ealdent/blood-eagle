@@ -1,0 +1,105 @@
+namespace reading
+
+test "a reading note recovers separately from shelf changes and survives a page replacement" {
+    let user = reader(mount(initial("sample", .All)?)?)?
+    let memo = pulse.TestRoot.mount(user.memo)?
+    let input = memo.event("Chapter <3> & page 7")
+    let saved = save_memo(mut user.memo, input)?
+    memo.apply(saved)?
+    assert user.shelf.version() == 0
+    assert user.memo.state().saved == "Chapter <3> & page 7"
+    let .Some(text) = memo.client().markup("saved") else { fail pulse.Error.MissingKey }
+    assert text.contains("Chapter &lt;3&gt; &amp; page 7")
+    let progress = visit_screen(user.shelf, true, .Push)?
+    assert progress.outlet == "screen"
+    assert progress.commands[0].value == "/progress"
+    assert !progress.markup.contains("id=\"memo\"")
+    assert progress.markup.contains("33%")
+    let _ = dispatch(mut user.shelf, Event { name: "toggle", value: "1", version: 0 })?
+    let back = visit_screen(user.shelf, false, .Traverse)?
+    assert back.commands == [pulse.Command.title("Reading list · Folio")]
+    assert back.markup.contains("id=\"shelf\"")
+    assert !memo.reconnect(user.memo)?
+    let stale = save_memo(mut user.memo, input)?
+    assert stale.patch.reset && stale.patch.version == 1
+    assert user.shelf.version() == 1
+    assert page(user, true)?.as_str().contains("66%")
+}
+
+test "navigation and note commands only address declared screens and the intended root" {
+    let user = reader(mount(initial("sample", .All)?)?)?
+    assert screen_at("/?show=%70ending") == .Some(.List(.Pending))
+    assert screen_at("/?show=all&show=pending").is_none()
+    assert screen_at("/progress?show=pending").is_none()
+    assert screen_at("//elsewhere").is_none()
+    let bad_path = std.json.decode<std.json.Value>(r#"{"path":"/edit","history":"push"}"#)?
+    assert navigate(mut user.shelf, bad_path).reply is .Error(_)
+    let bad_history = std.json.decode<std.json.Value>(r#"{"path":"/","history":"unknown"}"#)?
+    assert navigate(mut user.shelf, bad_history).reply is .Error(_)
+    let bad_target = std.json.decode<std.json.Value>(r#"{"root":"shelf","version":0,"value":"text"}"#)?
+    assert memo_event(mut user, bad_target).reply is .Error(_)
+    assert user.memo.version() == 0 && user.shelf.version() == 0
+    let valid = std.json.decode<std.json.Value>(r#"{"path":"/?show=pending","history":"push"}"#)?
+    assert navigate(mut user.shelf, valid).reply is .Ok(_)
+    assert user.shelf.state().filter == .Pending && user.shelf.version() == 1
+    assert user.memo.version() == 0
+}
+
+priv fn note_request(token: str, body: str) -> http.TestReq {
+    http.TestReq.post("/note")
+        .header("Cookie", "reading=$token")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body_text(body)
+}
+
+test "native notes validate the token revision and return route before changing the child root" {
+    let token = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let store = pulse.Owners.new<Reader>(2, 20)?
+    defer store.release()
+    store.open(token, 0, reader(mount(initial("sample", .All)?)?)?)?
+    let owner = std.sync.Shared.new_mutex(store.share())
+    defer std.sync.Shared.release_mutex_with(move owner, |move handle: pulse.Owners<Reader>| { handle.release() })
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, Pages(owner, "", Scripts {}), TestPages } {
+        let report = http.TestReq.get("/progress").header("Cookie", "reading=$token")
+        let page = http.call_req(report)
+        assert page.status == 200 && page.body_text()?.contains("33%")
+        assert http.call_req(http.TestReq.get("/progress?show=all")).status == 400
+        let data = "version=0&memo=Chapter+2&return_to=%2Fprogress"
+        assert http.call_req(note_request(token, "_csrf_token=bad&$data")).status == 403
+        let unsafe = "_csrf_token=sample&version=0&memo=Chapter&return_to=%2F%2Felsewhere"
+        assert http.call_req(note_request(token, unsafe)).status == 400
+        let request = note_request(token, "_csrf_token=sample&$data")
+        let saved = http.call_req(request)
+        assert saved.status == 303 && saved.header("location") == .Some("/progress")
+        assert http.call_req(request).status == 409
+        assert http.call_req(report).body_text()?.contains("Chapter 2")
+        let invalid = note_request(token, "_csrf_token=sample&version=1&memo=A%0AB&return_to=%2F")
+        assert http.call_req(invalid).status == 422
+        assert http.call_req(report).body_text()?.contains("Chapter 2")
+    }
+    assert store.with(token, 0, { mut user => user.shelf.version() })? == 0
+}
+
+test "an invalid note survives in the frame without retaining a second draft in the model" {
+    let user = reader(mount(initial("sample", .All)?)?)?
+    let browser = pulse.TestRoot.mount(user.memo)?
+    let good = browser.event("  Saved  ")
+    browser.apply(save_memo(mut user.memo, good)?)?
+    assert user.memo.state().saved == "Saved" && user.memo.state().draft.is_empty()
+    assert user.memo.state().feedback.is_empty()
+    let first = browser.client().markup("field") ?? fail pulse.Error.MissingKey
+    assert first.contains("value=\"Saved\"")
+    let draft = browser.event("One <kind>\ntwo")
+    let invalid = save_memo(mut user.memo, draft)?
+    browser.apply(invalid)?
+    assert user.memo.state().saved == "Saved" && !user.memo.state().issue.is_empty()
+    assert user.memo.state().draft.is_empty()
+    let later = pulse.TestRoot.mount(user.memo)?
+    let restored = later.client().markup("field") ?? fail pulse.Error.MissingKey
+    assert restored.contains("One &lt;kind&gt;") && restored.contains("160 characters")
+    let update = browser.event("Fixed")
+    browser.apply(save_memo(mut user.memo, update)?)?
+    let repaired = browser.client().markup("field") ?? fail pulse.Error.MissingKey
+    assert !repaired.contains("160 characters") && repaired.contains("value=\"Fixed\"")
+    assert user.memo.state().saved == "Fixed"
+}

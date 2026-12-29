@@ -1,0 +1,110 @@
+namespace socket
+
+@derive(Copy, Eq)
+pub enum Stage { Open, Read, Write, Closed }
+
+/// Fixed leaves protocol selection to a single-protocol listener.
+@derive(Copy, Eq)
+pub enum Protocol { Fixed, Http11, Http2 }
+
+@derive(Copy, Eq)
+pub enum Drain { Sent, Waiting, Failed }
+
+@derive(Copy)
+pub struct Transfer {
+    pub flow: http.Flow
+    pub buffered: bool = false
+    pub pending: bool = false
+}
+
+/// One owner per connection. Open consumes the accepted descriptor. The
+/// socket loop does not register it across negotiations, so Closed can
+/// consume a failed handshake immediately. Every other stage is released
+/// through close after deregistration. Slots are recycled only after close.
+pub service Wire {
+    fn open(slot: u64, move stream: std.os.Fd) -> Stage
+    fn negotiate(slot: u64) -> Stage
+    fn protocol(_slot: u64) -> Protocol { .Fixed }
+    fn read(slot: u64, fd: i32, mut rx: std.bytes.Bytes) -> Transfer
+    /// Only called while receiving an admitted streamed body. Returning
+    /// None selects the regular read operation without touching the wire.
+    fn read_body(_slot: u64, _fd: i32, mut _rx: std.bytes.Bytes, _limit: u64) -> Option<Transfer> { .None }
+    /// Optional bounded read of consecutive HTTP/2 frames. Return None
+    /// without consuming anything to use the transport's regular read.
+    fn read_batch(_slot: u64, _fd: i32, mut _rx: std.bytes.Bytes, _limit: u64) -> Option<Transfer> { .None }
+    fn write(slot: u64, fd: i32, tx: std.bytes.Bytes, from: u64) -> Transfer
+    fn flush(slot: u64) -> Drain
+    fn shutdown(slot: u64, fd: i32) -> Drain
+    fn close(slot: u64, fd: i32)
+}
+
+priv fn read_upto(fd: i32, mut rx: std.bytes.Bytes, limit: u64) -> Option<Transfer> needs { std.sys.Net } {
+    // The poller owns this descriptor. Borrow it for one syscall only.
+    let stream = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move stream) }
+    let count = std.sys.Net.recv_upto(stream, mut rx, limit) catch {
+        err => {
+            let code = http.errno_of(err)
+            if code == std.os.EAGAIN || code == std.os.EINTR { return .Some(Transfer { flow: .Blocked }) }
+            return .Some(Transfer { flow: .Failed })
+        },
+    }
+    if count == 0 { return .Some(Transfer { flow: .Ended }) }
+    .Some(Transfer { flow: .Moved { n: count } })
+}
+
+pub layer socket.Wire.Tcp(transport: http.SocketTransport): Wire needs { std.sys.Net } {
+    @inline fn open(_slot: u64, move stream: std.os.Fd) -> Stage {
+        let _ = std.os.into_raw(move stream)
+        .Open
+    }
+    @inline fn negotiate(_slot: u64) -> Stage { .Open }
+    @inline fn read(_slot: u64, fd: i32, mut rx: std.bytes.Bytes) -> Transfer {
+        Transfer { flow: transport.read(fd, mut rx) }
+    }
+    fn read_body(_slot: u64, fd: i32, mut rx: std.bytes.Bytes, limit: u64) -> Option<Transfer> {
+        read_upto(fd, mut rx, limit)
+    }
+    fn read_batch(_slot: u64, fd: i32, mut rx: std.bytes.Bytes, limit: u64) -> Option<Transfer> {
+        read_upto(fd, mut rx, limit)
+    }
+    @inline fn write(_slot: u64, fd: i32, tx: std.bytes.Bytes, from: u64) -> Transfer {
+        Transfer { flow: transport.write(fd, tx, from) }
+    }
+    @inline fn flush(_slot: u64) -> Drain { .Sent }
+    @inline fn shutdown(_slot: u64, fd: i32) -> Drain {
+        transport.shutdown_write(fd)
+        .Sent
+    }
+    @inline fn close(_slot: u64, fd: i32) { transport.close(fd) }
+}
+
+priv fn watch_stage(mut c: Client, mut poll: std.sys.Poller, stage: Stage)
+    needs { std.sys.Poll } fails { std.sys.IoError } {
+    c.mode = if stage == .Open { .Http } else { .Negotiating }
+    let write = stage == .Write
+    let flags = if write { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    std.sys.Poll.register(mut poll, c.fd, std.sys.Token { raw: c.token }, flags)?
+    c.writable = write
+    c.readable = !write
+}
+
+priv fn negotiate(mut c: Client, mut poll: std.sys.Poller, now: http.Now, options: Options)
+    -> bool needs { std.sys.Poll, Wire } {
+    if c.until_ms <= now.ms { c.mode = .Dead; return false }
+    // A failed handshake may close the descriptor before returning.
+    std.sys.Poll.deregister(mut poll, c.fd) ?? { c.mode = .Dead; return false }
+    c.writable = false
+    c.readable = false
+    let stage = Wire.negotiate(c.timer)
+    if stage == .Closed {
+        c.mode = .Dead
+        c.fd = -1
+        return false
+    }
+    if stage == .Open { c.streams = Wire.protocol(c.timer) == .Http2 }
+    watch_stage(mut c, mut poll, stage) ?? { c.mode = .Dead; return false }
+    if stage != .Open { return false }
+    c.until_ms = now.ms + options.handshake_ms
+    true
+}

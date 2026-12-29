@@ -1,0 +1,62 @@
+namespace devserver
+
+pub const RELOAD_PATH: str = "/__eagle/reload"
+pub const TOPIC: str = "eagle:reload"
+
+/// Shared by the watcher and the listener. Use the feed with your own routes
+/// and SSE hub if you already own the HTTP endpoint.
+pub shareable service Reload {
+    fn cursor() -> str
+    fn announce(event: str, data: str) -> u64
+}
+
+pub layer Feed(epoch: u64): Reload needs { http.SseHub } {
+    let revision: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+
+    fn cursor() -> str { "$epoch-${revision.load(.Acquire)}" }
+
+    fn announce(event: str, data: str) -> u64 {
+        let id = revision.fetch_add(1, .AcqRel) + 1
+        let frame = http.SseFrame { event: event.clone(), id: "$epoch-$id", data: data.clone() }
+        streams.publish(TOPIC, frame) ?? 0
+    }
+}
+
+/// Start this loop in a task after opening the process signal watcher.
+/// A transient error emits one warning and keeps the last good snapshot.
+pub fn monitor(move watcher: Watcher, stop: std.sync.WaitFlag, interval_ms: u64)
+    needs { Reload, std.sys.Fs } {
+    let delay = std.num.max(10u64, std.num.min(60_000u64, interval_ms)) * 1_000_000
+    let unavailable = false
+    while !stop.wait_timeout(delay) {
+        let result: Option<Option<Batch>> = try watcher.poll()
+        let .Some(change) = result else {
+            if !unavailable { let _ = Reload.announce("watch_error", "{}") }
+            unavailable = true
+            continue
+        }
+        if change is .Some(batch) {
+            let _ = Reload.announce("reload", std.json.encode(batch))
+        } else if unavailable {
+            let _ = Reload.announce("reload", "{}")
+        }
+        unavailable = false
+    }
+}
+
+/// Subscribe before reading the revision so a change racing the handshake
+/// is represented by a live event, the replay decision or both.
+pub fn subscribe(meta: http.RequestMeta, last_id: str, options: streams.EventOptions = streams.EventOptions {})
+    -> http.Outcome needs { Reload, http.SseHub } {
+    let result = streams.events(meta, TOPIC, [], options)
+    if result is .Sse { .. } {
+        let cursor = Reload.cursor()
+        let name = if !last_id.is_empty() && last_id != cursor { "reload" } else { "ready" }
+        let frame = http.SseFrame { event: name, data: "{}", id: cursor }
+        if (try streams.push(meta.conn_id, frame, options)).is_err() {
+            http.SseHub.unsubscribe_all(meta.conn_id)
+            return .Reply(http.Response.status(503))
+        }
+    }
+    result
+}

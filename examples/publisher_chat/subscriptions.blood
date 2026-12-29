@@ -1,0 +1,148 @@
+namespace publisher_chat
+
+priv fn subscribe_and_listen(p: publisher.Publisher, book: Address, key: str, listener: std.os.Fd, signals: std.sys.SignalWatcher,
+    options: socket.Options, workers: http.WorkerConfig) needs {
+    socket.Wire, socket.Attachment, channels.SocketHandler, channels.Inbox, channels.Calls, channels.Guard, socket.Requests,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { socket.Configuration, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    if book.subscribers == 0 {
+        tracked(p, book, key, listener, signals, options, workers)?
+        return
+    }
+    let selection = pubsub.Selection { topics: ["room:books"], batch: book.feed_batch }
+    let mailbox = pubsub.BufferLimits { messages: book.subscribers, bytes: 65_536 }
+    let readers = if book.feed_readers == 0 { 2u64 } else { book.feed_readers }
+    if book.feed_readers != 0 { selection.queue.messages = book.subscribers }
+    let broker = pubsub.Broker.new(selection, readers, mailbox) ?? fail std.sys.io(.Invalid, "invalid subscriber limit")
+    defer broker.release()
+    for id in 0..book.feed_readers {
+        if broker.subscribe(id, "room:books") != .Added { fail std.sys.io(.Invalid, "invalid feed reader") }
+    }
+    attached(p, book, key, listener, signals, options, workers, broker)?
+    if book.feed_readers != 0 && p.stats().notified != 0 &&
+        !verify_burst(broker, book.feed_readers, book.subscribers) {
+        fail std.sys.io(.Invalid, "feed profile lost or misordered a post")
+    }
+}
+
+priv fn attached(p: publisher.Publisher, book: Address, key: str, listener: std.os.Fd, signals: std.sys.SignalWatcher,
+    options: socket.Options, workers: http.WorkerConfig, broker: pubsub.Broker) needs {
+    socket.Wire, socket.Attachment, channels.SocketHandler, channels.Inbox, channels.Calls, channels.Guard, socket.Requests,
+    std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks,
+} fails { socket.Configuration, std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded } {
+    provide { publisher.Subscribed(broker), Consumers(broker, key) } {
+        tracked(p, book, key, listener, signals, options, workers)?
+    }
+}
+
+@derive(std.Json)
+priv struct PublicMessage {
+    topic: str
+    event: str
+    node: u64
+    incarnation: str
+    payload: std.json.Value
+}
+
+priv fn public_message(m: pubsub.Broadcast) -> http.Response {
+    let node = if m.remote is .Some(peer) { peer.node } else { 0u64 }
+    let generation = if m.remote is .Some(peer) { "${peer.incarnation}" } else { "" }
+    let packet = m.publication
+    // The demo only sends public JSON objects. A binary application can
+    // consume the original bytes from the same queue instead.
+    if packet.binary { return http.Response.empty(415) }
+    let payload = std.json.decode_value_bytes(packet.body, std.json.MAX_DEPTH) ?? return http.Response.empty(500)
+    http.Response.json(200, PublicMessage {
+        topic: packet.topic.clone(), event: packet.event.clone(), node, incarnation: generation, payload,
+    })
+}
+
+@derive(Copy, std.Json)
+priv struct QueueStats {
+    reading: bool
+    retired: bool
+    pending: u64
+    bytes: u64
+    accepted: u64
+    dropped: u64
+}
+
+priv layer Consumers(broker: pubsub.Broker, key: str): socket.Requests needs { socket.Requests } {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        socket.Requests.routes(mut builder)?
+        builder.add(.Get, "/subscriptions/{id}", 15)?
+        builder.add(.Post, "/subscriptions/{id}", 16)?
+        builder.add(.Post, "/subscriptions/{id}/leave", 17)?
+        builder.add(.Post, "/subscriptions/{id}/take/{ms}", 18)?
+        builder.add(.Post, "/subscriptions/{id}/handoff", 34)?
+        builder.add(.Post, "/subscriptions/{id}/retire", 37)?
+    }
+
+    fn reply(req: http.Request) -> http.Response {
+        if req.route_id != 34 && req.route_id != 37 && (req.route_id < 15 || req.route_id > 18) {
+            return socket.Requests.reply(req)
+        }
+        if http.unmatched_response(req) is .Some(response) { return move response }
+        if key.is_empty() || !std.crypto.ct_eq(req.bearer() ?? "", key) { return http.Response.empty(403) }
+        subscriptions(broker, req).with_header("Cache-Control", "no-store")
+    }
+}
+
+@derive(Copy, std.Json)
+priv struct Retired {
+    discarded: u64
+    bytes: u64
+    gap: u64
+    accepted: u64
+    dropped: u64
+}
+
+priv fn replace_consumer(broker: pubsub.Broker, id: u64) -> http.Response {
+    match try broker.handoff(id, ["room:books"]) {
+        .Ok(.Ready(s)) => http.Response.json(200, Retired {
+            discarded: s.pending, bytes: s.bytes, gap: s.gap, accepted: s.accepted, dropped: s.dropped,
+        }),
+        .Ok(.Busy) => http.Response.empty(429),
+        .Err(.InvalidReceiver) => http.Response.empty(404),
+        .Err(_) => http.Response.empty(503),
+    }
+}
+
+priv fn subscriptions(broker: pubsub.Broker, req: http.Request) -> http.Response {
+    let id = std.num.parse_u64(req.param(0) ?? "") ?? return http.Response.empty(400)
+    if req.route_id == 34 { return replace_consumer(broker, id) }
+    let .Some(stats) = broker.stats(id) else { return http.Response.empty(404) }
+    if req.route_id == 37 {
+        if broker.retire(id) { return http.Response.empty(204) }
+        return http.Response.empty(409)
+    }
+    if req.route_id == 15 {
+        return http.Response.json(200, QueueStats {
+            reading: stats.reading, retired: stats.retired, pending: stats.pending, bytes: stats.bytes,
+            accepted: stats.accepted, dropped: stats.dropped,
+        })
+    }
+    if req.route_id == 16 {
+        let result = broker.subscribe(id, "room:books")
+        if result == .Added || result == .AlreadyJoined { return http.Response.empty(204) }
+        return http.Response.empty(503)
+    }
+    if req.route_id == 17 {
+        let _ = broker.unsubscribe(id, "room:books")
+        return http.Response.empty(204)
+    }
+    let timeout = std.num.parse_u64(req.param(1) ?? "") ?? return http.Response.empty(400)
+    if timeout > 2000 { return http.Response.empty(400) }
+    broker.with_delivery<http.Response>(id, take_message, timeout)
+}
+
+priv fn take_message(result: pubsub.Delivery) -> http.Response {
+    match result {
+        .Message(message) => public_message(message),
+        .Gap(missed) => http.Response.text(409, "$missed"),
+        .Busy => http.Response.empty(429),
+        .Closed => http.Response.empty(503),
+        .Invalid => http.Response.empty(400),
+        .Empty => http.Response.empty(204),
+    }
+}

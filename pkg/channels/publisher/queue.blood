@@ -1,0 +1,237 @@
+namespace publisher
+
+priv struct Mailbox {
+    owner: Owner = Owner {}
+    active: bool = false
+    stopped: bool = false
+    clustered: bool = false
+    controls: bool = false
+    directed: bool = false
+    routes: pubsub.PeerRoutes = pubsub.PeerRoutes.unrestricted()
+    wake: Option<std.sys.Waker> = .None
+    items: std.VecDeque<Item> = std.VecDeque.new()
+    stats: Stats = Stats {}
+    agenda: Agenda = Agenda {}
+}
+
+pub struct Publisher {
+    priv config: Config
+    priv lease_limits: channels.LeaseLimits
+    priv queue: std.sync.Mutex<Mailbox>
+    priv answers: std.sync.Channel<CommandPort>
+}
+
+pub fn Publisher.new(config: Config = Config {}, lease_limits: channels.LeaseLimits = channels.LeaseLimits {}) -> Publisher fails { Invalid } {
+    if config.messages == 0 || config.messages > 4096 || config.bytes == 0 || config.bytes > 16_777_216 {
+        fail .Capacity
+    }
+    if !lease_limits.valid() { fail .Capacity }
+    if config.response_bytes == 0 || config.response_bytes > 1_048_576 { fail .Capacity }
+    if config.timers > 4096 || config.timer_bytes == 0 || config.timer_bytes > 16_777_216 { fail .Capacity }
+    if config.timer_batch == 0 || config.timer_batch > 64 { fail .Batch }
+    if config.batch == 0 || config.batch > 64 || config.notify_batch > 4096 { fail .Batch }
+    Publisher {
+        config, lease_limits, queue: std.sync.Mutex.new<Mailbox>(Mailbox {}),
+        answers: std.sync.Channel.new<CommandPort>(config.messages),
+    }
+}
+
+pub fn Publisher.stats(p: Publisher) -> Stats {
+    std.sync.Mutex.with<Mailbox, Stats>(p.queue, { box => box.stats.clone() })
+}
+
+pub fn Publisher.pending(p: Publisher) -> u64 {
+    std.sync.Mutex.with<Mailbox, u64>(p.queue, { box => box.stats.pending })
+}
+
+priv fn start(p: Publisher, owner: Owner, clustered: bool, move wake: Option<std.sys.Waker>,
+    controls: bool = false, directed: bool = false,
+    move routes: pubsub.PeerRoutes = pubsub.PeerRoutes.unrestricted()) -> bool {
+    let (ok, previous) = std.sync.Mutex.with<Mailbox, (bool, Option<std.sys.Waker>)>(p.queue, { mut box =>
+        if box.active || box.stopped { (false, move wake) }
+        else {
+            box.owner = owner
+            box.clustered = clustered
+            box.controls = controls
+            box.directed = directed
+            box.routes = move routes
+            box.active = true
+            (true, std.mem.replace<Option<std.sys.Waker>>(mut box.wake, move wake))
+        }
+    })
+    match move previous { .Some(old) => old.release(), .None => () }
+    ok
+}
+
+/// Stop admission permanently. Already executing work can finish. Drop
+/// anything still in the queue and make its count observable.
+pub fn Publisher.close(p: Publisher) {
+    let old = std.sync.Mutex.with<Mailbox, Option<std.sys.Waker>>(p.queue, { mut box =>
+        box.active = false
+        box.stopped = true
+        p.answers.close()
+        box.stats.discarded += box.stats.pending
+        if p.config.timers != 0 { discard_timers(mut box.agenda) }
+        box.items = std.VecDeque.new()
+        box.stats.pending = 0
+        box.stats.bytes = 0
+        std.mem.replace<Option<std.sys.Waker>>(mut box.wake, .None)
+    })
+    while p.answers.try_recv() is .Ok(port) { close_port(move port) }
+    match move old { .Some(wake) => wake.release(), .None => () }
+}
+
+pub fn Publisher.release(move p: Publisher) {
+    p.close()
+    let Publisher { queue, answers, .. } = move p
+    answers.close_drain(|move port: CommandPort| { close_port(move port) })
+    let Mailbox { wake, .. } = std.sync.Mutex.into_inner<Mailbox>(move queue)
+    match move wake { .Some(handle) => handle.release(), .None => () }
+}
+
+priv fn admission(box: Mailbox, config: Config, scope: Scope, valid: bool, bytes: u64) -> Admission {
+    if !box.active { return .Closed }
+    if !valid { return .Invalid }
+    if scope == .Cluster && !box.clustered { return .Unavailable }
+    if bytes > config.bytes { return .TooLarge }
+    if box.stats.accepted == std.u64.MAX || box.stats.pending >= config.messages ||
+        bytes > config.bytes - box.stats.bytes { return .Full }
+    .Queued(box.stats.accepted + 1)
+}
+
+// Retain only on the empty-to-nonempty edge. Waker.wake and
+// Waker.release must both run outside tracked mutexes. A retained
+// handle survives a concurrent close or listener teardown.
+priv fn signal(move pending: Option<std.sys.Waker>) {
+    let .Some(wake) = move pending else { return }
+    wake.wake()
+    wake.release()
+}
+
+priv fn offer(p: Publisher, scope: Scope, valid: bool, bytes: u64, move command: Command,
+    control: bool = false, move port: Option<CommandPort> = .None) -> Admission {
+    let config = p.config
+    let (admitted, held) = std.sync.Mutex.with<Mailbox, (Admission, Option<std.sys.Waker>)>(p.queue, { mut box =>
+        let result = admission(box, config, scope, valid, bytes)
+        if result is .Queued(_) {
+            // Peer IDs, generation and references can all coincide at
+            // independent listeners. The owning publisher must also match.
+            let own = match command {
+                .Call { to, .. } => to.owner == box.owner,
+                .PublishFrom { sender, .. } => sender.owner == box.owner,
+                .Lease(change) => change.belongs(issuer(box.owner)),
+                .Profiles { owner, .. } => owner == box.owner,
+                .Info { to, .. } => to.owner == box.owner,
+                .Cast { to, .. } => to.owner == box.owner,
+                .Send { to, .. } => to.owner == box.owner,
+                .Reply { to, .. } => to.owner == box.owner,
+                _ => true,
+            }
+            if !own { result = .Invalid }
+            if p.lease_limits.entries == 0 && command is .Lease(_) { result = .Unavailable }
+            if !box.directed && (command is .PublishTo { .. } || command is .Destinations(_)) {
+                result = .Unavailable
+            }
+            if command is .PublishTo { remote, topic, .. } {
+                if !box.routes.allows(remote.node, topic) { result = .Unavailable }
+            }
+        }
+        if result is .Queued(_) && control && scope == .Cluster && !box.controls { result = .Unavailable }
+        let answer = port.is_some()
+        result = reserve(p, move port, result)
+        if result is .Queued(_) {
+            box.items.push_back(Item { bytes: bytes.to_u32(), answer, command })
+            box.stats.accepted += 1
+            box.stats.bytes += bytes
+            box.stats.pending += 1
+            box.stats.peak = std.num.max(box.stats.peak, box.stats.pending)
+        } else {
+            box.stats.rejected = box.stats.rejected.saturating_add(1)
+        }
+        if result is .Queued(_) && box.stats.pending == 1 && box.wake is .Some(wake) {
+            (result, .Some(wake.share()))
+        } else { (result, .None) }
+    })
+    signal(move held)
+    admitted
+}
+
+pub fn Publisher.broadcast(p: Publisher, scope: Scope, topic: str, move event: channels.Push,
+    except: Option<u64> = .None) -> Admission {
+    let (command, bytes, valid) = publication(scope, topic, move event, except)
+    offer(p, scope, valid, bytes, move command)
+}
+
+priv fn publication(scope: Scope, topic: str, move event: channels.Push, except: Option<u64>)
+    -> (Command, u64, bool) {
+    let valid = !topic.is_empty() && topic.len() <= 255 && event.application()
+    let bytes = event.size().saturating_add(topic.len())
+    let name = if valid { topic.clone() } else { "" }
+    (Command.Publish { scope, topic: name, except, event }, bytes, valid)
+}
+
+/// Use a current target to exclude exactly one membership from local
+/// delivery. The authorized producer chooses the public topic. The
+/// owner's generation and credentials never travel to cluster peers.
+pub fn Publisher.broadcast_from(p: Publisher, scope: Scope, sender: Target, topic: str,
+    move event: channels.Push) -> Admission {
+    let (command, bytes, valid) = attributed(p, scope, sender, topic, move event)
+    offer(p, scope, valid, bytes, move command)
+}
+
+priv fn attributed(p: Publisher, scope: Scope, sender: Target, topic: str, move event: channels.Push)
+    -> (Command, u64, bool) {
+    let m: view channels.Message = sender.message
+    let valid = !topic.is_empty() && topic.len() <= 255 && !m.topic.is_empty() && m.topic.len() <= 255 && event.application()
+    let bytes = event.size().saturating_add(topic.len()).saturating_add(m.topic.len())
+    if m.join_ref is .Some(tag) { bytes = bytes.saturating_add(tag.len()) }
+    let keep = valid && bytes <= p.config.bytes
+    let origin = Sender {
+        owner: sender.owner, peer: sender.peer, generation: m.generation,
+        topic: if keep { m.topic.clone() } else { "" },
+        join_ref: if keep { m.join_ref.clone() } else { .None },
+    }
+    let name = if keep { topic.clone() } else { "" }
+    (Command.PublishFrom { scope, sender: move origin, topic: name, event }, bytes, valid)
+}
+
+pub fn Publisher.push(p: Publisher, to: Target, move event: channels.Push) -> Admission {
+    let bytes = size(to).saturating_add(event.size())
+    offer(p, .Local, event.application(), bytes, .Send { to: to.clone(), event })
+}
+
+pub fn Publisher.reply(p: Publisher, to: Target, ok: bool, move payload: channels.Payload) -> Admission {
+    let valid = to.message.reply_ref.is_some() && payload.valid()
+    let bytes = size(to).saturating_add(payload.size())
+    offer(p, .Local, valid, bytes, .Reply { to: to.clone(), ok, payload })
+}
+
+/// Invoke an application handler on the local owner. The event is never
+/// routed through the client-facing message handler or the cluster.
+pub fn Publisher.info(p: Publisher, to: Target, move event: channels.Push) -> Admission {
+    let bytes = size(to).saturating_add(event.size())
+    offer(p, .Local, event.application(), bytes, .Info { to: to.clone(), event })
+}
+
+/// Notify all current local memberships in a private server-selected
+/// info group. The owner resolves membership when processing this item.
+pub fn Publisher.notify(p: Publisher, group: str, move event: channels.Push) -> Admission {
+    let valid = !group.is_empty() && group.len() <= 255 && event.application()
+    let bytes = group.len().saturating_add(event.size())
+    let name = if valid { group.clone() } else { "" }
+    offer(p, .Local, valid, bytes, .Notify { group: name, event })
+}
+
+/// A one-way request on this listener's ordinary bounded publisher queue.
+pub fn Publisher.cast(p: Publisher, to: Target, move event: channels.Push) -> Admission {
+    let bytes = size(to).saturating_add(event.size())
+    offer(p, .Local, event.application(), bytes, .Cast { to: to.clone(), event })
+}
+
+/// Disconnect the sessions identified by a public group. Cluster scope
+/// also requires an explicitly enabled, authenticated control channel.
+pub fn Publisher.disconnect(p: Publisher, scope: Scope, group: str) -> Admission {
+    let valid = !group.is_empty() && group.len() <= 255
+    let name = if valid { group.clone() } else { "" }
+    offer(p, scope, valid, group.len(), .Disconnect { scope, group: name }, true)
+}

@@ -1,0 +1,156 @@
+namespace routes
+
+test "a component list preserves root, trailing slash and wildcard boundaries in local and HTTP requests" {
+    assert segment_path([], .Decoded)? == "/"
+    assert segment_path([], .Encoded, 1)? == "/"
+    assert segment_path(["books", ""], .Decoded)? == "/books/"
+    let pages = matcher(link_table())?
+    let path = segment_path(["assets", "été", "a+b", "%2F", "what?#here", ""], .Decoded)?
+    assert path == "/assets/%C3%A9t%C3%A9/a%2Bb/%252F/what%3F%23here/"
+    let .Matched(hit) = pages.route_info(.Head, path) else { return assert false }
+    assert hit.method == .Head && hit.route.method == .Get && hit.route.id == 3
+    assert hit.segments("file")? == ["été", "a+b", "%2F", "what?#here", ""]
+    assert hit.captures<AssetSegments>()?.file == hit.segments("file")?
+    let empty = segment_path(["assets", ""], .Decoded)?
+    let .Matched(root) = pages.route_info(.Get, empty) else { return assert false }
+    assert root.segments("file")?.is_empty()
+    provide { WildcardCapture(links(link_table())?) } {
+        let response = http.call(.Get, path)
+        assert response.status == 200
+        assert std.bytes.to_str(response.body.as_bytes())? == std.json.encode(hit.segments("file")?)
+    }
+}
+
+test "encoded components keep percent case, plus and byte captures while the route controls escaped slashes" {
+    let alias = matcher([Route {
+        id: 15, method: .Get, pattern: "/alias/{name}", handler: "alias", encoding: .Encoded,
+    }])?
+    let urls = links(alias.declarations())?
+    let path = segment_path(["alias", "a%2fb+%2520"], .Encoded)?
+    assert path == "/alias/a%2fb+%2520"
+    assert segment_path(["alias", "a/b+%20"], .Decoded)? == "/alias/a%2Fb%2B%2520"
+    let .Matched(hit) = alias.route_info(.Get, path) else { return assert false }
+    assert hit.capture<str>("name")? == "a/b+%20"
+    let checked = urls.from_segments(15, ["alias", "a%2fb+%2520"], .Encoded)?
+    assert checked.path() == path
+    let raw = segment_path(["alias", "%FF"], .Encoded)?
+    let .Matched(bytes) = alias.route_info(.Get, raw) else { return assert false }
+    assert (bytes.field("name") ?? fail std.NotFound {}).encoded == "%FF"
+    assert (try bytes.capture<str>("name")) is .Err(.InvalidParam { id: 15, name: "name" })
+    let pages = matcher(link_table())?
+    let strict = segment_path(["books", "a/b"], .Decoded)?
+    assert pages.route_info(.Get, strict) is .BadTarget
+    let tail = segment_path(["assets", "a%2fb"], .Encoded)?
+    assert pages.route_info(.Get, tail) is .BadTarget
+}
+
+test "component lookup retains host metadata, declared pipelines and method selection" {
+    let table = link_table()
+    table[0].pipelines.push("reader")
+    let sites = hosts([Host { pattern: "books.example.org", aliases: ["*.reader.test"], table }])?
+    let path = segment_path(["books", "42"], .Decoded)?
+    let .Matched(hit) = sites.route_info("private.reader.test:8443", .Get, path)? else { return assert false }
+    assert hit.host_pattern == "*.reader.test" && hit.route.pipelines == ["reader"]
+    assert hit.route.id == 90 && hit.capture<u64>("id")? == 42
+    let .WrongMethod { allow } = sites.route_info("books.example.org", .Post, path)? else { return assert false }
+    assert allow == "GET, HEAD"
+    let pick = segment_path(["books", "featured"], .Encoded)?
+    let .Matched(chosen) = sites.route_info("books.example.org", .Head, pick)? else { return assert false }
+    assert chosen.route.id == 7 && chosen.len() == 0
+    assert (try sites.route_info("private.reader.test", .Get, path, .Some(b"books.example.org")))
+        is .Err(HostError { status: 421 })
+}
+
+test "verified component links check the declaration before publishing through a parent" {
+    let pages = links(link_table())?
+    let shadow = try {
+        let _ = pages.from_segments(90, ["books", "featured"], .Decoded)?
+        false
+    } catch { LinkError.Shadowed { id: 90, by: 7 } => true, err => fail err }
+    assert shadow
+    let bad = try {
+        let _ = pages.from_segments(90, ["books", "x%2Fy"], .Encoded)?
+        false
+    } catch { LinkError.Unroutable { id: 90 } => true, err => fail err }
+    assert bad
+    let parent = links(Scope { prefix: "/org/{tenant}" }.forward(Forward {
+        first_id: 20, path: "/library", handler: "guide", methods: [.Get],
+    })?)?
+    let child = pages.from_segments(3, ["assets", "a%2bb", "page%3f%23"], .Encoded)?
+    let mounted = parent.forward(20, [("tenant", "A+B")], move child)?
+    let base = Base.parse("https://books.example.org/reader")?
+    let url = mounted.path([("tag", "a/b"), ("tag", "A&B")], "part 1", .Url(base))
+    assert url == "https://books.example.org/reader/org/A%2BB/library/assets/a%2bb/page%3f%23?tag=a%2Fb&tag=A%26B#part%201"
+}
+
+test "component syntax errors identify the offending entry without retaining caller bytes" {
+    assert (try segment_path([""], .Decoded)) == .Err(.Empty { index: 0 })
+    assert (try segment_path(["", "host"], .Encoded)) == .Err(.Empty { index: 0 })
+    assert (try segment_path(["a", "", "b"], .Decoded)) == .Err(.Empty { index: 1 })
+    assert (try segment_path(["a", "b", "", ""], .Encoded)) == .Err(.Empty { index: 2 })
+    for bad in [".", "..", "%2E", "%2e.", ".%2e", "a%2f..", "%2E%2e%2Fb"] {
+        assert (try segment_path(["x", bad.clone()], .Encoded)) == .Err(.Dot { index: 1 })
+    }
+    for bad in [".", "..", "a/../b", "./x", "x/."] {
+        assert (try segment_path(["x", bad.clone()], .Decoded)) == .Err(.Dot { index: 1 })
+    }
+    for bad in ["/", "a/b", "a%5Cb", "%2f", "a%2F", "a%2f%2Fb"] {
+        assert (try segment_path(["x", bad.clone()], .Encoded)) == .Err(.Separator { index: 1 })
+    }
+    for bad in ["/x", "x/", "x//y", "a\\b"] {
+        assert (try segment_path(["x", bad.clone()], .Decoded)) == .Err(.Separator { index: 1 })
+    }
+    for bad in ["?", "#", "x?y", "x#frag", "%", "a%b", "%GG", "%fx", "[x]", "{id}", "a b", "é"] {
+        assert (try segment_path(["x", bad.clone()], .Encoded)) == .Err(.InvalidEncoding { index: 1 })
+    }
+    for bad in ["%00", "%0a", "%1F", "x%7f"] {
+        assert (try segment_path(["x", bad.clone()], .Encoded)) == .Err(.Control { index: 1 })
+    }
+    assert (try segment_path(["x", "a\nb"], .Decoded)) == .Err(.Control { index: 1 })
+    assert segment_path(["x", "%2E%2E", "a%2fb"], .Decoded)? == "/x/%252E%252E/a%252fb"
+}
+
+test "component budgets count every escaped byte and failed reuse clears the prior path" {
+    let value = std.text.repeat("é", 32)
+    let path = "previous"
+    segment_path_into(mut path, ["x", value.clone()], .Decoded, 195)?
+    assert path.len() == 195 && path.starts_with("/x/%C3%A9") && path.ends_with("%C3%A9")
+    assert (try segment_path_into(mut path, ["x", value.clone()], .Decoded, 194)) is .Err(.TooLong { index: 1 })
+    assert path.is_empty()
+    segment_path_into(mut path, ["a", "b%20c"], .Encoded, 8)?
+    assert path == "/a/b%20c"
+    assert (try segment_path_into(mut path, ["a", "%Q1"], .Encoded)) is .Err(.InvalidEncoding { index: 1 })
+    assert path.is_empty()
+    assert (try segment_path([], .Decoded, 0)) == .Err(.TooLong { index: 0 })
+    assert (try segment_path(["books", ""], .Encoded, 6)) == .Err(.TooLong { index: 1 })
+    assert segment_path(["books", ""], .Encoded, 7)? == "/books/"
+    assert segment_path(["AZaz09-._~"], .Decoded, 11)? == "/AZaz09-._~"
+    assert segment_path(["*!+:"], .Decoded, 13)? == "/%2A%21%2B%3A"
+}
+
+test "all escaped octets preserve boundaries and decoded Latin-1 characters use exact byte limits" {
+    let digits = "0123456789abcdef"
+    for i in 0u64..256u64 {
+        let hi = i / 16
+        let lo = i % 16
+        let wire = "a%"
+        wire.push(digits[hi..hi + 1])
+        wire.push(digits[lo..lo + 1])
+        wire.push("b")
+        if i < 32 || i == 127 {
+            assert (try segment_path(["x", wire.clone()], .Encoded)) == .Err(.Control { index: 1 })
+            continue
+        }
+        if i.to_u8() == '\\' {
+            assert (try segment_path(["x", wire.clone()], .Encoded)) == .Err(.Separator { index: 1 })
+            continue
+        }
+        assert segment_path(["x", wire.clone()], .Encoded, 8)? == "/x/$wire"
+        let decoded = "a${std.text.from_scalar(i.to_u32())}b"
+        let expected = "/x/"
+        std.url.encode_component(mut expected, decoded)
+        let size = expected.len().to_u32()
+        assert segment_path(["x", decoded.clone()], .Decoded, size)? == expected
+        assert (try segment_path(["x", decoded.clone()], .Decoded, size - 1)) is .Err(.TooLong { index: 1 })
+    }
+}

@@ -1,0 +1,82 @@
+namespace session_chat
+
+@derive(std.Json)
+priv struct Browser {
+    csrf: str
+    subject: Option<str>
+    query: bool
+}
+
+priv fn details(s: session.Session, subject: Option<str>, proof: socket_session.Proof) -> http.Response {
+    http.Response.json(200, Browser { csrf: s.csrf(), subject: subject.clone(), query: proof == .Query })
+}
+
+/// This example generates a fresh guest and never accepts a caller's
+/// address or subject. It consumes the synthetic sign-in link internally.
+/// Applications with named accounts must use real out-of-band delivery.
+priv fn create_guest(time: u64) -> auth.Grant needs { auth.Accounts, std.sys.Random } fails { auth.Error } {
+    let bytes = std.sys.Random.bytes(16) ?? fail auth.Error.RandomUnavailable
+    let prefix = std.enc.base64_str(bytes, .UrlNoPad)
+    let delivery = auth.Accounts.request("guest-$prefix@example.test", time, true)? ?? fail auth.Error.Capacity
+    auth.Accounts.consume(delivery.token, time)?
+}
+
+priv fn session_request(app: Settings, req: http.Request) -> http.Response
+    needs { auth.Accounts, std.sys.Random, std.sys.Clock } fails { session.Error } {
+    let time = now() ?? fail session.Error.Unavailable
+    let state = session.load(req, app.browser, app.keys, time)?
+    if req.method() == .Post && req.header("Origin") != app.browser.origin { fail session.Error.Forbidden }
+    state.protect(app.browser, req)?
+    let token = state.get("account_token")
+    if req.route_id == 7 {
+        if token is .Some(current) { let _ = auth.Accounts.logout(current) ?? fail session.Error.Unavailable }
+        state.discard()
+        return state.commit(app.browser, app.keys, time, http.Response.no_content())?
+    }
+    let subject: Option<str> = .None
+    if token is .Some(current) {
+        let actor = auth.Accounts.resume(current, time) ?? fail session.Error.Forbidden
+        subject = .Some(actor.user.subject.clone())
+    }
+    if req.route_id == 6 {
+        if subject.is_some() { return http.Response.status(409) }
+        state.reset()?
+        let grant = create_guest(time) ?? fail session.Error.Unavailable
+        state.put("account_token", grant.token.clone())
+        subject = .Some(grant.scope.user.subject.clone())
+    }
+    let response = details(state, subject, app.proof)
+    state.commit(app.browser, app.keys, time, move response)?
+}
+
+priv layer Pages(app: Settings, client: Client): socket.Requests
+    needs { auth.Accounts, std.sys.Random, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", 1)?
+        b.add(.Get, "/", 2)?
+        b.add(.Get, "/phoenix.js", 3)?
+        b.add(.Get, "/guest.js", 4)?
+        b.add(.Get, "/session", 5)?
+        b.add(.Post, "/session/start", 6)?
+        b.add(.Post, "/session/end", 7)?
+    }
+    fn reply(req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(response) { return move response }
+        if req.route_id == 1 { return http.Response.text(200, "ok") }
+        if req.route_id == 2 {
+            return http.Response.text(200, client.home.clone())
+                .with_header("Content-Type", "text/html; charset=utf-8")
+                .with_header("Referrer-Policy", "no-referrer")
+        }
+        if req.route_id == 3 || req.route_id == 4 {
+            let script = if req.route_id == 3 { client.phoenix.clone() } else { client.script.clone() }
+            return http.Response.text(200, move script).with_header("Content-Type", "text/javascript; charset=utf-8")
+        }
+        try { session_request(app, req)? } catch {
+            session.Error.Forbidden => http.Response.status(403),
+            session.Error.Configuration => http.Response.status(500),
+            session.Error.TooLarge => http.Response.status(413),
+            session.Error.Unavailable => http.Response.status(503),
+        }
+    }
+}

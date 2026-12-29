@@ -1,0 +1,224 @@
+namespace phxview
+
+priv fn counter_fields(value: u64) -> pulse.Rendered fails { html.Error } {
+    let label = "A & <B> \" 🐦"
+    let suffix = "visits"
+    pulse.rendered"<p title=\"$label\">$value <span>$suffix</span></p>"?
+}
+
+priv fn field_page() -> pulse.Session<u64> fails { html.Error, pulse.Error } {
+    pulse.Session.mount<u64>(1, { state =>
+        let frame = pulse.Frame.new()
+        frame.add_rendered("visits", counter_fields(state)?)?
+        frame.add("other", html.strict"<button>Save</button>"?)?
+        frame
+    })?
+}
+
+priv fn count_one(mut session: pulse.Session<u64>) -> pulse.Patch fails { html.Error, pulse.Error } {
+    let version = session.version()
+    session.dispatch_region(version, "visits", { old =>
+        pulse.Component.rendered<u64>(old + 1, { n => counter_fields(n)? })?
+    })?
+}
+
+test "a direct LiveView diff sends only the changed escaped field and replays into the sealed body" {
+    let page = field_page()?
+    let wire = Projection.mount("desk", page)?
+    let mapped = wire.clone()
+    let browser = TestClient.new("desk")?
+    assert wire.layout_bytes() == counter_fields(1)?.html().as_str().len() && wire.layout_slots() == 3
+    let rendered = wire.join(page)?
+    assert wire.encode_join(page)? == rendered.encode()
+    let _ = browser.accept(channels.Join { accept: true, response: wire.join_payload(page)? })?
+    let one = browser.markup("visits") ?? fail Error.UnknownTarget
+    assert one == counter_fields(1)?.html().as_str()
+    let controls = browser.markup("other") ?? fail Error.UnknownTarget
+    assert controls == "<button>Save</button>"
+    let patch = count_one(mut page)?
+    let forged = patch.clone()
+    forged.changes.write[0].markup = "wrong"
+    assert (try wire.encode_reply(page, forged)) is .Err(.OutOfSync)
+    assert wire.version() == 0 && wire.layout_slots() == 3
+    let direct = wire.clone()
+    let reply = mapped.reply(page, patch)?
+    assert reply.encode() == r#"{"diff":{"c":{"1":{"2":{"1":"2"}}}}}"#
+    assert direct.encode_reply(page, patch)? == reply.encode()
+    let _ = browser.reply(wire.reply_payload(page, patch)?)?
+    let two = browser.markup("visits") ?? fail Error.UnknownTarget
+    assert two == counter_fields(2)?.html().as_str()
+    let update = count_one(mut page)?
+    let _ = browser.push(wire.push(page, update)?)?
+    let three = browser.markup("visits") ?? fail Error.UnknownTarget
+    assert three == counter_fields(3)?.html().as_str()
+    assert wire.encode_join(page)? == wire.join(page)?.encode()
+}
+
+test "changing statics, switching to an ordinary region and reintroducing slots each send a full body" {
+    let page = field_page()?
+    let wire = Projection.mount("desk", page)?
+    let browser = TestClient.new("desk")?
+    browser.mount(wire.join(page)?.get("rendered")?)?
+    let changed = page.dispatch_region(0, "visits", { _ =>
+        pulse.Component.rendered<u64>(2, { n => pulse.rendered"<h2>$n</h2>"? })?
+    })?
+    let editable = wire.clone()
+    let expected = editable.reply(page, changed)?
+    assert expected.encode() == r#"{"diff":{"c":{"1":{"2":{"s":["<h2>","</h2>"],"0":"2"}}}}}"#
+    assert wire.encode_reply(page, changed)? == expected.encode()
+    browser.apply(expected.get("diff")?)?
+    let plain = page.dispatch_region(1, "visits", { _ =>
+        pulse.Component.render<u64>(3, { n => html.strict"<p>$n</p>"? })?
+    })?
+    let _ = browser.reply(wire.reply_payload(page, plain)?)?
+    assert wire.layout_slots() == 0 && wire.layout_bytes() == 0
+    let flat = browser.markup("visits") ?? fail Error.UnknownTarget
+    assert flat == "<p>3</p>"
+    let added = count_one(mut page)?
+    let _ = browser.reply(wire.reply_payload(page, added)?)?
+    let after = browser.markup("visits") ?? fail Error.UnknownTarget
+    assert after == counter_fields(4)?.html().as_str() && wire.layout_slots() == 3
+}
+
+test "a reordered component retains its last transmitted split and releases it on removal" {
+    let page = field_page()?
+    let wire = Projection.mount("desk", page)?
+    let browser = TestClient.new("desk")?
+    browser.mount(wire.join(page)?.get("rendered")?)?
+    // The application supplied identical HTML through a different renderer.
+    // A layout-only reply must preserve the original client-side statics.
+    let moved = page.dispatch(0, { old =>
+        pulse.Transition.render<u64>(old, { n =>
+            let frame = pulse.Frame.new()
+            frame.add("other", html.strict"<button>Save</button>"?)?
+            let original = counter_fields(n)?
+            frame.add("visits", original.html().to_owned())?
+            frame
+        })?
+    })?
+    assert moved.changes.write.is_empty()
+    let _ = browser.reply(wire.reply_payload(page, moved)?)?
+    assert browser.keys()[1] == "visits" && wire.layout_slots() == 3
+    let edit = count_one(mut page)?
+    let direct = wire.clone()
+    assert direct.encode_reply(page, edit)? == r#"{"diff":{"c":{"1":{"2":{"1":"2"}}}}}"#
+    let _ = browser.reply(wire.reply_payload(page, edit)?)?
+    let removed = page.dispatch(2, { n =>
+        pulse.Transition.render<u64>(n, { _ => pulse.Frame.new() })
+    })?
+    let _ = browser.reply(wire.reply_payload(page, removed)?)?
+    assert browser.keys().is_empty() && wire.layout_slots() == 0 && wire.layout_bytes() == 0
+}
+
+test "failed partial field edits cannot corrupt a retained test-client template" {
+    let page = field_page()?
+    let wire = Projection.mount("desk", page)?
+    let browser = TestClient.new("desk")?
+    browser.mount(wire.join(page)?.get("rendered")?)?
+    let bad: Vec<str> = [
+        r#"{"c":{"1":{"2":{"s":["<p>","</p>"]}}}}"#,
+        r#"{"c":{"1":{"2":{"0":"changed","5":"unknown"}}}}"#,
+        r#"{"c":{"1":{"2":{"1":42}}}}"#,
+    ]
+    for raw in bad {
+        let diff = std.json.Value.parse(raw)?
+        assert (try browser.apply(diff)) is .Err(.InvalidMessage)
+        let before = browser.markup("visits") ?? fail Error.UnknownTarget
+        assert before == counter_fields(1)?.html().as_str()
+    }
+    let update = count_one(mut page)?
+    let _ = browser.reply(wire.reply_payload(page, update)?)?
+    let after = browser.markup("visits") ?? fail Error.UnknownTarget
+    assert after == counter_fields(2)?.html().as_str()
+}
+
+test "sibling aliases reuse one complete template, own distinct keys and update independently" {
+    let page = pulse.Session.mount<u64>(1, { n =>
+        let frame = pulse.Frame.new()
+        frame.add_rendered("first", counter_fields(n)?)?
+        frame.add_rendered("second", counter_fields(n + 1)?)?
+        frame.add_rendered("third", counter_fields(n)?)?
+        frame
+    })?
+    let wire = Projection.mount("desk", page)?
+    let join = wire.join(page)?
+    assert join.encode() == wire.encode_join(page)?
+    let cells = join.get("rendered")?.get("c")?
+    let second = cells.get("2")?
+    assert second.get("s")?.as_u64() == .Some(1)
+    assert second.get("2")?.encode() == r#"{"1":"2"}"#
+    assert cells.get("3")?.get("2")?.encode() == "{}"
+    let browser = TestClient.new("desk")?
+    let _ = browser.accept(channels.Join { accept: true, response: wire.join_payload(page)? })?
+    let patch = page.dispatch_region(0, "first", { n =>
+        pulse.Component.rendered<u64>(n + 10, { m => counter_fields(m)? })?
+    })?
+    let _ = browser.reply(wire.reply_payload(page, patch)?)?
+    let first = browser.markup("first") ?? fail Error.UnknownTarget
+    let middle = browser.markup("second") ?? fail Error.UnknownTarget
+    let third = browser.markup("third") ?? fail Error.UnknownTarget
+    assert first == counter_fields(11)?.html().as_str()
+    assert middle == counter_fields(2)?.html().as_str()
+    assert third == counter_fields(1)?.html().as_str()
+}
+
+priv fn sixty_four(text: str) -> pulse.Rendered fails { html.Error } {
+    let body = ""
+    let literals = ""
+    let cuts: Vec<u64> = []
+    for i in 0..64 {
+        if i != 0 {
+            body.push("|")
+            literals.push("|")
+        }
+        cuts.push(literals.len())
+        if i == 63 { body.push(text) } else { body.push("x") }
+    }
+    pulse.Rendered.split(html.strict"$body"?, literals, cuts)
+}
+
+test "the final bit in the 64-field selection carries only its escaped substitution" {
+    let page = pulse.Session.mount<str>("start", { value =>
+        let frame = pulse.Frame.new()
+        frame.add_rendered("many", sixty_four(value)?)?
+        frame
+    })?
+    let wire = Projection.mount("desk", page)?
+    assert wire.layout_slots() == 64
+    let client = TestClient.new("desk")?
+    let _ = client.accept(channels.Join { accept: true, response: wire.join_payload(page)? })?
+    let patch = page.dispatch_region(0, "many", { _ =>
+        pulse.Component.rendered<str>("end & fin", { text => sixty_four(text)? })?
+    })?
+    let reference = wire.clone()
+    assert reference.encode_reply(page, patch)? == r#"{"diff":{"c":{"1":{"2":{"63":"end &amp; fin"}}}}}"#
+    let _ = client.reply(wire.reply_payload(page, patch)?)?
+    let final_body = client.markup("many") ?? fail Error.InvalidMessage
+    assert final_body == sixty_four("end & fin")?.html().as_str()
+}
+
+test "shrinking a long field releases its previous buffer, including after small edits" {
+    let text = ""
+    for _ in 0..512 { text.push("draft & ") }
+    let page = pulse.Session.mount<str>(move text, { draft =>
+        let frame = pulse.Frame.new()
+        frame.add_rendered("draft", pulse.rendered"<p>$draft</p>"?)?
+        frame
+    })?
+    let wire = Projection.mount("desk", page)?
+    assert wire.layout_bytes() > 4096
+    let smaller = page.dispatch_region(0, "draft", { _ =>
+        pulse.Component.rendered<str>("saved", { value => pulse.rendered"<p>$value</p>"? })?
+    })?
+    let _ = wire.encode_reply(page, smaller)?
+    let retained = wire.layouts.get_view_str("draft") ?? fail Error.UnknownTarget
+    assert retained.body == "<p>saved</p>" && retained.budget <= retained.body.len() + 64
+    for i in 1..15 {
+        let patch = page.dispatch_region(i, "draft", { _ =>
+            pulse.Component.rendered<str>("copy-$i", { value => pulse.rendered"<p>$value</p>"? })?
+        })?
+        let _ = wire.encode_reply(page, patch)?
+        let body = wire.layouts.get_view_str("draft") ?? fail Error.UnknownTarget
+        assert body.body == "<p>copy-$i</p>" && body.budget <= body.body.len() + 64
+    }
+}

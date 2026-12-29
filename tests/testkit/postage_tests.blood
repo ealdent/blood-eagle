@@ -1,0 +1,225 @@
+namespace postage
+
+test "post a typed parcel through the same worker and follow the browser to its inline quote" {
+    let (declarations, tariffs) = rates(table()?)?
+    let site = provide { std.sys.Host } { catalog(declarations)? }
+    defer site.keys.wipe()
+    let selected = endpointtest.Errors.new()
+    defer selected.release()
+    provide { std.sys.Host, Postage(site), Pricing(tariffs, site.share), endpointtest.Record(selected),
+              endpoint.Silent, endpoint.SharedSite(move declarations),
+              endpoint.Inline, Version, QuoteWorker(site), Processing, endpointtest.Dispatch } {
+        let client = testkit.Client.with_config(framing(), "127.0.0.1:4086", false)?
+        let blocked = client.post_json<Parcel>("/parcels", Parcel { units: 5 })?
+        assert blocked.status == 412 && blocked.header("Vary") == .Some("X-Quote-Version")
+        assert !blocked.has_header("Cache-Control") && !blocked.has_header("X-Request-Id")
+        assert (try selected.completion(blocked)) is .Err(.NoEvent)
+
+        let version = http.TestReq.get("/quote").header("X-Quote-Version", "1")
+        let too_large = client.send_and_recycle(http.TestReq.post("/parcels").header("X-Quote-Version", "1")
+            .body_text("1234567890123456789012345678901234567890123456789"), ["X-Quote-Version"])?
+        assert too_large.status == 413 && !too_large.has_header("Vary") && !too_large.has_header("X-Request-Id")
+        assert (try selected.completion(too_large)) is .Err(.NoEvent)
+
+        let invalid = client.send_and_recycle(http.TestReq.post("/parcels").header("X-Quote-Version", "1")
+            .json<Parcel>(Parcel { units: 0 }), ["X-Quote-Version"])?
+        assert invalid.status == 422 && invalid.header("Cache-Control") == .Some("no-store")
+        let first = selected.completion(invalid)?
+        assert first.request_id == 1 && first.route_id == .Some(7) && first.method == .Post
+        assert client.get("/quote")?.status == 412
+        let placed = client.send_and_recycle(http.TestReq.post("/parcels").header("X-Quote-Version", "1")
+            .json<Parcel>(Parcel { units: 5 }), ["X-Quote-Version"])?
+        assert testkit.redirected_to(placed, 303)? == "/quote"
+        assert placed.header("X-Request-Id") == .Some("2") && placed.header("Cache-Control") == .Some("no-store")
+        assert placed.header("Vary") == .Some("X-Quote-Version")
+        assert selected.completion(placed)?.route_id == .Some(7)
+        assert client.cookie("units").is_none() && client.cookie("units", "/quote") == .Some("5")
+
+        let shown = client.follow(placed)?
+        assert testkit.json<Estimate>(shown, 200)? == (Estimate { cents: 260 })
+        assert shown.header("X-Request-Id") == .Some("3") && !shown.has_header("Cache-Control")
+        assert shown.header("Vary") == .Some("X-Quote-Version")
+        assert selected.completion(shown)?.route_id == .Some(9)
+        // A port change keeps the path cookie, but drops recycled headers.
+        client.change_origin("127.0.0.1:80", false)?
+        assert client.get("/quote")?.status == 412
+        let next = client.send_and_recycle(http.TestReq.get("/quote").header("X-Quote-Version", "1"),
+            ["X-Quote-Version"])?
+        assert testkit.json<Estimate>(next, 200)? == (Estimate { cents: 260 })
+        client.change_origin("127.0.0.1", false)?
+        assert testkit.json<Estimate>(client.get("/quote")?, 200)? == (Estimate { cents: 260 })
+
+        let guest = testkit.Client.with_config(framing())?
+        assert guest.send(move version)?.status == 404
+    }
+}
+
+@derive(http.Query)
+priv struct Shipping { service: str }
+
+test "nested label fields and typed service queries remain independent on the worker" {
+    let (declarations, tariffs) = rates(table()?)?
+    let site = provide { std.sys.Host } { catalog(declarations)? }
+    defer site.keys.wipe()
+    provide { std.sys.Host, Postage(site), Pricing(tariffs, site.share), endpoint.Silent, endpoint.SharedSite(move declarations),
+              endpoint.Inline, Version, QuoteWorker(site), Processing, endpointtest.Dispatch } {
+        let client = testkit.Client.with_config(framing())?
+        let filters = endpointtest.Fields.typed<Shipping>(Shipping { service: "next day + evening" })
+        let source = std.json.decode<std.json.Value>(
+            r#"{"service":"ignored","label":{"name":"A & B / café","tags":["z","a#b","z"]}}"#)?
+        let body = endpointtest.Fields.nested(source)?
+        let request = endpointtest.form(.Patch, "/labels?label[name]=ignored", body, filters)?
+        let result = client.send_and_recycle(request.header("X-Quote-Version", "1"), ["X-Quote-Version"])?
+        assert result.header("Cache-Control") == .Some("no-store")
+        let preview = testkit.json<Preview>(result, 200)?
+        assert preview.service == "next day + evening"
+        assert preview.label.name == "A & B / café" && preview.label.tags == ["z", "a#b", "z"]
+        assert client.send(endpointtest.query(.Patch, "/labels?service=b", body)?)?.status == 422
+        assert client.send(endpointtest.form(.Patch, "/labels", body)?)?.status == 422
+    }
+}
+
+test "validate a public redirect under the expected shop and follow the exact local request" {
+    let (declarations, tariffs) = rates(table()?)?
+    let site = provide { std.sys.Host } { catalog(declarations)? }
+    defer site.keys.wipe()
+    let selected = endpointtest.Errors.new()
+    defer selected.release()
+    provide { std.sys.Host, Postage(site), Pricing(tariffs, site.share), endpointtest.Record(selected),
+              endpoint.Silent, endpoint.SharedSite(move declarations),
+              endpoint.Inline, Version, QuoteWorker(site), Processing, endpointtest.Dispatch } {
+        let client = testkit.Client.with_config(framing())?
+        let receipt = client.send_and_recycle(http.TestReq.post("/parcels").header("X-Quote-Version", "1")
+            .header("X-Publish", "1").json<Parcel>(Parcel { units: 7 }), ["X-Quote-Version"])?
+        assert selected.completion(receipt)?.route_id == .Some(7)
+        let location = testkit.redirected_to(receipt, 303)?
+        assert !receipt.has_header("Set-Cookie")
+        assert (try client.follow(receipt)) is .Err(.InvalidTarget)
+        assert (try client.redirect_target(receipt, 303)) is .Err(.InvalidTarget)
+        let outside = testkit.Client.with_config(framing(), "postage.example:8443")?
+        let published = outside.redirect_target(receipt, 303)?
+
+        let shop = site.shops.bind_mount(20, [("shop", "A+B")])?
+        let root = routes.Script.root()
+        let script = root.enter(shop)
+        let hit = site.pages.published(.Get, location, 13, .Url(site.base), script)?
+        assert hit.info.captures<QuotePath>()? == (QuotePath { units: 7 })
+        assert hit.query() == .Some("tag=app&tag=m%20%23")
+        assert hit.local_target() == "/quotes/7?tag=app&tag=m%20%23"
+        assert hit.request_target() == "/shops/A%2BB/quotes/7?tag=app&tag=m%20%23"
+        let local = hit.request_target()
+        assert published == "/edge$local"
+        let shown = client.get(local)?
+        assert testkit.json<Estimate>(shown, 200)? == (Estimate { cents: 284 })
+        assert shown.header("Cache-Control") == .Some("no-store")
+        assert shown.header("X-Request-Id") == .Some("2")
+        // The parent endpoint ran its forwarding route. The public
+        // URL check above independently matched the inner quote action.
+        assert selected.completion(shown)?.route_id == .Some(21)
+        assert hit.info.route.id == 13
+        let other = site.shops.bind_mount(20, [("shop", "elsewhere")])?
+        let elsewhere = root.enter(other)
+        assert (try site.pages.published(.Get, location, 13, .Url(site.base), elsewhere)).is_err()
+        let refused = selected.completion(client.get("/shops/elsewhere/quotes/7")?)?
+        assert refused.route_id == .Some(21) && refused.status == 404 && refused.failure.is_none()
+    }
+}
+
+test "a nested form and file reach the same worker without flattening or double encoding" {
+    let (declarations, tariffs) = rates(table()?)?
+    let site = provide { std.sys.Host } { catalog(declarations)? }
+    defer site.keys.wipe()
+    provide { std.sys.Host, Postage(site), Pricing(tariffs, site.share), endpoint.Silent, endpoint.SharedSite(move declarations),
+              endpoint.Inline, Version, QuoteWorker(site), Processing, endpointtest.Dispatch } {
+        let client = testkit.Client.with_config(framing())?
+        let selected = endpointtest.Fields.typed<Shipping>(Shipping { service: "A + B" })
+        let target = selected.target("/proof")?
+        let source = std.json.decode<std.json.Value>(
+            r#"{"label":{"name":"20% + & café","tags":["z","a#b","z"]},"proof":"value"}"#)?
+        let fields = endpointtest.Fields.nested(source)?
+        let form = testkit.Multipart.new(512, "m")?
+        form.encoded_fields(fields.as_str())?
+        form.file("proof", "postage.bin", b"\x00proof\r\n\xff")?
+        let request = form.request(.Put, target)
+        let result = client.send_and_recycle(request.header("X-Quote-Version", "1"), ["X-Quote-Version"])?
+        let checked = testkit.json<Proof>(result, 200)?
+        assert checked.preview.service == "A + B" && checked.bytes == 9
+        assert checked.preview.label.name == "20% + & café"
+        assert checked.preview.label.tags == ["z", "a#b", "z"]
+        assert result.header("Cache-Control") == .Some("no-store")
+        let missing = testkit.Multipart.new(512, "m")?
+        missing.encoded_fields(fields.as_str())?
+        assert client.send(missing.request(.Put, target))?.status == 422
+    }
+}
+
+test "scope and action pricing reach the same middleware before a successful or halted request" {
+    let (declarations, tariffs) = rates(table()?)?
+    let site = provide { std.sys.Host } { catalog(declarations)? }
+    defer site.keys.wipe()
+    let selected = endpointtest.Errors.new()
+    defer selected.release()
+    provide { std.sys.Host, Postage(site), Pricing(tariffs, site.share), endpointtest.Record(selected),
+              endpoint.Silent, endpoint.SharedSite(move declarations),
+              endpoint.Inline, Version, QuoteWorker(site), Processing, endpointtest.Dispatch } {
+        let client = testkit.Client.with_config(framing())?
+        let sample = client.send_and_recycle(http.TestReq.get("/rates/air/sample/3?max_units=10")
+            .header("X-Quote-Version", "1").header("Max-Units", "10"), ["X-Quote-Version"], .Completed)?
+        assert sample.header("X-Rate-Zone") == .Some("air")
+        assert selected.error_sent(sample, .Rejected(422))?.is_empty()
+        let cases: Vec<(str, str, u32, u64)> = [
+            ("/rates/air/full/3", "air", 32, 620),
+            ("/rates/air/sample/2", "air", 33, 90),
+            ("/rates/ground/full/3?per_unit=0", "ground", 31, 236),
+            ("/rates/air/sample/2", "air", 33, 90),
+            ("/rates/air/full/3", "air", 32, 620),
+        ]
+        for (target, zone, id, cents) in cases {
+            let priced = client.get(target)?
+            assert testkit.json<Estimate>(priced, 200)? == (Estimate { cents })
+            assert priced.header("X-Rate-Zone") == .Some(zone)
+            assert priced.header("Cache-Control") == .Some("no-store")
+            let event = selected.completion(priced)?
+            assert event.route_id == .Some(id) && event.failure.is_none()
+        }
+        let bad = client.get("/rates/ground/full/none")?
+        assert selected.error_sent(bad, .Rejected(422))?.is_empty()
+        assert bad.header("X-Rate-Zone") == .Some("ground")
+        let miss = client.get("/rates/ground/sample/1")?
+        assert !miss.has_header("X-Rate-Zone")
+        assert selected.completion(miss)?.failure == .Some(.Routing(404))
+    }
+}
+
+// As in the application, select by the matched ID. This probe sees the
+// startup policy before any quantity checks or pricing action can run.
+priv layer InspectTariff(settings: routes.Defaults<Option<Tariff>>): endpointtest.Probe {
+    fn reached(route: routes.Route, req: http.Request, mut tx: endpoint.Exchange) {
+        assert route.handler == "price" && req.param(0) == .Some("3")
+        let entry = settings.get(route.id) ?? { assert false; return }
+        let .Some(rate) = entry else { assert false; return }
+        assert rate.zone == "air" && rate.per_unit == 40
+        if route.id == 33 {
+            assert rate.max_units == 2 && rate.initial.cents == 10
+        } else {
+            assert route.id == 32 && rate.max_units == 50 && rate.initial.cents == 500
+        }
+        tx.response = http.Response.no_content()
+    }
+}
+
+test "a route-only probe can read the action override without running price or quantity" {
+    let (declarations, tariffs) = rates(table()?)?
+    let site = provide { std.sys.Host } { catalog(declarations)? }
+    defer site.keys.wipe()
+    provide { std.sys.Host, Postage(site), Pricing(tariffs, site.share), InspectTariff(tariffs.rates_by_route), endpointtest.Bypass(.Route),
+              endpoint.Silent, endpoint.SharedSite(move declarations),
+              endpoint.Inline, Version, QuoteWorker(site), Processing, endpointtest.Dispatch } {
+        let client = testkit.Client.with_config(framing())?
+        for target in ["/rates/air/sample/3", "/rates/air/full/3"] {
+            let res = client.send(http.TestReq.get(target).header("X-Quote-Version", "1"))?
+            assert res.status == 204 && !res.has_header("X-Rate-Zone")
+            assert res.header("Cache-Control") == .Some("no-store")
+        }
+    }
+}

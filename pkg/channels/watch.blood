@@ -1,0 +1,131 @@
+namespace channels
+
+/// Exact topics only. The journal shares one count and byte budget. Each
+/// selected topic gets its own serialized public-state budget.
+pub struct PresenceWatch {
+    pub topics: Vec<str>
+    pub messages: u64 = 64
+    pub bytes: u64 = 262_144
+    pub state_bytes: u64 = 65_536
+    pub profiles: Option<ProfileLimits> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum PresenceSource { Local, Peer, OwnerLoss }
+
+/// A committed change to public metadata. Local profiles and socket
+/// identities never travel in these events.
+pub struct PresenceEvent {
+    pub topic: str
+    pub source: PresenceSource
+    pub diff: presence.Diff
+}
+
+/// Synchronous, read-only views on the listener owner. Keep these callbacks
+/// short. A resync replaces every missed change for just this topic. None
+/// invalidates earlier state while a complete snapshot exceeds its budget.
+pub service PresenceHandler {
+    fn init() {}
+    fn handle_metas(event: PresenceEvent, current: Map<str, presence.Group>)
+    fn resync(topic: str, current: Option<Map<str, presence.Group>>)
+    fn stop() {}
+}
+
+priv struct TrackedRoom {
+    groups: Map<str, presence.Group> = Map.new()
+    used: u64 = 2
+    unavailable: bool = false
+}
+
+priv struct MetaJournal {
+    rooms: Map<str, TrackedRoom> = Map.new()
+    messages: u64 = 0
+    bytes: u64 = 0
+    state_bytes: u64 = 0
+    used: u64 = 0
+    events: std.VecDeque<PresenceEvent> = std.VecDeque.new()
+    gaps: Set<str> = Set.new()
+    profiles: Vec<ProfileStore> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum InvalidWatch { Topics, Messages, Bytes, StateBytes, Profiles }
+
+pub fn PresenceWatch.validate(config: PresenceWatch, topic_bytes: u64 = 255) fails { InvalidWatch } {
+    if config.topics.is_empty() || config.topics.len() > 32 { fail .Topics }
+    if config.messages == 0 || config.messages > 1024 { fail .Messages }
+    if config.bytes == 0 || config.bytes > 4_194_304 { fail .Bytes }
+    if config.state_bytes < 2 || config.state_bytes > 1_048_576 { fail .StateBytes }
+    if config.profiles is .Some(limits) && !valid_profiles(limits) { fail .Profiles }
+    for i in 0..config.topics.len() {
+        let topic = config.topics[i]
+        if !valid_name(topic) || topic.len() > topic_bytes { fail .Topics }
+        for j in 0..i {
+            if config.topics[j] == topic { fail .Topics }
+        }
+    }
+}
+
+/// Register once, before accepting clients or attaching remote owners.
+/// A rejected configuration leaves the hub unchanged.
+pub fn Hub.watch_presence(mut h: Hub, config: PresenceWatch) -> bool {
+    if h.serial != 0 || !h.bridge.owners.is_empty() || !h.metadata.rooms.is_empty() ||
+        (try config.validate(h.limits.membership.topic_bytes)).is_err() { return false }
+    let journal = MetaJournal { messages: config.messages, bytes: config.bytes, state_bytes: config.state_bytes }
+    for topic in config.topics { journal.rooms.insert(topic.clone(), TrackedRoom {}) }
+    if config.profiles is .Some(limits) {
+        if h.limits.fetch.is_some() { return false }
+        let store = ProfileStore { limits }
+        for topic in config.topics { store.rooms.insert(topic.clone(), ProfileSlot {}) }
+        journal.profiles.push(move store)
+        h.limits.fetch = .Some(presence.Fetch.prepared(limits.profile_bytes))
+    }
+    h.metadata = move journal
+    true
+}
+
+pub fn Hub.has_presence_events(h: Hub) -> bool {
+    !h.metadata.events.is_empty() || !h.metadata.gaps.is_empty()
+}
+
+priv fn reserve_event(mut journal: MetaJournal, topic: str, change: ProfileEvent = .Reset) -> Option<u64> {
+    let .Some(room) = journal.rooms.get_view(topic) else { return .None }
+    if !journal.profiles.is_empty() { mark_profiles_dirty(mut journal.profiles[0], topic, change) }
+    if journal.gaps.contains(topic) { return .None }
+    let remaining = journal.bytes - journal.used
+    if room.unavailable || journal.events.len() >= journal.messages || topic.len() >= remaining {
+        let _ = journal.gaps.insert(topic.clone())
+        return .None
+    }
+    .Some(remaining - topic.len())
+}
+
+priv fn queue_event(mut journal: MetaJournal, topic: str, source: PresenceSource, move diff: presence.Diff) {
+    let change = if source == .OwnerLoss { ProfileEvent.Reset }
+        else if !journal.profiles.is_empty() && source == .Local && local_replacement(diff) { ProfileEvent.LocalEdit }
+        else { ProfileEvent.Devices }
+    let .Some(limit) = reserve_event(mut journal, topic, change) else { return }
+    let size = wire_size(diff)
+    if size > limit {
+        let _ = journal.gaps.insert(topic.clone())
+        return
+    }
+    journal.used += topic.len() + size
+    journal.events.push_back(PresenceEvent { topic: topic.clone(), source, diff })
+}
+
+/// A lost owner might have thousands of devices in one room. Bound the
+/// complete leave diff before materializing it, just as for a socket.
+priv fn watch_departure(mut journal: MetaJournal, topic: str, replica: presence.Replica) {
+    let .Some(limit) = reserve_event(mut journal, topic) else { return }
+    let .Some(text) = replica.departure_json(topic, limit) else {
+        let _ = journal.gaps.insert(topic.clone())
+        return
+    }
+    let diff = std.json.decode<presence.Diff>(text) ?? {
+        let _ = journal.gaps.insert(topic.clone())
+        return
+    }
+    journal.used += topic.len() + text.len()
+    journal.events.push_back(PresenceEvent { topic: topic.clone(), source: .OwnerLoss, diff })
+}

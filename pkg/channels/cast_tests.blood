@@ -1,0 +1,106 @@
+namespace channels
+
+priv layer Devices: Inbox {
+    fn socket_id(identity: str) -> Option<str> { .Some("account:$identity") }
+    fn assigned_group(identity: str, fields: SocketAssigns) -> Option<str> {
+        let .Some(reader) = fields.read<PrivateReader>() else { return .None }
+        if reader.branch == "private-1" { .Some("device:$identity:west") }
+        else { .Some("device:$identity:east") }
+    }
+    fn handle_cast(peer: u64, _identity: str, m: Message) -> Option<Action> {
+        check_reader(m.socket_assigns, peer)
+        assert m.state.contains("color")
+        if m.event == "bad" { return .Some(Action { reply: .Ok(Payload.empty()) }) }
+        if m.event != "change" { return .None }
+        .Some(Action { update_state: .Some(color("teal")), pushes: [Push { event: "casted" }] })
+    }
+    fn handle_info(_peer: u64, _identity: str, m: Message) -> Option<Action> {
+        if m.event != "change" { return .None }
+        .Some(Action { pushes: [Push { event: "read", payload: Payload.json(m.state) }] })
+    }
+}
+
+test "a cast has its own handler, reads the current private state and cannot forge a reply" {
+    provide { LibraryReaders, Devices, Guard.Allow } {
+        let h = Hub.new(Limits {})
+        let id = h.connect(Connect { target: "private-1" })?
+        let join = r#"["1","1","room","phx_join",{}]"#
+        assert h.receive(id, join, false) == .Accepted
+        assert next_text(mut h, id).contains("ok") && next_text(mut h, id).contains("presence_state")
+        let target = Message { generation: 1, topic: "room", event: "remember", reply_ref: .Some("2") }
+        let update = Push { event: "change" }
+        assert h.receive(id, r#"["1","2","room","change",{}]"#, false) == .Accepted
+        assert next_text(mut h, id).contains("phx_reply")
+        assert h.info(id, target, update) == .Accepted && next_text(mut h, id).contains("blue")
+        assert h.cast(id, target, Push { event: "bad" }) == .Malformed && h.pop(id).is_none()
+        assert h.cast(id, target, Push { event: "unknown" }) == .Ignored
+        assert h.info(id, target, Push { event: "unknown" }) == .Ignored
+        provide { Calls.Ignore } {
+            assert (try h.call(id, target, update, 16)).err() == .Some(.Unhandled)
+        }
+        provide { AssignedCall } {
+            assert (try h.call(id, target, update, 1)).err() == .Some(.TooLarge)
+        }
+        assert h.cast(id, target, update) == .Accepted && next_text(mut h, id).contains("casted")
+        assert h.info(id, target, update) == .Accepted && next_text(mut h, id).contains("teal")
+        assert h.cast(id, target, Push { event: "phx_join" }) == .Malformed
+        assert h.receive(id, join, false) == .Accepted
+        assert h.cast(id, target, update) == .Ignored
+        assert h.disconnect(id) && h.cast(id, target, update) == .Offline
+    }
+}
+
+test "secondary assignment groups select a subset without changing account logout" {
+    provide { LibraryReaders, Devices } {
+        let h = Hub.new(Limits {})
+        assert h.replicate(1, 11, Replication { allow_disconnect: true })
+        assert h.enable_disconnects() && h.attach(2, 22)
+        let west = h.connect(Connect { target: "private-1" })?
+        let east = h.connect(Connect { target: "private-2" })?
+        let visitor = h.connect(Connect { target: "empty" })?
+        assert h.disconnect_socket("private-1") == 0
+        assert h.relay(2, 22, control("device:shared:west"))
+        assert h.apply_disconnects() == 1 && !h.connected(west)
+        assert h.connected(east) && h.connected(visitor) && !h.has_publications()
+        assert h.disconnect_socket("account:shared") == 2 && h.count() == 0
+        assert h.connection_data.is_empty()
+    }
+}
+
+priv layer ExpiresDuringCallback(reads: std.sync.Mutex<u64>): Guard {
+    fn active(_identity: str) -> bool {
+        std.sync.Mutex.with<u64, bool>(reads, { mut count =>
+            count += 1
+            count == 1
+        })
+    }
+    fn resume(_identity: str, _request: Connect) -> bool { false }
+}
+
+priv fn revoke_during(reads: std.sync.Mutex<u64>, mut h: Hub, id: u64, target: Message, event: Push,
+    cast: bool) needs { SocketHandler, Inbox } {
+    provide { ExpiresDuringCallback(reads) } {
+        let result = if cast { h.cast(id, target, event) } else { h.info(id, target, event) }
+        assert result == .Ignored
+    }
+}
+
+test "revocation before a one-way callback returns suppresses its state change and private output" {
+    provide { LibraryReaders, Devices } {
+        let h = Hub.new(Limits {})
+        let id = h.connect(Connect { target: "private-1" })?
+        assert h.receive(id, r#"["1","1","room","phx_join",{}]"#, false) == .Accepted
+        let _ = h.pop(id)
+        let _ = h.pop(id)
+        let target = Message { generation: 1, topic: "room", event: "remember" }
+        let event = Push { event: "change" }
+        for cast in [true, false] {
+            let reads = std.sync.Mutex.new<u64>(0)
+            revoke_during(reads, mut h, id, target, event, cast)
+            assert std.sync.Mutex.into_inner<u64>(move reads) == 2
+            assert h.pop(id).is_none() && h.refresh_state(id, mut target)
+            assert target.revision == 1 && target.state.get("color")?.as_str() == .Some("red")
+        }
+        assert h.disconnect(id)
+    }
+}

@@ -1,0 +1,159 @@
+namespace routes
+
+test "match typed captures at a configured public URL and retain opaque query bytes" {
+    let matcher = matcher(link_table())?
+    let base = Base.parse("https://reader.example:8443/app/v1/")?
+    let dir = Directory.parse("/app/v1")?
+    let local = "/fr/v7/book-A%2bb.pdf?id=wrong&tag=a+b&tag=a%20b&next=%23%26%2f"
+    let path = "/app/v1$local"
+    let url = "https://reader.example:8443$path#page%203"
+    let expected = EditionPath { lang: "fr", edition: 7, code: "A+b" }
+    let hit = matcher.published(.Head, url, 4, .Url(base))?
+    assert hit.info.method == .Head && hit.info.route.method == .Get
+    assert hit.info.captures<EditionPath>()? == expected
+    assert hit.request_target() == local && hit.local_target() == local
+    assert hit.query() == .Some("id=wrong&tag=a+b&tag=a%20b&next=%23%26%2f")
+    assert matcher.published(.Get, path, 4, .Path(base))?.request_target() == local
+    assert matcher.published(.Get, path, 4, .Directory(dir))?.local_target() == local
+    assert matcher.published(.Get, local, 4)?.info.captures<EditionPath>()? == expected
+    let plain = matcher.published(.Get, "/books/42#?not-a-query", 90)?
+    assert plain.info.capture<u64>("id")? == 42 && plain.query().is_none()
+    let empty = matcher.published(.Get, "/books/42?#after", 90)?
+    assert empty.query() == .Some("") && empty.local_target() == "/books/42?"
+}
+
+test "a public prefix must match on a path boundary and supplied data cannot change the origin" {
+    let shelf = matcher(link_table())?
+    let base = Base.parse("https://books.example/app")?
+    for target in [
+        "/app/books/1", "//books.example/app/books/1", "http://books.example/app/books/1",
+        "https://books.example:443/app/books/1", "https://books.example.evil/app/books/1",
+        "https://books.example@else.example/app/books/1", "https://books.example/application/books/1",
+        "https://books.example/app%2Fbooks/1", "https://books.example/app//books/1",
+        "https://books.example/app/books/1#two#fragments", "https://books.example/app/books/1#bad%",
+        "https://books.example/app/books/1?bad=%", "https://books.example/app/books/1?x=two words",
+        "https://books.example/app/books/1\\evil", "https://books.example/app/books/1\r\n",
+    ] {
+        assert (try shelf.published(.Get, target, 90, .Url(base))) is .Err(.Unroutable { id: 90 })
+    }
+    let bare = Base.parse("https://books.example")?
+    let alias = "https://books.example.test/books/1"
+    assert (try shelf.published(.Get, alias, 90, .Url(bare))) is .Err(.Unroutable { .. })
+    let url = "https://books.example/app/books/1"
+    assert (try shelf.published(.Get, url, 90)).is_err()
+    assert (try shelf.published(.Get, url, 90, .Path(base))).is_err()
+    assert (try shelf.published(.Post, url, 90, .Url(base))) is .Err(.Unroutable { .. })
+    assert (try shelf.published(.Get, "/books/featured", 90)) is .Err(.Shadowed { id: 90, by: 7 })
+    assert (try shelf.published(.Get, "/books/featured", 999)) is .Err(.UnknownRoute { id: 999 })
+    assert (try shelf.published(.Get, "/books/a%2Fb", 90)).is_err()
+    for bad in ["/assets/.", "/assets/../books", "/assets/%2E", "/assets/.%2e/1", "/assets/%2e.",
+        "/assets/%2e%2E/1", "/assets/empty//segment"] {
+        assert (try shelf.published(.Get, bad, 3)) is .Err(.Unroutable { id: 3 })
+    }
+    let asset = shelf.published(.Get, "/assets/a.b/%252E.html/?next=/../?path=//", 3)?
+    assert asset.query() == .Some("next=/../?path=//")
+    let raw = matcher(path_table())?
+    let item = raw.published(.Get, "/books/a%2fb+%2520", 31)?
+    assert item.info.captures<TitlePath>()?.id == "a/b+%20"
+}
+
+test "nested public links must select every bound tenant and reach the same child" {
+    let outer_table = Scope {}.forward(Forward {
+        first_id: 20, path: "/{id}", handler: "org", methods: [.Get],
+    })?
+    outer_table.push(Route { id: 12, method: .Get, pattern: "/{id}/fr/books/8", handler: "outer" })
+    let inner_table = Scope {}.forward(Forward {
+        first_id: 40, path: "/{id}", handler: "locale", methods: [.Get, .Post],
+    })?
+    inner_table.push(Route { id: 13, method: .Get, pattern: "/{id}/books/9", handler: "inner" })
+    let orgs = links(outer_table)?
+    let langs = links(inner_table)?
+    let org = orgs.bind_mount(20, [("id", "A+B")])?
+    let locale = langs.bind_mount(40, [("id", "fr")])?
+    let root = Script.root()
+    let office = root.enter(org)
+    let script = office.enter(locale)
+    let table = fixtures()
+    table.append_move(child_table())
+    let urls = links(table)?
+    let leaf = matcher(move table)?
+    let base = Base.parse("https://example.org/reader")?
+    let local = "/books/42?id=evil&tag=1&tag=2"
+    let url = script.forward(urls.from_target(90, local.clone())?)?.path([], "details", .Url(base))
+    let hit = leaf.published(.Get, url, 90, .Url(base), script)?
+    assert hit.info.capture<u32>("id")? == 42
+    assert hit.request_target() == "/A%2BB/fr/books/42?id=evil&tag=1&tag=2"
+    assert hit.local_target() == local
+    for wrong in ["/A+B/fr/books/42", "/A%2bB/fr/books/42", "/A%2BB/en/books/42",
+        "/A%2BB/france/books/42", "/A%2BB/fr//books/42", "/A%2BB", "/books/42"] {
+        assert (try leaf.published(.Get, wrong, 90, .Local, script)).is_err()
+    }
+    let outer = "/A%2BB/fr/books/8"
+    let inner = "/A%2BB/fr/books/9"
+    assert (try leaf.published(.Get, outer, 90, .Local, script)) is .Err(.Shadowed { id: 21, by: 12 })
+    assert (try leaf.published(.Get, inner, 90, .Local, script)) is .Err(.Shadowed { id: 41, by: 13 })
+    assert (try leaf.published(.Post, "/A%2BB/fr/logs/a", 45, .Local, script)) is .Err(.UnknownRoute { id: 20 })
+}
+
+test "bare and trailing slash roots run through the correct parent including transparent mounts" {
+    let plain = links(Scope {}.forward(Forward {
+        first_id: 20, path: "/", handler: "transparent", methods: [.Get],
+    })?)?
+    let shops = Scope {}.forward(Forward {
+        first_id: 40, path: "/shop", handler: "shop", methods: [.Get],
+    })?
+    let parent = links(shops)?
+    let leaf = matcher(child_table())?
+    let pass = plain.bind_mount(20, [])?
+    let shop = parent.bind_mount(40, [])?
+    let root = Script.root()
+    let front = root.enter(pass)
+    let here = front.enter(shop)
+    let script = here.enter(pass)
+    for target in ["/shop", "/shop/"] {
+        let url = "${target}?raw=%2b#header"
+        let hit = leaf.published(.Head, url, 44, .Local, script)?
+        assert hit.request_target() == "${target}?raw=%2b"
+        assert hit.query() == .Some("raw=%2b") && hit.local_target() == "/?raw=%2b"
+        assert hit.info.route.handler == "home" && hit.info.method == .Head
+    }
+    shops.push(Route { id: 13, method: .Get, pattern: "/shop/", handler: "other" })
+    let other = links(shops)?
+    let occupied = other.bind_mount(40, [])?
+    let nested = root.enter(occupied)
+    assert leaf.published(.Get, "/shop", 44, .Local, nested)?.local_target() == "/"
+    assert (try leaf.published(.Get, "/shop/", 44, .Local, nested)) is .Err(.Shadowed { id: 41, by: 13 })
+}
+
+test "a named site selects the configured host even when a wildcard accepts other authorities" {
+    let sites = hosts(site_fixtures())?
+    let named = sites.links([
+        Base.parse("https://books.example.org:8443/store")?.site("books", "*.example.org"),
+        Base.parse("https://staff.example.org")?.site("staff", "staff.example.org"),
+        Base.parse("http://[::1]:4000")?.site("local", "[::1]"),
+    ])?
+    let books = named.bind("books")?
+    let href = named.url("books", 90, [("id", "21")])?
+    let hit = sites.published(.Get, href, 90, books.base, .Some(b"books.example.org"))?
+    assert hit.info.host_pattern == "*.example.org" && hit.info.capture<u64>("id")? == 21
+    let wrong = "https://other.example.org:8443/store/books/21"
+    assert sites.select("other.example.org")? == 0
+    let other_tenant = try {
+        let _ = sites.published(.Get, wrong, 90, books.base)?
+        false
+    } catch { LinkError.Unroutable { id: 90 } => true, err => fail err }
+    let other_table = try {
+        let _ = sites.published(.Get, href, 44, books.base)?
+        false
+    } catch { LinkError.UnknownRoute { id: 44 } => true, err => fail err }
+    let other_name = try {
+        let _ = sites.published(.Get, href, 90, books.base, .Some(b"else.example.org"))?
+        false
+    } catch { HostError { status: 421 } => true, err => fail err }
+    assert other_tenant && other_table && other_name
+    let staff = named.bind("staff")?
+    let write = named.url("staff", 45, [("code", "42")])?
+    assert sites.published(.Post, write, 45, staff.base)?.local_target() == "/logs/42"
+    let local = named.bind("local")?
+    assert sites.published(.Get, "http://[::1]:4000/?", 111, local.base)?.local_target() == "/?"
+}

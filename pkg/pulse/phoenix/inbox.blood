@@ -1,0 +1,67 @@
+/// Server-only calls and notifications on an authenticated membership.
+/// Invoke only from channels.Calls or channels.Inbox, never from a
+/// browser event. The channels owner checks generation and identity.
+namespace phxview
+
+pub enum Call<S> {
+    Reply(std.json.Value),
+    Update { value: std.json.Value, change: pulse.Transition<S> },
+}
+
+priv fn inbox_ready<S>(
+    p: Projection, session: pulse.Session<S>, packet: channels.Message,
+) fails { Error } {
+    if p.version != session.version() { fail .OutOfSync }
+    if packet.generation == 0 || packet.topic != "lv:${p.root}" { fail .NotJoined }
+    if packet.binary.is_some() || packet.reply_ref.is_some() || packet.event.is_empty() { fail .InvalidMessage }
+}
+
+priv fn apply_private<S>(
+    mut p: Projection, mut session: pulse.Session<S>, move draft: pulse.Transition<S>,
+) -> channels.Action fails { Error, pulse.Error } {
+    session.commit_with(p.version, move draft, { next, patch =>
+        channels.Action { pushes: p.pushes(next, patch)? }
+    })?
+}
+
+priv fn check_answer(value: std.json.Value, response_bytes: u64) fails { channels.CallError } {
+    let scratch: [u8; 1] = [0u8; 1]
+    let size = 0u64
+    std.Json.to_json(value, mut scratch, mut size)
+    if size > response_bytes { fail .TooLarge }
+}
+
+/// Read without advancing either revision, or commit a proposed edit and
+/// prepare its private browser pushes together. The caller supplies the
+/// publisher's response budget. Count JSON escape bytes before committing.
+pub fn Projection.handle_call<S>(
+    mut p: Projection, mut session: pulse.Session<S>, packet: channels.Message, response_bytes: u64,
+    handle: (channels.Message, S, pulse.Frame) -> Call<S> from {} fails E,
+) -> channels.Answer fails { Error, pulse.Error, channels.CallError, E } {
+    inbox_ready(p, session, packet)?
+    if response_bytes == 0 { fail channels.CallError.TooLarge }
+    let result = handle(packet, session.state(), session.frame())?
+    match move result {
+        .Reply(value) => {
+            check_answer(value, response_bytes)?
+            channels.Answer { value }
+        },
+        .Update { value, change } => {
+            check_answer(value, response_bytes)?
+            let action = apply_private(mut p, mut session, move change)?
+            channels.Answer { value, action }
+        },
+    }
+}
+
+/// Adapt a cast or info callback to a channel action. Ignore a message
+/// with .None. A navigation command precedes its diff in the push batch.
+pub fn Projection.notify<S>(
+    mut p: Projection, mut session: pulse.Session<S>, packet: channels.Message,
+    handle: (channels.Message, S, pulse.Frame) -> Option<pulse.Transition<S>> from {} fails E,
+) -> Option<channels.Action> fails { Error, pulse.Error, E } {
+    inbox_ready(p, session, packet)?
+    let result = handle(packet, session.state(), session.frame())?
+    let .Some(change) = move result else { return .None }
+    .Some(apply_private(mut p, mut session, move change)?)
+}

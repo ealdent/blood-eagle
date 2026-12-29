@@ -1,0 +1,146 @@
+/// Stateful in-process HTTP client. Uses the standard HTTP parser and a real
+/// cookie jar with a manually advanced clock. Never opens a network socket.
+namespace testkit
+
+@derive(Copy, Eq, Show)
+pub enum Error { InvalidTarget, InvalidRequest, BadRedirect, InvalidCookie, BadResponse }
+
+pub struct Client {
+    priv server: http.TestServer,
+    priv host: str,
+    priv authority: Authority,
+    priv secure: bool,
+    priv cookies: http.CookieJar,
+    priv defaults: Vec<(str, str)> = [],
+    pub now_secs: i64,
+}
+
+/// Keep the client under the Exchange that defined its route table.
+/// For a plain http.App provide http.Exchange.FromApp around the test.
+pub fn Client.new(host: str = "localhost", secure: bool = true, now_secs: i64 = 0)
+    -> Client needs { http.Exchange } fails { http.RouteConflict } {
+    Client.with_config(http.Config {}, host, secure, now_secs)?
+}
+
+/// Reuse the listener's HTTP framing limits for the in-memory requests.
+/// Each call is a fresh connection, without a network clock or worker queue.
+pub fn Client.with_config(config: http.Config, host: str = "localhost", secure: bool = true, now_secs: i64 = 0)
+    -> Client needs { http.Exchange } fails { http.RouteConflict } {
+    let cookies = http.CookieJar.with_key(std.crypto.SipKey.from_bytes([11; 16]))
+    // Keep construction fallible only for route conflicts, as before.
+    // An invalid Host cannot store cookies and fails at request creation.
+    let parsed = authority(host, secure) ?? Authority {}
+    Client { server: http.TestServer.new(config)?, host: host.clone(), authority: parsed, secure, cookies, now_secs }
+}
+
+pub fn Client.reset(mut client: Client) {
+    client.cookies.clear()
+    client.defaults.clear()
+}
+
+pub fn Client.cookie(client: Client, name: str, path: str = "/") -> Option<str> {
+    if client.cookies.is_empty() { return .None }
+    let host: view str = client.host[0..client.authority.end]
+    let line = client.cookies.cookie_header(host, path, client.secure, client.now_secs) ?? return .None
+    http.Cookie.get(line, name)
+}
+
+priv fn local(target: str) -> bool {
+    target.starts_with("/") && !target.starts_with("//") && !target.contains("\\") && !target.contains("#")
+}
+
+// Only the in-package builders know which headers the request already
+// carries. A caller-supplied TestReq can override any inherited group.
+@derive(Copy, Eq)
+priv enum RequestHeaders { Custom, Empty, ContentType }
+
+priv fn submit(mut client: Client, move request: http.TestReq, fields: RequestHeaders)
+    -> http.TestRes needs { http.Exchange } fails { Error } {
+    if !local(request.req_target()) { fail Error.InvalidTarget }
+    request = request.host(client.host)
+    if !client.defaults.is_empty() {
+        if fields == .Custom {
+            let (bytes, req) = checked_wire(request)?
+            request = add_defaults(move request, bytes, req, client.defaults)
+        } else {
+            // Avoid serializing a potentially large body just to learn
+            // whether one of our own builders set Content-Type.
+            for (name, value) in client.defaults {
+                if fields == .ContentType && std.text.eq_ignore_ascii_case(name, "Content-Type") { continue }
+                request = request.header(name, value)
+            }
+        }
+    }
+    transmit(mut client, move request)?
+}
+
+pub fn Client.send(mut client: Client, move request: http.TestReq)
+    -> http.TestRes needs { http.Exchange } fails { Error } {
+    submit(mut client, move request, .Custom)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn path_length(request: http.TestReq) -> u64 {
+    let target = request.req_target()
+    std.bytes.find_byte(target, 0, target.len(), '?')
+}
+
+priv fn transmit(mut client: Client, move request: http.TestReq)
+    -> http.TestRes needs { http.Exchange } fails { Error } {
+    let host: view str = client.host[0..client.authority.end]
+    let end = path_length(request)
+    if !client.cookies.is_empty() {
+        let cookie = client.cookies.cookie_header(host, request.req_target()[0..end], client.secure, client.now_secs)
+        if cookie is .Some(value) { request = request.header("Cookie", value) }
+    }
+    let reply = client.server.call(request)
+    if reply.error.is_some() { fail Error.InvalidRequest }
+    for (name, line) in reply.headers {
+        if !std.text.eq_ignore_ascii_case(name, "Set-Cookie") { continue }
+        if !client.cookies.store_set_cookie(host, request.req_target()[0..end], client.secure, line, client.now_secs) {
+            fail Error.InvalidCookie
+        }
+    }
+    reply
+}
+
+pub fn Client.get(mut client: Client, path: str) -> http.TestRes needs { http.Exchange } fails { Error } {
+    submit(mut client, http.TestReq.get(path), .Empty)?
+}
+
+pub fn Client.post_form(mut client: Client, path: str, values: [(str, str)])
+    -> http.TestRes needs { http.Exchange } fails { Error } {
+    let body: str = ""
+    for (name, value) in values {
+        if !body.is_empty() { body.push("&") }
+        std.url.push_query(mut body, name, value, .Form)
+    }
+    let request = http.TestReq.post(path).header("Content-Type", "application/x-www-form-urlencoded").body_text(body)
+    submit(mut client, move request, .ContentType)?
+}
+
+pub fn Client.post_json<T: std.Json>(mut client: Client, path: str, data: T)
+    -> http.TestRes needs { http.Exchange } fails { Error } {
+    submit(mut client, http.TestReq.post(path).json<T>(data), .ContentType)?
+}
+
+/// Follow one redirect as a GET. 307 and 308 require the caller to resend the
+/// original method and body explicitly.
+pub fn Client.follow(mut client: Client, reply: http.TestRes) -> http.TestRes needs { http.Exchange } fails { Error } {
+    if reply.status != 301 && reply.status != 302 && reply.status != 303 { fail Error.BadRedirect }
+    let path = location(reply, reply.status)?
+    let end = path.find("#") ?? path.len()
+    client.get(path[0..end])?
+}
+
+pub fn json<T: std.Json>(reply: http.TestRes, status: u16) -> T fails { Error } {
+    let _ = response(reply, status)?
+    let _ = response_content_type(reply, "json")?
+    reply.json<T>() ?? fail Error.BadResponse
+}
+
+pub fn html(reply: http.TestRes, status: u16) -> str fails { Error } {
+    let _ = response(reply, status)?
+    let _ = response_content_type(reply, "text/html")?
+    reply.body_text() ?? fail Error.BadResponse
+}

@@ -1,0 +1,207 @@
+namespace mesh
+
+// The link table owns the descriptor. Reconstitute a temporary handle only
+// for the duration of a nonblocking operation and return it on every path.
+priv fn finish_connect(raw: i32) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    (try std.sys.Net.connect_finish(fd)).is_ok()
+}
+
+priv fn receive(raw: i32, mut buffer: std.bytes.Bytes, capacity: u64) -> bool needs { std.sys.Net } {
+    let room = capacity.saturating_sub(buffer.len())
+    if room == 0 { return true }
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    let n = try { std.sys.Net.recv_upto(fd, mut buffer, std.num.min(room, 65_536u64))? }
+        catch { err => return err.kind == .WouldBlock }
+    n != 0
+}
+
+priv fn send(raw: i32, buffer: std.bytes.Bytes, from: u64) -> Option<u64> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    let n = try { std.sys.Net.send_from(fd, buffer, from)? }
+        catch { err => return if err.kind == .WouldBlock { .Some(0) } else { .None } }
+    if n == 0 { .None } else { .Some(n) }
+}
+
+// Keep space for two reads and reuse larger blocks during bursts. A
+// standalone heartbeat or eight small drains let a quiet direction give
+// its block back. Replays and hello frames alone give no idle signal.
+priv const REUSE_BYTES: u64 = 131_072
+priv const SMALL_DRAIN_BYTES: u64 = 16_384
+priv const SMALL_DRAINS: u8 = 8
+
+@inline priv fn drained(mut bytes: std.bytes.Bytes, mut small: u8, idle: bool) {
+    if bytes.cap() > REUSE_BYTES {
+        let size = bytes.len()
+        if size > SMALL_DRAIN_BYTES { small = 0 }
+        else if size > HEADER_BYTES { small += 1 }
+        if (size == HEADER_BYTES && idle && bytes.view_of()[5] == HEARTBEAT) || small >= SMALL_DRAINS {
+            bytes = std.bytes.Bytes.new()
+            small = 0
+            return
+        }
+    }
+    bytes.clear()
+}
+
+priv fn sent(mut link: Link, count: u64) {
+    if !link.poll_frames.is_empty() { written(mut link.poll_frames[0], count) }
+    link.sent += count
+    if link.sent == link.tx.len() {
+        let control = link.queued == 0
+        link.sent = 0
+        link.queued = 0
+        link.first_end = 0
+        if link.snapshot_end == 0 { drained(mut link.tx, mut link.small_tx, control) }
+        else {
+            // A one-time snapshot may be larger than the live send budget.
+            link.snapshot_end = 0
+            link.small_tx = 0
+            link.tx = std.bytes.Bytes.new()
+        }
+        return
+    }
+    // Live frames are contiguous. The next length prefix is already in
+    // our local encoding, even if this write crossed part of that header.
+    // A partial write leaves at least one live frame after every retired
+    // one. The full-drain path above skips this walk entirely.
+    while link.queued > 1 && link.sent >= link.first_end {
+        link.queued -= 1
+        link.first_end += std.bytes.load_u32_be(link.tx.view_of(), link.first_end).to_u64()
+    }
+    if link.snapshot_end > 0 && link.sent >= link.snapshot_end {
+        let tail = link.tx.view_range(link.sent, link.tx.len()).to_vec()
+        link.tx = std.bytes.Bytes.from_vec(move tail)
+        link.small_tx = 0
+        link.snapshot_end = 0
+        link.first_end -= link.sent
+        link.sent = 0
+    }
+}
+
+priv fn consume(
+    mut link: Link, config: Config, now: u64, mut targets: Map<u64, Target>,
+    mut stats: Stats, mut notices: Vec<Notice>,
+) -> bool {
+    let offset = link.rx_start
+    link.rx_start = 0
+    let incomplete = false
+    let beat = false
+    for _ in 0..64 {
+        let private_limit = if !link.poll_frames.is_empty() { config.poll_queue.bytes }
+            else if link.order.is_none() && config.security == .Authenticated { HEADER_BYTES }
+            else { 0u64 }
+        let next = decode_link(link.rx.view_range(offset, link.rx.len()), config.max_publication_bytes, private_limit)
+            ?? { stats.rejected += 1; return false }
+        let .Some(frame) = next else { incomplete = true; break }
+        offset += frame.length
+        let .Some(order) = link.order else {
+            if !(frame.content is .Hello) || !identify(mut link, config.node, mut targets, frame.origin) {
+                stats.rejected += 1
+                return false
+            }
+            // A one-sided offer leaves a fully functional public link.
+            if link.rx.view_of()[offset - frame.length + 5] == POLL_HELLO { enable_polls(mut link, config) }
+            stats.connected += 1
+            notices.push(.Up(frame.origin))
+            link.last_rx = now
+            continue
+        }
+        let accepted = try { order.accept(frame.origin, frame.sequence)? } catch {
+            err => {
+                if err == Protocol.Gap { stats.gaps += 1 } else { stats.rejected += 1 }
+                return false
+            },
+        }
+        if !accepted { stats.duplicates += 1; continue }
+        link.order = .Some(order)
+        link.last_rx = now
+        match move frame.content {
+            .Poll(body) => {
+                if !admit_poll(mut link.poll_frames[0], config.poll_queue, move body) { stats.overflow += 1 }
+            },
+            .Data(publication) => {
+                // Consume the sequence first. A broader peer policy must
+                // never turn the next permitted message into a gap.
+                if !config.routes.permits(frame.origin.node, publication) {
+                    stats.excluded_in = stats.excluded_in.saturating_add(1)
+                    continue
+                }
+                stats.received += 1
+                notices.push(.Message { origin: frame.origin, publication })
+            },
+            .Heartbeat => beat = true,
+            .Hello => return false,
+        }
+    }
+    if offset > 0 {
+        if offset == link.rx.len() {
+            drained(mut link.rx, mut link.small_rx, beat)
+        } else if !incomplete && link.rx.len() - offset >= HEADER_BYTES {
+            // We spent the frame budget. Continue in place before reading
+            // more bytes or accepting EOF, including on a protected link.
+            link.rx_start = offset
+        } else {
+            // Only a partial frame needs space for a subsequent read.
+            if link.rx.len() > SMALL_DRAIN_BYTES { link.small_rx = 0 }
+            link.rx.consume(offset)
+        }
+    }
+    true
+}
+
+priv fn advance(
+    mut link: Link, source: Origin, config: Config, now: u64, mut poll: std.sys.Poller,
+    mut targets: Map<u64, Target>, mut stats: Stats, mut notices: Vec<Notice>,
+) -> bool needs { std.sys.Net, std.sys.Poll, Protection } {
+    if link.failed { return false }
+    let timeout = if link.order.is_some() { config.timeout_ms } else { config.handshake_ms }
+    let stalled = !link.tx.is_empty() || !link.protected.outgoing.is_empty()
+    if now - link.last_rx >= timeout || (stalled && now - link.last_tx >= timeout) { return false }
+    if link.connecting {
+        if !link.writing && !link.reading { return true }
+        if !finish_connect(link.fd) { return false }
+        link.connecting = false
+        link.writing = true
+    }
+    let decode_now = link.reading || link.rx_start != 0
+    if config.security == .Authenticated {
+        let authenticating = link.protected.peer == 0
+        if !protected_input(mut link, mut stats) { return false }
+        if authenticating && link.protected.peer != 0 && !offer_polls(mut link, config, source) { return false }
+        decode_now = link.protected.peer != 0 && !link.rx.is_empty()
+    } else if link.reading && link.rx_start == 0 &&
+        !receive(link.fd, mut link.rx, config.max_publication_bytes + HEADER_BYTES) {
+        return false
+    }
+    if decode_now && !consume(mut link, config, now, mut targets, mut stats, mut notices) { return false }
+    link.reading = false
+    if link.tx.is_empty() && link.order.is_some() && now - link.last_tx >= config.heartbeat_ms {
+        if link.sent_sequence == std.u64.MAX { return false }
+        link.sent_sequence += 1
+        heartbeat(mut link.tx, source, link.sent_sequence)
+    }
+    let writable = !link.blocked || link.writing
+    link.writing = false
+    let blocked = false
+    if config.security == .Authenticated {
+        if writable && !protected_output(mut link, now) { return false }
+        blocked = !link.protected.outgoing.is_empty()
+    } else {
+        if writable && !link.tx.is_empty() {
+            let .Some(n) = send(link.fd, link.tx, link.sent) else { return false }
+            if n > 0 { link.last_tx = now; sent(mut link, n) }
+        }
+        blocked = !link.tx.is_empty()
+    }
+    if blocked != link.blocked {
+        let read = std.sys.Interest.of(.Readable)
+        let interest = if blocked { read.with(.Writable) } else { read }
+        std.sys.Poll.modify(mut poll, link.fd, std.sys.Token { raw: link.token }, interest) ?? { return false }
+        link.blocked = blocked
+    }
+    true
+}

@@ -1,0 +1,89 @@
+namespace channels
+
+test "group delivery resolves live state without lending private fields to the parked event" {
+    provide { GroupViews, GroupAccess, GroupInbox } {
+        let h = Hub.new(Limits {})
+        let peer = h.connect(Connect { target: "session" })?
+        group_join(mut h, peer, "two")
+        group_join(mut h, peer, "one")
+        group_join(mut h, peer, "three")
+        let cursor = h.begin_notification("private", Push { event: "refresh" })?
+        assert h.advance_notification(mut cursor, 0) == pubsub.Receipt {}
+        assert cursor.remaining() == 3 && h.pop(peer).is_none()
+        assert h.advance_notification(mut cursor, 1) == pubsub.Receipt { delivered: 1 }
+        assert cursor.remaining() == 2 && next_text(mut h, peer) == r#"["two",null,"two","view",{}]"#
+        assert cursor.message.topic == "" && cursor.message.join_ref.is_none() && cursor.message.generation == 0
+        assert cursor.message.state.is_empty() && cursor.message.socket_assigns.is_empty()
+        let .Some(to) = h.member_reference(peer, "one") else { fail std.Malformed { at: 1 } }
+        assert h.complete(peer, to, Action { update_state: .Some(color("green")) }) == .Accepted
+        group_join(mut h, peer, "late")
+        assert h.advance_notification(mut cursor, std.u64.MAX) == pubsub.Receipt { delivered: 2 }
+        assert next_text(mut h, peer) == r#"["one",null,"one","view",{"color":"green"}]"#
+        assert next_text(mut h, peer) == r#"["three",null,"three","view",{}]"#
+        assert cursor.remaining() == 0 && cursor.message.event == ""
+        assert h.advance_notification(mut cursor, 2) == pubsub.Receipt {}
+        assert h.pop(peer).is_none()
+    }
+}
+
+priv layer EnrolledInbox: Inbox {
+    fn socket_id(_identity: str) -> Option<str> { .None }
+    fn handle_info(_peer: u64, _identity: str, m: Message) -> Option<Action> {
+        if m.topic == "one" { assert m.revision == 3 }
+        else if m.topic == "same" { assert m.revision == 1 }
+        else { assert m.revision == 0 }
+        .Some(Action {})
+    }
+}
+
+test "group delivery fences a new enrollment on the same join and a reused join reference" {
+    provide { GroupViews, GroupAccess, EnrolledInbox } {
+        let h = Hub.new(Limits {})
+        let peer = h.connect(Connect { target: "session" })?
+        for name in ["first", "one", "second", "same"] { group_join(mut h, peer, name) }
+        let cursor = h.begin_notification("private", Push { event: "quiet" })?
+        assert h.advance_notification(mut cursor, 1).delivered == 1
+        let .Some(to) = h.member_reference(peer, "one") else { fail std.Malformed { at: 2 } }
+        assert h.complete(peer, to, Action { update_info_groups: .Some([]) }) == .Accepted
+        let .Some(again) = h.member_reference(peer, "one") else { fail std.Malformed { at: 3 } }
+        assert h.complete(peer, again, Action { update_info_groups: .Some(["private"]) }) == .Accepted
+        assert h.receive(peer, r#"["second","2","second","phx_join",{}]"#, false) == .Accepted
+        assert next_text(mut h, peer).contains("phx_close") && next_text(mut h, peer).contains("ok")
+        let .Some(same) = h.member_reference(peer, "same") else { fail std.Malformed { at: 4 } }
+        assert h.complete(peer, same, Action { update_info_groups: .Some(["private", "other"]) }) == .Accepted
+        let later = h.begin_notification("private", Push { event: "quiet" })?
+        assert h.advance_notification(mut cursor, 4) == pubsub.Receipt { filtered: 3 }
+        assert h.advance_notification(mut later, 4) == pubsub.Receipt { delivered: 4 }
+        assert h.pop(peer).is_none()
+    }
+}
+
+test "group delivery counts revoked full and departed slots and transfers one binary" {
+    provide { GroupViews, GroupAccess, GroupInbox } {
+        let h = Hub.new(Limits { queue_packets: 1 })
+        let full = h.connect(Connect { target: "full" })?
+        group_join(mut h, full, "full")
+        let revoked = h.connect(Connect { target: "revoked" })?
+        group_join(mut h, revoked, "revoked")
+        let leaving = h.connect(Connect { target: "departing" })?
+        group_join(mut h, leaving, "leaving")
+        let peer = h.connect(Connect { target: "anonymous" })?
+        group_join(mut h, peer, "last")
+        let binary = Push { event: "quiet", payload: Payload.binary(Vec.filled<u8>(60000, 42)) }
+        let before = std.perf.heap_bytes()
+        let cursor = h.begin_notification("private", move binary)?
+        assert h.push(full, "full", Push { event: "a" })? && !h.push(full, "full", Push { event: "b" })?
+        assert h.disconnect(leaving)
+        assert h.advance_notification(mut cursor, 1) == pubsub.Receipt { refused: 1 }
+        assert h.advance_notification(mut cursor, 2) == pubsub.Receipt { filtered: 2 }
+        assert cursor.remaining() == 1 && cursor.message.binary is .Some(b) && b.len() == 60000
+        assert h.advance_notification(mut cursor, 1) == pubsub.Receipt { delivered: 1 }
+        assert std.perf.heap_bytes() - before < 60000
+        assert cursor.message.binary.is_none() && h.pop(peer).is_none()
+        assert (try h.begin_notification("", Push { event: "quiet" })).err() == .Some(.Metadata)
+        assert (try h.begin_notification("private", Push { event: "phx_close" })).err() == .Some(.Payload)
+        assert h.begin_notification("empty", Push { event: "quiet" })?.remaining() == 0
+        h.groups.epoch = std.u64.MAX
+        assert (try h.begin_notification("private", Push { event: "quiet" })).err() == .Some(.Metadata)
+    }
+}

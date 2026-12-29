@@ -1,0 +1,97 @@
+namespace pulse
+
+test "component tasks keep the previous generation on failed admission and suppress stale delivery" {
+    assert (try ComponentTasks.new<str>(0)) is .Err(.InvalidLimits)
+    let tasks = ComponentTasks.new<str>(1)?
+    let called = 0u64
+    assert (try tasks.schedule("bad key", "weather", { _, _ => called += 1; "invalid" })) is .Err(.InvalidKey)
+    assert (try tasks.schedule("pier", "", { _, _ => called += 1; "invalid" })) is .Err(.InvalidKey)
+    let (first, empty) = tasks.schedule("pier", "weather", { id, old =>
+        assert old.is_none() && id == 1
+        "Clear"
+    })?
+    assert first == 1 && empty.is_none() && tasks.len() == 1
+    assert (try tasks.schedule("bay", "weather", { _, _ => called += 1; "full" })) is .Err(.Full)
+    let failed = try tasks.schedule("pier", "weather", { id, old =>
+        let current = old ?? fail Error.Gone
+        assert id == 2 && current.generation == first && current.value == "Clear"
+        fail Error.Busy
+    })
+    assert failed is .Err(.Busy) && (tasks.current("pier", "weather") ?? fail Error.Gone).generation == first
+    let (third, old) = tasks.schedule("pier", "weather", { _, _ => "Cloudy" })?
+    let superseded = old ?? fail Error.Gone
+    assert third == 3 && superseded.value == "Clear" && superseded.generation == first
+    assert tasks.take("pier", "weather", first).is_none()
+    assert tasks.take("bay", "weather", third).is_none()
+    let stale = try tasks.finish("pier", "weather", first, { _ => called += 1 })
+    let retry = try tasks.finish("pier", "weather", third, { value =>
+        if value == "Cloudy" { fail Error.Busy }
+        false
+    })
+    assert stale is .Err(.Gone) && retry is .Err(.Busy) && tasks.len() == 1 && called == 0
+    let done = tasks.finish("pier", "weather", third, { value => value.clone() })?
+    assert done == "Cloudy" && tasks.len() == 0
+    assert (try tasks.finish("pier", "weather", third, { _ => called += 1 })) is .Err(.Gone)
+    assert called == 0
+}
+
+test "component tasks follow moves and release every slot for removed children only after commit" {
+    let tasks = ComponentTasks.new<u64>(4)?
+    let (old, _) = tasks.schedule("gull", "east", { _, _ => 10u64 })?
+    let _ = tasks.schedule("gull", "west", { _, _ => 20u64 })?
+    let _ = tasks.schedule("pier", "east", { _, _ => 40u64 })?
+    let _ = tasks.schedule("crane", "east", { _, _ => 80u64 })?
+    let model = coast_tree()?
+    let moved = model.plan([card("west", "Lake"), card("east", "Bay")], coast_load, coast)?
+    assert tasks.retire(moved.lifecycle).is_empty() && tasks.len() == 4
+    let page = Session.mount<ComponentTree<str, u64>>(move moved.next, coast_frame)?
+    let input = Message<u64> { stage: .Event, name: "close", target: "pier", payload: 0 }
+    let rejected = try page.handle_node(0, input, pier_action, coast_load, coast, { _, patch, _ =>
+        if patch.version == 1 { fail Error.InvalidPatch }
+        false
+    })
+    assert rejected is .Err(.InvalidPatch) && page.version() == 0 && tasks.len() == 4
+    let closed = page.handle_node(0, input, pier_action, coast_load, coast, pier_reply)?
+    let released = tasks.retire(closed.lifecycle)
+    let sum = 0u64
+    for item in released { sum += item.value }
+    assert released.len() == 3 && sum == 110 && tasks.len() == 1
+    assert tasks.retire(closed.lifecycle).is_empty()
+    let left = tasks.clear()
+    assert left.len() == 1 && left[0].component == "pier" && left[0].value == 40
+    let (fresh, _) = tasks.schedule("gull", "east", { _, _ => 90u64 })?
+    assert fresh > old && tasks.take("gull", "east", old).is_none()
+    let current = tasks.take("gull", "east", fresh) ?? fail Error.Gone
+    assert current.value == 90 && tasks.len() == 0
+}
+
+test "component tasks replace queued jobs at capacity and cancel a running job when its row disappears" {
+    let tasks = ComponentTasks.new<Ticket>(1)?
+    let jobs = Jobs.new<str, str>(1, 100)?
+    defer jobs.release()
+    let (first, _) = tasks.schedule("gull", "status", { _, _ => jobs.start("old", 1)? })?
+    let (second, discarded) = tasks.schedule("gull", "status", { _, prior =>
+        let old = prior ?? fail Error.Gone
+        jobs.replace(old.value, "new", 2)?
+    })?
+    let old = discarded ?? fail Error.Gone
+    assert first != second && jobs.state(old.value) == .Gone && jobs.len() == 1
+    assert jobs.step({ _, data =>
+        assert data == "new"
+        "$data status"
+    })
+    let text = tasks.finish("gull", "status", second, { ticket =>
+        let answer = jobs.consume(ticket, 3, { output => output.clone() })
+        let .Ready(value) = move answer else { fail Error.Busy }
+        move value
+    })?
+    assert text == "new status" && tasks.len() == 0 && jobs.len() == 0
+    let (last, _) = tasks.schedule("gull", "status", { _, _ => jobs.start("late", 4)? })?
+    assert jobs.step({ ticket, _ =>
+        let forgotten = tasks.retire(Lifecycle { removed: ["gull"] })
+        assert forgotten.len() == 1 && forgotten[0].value == ticket
+        assert jobs.cancel(forgotten[0].value)
+        "discarded"
+    })
+    assert tasks.take("gull", "status", last).is_none() && jobs.len() == 0
+}

@@ -1,0 +1,65 @@
+namespace keyed
+
+priv fn make(slot: u32, gen: u32 = 1) -> Job fails { endpoint.InvalidLimits } {
+    let conn = http.ConnId { slot, gen }
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("GET / HTTP/1.1\r\nHost: $slot\r\n\r\n")
+    let scan = 0u64
+    let .Whole { req } = http.next_request(rx.view_of(), mut scan, 512) else {
+        fail endpoint.InvalidLimits {}
+    }
+    Job {
+        conn, meta: http.RequestMeta { conn_id: conn, start_ns: slot.to_u64() }, body: .Empty,
+        req: http.Request.from_wire(req, move rx),
+    }
+}
+
+test "queues are FIFO per key and slots remain occupied until reply collection" {
+    let s = Schedule {}
+    let policy = Policy { parallel: 2, max_in_flight: 4 }
+    let .Ok(.Some(first)) = put(mut s, .Some(0), make(1)?, policy, 5) else { assert false; return }
+    let .Ok(.Some(second)) = put(mut s, .Some(0), make(2)?, policy, 5) else { assert false; return }
+    assert put(mut s, .Some(0), make(3)?, policy, 5) is .Ok(.None)
+    assert put(mut s, .Some(0), make(4)?, policy, 5) is .Ok(.None)
+    assert put(mut s, .Some(0), make(5)?, policy, 5) is .Err(_)
+    let .Ok(.Some(other)) = put(mut s, .Some(1), make(5)?, policy, 5) else { assert false; return }
+    assert put(mut s, .None, make(6)?, policy, 5) is .Err(_)
+    assert used(s) == 5 && s.sent.len() == 3 && s.waiting.len() == 2
+    assert collect(mut s, other.conn).is_none()
+    assert s.lines.len() == 1 && used(s) == 4
+    let .Some(third) = collect(mut s, second.conn) else { assert false; return }
+    assert third.conn.slot == 3 && third.meta.start_ns == 3
+    assert third.req.header("Host") == .Some("3")
+    assert collect(mut s, second.conn).is_none()
+    let .Some(fourth) = collect(mut s, first.conn) else { assert false; return }
+    assert fourth.conn.slot == 4 && fourth.meta.start_ns == 4
+    assert s.waiting.is_empty() && used(s) == 2
+    assert collect(mut s, fourth.conn).is_none()
+    assert collect(mut s, third.conn).is_none()
+    assert s.lines.is_empty() && used(s) == 0
+}
+
+test "slot generations, duplicate offers and unclassified requests" {
+    let s = Schedule {}
+    let key: Option<u64> = .Some(std.u64.MAX)
+    let p = Policy {}
+    let .Ok(.Some(first)) = put(mut s, key, make(2)?, p, 4) else { assert false; return }
+    assert put(mut s, .None, make(2)?, p, 4) is .Err(_)
+    assert put(mut s, key, make(2, 2)?, p, 4) is .Ok(.None)
+    assert put(mut s, .None, make(2, 2)?, p, 4) is .Err(_)
+    let .Ok(.Some(fast)) = put(mut s, .None, make(3)?, p, 4) else { assert false; return }
+    assert collect(mut s, fast.conn).is_none() && used(s) == 2
+    let .Some(second) = collect(mut s, first.conn) else { assert false; return }
+    assert second.conn.gen == 2 && used(s) == 1
+    assert collect(mut s, second.conn).is_none() && used(s) == 0
+    assert s.lines.is_empty()
+}
+
+test "worker and admission caps must fit the parent budget" {
+    let total = endpoint.Limits { workers: 2, max_in_flight: 4 }
+    for p in [Policy { parallel: 0 }, Policy { parallel: 3, max_in_flight: 4 },
+              Policy { parallel: 2, max_in_flight: 1 }, Policy { max_in_flight: 5 }] {
+        assert (try p.validate(total)).is_err()
+    }
+    (Policy { parallel: 2, max_in_flight: 4 }).validate(total)?
+}

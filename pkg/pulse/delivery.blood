@@ -1,0 +1,54 @@
+/// Keep a ready result available if an application cannot prepare its
+/// response. The callback never executes under the queue's mutex.
+namespace pulse
+
+@derive(Copy)
+pub enum Delivery<T> {
+    Pending,
+    Ready(T),
+    Gone,
+}
+
+priv fn reserve_result<I, O: std.Storable>(mut inbox: Inbox<I, O>, id: u64, now_ms: u64) -> Delivery<O> {
+    let i = inbox.tasks.index_of_opt(id) ?? return .Gone
+    if expired(inbox.tasks.values_view()[i].started, now_ms, inbox.lifetime) {
+        let _ = discard_task(mut inbox, id)
+        return .Gone
+    }
+    let entries = inbox.tasks.values_view_mut()
+    if entries[i].state != .Ready { return .Pending }
+    let .Some(item) = entries[i].result.take() else { return .Gone }
+    entries[i].state = .Delivering
+    .Ready(move item)
+}
+
+priv fn restore_result<I: std.Portable + std.Storable, O: std.Portable + std.Storable>(
+    jobs: Jobs<I, O>, ticket: Ticket, move output: O,
+) {
+    let saved = Option.Some(move output)
+    jobs.inbox.with_mutex { inbox =>
+        // Cancelled or expired while the caller prepared the reply.
+        let .Some(i) = inbox.tasks.index_of_opt(ticket.id) else { return }
+        let entries = inbox.tasks.values_view_mut()
+        entries[i].result = saved.take()
+        entries[i].state = .Ready
+    }
+}
+
+/// Consume one completed job after success. Stage the work in prepare
+/// and publish only after receiving Ready. The callback cannot roll back
+/// external effects if cancellation or expiry races its return.
+pub fn Jobs.consume<I: std.Portable + std.Storable, O: std.Portable + std.Storable, R>(
+    jobs: Jobs<I, O>, ticket: Ticket, now_ms: u64, prepare: O -> R fails E,
+) -> Delivery<R> fails E {
+    let found = jobs.inbox.with_mutex { inbox => reserve_result(mut inbox, ticket.id, now_ms) }
+    match move found {
+        .Pending => .Pending,
+        .Gone => .Gone,
+        .Ready(output) => {
+            errdefer { restore_result(jobs, ticket, move output) }
+            let result = prepare(output)?
+            if jobs.cancel(ticket) { .Ready(move result) } else { .Gone }
+        },
+    }
+}

@@ -1,0 +1,99 @@
+namespace outbox
+
+priv fn stale(q: Queue, lease: durable.Lease, now: u64) -> bool
+    needs { std.sys.Clock, sql.Db } fails { durable.Error, sql.Error } {
+    try { let _ = q.finish(lease, .Complete, now)?; false }
+    catch { durable.Error.Stale => true, _ => ? }
+}
+
+test "a new consumer can recover a lost lease with the same policy as an in-memory queue" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory, durable.Volatile } {
+        setup()?
+        let q = Queue.open("mail", 2)?
+        let mem = durable.Queue.open(2)?
+        let input = example("same")
+        let first = q.submit(input)?
+        assert first == mem.submit(input.clone())?
+        assert q.poll(9, 10)? == mem.poll(9, 10)?
+        let first_poll = q.poll(10, 10)?
+        assert first_poll == mem.poll(10, 10)?
+        let .Ready(item) = first_poll else { fail durable.Error.Missing }
+        let lease = q.extend(item.lease, 14, 12)?
+        assert lease == mem.extend(item.lease, 14, 12)?
+        assert stale(q, item.lease, 15)?
+        let resumed = Queue.open("mail", 2)?
+        assert resumed.poll(26, 10)? == mem.poll(26, 10)?
+        assert resumed.next_due()? == .Some(31)
+        let next = resumed.poll(31, 10)?
+        assert next == mem.poll(31, 10)?
+        let .Ready(again) = next else { fail durable.Error.Missing }
+        assert again.lease.attempt == 2 && stale(q, lease, 31)?
+        assert resumed.finish(again.lease, .Retry, 32)? == mem.finish(again.lease, .Retry, 32)?
+        assert resumed.next_due()? == .Some(42)
+        let final_poll = resumed.poll(42, 100)?
+        assert final_poll == mem.poll(42, 100)?
+        let .Ready(last) = final_poll else { fail durable.Error.Missing }
+        assert q.finish(last.lease, .Retry, 55)? == .Exhausted
+        assert q.prune(55, 1)? == 0 && resumed.prune(56, 1)? == 1
+        assert resumed.len()? == 0 && q.next_due()?.is_none()
+        let later = q.submit(input)?
+        assert later > first && stale(q, last.lease, 56)?
+    }
+}
+
+test "manual cancellation, expiration, replay conflicts and cross-namespace claims" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        setup()?
+        let a = Queue.open("a", 5)?
+        let b = Queue.open("b", 5)?
+        let same = example("task")
+        let id = a.submit(same)?
+        let other = b.submit(same)?
+        let conflict = try {
+            same.payload = "new payload"
+            let _ = a.submit(same)?
+            false
+        } catch { durable.Error.Conflict => true, _ => ? }
+        assert conflict
+        let .Ready(job) = a.poll(10, 10)? else { fail durable.Error.Missing }
+        assert stale(b, job.lease, 11)?
+        assert a.cancel(id, 11)? && !a.cancel(id, 13)? && stale(a, job.lease, 13)?
+        assert b.next_due()? == .Some(10)
+        let .Ready(live) = b.poll(10, 10)? else { fail durable.Error.Missing }
+        assert live.lease.id == other && b.finish(live.lease, .Complete, 11)? == .Completed
+        let expiring = example("expires")
+        expiring.deadline = 19
+        let _ = a.submit(expiring)?
+        let .Ready(short) = a.poll(11, 20)? else { fail durable.Error.Missing }
+        assert short.lease.until == 19
+        assert a.poll(19, 100)? is .Idle
+        let expired = a.lookup("expires")? ?? fail durable.Error.Missing
+        assert expired.state == .Expired && expired.at == 19
+        assert a.prune(20, 1)? == 1 && a.len()? == 1 && b.len()? == 1
+        assert a.lookup("task")?.is_none() && b.lookup("task")?.is_some()
+    }
+}
+
+test "a corrupt record, oversized time and bad policy are rejected without changing the queue" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        setup()?
+        let q = Queue.open("notify", 4)?
+        let limits = try { let _ = Queue.open("notify", 3)?; false }
+            catch { durable.Error.Conflict => true, _ => ? }
+        let invalid = try { let _ = Queue.open("not / allowed", 1)?; false }
+            catch { durable.Error.Invalid => true, _ => ? }
+        let zero = try { let _ = q.poll(1, 0)?; false }
+            catch { durable.Error.Invalid => true, _ => ? }
+        assert limits && invalid && zero
+        let bad = example("one")
+        bad.available = std.u64.MAX - 1
+        let too_late = try { let _ = q.submit(bad)?; false }
+            catch { durable.Error.Invalid => true, _ => ? }
+        assert too_late && q.len()? == 0
+        let _ = q.submit(example("now"))?
+        let _ = sql"UPDATE eagle_outbox_jobs SET attempts=-1".exec()?
+        let damaged = try { let _ = q.poll(20, 10)?; false }
+            catch { durable.Error.Storage => true, _ => ? }
+        assert damaged && q.len()? == 1
+    }
+}

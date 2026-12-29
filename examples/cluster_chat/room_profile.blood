@@ -1,0 +1,69 @@
+namespace cluster_chat
+
+@derive(std.Json)
+priv struct RoomCost {
+    rooms: u64
+    peak_per_room: u64
+    remaining_per_room: u64
+    live: u64
+    heap_bytes: u64
+    allocations: u64
+    rss_before: Option<u64>
+    rss_after: Option<u64>
+    peak_rss: Option<u64>
+    duration_ns: u64
+    threshold_ns: Vec<u64>
+}
+
+// Run in a fresh process. One room at a time reaches its peak, then
+// retains a few active readers. All other rooms stay live. This measures
+// device records, their subscriptions and one remote replica together.
+priv fn profile_rooms() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let rooms = 128u64
+    let peak = 1024u64
+    let keep = 8u64
+    let times = Vec.with_capacity<u64>(rooms)
+    let rss_before = std.perf.rss_bytes()
+    let heap_start = std.perf.heap_bytes()
+    let alloc_start = std.perf.heap_allocs()
+    let start = std.perf.now_ns()
+    let tracker = presence.Tracker.new(presence.Limits {})
+    if !tracker.set_origin(1, 1) { return 2 }
+    let peer = presence.Replica.new(1, 1)
+    for i in 0..rooms {
+        let topic = "books-$i"
+        let offset = i * peak
+        for index in 0..peak {
+            let join = tracker.track(topic, offset + index, "reader-$index", Map.new()) ?? return 2
+            peer.apply_owned(topic, move join) ?? return 2
+        }
+        for index in 0..peak-keep {
+            let leaving = index + 33 == peak
+            let at = if leaving { std.perf.now_ns() } else { 0u64 }
+            let .Some(left) = tracker.untrack(topic, offset + index) else { return 2 }
+            peer.apply_owned(topic, move left) ?? return 2
+            if leaving { times.push(std.perf.now_ns() - at) }
+        }
+    }
+    let duration_ns = std.perf.now_ns() - start
+    let heap_bytes = std.perf.heap_bytes() - heap_start
+    let allocations = std.perf.heap_allocs() - alloc_start
+    let rss_after = std.perf.rss_bytes()
+    let peak_rss = std.perf.peak_rss_bytes()
+    let live = peer.count()
+    if times.len() != rooms || tracker.topics().len() != rooms || live != keep * rooms { return 2 }
+    // Keep every room reachable through measurement. The two owners
+    // must agree on each remaining public key and device reference.
+    for topic in tracker.topics() {
+        let local = tracker.list(topic)
+        let remote: Map<str, presence.Group> = Map.new()
+        peer.append(topic, mut remote)
+        if local.len() != keep || std.json.encode(local) != std.json.encode(remote) { return 2 }
+    }
+    let result = RoomCost {
+        rooms, peak_per_room: peak, remaining_per_room: keep, live,
+        heap_bytes, allocations, rss_before, rss_after, peak_rss, duration_ns, threshold_ns: move times,
+    }
+    std.sys.Stdio.write_out(std.bytes.of_str(std.json.encode(result)))?
+    0
+}

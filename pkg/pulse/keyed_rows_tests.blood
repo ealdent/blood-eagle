@@ -1,0 +1,236 @@
+namespace pulse
+
+priv fn keyed_files(title: str) -> KeyedRows fails { Error, html.Error } {
+    let rows = KeyedRows.new()
+    let n = 5u64
+    rows.add("first", pulse.rendered"<li>$title ($n)</li>"?)?
+    rows.add("last", pulse.rendered"<li>Chaffinch ($n)</li>"?)?
+    rows
+}
+
+test "keyed rows preserve escaped markup and isolate the ordered identity hints" {
+    let files = keyed_files("Fête & <friends>")?
+    let invalid = try files.add("bad/key", pulse.rendered"<li>wrong</li>"?)
+    let duplicate = try files.add("last", pulse.rendered"<li>duplicate</li>"?)
+    assert invalid is .Err(.InvalidKey) && duplicate is .Err(.DuplicateKey { .. }) && files.len() == 2
+    let body = pulse.rendered"<ul>$files</ul>"?
+    let plain = html.strict"<ul>$files</ul>"?
+    assert body.track_rows(files) && !body.track_rows(files)
+    assert body.html() == plain
+    assert plain.as_str() == "<ul><li>Fête &amp; &lt;friends&gt; (5)</li><li>Chaffinch (5)</li></ul>"
+    let group = body.repeats()[0]
+    assert group.field == 0 && group.keys().len() == 2
+    assert group.position("last") == .Some(1) && group.position("missing").is_none()
+    assert group.rows()[0].end == group.rows()[1].start
+    assert group.rows()[0].slots().len() == 2
+    let frame = Frame.new()
+    frame.add_rendered("files", move body)?
+    let narrow = Frame.new(Limits { max_slots_per_region: 5 })
+    assert narrow.reuse(frame, "files")? && narrow.repeats("files").is_none()
+    assert narrow.slots("files").is_some() && narrow.body("files") == frame.body("files")
+    let zero = Frame.new(Limits { max_slots_per_region: 0 })
+    assert zero.reuse(frame, "files")? && !zero.has_slots() && zero.repeats("files").is_none()
+    assert zero.body("files") == frame.body("files")
+    assert frame.repeats("files") is .Some(groups) && groups.len() == 1
+}
+
+test "keyed rows require one exact field including empty and UTF-8 cases" {
+    let rows = keyed_files("Garden")?
+    let pair = pulse.rendered"<ul>$rows</ul><ol>$rows</ol>"?
+    assert !pair.track_rows(rows)
+    let changed = keyed_files("Street")?
+    let single = pulse.rendered"<ol>$rows</ol>"?
+    assert !single.track_rows(changed) && single.track_rows(rows)
+    let none = KeyedRows.new()
+    let blank = pulse.rendered"<ol>$none</ol>"?
+    assert blank.track_rows(none) && blank.html().as_str() == "<ol></ol>"
+    let a = "A"
+    let b = "B"
+    let text = "é"
+    let letters = KeyedRows.new()
+    letters.add("a", pulse.rendered"$a"?)?
+    letters.add("b", pulse.rendered"$b"?)?
+    let accented = pulse.rendered"<p>$text</p>"?
+    assert !accented.track_rows(letters) && accented.html().as_str() == "<p>é</p>"
+}
+
+test "keyed rows inside nested templates shift once per occurrence and retain independent groups" {
+    let files = keyed_files("Bunting")?
+    let title = "Latest"
+    let inside = pulse.rendered"<h2>$title</h2><ol>$files</ol>"?
+    assert inside.track_rows(files)
+    let other = keyed_files("Greenfinch")?
+    let outer = pulse.rendered"<header>$inside</header><ul>$other</ul><footer>$inside</footer>"?
+    assert outer.track_rows(other)
+    let markup = outer.html().to_owned()
+    assert outer.nest(inside) == 2 && outer.html() == markup
+    let groups = outer.repeats()
+    assert groups.len() == 3 && groups[0].field == 1 && groups[1].field == 2 && groups[2].field == 4
+
+    // A child list can replace an old list for the same exact bytes.
+    // The replaced binding has no place in the remaining parent tail.
+    let prior = KeyedRows.new(1)
+    prior.add("obsolete", inside.clone())?
+    let replacement = pulse.rendered"<article>$prior</article><footer>$other</footer>"?
+    assert replacement.take_rows(move prior) && replacement.take_rows(move other)
+    assert replacement.nest(inside) == 1
+    let lists = replacement.repeats()
+    assert lists.len() == 2 && lists[0].field == 1 && lists[1].field == 2
+    assert lists[0].position("obsolete").is_none() && lists[0].position("first") == .Some(0)
+    assert lists[0].rows()[0].end == inside.repeats()[0].rows()[0].end
+    assert lists[1].rows()[0].end == groups[1].rows()[0].end
+}
+
+test "keyed row limits apply before storing another key or expanding repeated hints" {
+    let rows = KeyedRows.new()
+    for i in 0..MAX_KEYED_ROWS {
+        rows.add("k$i", pulse.rendered"<p>$i</p>"?)?
+    }
+    assert (try rows.add("k2", pulse.rendered"<p>duplicate</p>"?)) is .Err(.DuplicateKey { .. })
+    assert (try rows.add("extra", pulse.rendered"<p>extra</p>"?)) is .Err(.TooManyRegions)
+    let child = pulse.rendered"<section>$rows</section>"?
+    assert child.track_rows(rows)
+    let page = pulse.rendered"<div>$child</div><footer>$child</footer>"?
+    let plain = page.html().to_owned()
+    assert page.nest(child) == 2 && page.repeats().is_empty() && page.html() == plain
+}
+
+test "consuming keyed rows validates before binding and transfers sealed offsets only" {
+    let rows = KeyedRows.new(std.u64.MAX)
+    let hidden: Vec<str> = ["file-1", "file-2"]
+    let names: Vec<str> = ["Héron", "<Sparrow>"]
+    for i in 0..names.len() {
+        let key: view str = hidden[i]
+        rows.add(key, pulse.rendered"<p>${names[i]}</p>"?)?
+    }
+    let panel = pulse.rendered"<div>$rows</div>"?
+    let expected = panel.html().to_owned()
+    let borrowed = panel.clone()
+    assert borrowed.track_rows(rows)
+    let wrong = keyed_files("Sparrow")?
+    assert !panel.take_rows(move wrong) && panel.repeats().is_empty()
+    assert panel.take_rows(move rows) && panel.html() == expected
+    let group: view Repeated = panel.repeats()[0]
+    assert group.position("file-2") == .Some(1)
+    assert group.entries.capacity() <= 24 && borrowed.repeats()[0].entries.capacity() <= 24
+    assert group.rows()[1].start == borrowed.repeats()[0].rows()[1].start
+    assert group.rows()[1].slots()[0] == borrowed.repeats()[0].rows()[1].slots()[0]
+    assert panel.html().as_str() == "<div><p>Héron</p><p>&lt;Sparrow&gt;</p></div>"
+    let blank = KeyedRows.new(3)
+    let none = pulse.rendered"<div>$blank</div>"?
+    assert none.take_rows(move blank) && none.repeats()[0].rows().is_empty()
+    assert none.repeats()[0].entries.capacity() == 0
+}
+
+test "keyed row refresh replaces every boundary across moves, shifts and changed templates" {
+    let first = keyed_files("Harrier")?
+    let panel = pulse.rendered"<ol>$first</ol>"?
+    assert panel.take_rows(move first)
+    let current = panel.repeats()[0].clone()
+    let heading = "Current"
+    for width in [3u64, 0u64, 2u64, 1u64, 1u64] {
+        let rows = KeyedRows.new(width)
+        if width > 0 { rows.add("last", pulse.rendered"<strong>$heading</strong>"?)? }
+        if width > 1 { rows.add("first", pulse.rendered"<p>$heading $width</p>"?)? }
+        if width > 2 { rows.add("new", pulse.rendered"<p>New</p>"?)? }
+        let updated = pulse.rendered"<h2>$heading</h2><ul>$rows</ul>"?
+        assert updated.take_rows(move rows)
+        let expected: view Repeated = updated.repeats()[0]
+        current.refresh(expected)
+        assert current.field == 1 && current.rows().len() == width
+        assert current.position("new").is_some() == (width == 3)
+        for i in 0..width {
+            assert current.position(expected.keys()[i]) == .Some(i)
+            let row: view RowSpan = current.rows()[i]
+            let source: view RowSpan = expected.rows()[i]
+            assert row.start == source.start && row.end == source.end
+            assert row.slots().len() == source.slots().len()
+            for j in 0..row.slots().len() { assert row.slots()[j] == source.slots()[j] }
+        }
+        heading.push(" & more")
+    }
+}
+
+// The combined offset vector costs one allocation. Nesting a plain
+// form must not copy existing lists, even when their field numbers move.
+@budget(max_heap_allocs: 1, max_buffer_copies: 0)
+priv fn nest_around_rows(mut page: Rendered, child: Rendered) -> u64 {
+    page.nest(child)
+}
+
+test "nesting plain fields moves the surrounding row indexes in order without copying their contents" {
+    let name = "Rivière"
+    let value = "Seaside"
+    let form = pulse.rendered"<label>$name<input name=\"site\" value=\"$value\"></label>"?
+    let files = KeyedRows.new(32)
+    for i in 0..32 { files.add("file-$i", pulse.rendered"<li>$i</li>"?)? }
+    let more = keyed_files("Héron")?
+    let page = pulse.rendered"<header>$form</header><ol>$files</ol><aside>$form</aside><ul>$more</ul>"?
+    // Bind in reverse to exercise moves from both ends of the index.
+    assert page.take_rows(move more) && page.take_rows(move files)
+    let expected = page.html().to_owned()
+    assert nest_around_rows(mut page, form) == 2 && page.html() == expected
+    let groups = page.repeats()
+    assert groups.len() == 2 && groups[0].field == 2 && groups[1].field == 5
+    assert groups[0].position("file-31") == .Some(31) && groups[1].position("first") == .Some(0)
+    assert groups[0].rows()[0].end == groups[0].rows()[1].start
+    let span = groups[1].rows()[0]
+    let field = page.slots()[5]
+    let start = field.start.to_u64() + span.start.to_u64() + span.slots()[0].start.to_u64()
+    let end = field.start.to_u64() + span.start.to_u64() + span.slots()[0].end.to_u64()
+    assert expected.as_str()[start..end] == "Héron"
+}
+
+test "nesting a child over a tracked field retires only the replaced index" {
+    let text = "Active"
+    let child = pulse.rendered"<p>$text</p>"?
+    let old = KeyedRows.new(1)
+    old.add("old", child.clone())?
+    let other = keyed_files("Gannet")?
+    let panel = pulse.rendered"<header>$old</header><ul>$other</ul>"?
+    assert panel.take_rows(move old) && panel.take_rows(move other)
+    assert nest_around_rows(mut panel, child) == 1
+    assert panel.repeats().len() == 1 && panel.repeats()[0].field == 1
+    assert panel.repeats()[0].position("last") == .Some(1)
+}
+
+test "a bound empty list stays identifiable when a form exposes another empty field" {
+    let rows = pulse.KeyedRows.new()
+    let site = ""
+    let form = pulse.rendered"<form><input name=\"site\" value=\"$site\"></form>"?
+    let body = pulse.rendered"<header>$form</header><ol>$rows</ol>"?
+    assert body.take_rows(move rows)
+    assert body.nest(form) == 1
+    assert body.repeats().len() == 1 && body.repeats()[0].field == 1
+    assert body.repeats()[0].keys().is_empty()
+
+    let unbound = KeyedRows.new()
+    let late = pulse.rendered"<header>$form</header><ol>$unbound</ol>"?
+    assert late.nest(form) == 1 && !late.take_rows(move unbound)
+    assert late.html() == body.html()
+}
+
+// Moving a compact index into preallocated list storage needs no
+// extra allocation. Binding a mismatched field leaves it available.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn bind_prepared(mut body: Rendered, move rows: KeyedRows) -> bool {
+    body.take_rows(move rows)
+}
+
+test "reserving the list fields is bounded and leaves the HTML and row checks unchanged" {
+    let a = keyed_files("North")?
+    let b = keyed_files("South")?
+    let panel = pulse.rendered"<ul>$a</ul><ol>$b</ol>"?
+    let html = panel.html().to_owned()
+    panel.reserve_lists(0)
+    panel.reserve_lists(std.u64.MAX)
+    assert panel.repeats().is_empty()
+    let wrong = keyed_files("Other")?
+    assert !bind_prepared(mut panel, move wrong)
+    assert bind_prepared(mut panel, move b)
+    panel.reserve_lists(1)
+    assert bind_prepared(mut panel, move a)
+    assert panel.html() == html && panel.repeats().len() == 2
+    assert panel.repeats()[0].field == 1 && panel.repeats()[1].field == 0
+    assert panel.repeats()[0].position("last") == .Some(1)
+}

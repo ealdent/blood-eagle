@@ -1,0 +1,71 @@
+namespace queries
+
+test "backward seek restores display order across ties, nulls and exact page boundaries" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        fixture()?
+        let set = schema()?
+        let order: Vec<Sort> = [Sort { field: "date", direction: .Desc }, Sort { field: "title" }]
+        let expected: Vec<i64> = [1, 2, 3, 5, 4]
+        for size in 1u64..7u64 {
+            let end = expected.len()
+            let window = PreviousWindow { take: size, order: order.clone() }
+            for _ in 0..6 {
+                let page = set.read_before<Article>(sql"owner = ${7i64}", [], window, { row, field => value(row, field) })?
+                let count = std.num.min(size, end)
+                assert page.entries.len() == count && count > 0
+                end -= count
+                for i in 0..count { assert page.entries[i].id == expected[end + i] }
+                if page.previous is .Some(anchor) {
+                    assert end > 0 && anchor.len() == 3
+                    assert anchor[2] == sql.int(page.entries[0].id)
+                    window.before = anchor.clone()
+                } else { break }
+            }
+            assert end == 0
+        }
+    }
+}
+
+test "earlier pages use the original filters and typed anchor without a cursor row" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        fixture()?
+        let set = schema()?
+        let order: Vec<Sort> = [Sort { field: "date" }, Sort { field: "id", direction: .Desc }]
+        let previous = PreviousWindow { take: 2, order, before: [sql.null(), sql.int(5)] }
+        let filters = [compare("date", .AtLeast, sql.int(2000))]
+        let raw = set.page_before(sql"owner = ${7i64}", filters, previous)?.query_as<Article>()?
+        assert raw.len() == 3 && raw[0].id == 1 && raw[1].id == 2 && raw[2].id == 3
+        let page = set.read_before<Article>(sql"owner = ${7i64}", filters, previous, { row, field => value(row, field) })?
+        assert page.entries.len() == 2 && page.entries[0].id == 2 && page.entries[1].id == 1
+        assert page.previous == .Some([sql.int(2001), sql.int(2)])
+        sql.exec_script("DELETE FROM articles WHERE article_id=2")?
+        previous.before = [sql.int(2001), sql.int(2)]
+        let first = set.read_before<Article>(sql"owner = ${7i64}", filters, previous, { row, field => value(row, field) })?
+        assert first.entries.len() == 1 && first.entries[0].id == 3 && first.previous.is_none()
+        previous.before = [sql.int(2000), sql.int(3)]
+        let empty = set.read_before<Article>(sql"owner = ${7i64}", [], previous, { row, field => value(row, field) })?
+        assert empty.entries.is_empty() && empty.previous.is_none()
+    }
+}
+
+test "earlier pages reject a null primary key, malformed anchors and a stalled extractor" {
+    provide { std.sys.Clock.Live, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        fixture()?
+        let set = schema()?
+        let window = PreviousWindow { take: 1, before: [sql.null()] }
+        assert (try set.page_before(unrestricted(), [], window)) is .Err(.InvalidCursor)
+        window.before = [sql.text("7")]
+        assert (try set.page_before(unrestricted(), [], window)) is .Err(.InvalidCursor)
+        window.before = [sql.int(7), sql.int(2)]
+        assert (try set.page_before(unrestricted(), [], window)) is .Err(.InvalidCursor)
+        window.before = [sql.int(7)]
+        let stalled = try {
+            let _ = set.read_before<Article>(unrestricted(), [], window, { _row, _field => sql.int(7) })?
+            false
+        } catch {
+            Error.InvalidCursor => true,
+            _ => ?,
+        }
+        assert stalled
+    }
+}

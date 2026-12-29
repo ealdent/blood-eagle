@@ -1,0 +1,169 @@
+namespace channels
+
+// Private inbox membership is indexed by the server's join generation.
+// No public topic registration, payload, session or state is retained.
+priv struct InfoAddress {
+    peer: u64
+    topic: str
+    reference: Option<str>
+    // A membership can leave and rejoin a private group without the
+    // channel itself ending. A parked notice must skip that new binding.
+    enrolled: u64
+    // Unlike an ordinary channel state edit, replacing the group list
+    // revokes every older deferred notice for this join.
+    revision: u64
+}
+
+priv struct InfoGroups {
+    routes: pubsub.Bus
+    addresses: Map<u64, InfoAddress> = Map.new()
+    epoch: u64 = 0
+    // Only rotating groups with two or more current members have a turn.
+    turns: Map<str, u64> = Map.new()
+    // Reuse one bounded snapshot across owner turns. Only the allocation
+    // survives delivery, never the addresses, event or member data.
+    scratch: Vec<u64> = []
+}
+
+priv fn valid_groups(groups: InfoGroups, generation: u64, names: [str]) -> bool {
+    if (try groups.routes.check_topics(generation, names)).is_err() { return false }
+    for name in names { if !valid_name(name) { return false } }
+    true
+}
+
+priv fn set_groups(mut groups: InfoGroups, mail: Mailboxes, peer: u64, topic: str, generation: u64, names: [str],
+    revision: u64 = 0) {
+    if names.is_empty() { drop_info_groups(mut groups, generation); return }
+    if groups.addresses.index_of_opt(generation) is .Some(slot) {
+        let addresses = groups.addresses.values_view_mut()
+        addresses[slot].enrolled = groups.epoch
+        addresses[slot].revision = revision
+        disconnect_routes(mut groups, generation)
+    } else {
+        // An incoming event may omit its join reference. Always take the
+        // original reference from this membership's accepted binding.
+        let .Some(owner) = mail.peers.get_view(peer) else { return }
+        let .Some(binding) = owner.joins.get_view(topic) else { return }
+        if binding.generation != generation { return }
+        groups.addresses.insert(generation, InfoAddress {
+            peer, topic: topic.clone(), reference: binding.reference.clone(), enrolled: groups.epoch, revision,
+        })
+    }
+    // Preflight covered the entire replacement on this owner turn.
+    for name in names { let _ = groups.routes.subscribe(name, generation) }
+}
+
+priv fn disconnect_routes(mut groups: InfoGroups, generation: u64) {
+    if !groups.turns.is_empty() {
+        // A replacement or departure can shrink several groups at once.
+        // Retire the cursor with the last pair, including during churn.
+        for name in groups.routes.topics(generation) {
+            if groups.routes.members(name).len() <= 2 { let _ = groups.turns.remove(name) }
+        }
+    }
+    let _ = groups.routes.disconnect(generation)
+}
+
+priv fn drop_info_groups(mut groups: InfoGroups, generation: u64) {
+    if groups.addresses.remove(generation).is_some() {
+        disconnect_routes(mut groups, generation)
+    }
+}
+
+/// Check before refreshing a queued notification's state. A newer group
+/// assignment invalidates the original selection, even after a quick rejoin.
+pub fn Hub.current_notification(h: Hub, peer: u64, message: Message) -> bool {
+    let .Some(address) = h.groups.addresses.get_view(message.generation) else { return false }
+    address.peer == peer && address.topic == message.topic && address.revision <= message.revision
+}
+
+priv fn notify_member(mut h: Hub, generation: u64, mut message: Message, mut compact: str,
+    before: u64 = 0) -> Received needs { SocketHandler, Guard, Inbox } {
+    let .Some(address) = h.groups.addresses.get_view(generation) else { return .Ignored }
+    if before != 0 && address.enrolled >= before { return .Ignored }
+    let peer = address.peer
+    message.generation = generation
+    message.revision = 0
+    message.topic = address.topic.clone()
+    message.join_ref = address.reference.clone()
+    try { info_target(mut h, peer, message)? } catch { reason => return reason }
+    dispatch_inbox(mut h, peer, mut message, .Notify, mut compact)
+}
+
+/// Deliver a private owner-local event to the current authorized members
+/// of a server-selected group. Each handler sees its own topic, reference
+/// and state. Only explicit actions can produce client-facing output.
+/// The receipt counts accepted, ignored and failed inbox actions as
+/// delivered, filtered and refused, respectively.
+pub fn Hub.notify(mut h: Hub, group: str, event: Push) -> pubsub.Receipt
+    needs { SocketHandler, Guard, Inbox } fails { Invalid } {
+    let selected = select_group(mut h.groups, group, event, h.limits.message_bytes, h.limits.notification_order)?
+    if selected.is_empty() { return pubsub.Receipt {} }
+    // Decode once. The borrowed callback cannot change the payload.
+    let message = unpack("", event)?
+    deliver_group(mut h, move selected, move message)
+}
+
+/// Consume an event when the sender has no further use for it. Binary
+/// notifications transfer their existing buffer into the shared message.
+pub fn Hub.notify_owned(mut h: Hub, group: str, move event: Push) -> pubsub.Receipt
+    needs { SocketHandler, Guard, Inbox } fails { Invalid } {
+    if event.payload.bytes.is_none() { return h.notify(group, event)? }
+    let selected = select_group(mut h.groups, group, event, h.limits.message_bytes, h.limits.notification_order)?
+    if selected.is_empty() { return pubsub.Receipt {} }
+    let message = Message {
+        topic: "", event: event.event.clone(), binary: std.mem.take(mut event.payload.bytes),
+    }
+    deliver_group(mut h, move selected, move message)
+}
+
+// The index is local to a single active group. Removals can compact its
+// member list between turns. A cursor owns only a numeric position.
+priv fn next_start(mut turns: Map<str, u64>, group: str, count: u64) -> u64 {
+    if turns.index_of_opt(group) is .Some(slot) {
+        let starts = turns.values_view_mut()
+        let first = if starts[slot] < count { starts[slot] } else { 0u64 }
+        starts[slot] = if first == count - 1 { 0u64 } else { first + 1 }
+        return first
+    }
+    turns.insert(group.clone(), 1)
+    0
+}
+
+priv fn select_group(mut groups: InfoGroups, group: str, event: Push, limit: u64,
+    order: NotificationOrder) -> Vec<u64> fails { Invalid } {
+    if !valid_name(group) { fail .Metadata }
+    if !event.application() { fail .Payload }
+    if event.size() > limit { fail .TooLarge }
+    let members = groups.routes.members(group)
+    if members.is_empty() { return [] }
+    // A callback can detach or end its membership. Snapshot only the IDs
+    // and check each lifetime again before dispatch.
+    let selected = std.mem.take(mut groups.scratch)
+    selected.reserve(members.len())
+    if order == .Rotating && members.len() > 1 {
+        let first = next_start(mut groups.turns, group, members.len())
+        for id in members[first..members.len()] { selected.push(id) }
+        for id in members[0..first] { selected.push(id) }
+    } else {
+        for id in members { selected.push(id) }
+    }
+    move selected
+}
+
+priv fn deliver_group(mut h: Hub, move selected: Vec<u64>, move message: Message) -> pubsub.Receipt
+    needs { SocketHandler, Guard, Inbox } {
+    // dispatch_inbox restores the owner's private maps before returning.
+    let receipt = pubsub.Receipt {}
+    let compact = ""
+    for generation in selected {
+        match notify_member(mut h, generation, mut message, mut compact) {
+            .Accepted => { receipt.delivered += 1 },
+            .Ignored | .Offline => { receipt.filtered += 1 },
+            _ => { receipt.refused += 1 },
+        }
+    }
+    selected.clear()
+    h.groups.scratch = move selected
+    receipt
+}

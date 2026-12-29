@@ -1,0 +1,69 @@
+namespace layers
+
+priv layer ForwardChild: http.App {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        routes.register(mut builder, [routes.Route {
+            id: 45, method: .Post, pattern: "/logs/{code}", handler: "child", max_body: .Some(65536),
+        }])?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.route_id != 45 || req.body_bytes().len() != 65536 || req.param(0) != .Some("77") {
+            return http.Response.status(500)
+        }
+        http.Response.status(204)
+    }
+}
+
+priv fn buffered_post() -> Option<http.Request> {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("POST /org/22/admin/logs/77?tab=new HTTP/1.1\r\nHost: books.test\r\nContent-Length: 65536\r\n\r\n")
+    rx.push_str(std.text.repeat("Q", 65536))
+    let at = 0u64
+    let .Whole { req } = http.next_request(rx.view_of(), mut at, 131072) else { return .None }
+    .Some(http.Request.from_wire(req, move rx))
+}
+
+// Dispatch exactly one parent and one child per iteration, varying only
+// whether the terminal mount can leave the request in the child. The
+// wildcard path needs no byte rewrite, so reset only the parent head.
+priv layer ForwardParent(move declarations: Vec<routes.Route>, move child: http.Router, reuse: bool): http.App {
+    fn routes(mut builder: http.RouterBuilder) fails { http.RouteConflict } {
+        routes.register(mut builder, declarations)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let mount = declarations[1]
+        if req.route_id != mount.id { return http.Response.status(500) }
+        provide { ForwardChild } {
+            if reuse { mount.forward_in_place(mut req, child) }
+            else { mount.forward_to(req, child) }
+        }
+    }
+}
+
+priv fn buffered_mount(mut b: std.perf.Bencher, reuse: bool) -> u64 {
+    let declarations = routes.Scope { prefix: "/org/{tenant}" }.forward(routes.Forward {
+        first_id: 20, path: "/admin", handler: "admin", methods: [.Post],
+    }) ?? return 0
+    let parent = routes.compile(declarations) ?? return 0
+    let child = provide { ForwardChild } { http.compile_app() ?? return 0 }
+    let req = buffered_post() ?? return 0
+    let head = req.head
+    let total: u64 = 0
+    provide { ForwardParent(move declarations, move child, reuse) } {
+        while b.step() {
+            req.head = head
+            let response = http.dispatch(parent, mut req)
+            if response.status != 204 { return 0 }
+            total = total.wrapping_add(response.status.to_u64().black_box())
+        }
+    }
+    total
+}
+
+pub fn bench_route_forward_copy_64k(mut b: std.perf.Bencher) -> u64 {
+    buffered_mount(mut b, false)
+}
+
+pub fn bench_route_forward_terminal_64k(mut b: std.perf.Bencher) -> u64 {
+    buffered_mount(mut b, true)
+}

@@ -1,0 +1,112 @@
+/// A bounded set of delayed operations in one page owner. Tasks live
+/// outside the rendered component, so moving a key preserves its work.
+/// The caller owns scheduling, cancellation and membership checks.
+namespace pulse
+
+pub struct Scheduled<T> {
+    pub component: str
+    pub name: str
+    pub generation: u64
+    pub value: T
+}
+
+pub struct ComponentTasks<T> {
+    priv limit: u64
+    priv issued: u64 = 0
+    priv active: Vec<Scheduled<T>> = []
+}
+
+pub fn ComponentTasks.new<T>(limit: u64) -> ComponentTasks<T> fails { Error } {
+    if limit == 0 { fail .InvalidLimits }
+    ComponentTasks<T> { limit }
+}
+
+pub fn ComponentTasks.len<T>(tasks: ComponentTasks<T>) -> u64 { tasks.active.len() }
+
+priv fn task_slot<T>(tasks: ComponentTasks<T>, key: str, name: str) -> Option<u64> {
+    for i in 0..tasks.active.len() {
+        if tasks.active[i].component == key && tasks.active[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn ComponentTasks.current<T>(
+    tasks: ComponentTasks<T>, key: str, name: str,
+) -> Option<view Scheduled<T>> {
+    let i = task_slot(tasks, key, name)?
+    .Some(tasks.active[i])
+}
+
+/// Issue a fresh generation before invoking the scheduler. A failed
+/// reservation keeps the previous operation but never reuses a generation
+/// already supplied to external code. A full set permits replacement.
+pub fn ComponentTasks.schedule<T: std.Storable>(
+    mut tasks: ComponentTasks<T>, key: str, name: str,
+    prepare: (u64, Option<view Scheduled<T>>) -> T from {} fails E,
+) -> (u64, Option<Scheduled<T>>) fails { Error, E } {
+    if !valid_key(key) || !valid_key(name) { fail .InvalidKey }
+    let prior = task_slot(tasks, key, name)
+    if prior.is_none() && tasks.len() >= tasks.limit { fail .Full }
+    if tasks.issued == std.u64.MAX { fail .Full }
+    tasks.issued += 1
+    let generation = tasks.issued
+    let value = if prior is .Some(i) {
+        prepare(generation, .Some(tasks.active[i]))?
+    } else {
+        prepare(generation, .None)?
+    }
+    let next = Scheduled<T> { component: key.clone(), name: name.clone(), generation, value }
+    if prior is .Some(i) {
+        let old = std.mem.replace(mut tasks.active[i], move next)
+        return (generation, .Some(move old))
+    }
+    tasks.active.push(move next)
+    (generation, .None)
+}
+
+/// Take a specific operation for cancellation or one-shot delivery.
+/// A stale cancellation cannot affect its replacement.
+pub fn ComponentTasks.take<T: std.Storable>(
+    mut tasks: ComponentTasks<T>, key: str, name: str, generation: u64,
+) -> Option<Scheduled<T>> {
+    let i = task_slot(tasks, key, name)?
+    if tasks.active[i].generation != generation { return .None }
+    let removed = tasks.active.swap_remove(i) ?? return .None
+    .Some(move removed)
+}
+
+/// Retryable delivery. A failed check or handler leaves this generation
+/// registered. The callback has the same external transaction obligations
+/// as a page or component encoder.
+pub fn ComponentTasks.finish<T: std.Storable, R>(
+    mut tasks: ComponentTasks<T>, key: str, name: str, generation: u64,
+    deliver: T -> R from {} fails E,
+) -> R fails { Error, E } {
+    let i = task_slot(tasks, key, name) ?? fail Error.Gone
+    if tasks.active[i].generation != generation { fail .Gone }
+    let result = deliver(tasks.active[i].value)?
+    let _ = tasks.active.swap_remove(i) ?? fail Error.Gone
+    move result
+}
+
+/// Call only after installing the component edit. The returned handles
+/// are no longer active, even if a cancellation races actual delivery.
+pub fn ComponentTasks.retire<T: std.Storable>(
+    mut tasks: ComponentTasks<T>, report: Lifecycle,
+) -> Vec<Scheduled<T>> {
+    let removed: Vec<Scheduled<T>> = []
+    if report.removed.is_empty() { return removed }
+    let i = tasks.len()
+    while i > 0 {
+        i -= 1
+        if !report.removed.contains(tasks.active[i].component) { continue }
+        let item = tasks.active.swap_remove(i) ?? continue
+        removed.push(move item)
+    }
+    removed
+}
+
+/// End one membership without resetting the generation counter.
+pub fn ComponentTasks.clear<T: std.Storable>(mut tasks: ComponentTasks<T>) -> Vec<Scheduled<T>> {
+    std.mem.replace(mut tasks.active, [])
+}

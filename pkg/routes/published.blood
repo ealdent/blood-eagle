@@ -1,0 +1,135 @@
+namespace routes
+
+/// A public location matched against the chosen leaf and its ancestors.
+/// Borrow the captures, incoming request target and query while the matcher
+/// and location are alive. The fragment belongs to the user agent.
+pub struct PublishedRoute {
+    pub info: RouteInfo,
+    priv target: view str,
+    priv query_at: u64,
+}
+
+/// The target seen by the outer router after a proxy removes its configured
+/// directory. Keep all application mounts and the original query.
+@budget(max_heap_allocs: 0)
+pub fn PublishedRoute.request_target(hit: PublishedRoute) -> view str { hit.target }
+
+/// The raw query without '?'. An explicit empty query is Some("").
+@budget(max_heap_allocs: 0)
+pub fn PublishedRoute.query(hit: PublishedRoute) -> Option<view str> from { hit } {
+    if hit.query_at == hit.target.len() { return .None }
+    .Some(hit.target[hit.query_at + 1..])
+}
+
+/// The target at the leaf, including the slash of a bare mounted root.
+pub fn PublishedRoute.local_target(hit: PublishedRoute) -> str {
+    let suffix: view str = hit.target[hit.query_at..]
+    let local = std.text.with_capacity(hit.info.path.len() + suffix.len())
+    local.push(hit.info.path)
+    local.push(suffix)
+    local
+}
+
+// A router can forward two tenants through the same declaration ID.
+// Check the canonical prefix bytes as well as dispatch at every level.
+// Unlike a generated link, an incoming Location may use either /shop or
+// /shop/ for the child root. Only the latter must select the wildcard.
+@budget(max_heap_allocs: 0)
+priv fn check_public_mounts(
+    script: Script, method: http.Method, target: str, stop: u64,
+) fails { LinkError } {
+    let mount = script.tip ?? return
+    let parent = script.outer ?? return
+    let (id, _) = checked_mount(mount.urls, mount.first_id, method, .Some(mount))?
+    let transparent = mount.text == "/"
+    if !transparent && target[parent.bytes..script.bytes] != mount.text { fail .Unroutable { id } }
+    let bare = script.bytes == stop || (transparent && script.bytes + 1 == stop)
+    if parent.bytes == stop {
+        // A transparent router below a bare mount receives a synthetic "/".
+        verify_target(mount.urls.router, method, id, "/")?
+    } else {
+        let expected = if bare { id } else { id + 1 }
+        verify_target(mount.urls.router, method, expected, target[parent.bytes..])?
+    }
+    check_public_mounts(parent, method, target, stop)?
+}
+
+// A user agent removes dot segments before making the request. A match
+// on the original spelling would then describe a different path. Include
+// mixed escaped/literal dots but do not decode any other segment bytes.
+@budget(max_heap_allocs: 0)
+priv fn public_segments(path: str) -> bool {
+    let at: u64 = 1
+    while at < path.len() {
+        let end = std.bytes.find_byte(path, at, path.len(), '/')
+        let part: view str = path[at..end]
+        if part.is_empty() { return false }
+        if part.len() <= 6 && (part.byte(0) == '.' || part.byte(0) == '%') {
+            if part == "." || part == ".." || std.text.eq_ignore_ascii_case(part, "%2e")
+                || std.text.eq_ignore_ascii_case(part, ".%2e") || std.text.eq_ignore_ascii_case(part, "%2e.")
+                || std.text.eq_ignore_ascii_case(part, "%2e%2e") { return false }
+        }
+        at = end + 1
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn public_match(
+    router: http.Router, table: [Route], slots: Index, host: view str,
+    method: http.Method, location: str, id: u32, via: Publication, script: Script,
+) -> PublishedRoute from { router, table, host, location } fails { LinkError } {
+    let slot = slots.find(id) ?? fail .UnknownRoute { id }
+    if slot >= table.len() || table[slot].id != id { fail .UnknownRoute { id } }
+    let prefix: view str = match via {
+        .Local => "",
+        .Path(base) => base.text[base.prefix_at..],
+        .Url(base) => base.text,
+        .Directory(directory) => directory.text,
+    }
+    let start = prefix.len()
+    if method == .Connect || start >= location.len() || !location.starts_with(prefix)
+        || location.byte(start) != '/' || !encoded_bytes(location, true) {
+        fail .Unroutable { id }
+    }
+    let stop = std.bytes.find_byte(location, start, location.len(), '#')
+    let target: view str = location[start..stop]
+    let query = std.bytes.find_byte(target, 0, target.len(), '?')
+    if script.bytes > query || !public_segments(target[0..query]) { fail .Unroutable { id } }
+    let bare = script.bytes == query
+    if !bare && target.byte(script.bytes) != '/' { fail .Unroutable { id } }
+    check_public_mounts(script, method, target, query)?
+    let result = if bare {
+        recognize(router, table, slots, method, "/", host)
+    } else {
+        recognize(router, table, slots, method, location[start + script.bytes..stop], host)
+    }
+    let .Matched(info) = move result else { fail .Unroutable { id } }
+    if info.route.id != id { fail .Shadowed { id, by: info.route.id } }
+    PublishedRoute { info, target: location[start..stop], query_at: query }
+}
+
+/// Check a local path, configured public path or absolute URL. Require
+/// the chosen route ID, the actual request method, exact public prefix and
+/// any bound mount values. Does not run application code.
+@budget(max_heap_allocs: 0)
+pub fn Matcher.published(
+    compiled: Matcher, method: http.Method, location: str, id: u32,
+    via: Publication = .Local, script: Script = Script.root(),
+) -> PublishedRoute from { compiled, location } fails { LinkError } {
+    public_match(compiled.router, compiled.declarations(), compiled.slots, "", method, location, id, via, script)?
+}
+
+/// Select a virtual host from a configured base, never from the location
+/// under test. Require the URL to carry that exact origin and directory.
+@budget(max_heap_allocs: 0)
+pub fn Hosts.published(
+    sites: Hosts, method: http.Method, location: str, id: u32, base: Base,
+    sni: Option<[u8]> = .None, script: Script = Script.root(),
+) -> PublishedRoute from { sites, location } fails { HostError, LinkError } {
+    let start: u64 = if base.text.starts_with("https://") { 8 } else { 7 }
+    let selected = sites.matched_host(base.text[start..base.prefix_at], sni)?
+    let router = sites.router.router(selected.site) ?? fail HostError { status: 404 }
+    let site = sites.sites[selected.site.to_u64()]
+    public_match(router, site.table, sites.slots, selected.pattern, method, location, id, .Url(base), script)?
+}

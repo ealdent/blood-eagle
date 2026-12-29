@@ -1,0 +1,162 @@
+namespace endpoint
+
+priv struct Account {
+    name: str = ""
+    approved: bool = false
+    steps: u64 = 0
+}
+
+priv fn identify(step: str, req: http.Request, mut state: Context<Account>) -> bool {
+    state.assigns.steps += 1
+    if step == "read" {
+        state.assigns.name = (req.param(0) ?? "").clone()
+        return true
+    }
+    if step == "access" && state.assigns.name == "reader" {
+        state.assigns.approved = true
+        return true
+    }
+    state.tx.stage = "denied"
+    state.tx.response = http.Response.status(403)
+    false
+}
+
+priv layer Assigned: Site {
+    fn middleware() -> Middleware { .Explicit }
+    fn handle(route: routes.Route, req: http.Request, mut tx: Exchange) {
+        pipeline<Account>(
+            route, req, mut tx, Account {}, identify,
+            { matched, _, mut ctx =>
+                assert ctx.assigns.approved && !ctx.halted
+                assert matched.handler == "profile"
+                ctx.tx.stage = "profile"
+                ctx.tx.response = http.Response.ok(ctx.assigns.name.clone())
+            },
+            { step, request, mut ctx =>
+                assert (request.param(0) ?? "") == ctx.assigns.name
+                assert ctx.halted == !ctx.assigns.approved
+                ctx.tx.response = ctx.tx.response.with_added_header("X-Unwind", step)
+                if step == "read" {
+                    ctx.tx.response = ctx.tx.response.with_header("X-Steps", "${ctx.assigns.steps}")
+                }
+            },
+        )
+    }
+}
+
+priv layer NoMiddleware: Site {
+    fn handle(_route: routes.Route, _req: http.Request, mut tx: Exchange) {
+        tx.response = http.Response.ok("open")
+    }
+}
+
+priv fn assigned_routes() -> Vec<routes.Route> {
+    [routes.Route {
+        id: 1, method: .Get, pattern: "/users/{name}", handler: "profile",
+        middleware: ["read", "access", "audit"],
+    }]
+}
+
+test "early replies unwind only the middleware that was entered" {
+    provide { Assigned, Silent, Adapter(assigned_routes()) } {
+        let denied = http.call(.Get, "/users/visitor")
+        assert denied.status == 403 && denied.header("X-Steps") == .Some("2")
+        assert denied.headers.contains("X-Unwind: access\r\nX-Unwind: read\r\n")
+        assert !denied.headers.contains("audit")
+        let missing = http.call(.Get, "/users")
+        assert missing.status == 404 && missing.header("X-Steps") == .None
+    }
+}
+
+test "typed state reaches the action then unwinds without leaking into the next request" {
+    let routes = assigned_routes()
+    routes[0].middleware = ["read", "access"]
+    provide { Assigned, Silent, Adapter(move routes) } {
+        let allowed = http.call(.Get, "/users/reader")
+        assert allowed.status == 200 && allowed.header("X-Request-Id") == .Some("1")
+        assert (std.bytes.to_str(allowed.body.as_bytes()) ?? "") == "reader"
+        assert allowed.headers.contains("X-Unwind: access\r\nX-Unwind: read\r\n")
+        let denied = http.call(.Get, "/users/visitor")
+        assert denied.status == 403 && denied.header("X-Request-Id") == .Some("2")
+    }
+}
+
+test "default middleware blocks a declared step with no implementation" {
+    provide { NoMiddleware, Silent, Adapter(assigned_routes()) } {
+        assert http.call(.Get, "/users/reader").status == 500
+    }
+}
+
+priv layer Conditional: Site {
+    fn applies(step: str, route: routes.Route, req: http.Request, tx: Exchange) -> bool {
+        assert route.handler == "profile"
+        if step == "audit" {
+            assert tx.stage == "access"
+            return req.param(0) == .Some("reader")
+        }
+        true
+    }
+    fn enter(step: str, req: http.Request, mut tx: Exchange) -> bool {
+        tx.stage = step.clone()
+        if step == "access" && req.param(0) == .Some("blocked") {
+            tx.response = http.Response.status(403)
+            return false
+        }
+        true
+    }
+    fn handle(_route: routes.Route, _req: http.Request, mut tx: Exchange) {
+        tx.response = http.Response.ok(tx.stage.clone())
+        tx.stage = "complete"
+    }
+    fn leave(step: str, mut tx: Exchange) {
+        tx.response = tx.response.with_added_header("X-Unwind", step)
+    }
+}
+
+test "declarative steps see the selected action and earlier steps exactly once" {
+    provide { Conditional, Silent, Adapter(assigned_routes()) } {
+        let audited = http.call(.Get, "/users/reader")
+        assert std.bytes.eq(audited.body.as_bytes(), "audit")
+        assert audited.headers.contains("X-Unwind: audit\r\nX-Unwind: access\r\nX-Unwind: read\r\n")
+        let visitor = http.call(.Get, "/users/visitor")
+        assert std.bytes.eq(visitor.body.as_bytes(), "access")
+        assert !visitor.headers.contains("audit")
+        let denied = http.call(.Get, "/users/blocked")
+        assert denied.status == 403 && denied.header("X-Unwind") == .Some("access")
+        assert !denied.headers.contains("audit")
+    }
+}
+
+priv layer Choice: Site {
+    fn middleware() -> Middleware { .Explicit }
+    fn handle(route: routes.Route, req: http.Request, mut tx: Exchange) {
+        pipeline_when<Account>(
+            route, req, mut tx, Account {},
+            { step, hit, _, ctx =>
+                assert hit.handler == "profile"
+                step != "audit" || !ctx.assigns.approved
+            },
+            identify,
+            { _, _, mut ctx =>
+                assert ctx.assigns.approved && ctx.assigns.steps == 2
+                ctx.assigns.approved = false
+                ctx.tx.response = http.Response.no_content()
+            },
+            { step, _, mut ctx =>
+                assert step != "audit"
+                assert ctx.halted == (ctx.tx.response.status == 403)
+                ctx.tx.response = ctx.tx.response.with_added_header("X-Unwind", step)
+            },
+        )
+    }
+}
+
+test "typed guards read earlier assigns and remember their decision through a later change" {
+    provide { Choice, Silent, Adapter(assigned_routes()) } {
+        let reader = http.call(.Get, "/users/reader")
+        assert reader.status == 204 && reader.header("X-Unwind") == .Some("access")
+        let other = http.call(.Get, "/users/other")
+        assert other.status == 403
+        assert other.headers.contains("X-Unwind: access\r\nX-Unwind: read\r\n")
+    }
+}

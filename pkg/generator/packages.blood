@@ -1,0 +1,186 @@
+namespace generator
+
+priv const WEB_CAPS: str = "[.Clock, .Fs, .Net, .Process, .Random, .Scheduler]"
+
+priv fn cap_list(name: str) -> str {
+    if name == "channels" || name == "pulse" || name == "live" || name == "html" || name == "views" || name == "changes" || name == "repo" { return "[]" }
+    if name == "log" { return "[.Clock, .Env, .Fs, .Stdio]" }
+    if name == "phxview" { return "[]" }
+    if name == "mailer" || name == "telemetry" { return "[]" }
+    if name == "auth" { return "[.Random]" }
+    if name == "accountstore" { return "[.Fs, .Random]" }
+    if name == "tls" { return "[.Fs]" }
+    if name == "sql" { return "[.Clock]" }
+    if name == "pg" || name == "sql.pg" { return "[.Clock, .Fs, .Net, .Random]" }
+    if name == "sql.sqlite" { return "[.Clock, .Fs, .Stdio]" }
+    WEB_CAPS
+}
+
+priv fn dependencies(p: Project) -> Vec<str> {
+    let names: Vec<str> = if library(p) { [] } else { ["endpoint", "routes", "http"] }
+    if p.route_workers.is_some() { names.push("keyed") }
+    if explicit_lane(p) && contains_kind(p, "https") && !contains_kind(p, "socket") { names.push("socket") }
+    if contains_kind(p, "embedded") || contains_kind(p, "schema") { names.push("changes") }
+    if contains_kind(p, "schema") {
+        names.push("sql")
+        names.push("sql.sqlite")
+        if postgres(p) && !library(p) {
+            names.push("pg")
+            names.push("sql.pg")
+        }
+    }
+    if !split_layout(p) && contains_kind(p, "context") { names.push("repo") }
+    if web_enabled(p) || p.welcome.is_some() { names.push("controller") }
+    if p.welcome.is_some() { names.push("errorview") }
+    if browser_enabled(p) { names.push("session") }
+    if browser_enabled(p) || p.welcome.is_some() {
+        names.push("html")
+        names.push("views")
+    }
+    if contains_kind(p, "https") {
+        names.push("https")
+        names.push("secure")
+        names.push("http2")
+        names.push("tls")
+    }
+    if contains_kind(p, "socket_vitals") || contains_kind(p, "socket_logger") {
+        names.push("diagnostics")
+    }
+    if contains_kind(p, "socket_vitals") { names.push("socketview") }
+    if contains_kind(p, "socket_logger") { names.push("socketlog") }
+    if contains_kind(p, "vitals") {
+        names.push("vitals")
+        names.push("vitalsview")
+    }
+    if contains_kind(p, "logger") {
+        names.push("telemetry")
+        names.push("logger")
+        names.push("log")
+    }
+    if contains_kind(p, "assets") {
+        names.push("staticfiles")
+        if !browser_enabled(p) && p.welcome.is_none() { names.push("html") }
+    }
+    if contains_kind(p, "auth") || (library(p) && library_uses_scope(p)) { names.push("auth") }
+    for f in p.features {
+        if f.kind == "notifier" && f.delivery == "mailer" {
+            names.push("mailer")
+            break
+        }
+    }
+    if persistent_accounts(p) { names.push("accountstore") }
+    if contains_kind(p, "pulse") { names.push(ui_package(p)) }
+    if phoenix_pages(p) { names.push("phxview") }
+    if contains_kind(p, "socket") {
+        names.push("channels")
+        names.push("socket")
+        if pushes_updates(p) { names.push("publisher") }
+        if routed_socket(p) && !contains_kind(p, "https") { names.push("channelhttp") }
+        if channel_workers(p) { names.push("channelwork") }
+    }
+    names
+}
+
+priv fn grants(p: Project) -> str {
+    let out = "    grants: [\n"
+    for name in dependencies(p) {
+        if name == "session" && p.layout != "member" {
+            out.push("        Grant { via: [\"session\", \"token\"], caps: [.Random] }\n")
+        }
+        if name == "secure" && !explicit_lane(p) && !contains_kind(p, "socket") && p.layout != "member" {
+            out.push("        Grant { via: [\"secure\", \"socket\"], caps: $WEB_CAPS }\n")
+        }
+        if name == "accountstore" {
+            out.push("        Grant { via: [\"accountstore\", \"kv\"], caps: [.Fs] }\n")
+        }
+        if name == "staticfiles" && p.layout != "member" {
+            out.push("        Grant { via: [\"staticfiles\", \"assets\"], caps: [.Clock, .Fs] }\n")
+        }
+        if name == "sql.sqlite" {
+            out.push("        Grant { via: [\"sql.sqlite\", \"bsqlite\"], caps: [.Clock, .Fs, .Stdio] }\n")
+        }
+    }
+    if library(p) {
+        if !contains_kind(p, "context") { return "" }
+        out.push("    ]\n")
+        return out
+    }
+    out.push(r#"        Grant { via: ["http", "schedule"], caps: [.Clock] }
+"#)
+    if !contains_kind(p, "https") {
+        out.push(r#"        Grant { via: ["http", "tls"], caps: [.Fs] }
+"#)
+    }
+    out.push(r#"        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+"#)
+    out
+}
+
+priv fn package_text(p: Project, toolchain: str = TOOLCHAIN) -> str {
+    let text = "Package {\n    name: \"${p.name}\"\n"
+    if !library(p) { text.push("    entry: \"${p.name}.main\"\n") }
+    // A package-level Grant cannot exceed the library's runtime caps.
+    // Bind the SQLite driver directly as a test dependency instead. The old
+    // text remains available for compare-before-write during migration.
+    let driver = p.layout == "library" && toolchain != LEGACY_TOOLCHAIN && contains_kind(p, "context")
+    if library(p) {
+        text.push("    caps: ${library_caps(p)}\n")
+        if contains_kind(p, "context") {
+            text.push("    test_caps: [.Scheduler, .Fs, .Stdio]\n")
+            text.push("    test_deps: [Dep { name: \"sql.sqlite\", source: .Blood, caps: [.Clock, .Fs, .Stdio] }")
+            if driver {
+                text.push(", Dep { name: \"bsqlite\", source: .Blood, caps: [.Clock, .Fs, .Stdio] }")
+            }
+            text.push("]\n")
+        }
+    }
+    if standalone(p) { text.push("    toolchain: \"$toolchain\"\n") }
+    text.push("    deps: [\n")
+    if split_layout(p) {
+        text.push("        Dep { name: \"${p.data_name()}\", caps: ${library_caps(p)} }\n")
+    }
+    for name in dependencies(p) {
+        if library(p) && name == "sql.sqlite" { continue }
+        let caps = cap_list(name)
+        let source = ""
+        if name == "http" || name == "tls" || name == "log" || name == "html" || name == "sql" || name == "sql.sqlite" || name == "sql.pg" || name == "pg" {
+            source = ", source: .Blood"
+        } else if !local_member(p) {
+            let directory = match name {
+                "socket" => "channels/socket",
+                "phxview" => "pulse/phoenix",
+                "secure" => "channels/secure",
+                "http2" => "endpoint/http2",
+                "keyed" => "endpoint/keyed",
+                "https" => "endpoint/https",
+                "publisher" => "channels/publisher",
+                "logger" => "endpoint/logger",
+                "diagnostics" => "channels/diagnostics",
+                "socketview" => "channels/diagnostics/view",
+                "socketlog" => "channels/diagnostics/logger",
+                "vitalsview" => "vitals/view",
+                "errorview" => "endpoint/errorview",
+                "channelwork" => "channels/workers",
+                "channelhttp" => "endpoint/channelhttp",
+                "accountstore" => "auth/kv",
+                _ => name.clone(),
+            }
+            source = ", source: .Git { url: \"https://github.com/ealdent/blood-eagle.git\", rev: \"${p.revision}\", path: \"pkg/$directory\" }"
+        }
+        text.push("        Dep { name: \"$name\"$source, caps: $caps }\n")
+    }
+    text.push("    ]\n")
+    if standalone(p) && !driver { text.push(grants(p)) }
+    text.push("}\n")
+    text
+}
+
+priv fn workspace_text(p: Project, toolchain: str = TOOLCHAIN) -> str {
+    let folder = if library(p) { "pkg" } else { "apps" }
+    let extra = if split_layout(p) { "\"pkg/${p.data_name()}\", " } else { "" }
+    let text = "Workspace {\n    toolchain: \"$toolchain\"\n    members: [$extra\"$folder/${p.name}\"]\n"
+    text.push(grants(p))
+    text.push("}\n")
+    text
+}

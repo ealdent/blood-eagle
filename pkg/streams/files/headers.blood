@@ -1,0 +1,62 @@
+namespace filestream
+
+/// Keep the file API's full and partial response rules. Never transmit a
+/// range unless the cursor, selection length and Content-Range agree.
+priv fn valid(head: http.FileHead, offset: u64, len: u64) -> bool {
+    if offset > std.sys.MAX_FILE_LEN || len > std.sys.MAX_FILE_LEN - offset { return false }
+    if head.status == 200 { return head.range.is_none() && offset == 0 && len == head.total_len }
+    if head.status != 206 || head.is_head { return false }
+    let .Some(r) = head.range else { return false }
+    r.start < r.end && r.end <= head.total_len && offset == r.start && len == r.end - r.start
+}
+
+priv fn headers(head: http.FileHead, disposition: Option<str>) -> http.ResponseHead fails { http.InvalidHeader } {
+    let out = http.ResponseHead.new(head.status).with_content_type(head.content_type)?
+    out = out.with_header("Accept-Ranges", "bytes")?
+    if !head.etag.is_empty() { out = out.with_header("ETag", head.etag)? }
+    if !head.last_modified.is_empty() { out = out.with_header("Last-Modified", head.last_modified)? }
+    if head.range is .Some(r) {
+        let last = r.end - 1
+        out = out.with_header("Content-Range", "bytes ${r.start}-$last/${head.total_len}")?
+    }
+    if head.cache_control is .Some(cache) { out = out.with_header("Cache-Control", cache)? }
+    if head.nosniff { out = out.with_header("X-Content-Type-Options", "nosniff")? }
+    if disposition is .Some(value) { out = out.with_header("Content-Disposition", value)? }
+    out
+}
+
+/// Consume the result of http.open_static_file inside a worker. Errors,
+/// conditional responses, empty files and HEAD never need a reader slot.
+pub fn Pool.send(pool: Pool, meta: http.RequestMeta, move opened: http.StaticReply,
+    disposition: Option<str> = .None) -> http.Outcome needs { std.sys.Fs } {
+    match move opened {
+        .Reply(response) => .Reply(move response),
+        .File { head, file, offset, len } => {
+            if !valid(head, offset, len) {
+                std.sys.Fs.close_quiet(move file)
+                return .Reply(http.Response.status(500))
+            }
+            if len > pool.options.max_bytes {
+                std.sys.Fs.close_quiet(move file)
+                return .Reply(http.Response.status(413))
+            }
+            let wire = headers(head, disposition) ?? {
+                std.sys.Fs.close_quiet(move file)
+                return .Reply(http.Response.status(500))
+            }
+            if head.is_head || len == 0 {
+                let selection = http.StaticReply.File { head, file, offset, len }
+                let reply = selection.into_response(pool.options.max_bytes)
+                if disposition is .Some(value) {
+                    return .Reply(reply.with_header("Content-Disposition", value))
+                }
+                return .Reply(move reply)
+            }
+            let id = assign(pool, meta, Slice { file, offset, len }) ?? {
+                return .Reply(http.Response.status(503).with_header("Retry-After", "1")
+                    .with_header("Cache-Control", "no-store"))
+            }
+            .Pull { head: move wire, flight: http.FlightId.new(id) }
+        },
+    }
+}

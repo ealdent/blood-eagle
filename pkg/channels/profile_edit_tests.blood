@@ -1,0 +1,165 @@
+namespace channels
+
+priv const STATUS_EDIT: str = r#"["1","2","room:1","away",{}]"#
+
+test "local profile work follows committed device edits only by request" {
+    provide { Observers } {
+        for follow in [false, true] {
+            let h = Hub.new(Limits {})
+            assert h.watch_presence(PresenceWatch {
+                topics: ["room"], profiles: .Some(ProfileLimits { follow_metadata: follow }),
+            })
+            let id = observer(mut h, "sam")?
+            change(mut h, id, "track")
+            let _ = h.pop(id)
+            let _ = observed(mut h)
+            let work = h.profile_ticket("room")?
+            change(mut h, id, "away")
+            assert next_text(mut h, id).contains("phx_ref_prev")
+            assert (try h.profile_ticket("room")).err() == .Some(.Busy)
+            change(mut h, id, "patch")
+            assert next_text(mut h, id).contains("reading")
+            assert observed(mut h).len() == 2
+            change(mut h, id, "erase")
+            let _ = h.pop(id)
+            assert observed(mut h).len() == 1
+            let update = work.resolve(profile_rows("sam", "current"))?
+            if follow {
+                assert h.apply_profiles(move update)?.delivered == 1
+                let joined = next_text(mut h, id)
+                assert joined.contains("current") && joined.contains("reading")
+                assert !joined.contains("away") && joined.contains(r#""phx_ref":"4""#)
+                assert joined.contains(r#""phx_ref_prev":"3""#) && joined.contains(r#""leaves":{}"#)
+                assert !h.has_presence_events()
+            } else {
+                assert (try h.apply_profiles(move update)).err() == .Some(.Stale)
+                assert h.pop(id).is_none()
+            }
+        }
+    }
+}
+
+test "profile edits never authorize an old device, dirty state or a superseded ticket" {
+    provide { Rooms } {
+        let h = managed_room(ProfileLimits { follow_metadata: true })
+        let id = h.connect(Connect { target: "sam" })?
+        assert h.receive(id, JOIN_ROOM, false) == .Accepted
+        let _ = observed(mut h)
+        let dirty = h.profile_ticket("room:1")?
+        assert h.receive(id, STATUS_EDIT, false) == .Accepted
+        assert (try h.apply_profiles(dirty.resolve(profile_rows("sam", "early"))?)).err() == .Some(.Stale)
+        let _ = observed(mut h)
+        let first = h.profile_ticket("room:1")?
+        assert h.receive(id, STATUS_EDIT, false) == .Accepted
+        let _ = observed(mut h)
+        let latest = h.profile_ticket("room:1")?
+        assert (try h.apply_profiles(first.resolve(profile_rows("sam", "old"))?)).err() == .Some(.Stale)
+        assert h.apply_profiles(latest.resolve(profile_rows("sam", "new"))?)?.delivered == 1
+        let joining = h.profile_ticket("room:1")?
+        let other = h.connect(Connect { target: "sam" })?
+        assert h.receive(other, JOIN_ROOM, false) == .Accepted
+        assert h.receive(other, STATUS_EDIT, false) == .Accepted
+        let _ = observed(mut h)
+        assert (try h.apply_profiles(joining.resolve(Map.new())?)).err() == .Some(.Stale)
+        let departing = h.profile_ticket("room:1")?
+        assert h.disconnect(other)
+        let _ = observed(mut h)
+        assert (try h.apply_profiles(departing.resolve(Map.new())?)).err() == .Some(.Stale)
+        let rejoining = h.profile_ticket("room:1")?
+        assert h.receive(id, JOIN_ROOM, false) == .Accepted
+        let _ = observed(mut h)
+        assert (try h.apply_profiles(rejoining.resolve(Map.new())?)).err() == .Some(.Stale)
+        assert (h.presence_json("room:1", 1024) ?? "").contains("new")
+    }
+}
+
+test "metadata journal overflow or unavailable state cancels a followed profile even after resync" {
+    provide { Rooms } {
+        for budget in [2048u64, 52u64] {
+            let h = managed_room(ProfileLimits { follow_metadata: true }, budget, 1)
+            let id = h.connect(Connect { target: "sam" })?
+            assert h.receive(id, JOIN_ROOM, false) == .Accepted
+            let _ = observed(mut h)
+            let work = h.profile_ticket("room:1")?
+            assert h.receive(id, STATUS_EDIT, false) == .Accepted
+            if budget == 2048 { assert h.receive(id, STATUS_EDIT, false) == .Accepted }
+            let journal = observed(mut h)
+            assert journal.len() == 1 && journal[0].source.is_none()
+            assert (journal[0].state == "unavailable") == (budget == 52)
+            assert (try h.apply_profiles(work.resolve(profile_rows("sam", "lost"))?)).err() == .Some(.Stale)
+            assert !(h.presence_json("room:1", 1024) ?? "").contains("lost")
+        }
+    }
+}
+
+test "local lease edits can retain profile work until expiry but peer edits and loss never do" {
+    provide { Rooms } {
+        let h = managed_room(ProfileLimits { follow_metadata: true })
+        assert h.enable_leases(LeaseIssuer { first: 8, second: 9 }, LeaseLimits { entries: 1 })
+        assert h.replicate(1, 11)
+        let .Tracked(lease) = h.lease(begin_task("job", 100), 1)? else { assert false; return }
+        let _ = observed(mut h)
+        let active = h.profile_ticket("room:1")?
+        assert h.lease(.Update { lease, meta: task_fields("busy"), ttl_ms: 100 }, 2)? is .Updated
+        let _ = observed(mut h)
+        let _ = h.apply_profiles(active.resolve(profile_rows("job", "worker"))?)?
+        let current = h.presence_json("room:1", 512) ?? ""
+        assert current.contains("worker") && current.contains("busy")
+        let late = h.profile_ticket("room:1")?
+        h.expire_leases(102)
+        let _ = observed(mut h)
+        assert (try h.apply_profiles(late.resolve(Map.new())?)).err() == .Some(.Stale)
+        let remote = Hub.new(Limits {})
+        assert remote.replicate(2, 22) && h.attach(2, 22) && remote.attach(1, 11)
+        let id = remote.connect(Connect { target: "sam" })?
+        assert remote.receive(id, JOIN_ROOM, false) == .Accepted
+        transfer(mut h, 2, 22, remote.publications() ?? [])
+        let _ = observed(mut h)
+        let synced = h.profile_ticket("room:1")?
+        assert remote.receive(id, STATUS_EDIT, false) == .Accepted
+        transfer(mut h, 2, 22, remote.publications() ?? [])
+        assert observed(mut h).len() == 1
+        assert (try h.apply_profiles(synced.resolve(Map.new())?)).err() == .Some(.Stale)
+        let pending = h.profile_ticket("room:1")?
+        assert h.detach(2, 22)
+        let _ = observed(mut h)
+        assert (try h.apply_profiles(pending.resolve(Map.new())?)).err() == .Some(.Stale)
+    }
+}
+
+test "a status edit mixed with a departure still evicts the departed key in either order" {
+    provide { Rooms } {
+        for follow in [false, true] {
+            for first in [false, true] {
+                let h = managed_room(ProfileLimits { follow_metadata: follow })
+                let reader = h.connect(Connect { target: "sam" })?
+                let leaving = h.connect(Connect { target: "bea" })?
+                assert h.receive(reader, JOIN_ROOM, false) == .Accepted
+                assert h.receive(leaving, JOIN_ROOM, false) == .Accepted
+                let _ = observed(mut h)
+                let work = h.profile_ticket("room:1")?
+                let rows = profile_rows("sam", "here")
+                let other = presence.Profile {}
+                other.fields.insert("label", .Str { value: "retired" })
+                rows.insert("bea", move other)
+                assert h.apply_profiles(work.resolve(move rows)?)?.delivered == 2
+                let initial = h.metadata.profiles[0].used
+                assert h.receive(reader, STATUS_EDIT, false) == .Accepted
+                let _ = observed(mut h)
+                assert h.metadata.profiles[0].used == initial
+                let pending = h.profile_ticket("room:1")?
+                if first { assert h.disconnect(leaving) }
+                assert h.receive(reader, STATUS_EDIT, false) == .Accepted
+                if !first { assert h.disconnect(leaving) }
+                assert observed(mut h).len() == 2
+                assert (try h.apply_profiles(pending.resolve(Map.new())?)).err() == .Some(.Stale)
+                assert h.metadata.profiles[0].used > 0 && h.metadata.profiles[0].used < initial
+                let again = h.connect(Connect { target: "bea" })?
+                assert h.receive(again, JOIN_ROOM, false) == .Accepted
+                let _ = h.pop(again)
+                let state = next_text(mut h, again)
+                assert state.contains("here") && state.contains("away") && !state.contains("retired")
+            }
+        }
+    }
+}

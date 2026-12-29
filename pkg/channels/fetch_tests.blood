@@ -1,0 +1,97 @@
+namespace channels
+
+priv fn lookup_labels(_topic: str, keys: [str], context: Map<str, std.json.Value>) -> Map<str, presence.Profile> {
+    let result: Map<str, presence.Profile> = Map.new()
+    let label = context.get("label") ?? return result
+    for key in keys {
+        let profile = presence.Profile {}
+        profile.fields.insert("label", label.clone())
+        result.insert(key.clone(), move profile)
+    }
+    result
+}
+
+priv fn labels(value: str) -> presence.Fetch {
+    let provider = presence.Fetch { load: lookup_labels }
+    provider.context.insert("label", .Str { value: value.clone() })
+    provider.context.insert("unrelated", .Str { value: "local-only" })
+    provider
+}
+
+priv fn forward_devices(mut from: Hub, mut to: Hub, node: u64) {
+    let .Some(changes) = from.publications() else { assert false; return }
+    assert changes.len() == 1
+    let body = std.bytes.to_str(changes[0].body) ?? ""
+    assert body.contains("phx_ref") && !body.contains("label") && !body.contains("local-only")
+    transfer(mut to, node, node, move changes)
+}
+
+priv fn check_visible(mut h: Hub, peer: u64, label: str) {
+    let text = next_text(mut h, peer)
+    assert text.contains(label) && !text.contains("local-only") && text.contains("phx_ref")
+}
+
+test "each owner enriches snapshots, updates and departures without putting profiles on the peer wire" {
+    provide { Rooms } {
+        let a = Hub.new(Limits { fetch: .Some(labels("branch-a")) })
+        let b = Hub.new(Limits { fetch: .Some(labels("branch-b")) })
+        assert a.replicate(1, 1) && b.replicate(2, 2)
+        assert a.attach(2, 2) && b.attach(1, 1)
+        let alice = a.connect(Connect { target: "sam" })?
+        let bob = b.connect(Connect { target: "sam" })?
+        let join = r#"["1","1","room:club","phx_join",{}]"#
+        assert a.receive(alice, join, false) == .Accepted
+        let _ = a.pop(alice)
+        check_visible(mut a, alice, "branch-a")
+        forward_devices(mut a, mut b, 1)
+        assert b.receive(bob, join, false) == .Accepted
+        let _ = b.pop(bob)
+        check_visible(mut b, bob, "branch-b")
+        forward_devices(mut b, mut a, 2)
+        check_visible(mut a, alice, "branch-a")
+        let (group, info) = a.presence_details("room:club", "sam")
+        let .Some(profile) = info else { assert false; return }
+        assert group.metas.len() == 2 && profile.fields.get("label")?.as_str() == .Some("branch-a")
+        let (missing, none) = a.presence_details("room:club", "unknown")
+        assert missing.metas.is_empty() && none.is_none()
+        let summary = a.presence_json("room:club", 256, .Some("sam")) ?? ""
+        assert summary.contains("branch-a") && summary.contains("1.1.1") && summary.contains("2.2.1")
+        assert a.presence_json("room:club", 2, .Some("unknown")) == .Some("{}")
+        assert !std.json.encode(a.presence_state("room:club")).contains("branch-a")
+        let update = r#"["1","2","room:club","away",{}]"#
+        assert b.receive(bob, update, false) == .Accepted
+        let _ = b.pop(bob)
+        check_visible(mut b, bob, "branch-b")
+        forward_devices(mut b, mut a, 2)
+        check_visible(mut a, alice, "branch-a")
+        a.set_fetch(.Some(labels("new-label")))
+        assert a.detach(2, 2)
+        check_visible(mut a, alice, "new-label")
+        a.set_fetch(.None)
+        assert a.presence_json("room:club", 1024) == .Some(std.json.encode(a.presence_state("room:club")))
+    }
+}
+
+test "local profile overflow closes its own subscriber while preserving the healthy remote replica" {
+    provide { Observers } {
+        let huge = std.text.join(Vec.filled<str>(400, "x"), "")
+        let h = Hub.new(Limits { fetch: .Some(labels(huge)), queue_bytes: 260 })
+        assert h.replicate(1, 1) && h.attach(2, 2)
+        let local = observer(mut h, "reader")?
+        let other = h.connect(Connect { target: "elsewhere" })?
+        assert h.receive(other, r#"["1","1","other","phx_join",{}]"#, false) == .Accepted
+        let _ = h.pop(other)
+        let _ = h.pop(other)
+        h.acknowledge()
+        let t = presence.Tracker.new(presence.Limits {})
+        assert t.set_origin(2, 2)
+        let joined = t.track("room", 1, "reader", Map.new())?
+        let packet = pubsub.Publication {
+            topic: "room", event: "", body: std.bytes.of_str(std.json.encode(joined)),
+        }
+        assert h.relay(2, 2, move packet)
+        assert h.full(local) && h.pop(local).is_none()
+        assert !h.full(other) && h.changed().len() == 1 && h.remote_count() == 1
+        assert h.presence_by_key("room", "reader").metas.len() == 1
+    }
+}

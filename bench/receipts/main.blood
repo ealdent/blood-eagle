@@ -1,0 +1,75 @@
+/// Time the individual SQLite statements used to reserve and retire keys.
+/// The in-memory fixture deliberately contains no expired records.
+namespace receiptbench
+
+@derive(sql.Row)
+priv struct Item { token: str }
+
+priv fn run_case(mode: str, group: str, now: i64, limit: i64, token: str) -> u64 needs { sql.Db } fails { sql.Error } {
+    if mode == "sweep" {
+        return sql"""
+            DELETE FROM eagle_receipts WHERE namespace=$group AND expires_at <= $now
+            AND token IN (SELECT token FROM eagle_receipts WHERE namespace=$group
+              AND expires_at <= $now ORDER BY expires_at, token LIMIT $limit)
+        """.exec()?.to_u64()
+    }
+    if mode == "select" {
+        return sql"""
+            SELECT token FROM eagle_receipts WHERE namespace=$group
+              AND expires_at <= $now ORDER BY expires_at, token LIMIT $limit
+        """.query_as<Item>()?.len()
+    }
+    if mode == "update" {
+        return sql"UPDATE eagle_receipts SET result='20' WHERE namespace=$group AND token=$token".exec()?.to_u64()
+    }
+    if mode == "insert" {
+        return sql"""
+            INSERT INTO eagle_receipts(namespace, token, expires_at, result)
+            VALUES($group, $token, 9999, '')
+            ON CONFLICT(namespace, token) DO UPDATE SET expires_at=excluded.expires_at, result=''
+            WHERE eagle_receipts.expires_at <= $now
+        """.exec()?.to_u64()
+    }
+    fail sql.Error.Decode
+}
+
+priv fn measure() needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let _ = sql.migrate([
+        sql.Migration { version: 1, name: "receipts", up: transactions.RECEIPTS },
+        sql.Migration { version: 2, name: "expiry", up: transactions.RECEIPT_EXPIRY },
+    ])?
+    let prior: u64 = 0
+    for count in [64u64, 512u64, 2048u64, 8192u64] {
+        for i in prior..count {
+            let key = "record-$i"
+            let _ = sql"INSERT INTO eagle_receipts(namespace, token, expires_at, result) VALUES('books',$key,9999,'10')".exec()?.to_u64()
+        }
+        prior = count
+        for mode in ["update", "sweep", "select", "insert"] {
+            // Compare statements under the application's write lock. Exclude
+            // BEGIN, ROLLBACK, setup and disk durability from the samples.
+            let id = sql.Db.begin(.Immediate)?
+            let errors: u64 = 0
+            let start = std.sys.Clock.now()
+            provide { sql.InTx(id) } {
+                for j in 0..40 {
+                    let key = if mode == "insert" { "new-$j" } else { "record-$j" }
+                    let expected: u64 = if mode == "insert" || mode == "update" { 1 } else { 0 }
+                    let found = run_case(mode, "books", 1000, 8, key) ?? std.u64.MAX
+                    if found != expected { errors += 1 }
+                }
+            }
+            let ns = (std.sys.Clock.now() - start) / 40
+            sql.Db.rollback(id)?
+            if errors != 0 { fail sql.Error.Decode }
+            std.sys.Stdio.write_out("$count $mode $ns\n")?
+        }
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, sql.Error } {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.Memory } {
+        measure()?
+        0
+    }
+}

@@ -1,0 +1,120 @@
+namespace phxview
+
+priv fn paged_feed() -> Stream fails { Error } {
+    Stream.new("weather", "observations", "records", StreamOptions {}, .Some(Viewport {}))?
+}
+
+priv fn replacement_seed(feed: Stream, populated: bool) -> StreamBatch fails { Error, html.Error } {
+    let rows = feed.batch()
+    if populated {
+        rows.insert("fresh", html.strict"Wind"?)?
+        rows.insert("b", html.strict"Cloud"?)?
+    }
+    rows
+}
+
+priv fn check_replacement(client: TestClient, cid: u64, populated: bool) fails { Error } {
+    assert client.id("observations") == .Some(cid)
+    let rows = client.stream("observations") ?? fail Error.InvalidStream
+    assert rows.get("a").is_none()
+    if !populated {
+        assert rows.len() == 0
+        return
+    }
+    assert rows.len() == 2 && rows.keys()[0] == "fresh" && rows.keys()[1] == "b"
+    assert (rows.get("b") ?? "") == "Cloud"
+}
+
+test "stream replacement clears old rows when the same list gains viewport bindings" {
+    for populated in [false, true] {
+        let old = tree_feed()?
+        let next = paged_feed()?
+        let page = stream_fixture(old)?
+        let wire = Projection.mount("weather", page)?
+        let client = TestClient.new("weather")?
+        let joined = wire.join_stream_payload(page, [tree_seed(old)?])?
+        let _ = client.accept(channels.Join { accept: true, response: joined })?
+        let id = client.id("observations") ?? fail Error.UnknownTarget
+        assert (try client.scroll("observations", .Later)) is .Err(.InvalidCommand)
+        let change = page.dispatch(0, { state =>
+            pulse.Transition.render<u64>(state + 1, { _ =>
+                let frame = pulse.Frame.new()
+                frame.add("heading", html.strict"<h1>Weather</h1>"?)?
+                frame.add("observations", next.placeholder())?
+                frame
+            })?
+        })?
+        let rows = replacement_seed(next, populated)?
+        let reply = wire.reply_stream_payload(page, change, [rows])?
+        let result = client.reply(reply)?
+        let list = result.get("diff")?.get("c")?.get("$id")?.get("0")?.get("0")?
+        assert list.get("stream")?.at(3)?.as_bool() == .Some(true)
+        check_replacement(client, id, populated)?
+        let counts = next.batch()
+        counts.insert("extra", html.strict"Clear"?)?
+        let _ = client.push(wire.stream_push(page, [counts])?)?
+        let current = client.stream("observations") ?? fail Error.InvalidStream
+        let expected = if populated { 3u64 } else { 1u64 }
+        assert current.len() == expected && wire.version() == 1
+        let after = client.scroll("observations", .Later)?
+        assert after.payload.get("value")?.get("id")?.as_str() == .Some("records-extra")
+    }
+}
+
+priv fn replacement_level(
+    _depth: u64, batch: pulse.Batch<str, u64>,
+) -> Vec<pulse.Replacement<u64>> from {} fails { Error, html.Error } {
+    let out = Vec.with_capacity<pulse.Replacement<u64>>(batch.len())
+    for i in 0..batch.len() {
+        let label = batch.assign(i)
+        let node = if batch.key(i) == "observations" {
+            let feed = if label == "Viewport" { paged_feed()? } else { tree_feed()? }
+            pulse.Component.render<u64>(0, { _ => feed.placeholder() })
+        } else { tree_item(label.to_owned(), 0)? }
+        out.push(batch.replace(i, move node))
+    }
+    out
+}
+
+test "stream replacement during a tree move resets the same list in direct and editable replies" {
+    for populated in [false, true] {
+        let empty = pulse.ComponentTree.new<str, u64>(3)?
+        let plan = empty.plan([scope_card("map", "Viewport")], replacement_level, feed_members)?
+        let page = pulse.Session.mount<pulse.ComponentTree<str, u64>>(move plan.next, draw_tree)?
+        let wire = TreeProjection.mount("weather", page)?
+        let edit = wire.clone()
+        let client = TestClient.new("weather")?
+        let joined = wire.join_stream_payload(page, [tree_seed(paged_feed()?)?])?
+        let _ = client.accept(channels.Join { accept: true, response: joined })?
+        let id = client.id("observations") ?? fail Error.UnknownTarget
+        let before = client.scroll("observations", .Earlier)?
+        assert before.payload.get("event")?.as_str() == .Some("load-earlier")
+        let change = page.assign_node(0, scope_card("map", "Plain"), replacement_level, feed_members,
+            { _, patch => patch.clone() })?
+        let rows = replacement_seed(tree_feed()?, populated)?
+        let expected = edit.reply_with_streams(page, change.output, [rows.clone()])?
+        let direct = wire.reply_stream_payload(page, change.output, [rows])?
+        assert direct.json_body() == expected.encode()
+        let _ = client.reply(direct)?
+        check_replacement(client, id, populated)?
+        assert (try client.scroll("observations", .Earlier)) is .Err(.InvalidCommand)
+        assert client.parent("observations") == .Some("map") && client.keys()[2] == "observations"
+    }
+}
+
+test "stream replacement preserves a delta when only the surrounding branch moves" {
+    let page = feed_page()?
+    let feed = tree_feed()?
+    let wire = TreeProjection.mount("weather", page)?
+    let client = TestClient.new("weather")?
+    let first = wire.join_stream_payload(page, [tree_seed(feed)?])?
+    let _ = client.accept(channels.Join { accept: true, response: first })?
+    let change = page.assign_node(0, scope_card("map", "Moved"), feed_level, feed_plan,
+        { _, patch => patch.clone() })?
+    let delta = feed.batch()
+    delta.insert("extra", html.strict"Clear"?)?
+    let _ = client.push(wire.push_with_streams(page, change.output, [delta])?)?
+    let rows = client.stream("observations") ?? fail Error.InvalidStream
+    assert rows.len() == 3 && rows.keys()[0] == "a" && rows.keys()[2] == "extra"
+    assert client.parent("observations") == .Some("east")
+}

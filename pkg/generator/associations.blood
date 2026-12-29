@@ -1,0 +1,142 @@
+namespace generator
+
+/// The schema validator has already resolved every reference and checked
+/// that parent and child have the same ownership policy.
+priv fn validate_preloads(schema: Feature, names: [str]) fails { Error } {
+    if names.len > schema.fields.len() { fail reject("expected distinct reference fields") }
+    let seen: Set<str> = Set.new()
+    for name in names {
+        if !seen.insert(name.clone()) { fail reject("duplicate preload $name") }
+        let valid = for field in schema.fields {
+            if field.name == name { break reference(field).is_some() }
+        } else { false }
+        if !valid { fail reject("preload $name must name a reference on ${schema.model}") }
+    }
+}
+
+priv fn owner_predicate(p: Project, schema: Feature) -> str {
+    // Keep an indexable predicate. The second term enforces exact text
+    // comparison even when an external table has a custom collation.
+    if !requested_scope(schema) { "" } else if external_table(schema) && postgres(p) {
+        r#"owner_subject=$subject AND (owner_subject || '')=$subject AND "#
+    } else if external_table(schema) {
+        r#"owner_subject COLLATE BINARY=$subject AND "#
+    } else { r#"owner_subject=$subject AND "# }
+}
+
+priv fn association_context(source: str, p: Project, f: Feature, schema: Feature) -> str {
+    if f.preload.is_empty() {
+        return source.replace("@association_service@", "").replace("@association_command@", "")
+            .replace("@association_reply@", "").replace("@association_source@", "")
+            .replace("@association_dispatch@", "").replace("@association_method@", "")
+    }
+    let method = r#"    fn list_with_parents(after: @key_type@) -> @model@WithParents fails { Failure } {
+        let .Parents(page) = submit_@key@(sender, @owner_arg@.WithParents(after))? else { fail Failure.Unavailable }
+        page
+    }
+
+"#
+    let dispatch = r#"        .WithParents(after) => .Parents(load_@key@_parents(@subject_arg@after) ?? fail Failure.Unavailable),
+"#
+    source.replace("@association_service@", "    fn list_with_parents(after: @key_type@) -> @model@WithParents fails { Failure }\n")
+        .replace("@association_command@", "WithParents(@key_type@), ")
+        .replace("@association_reply@", "Parents(@model@WithParents), ")
+        .replace("@association_source@", association_source(p, f, schema))
+        .replace("@association_dispatch@", dispatch).replace("@association_method@", method)
+}
+
+priv fn association_source(p: Project, f: Feature, schema: Feature, summary: bool = false) -> str {
+    let source = r#"/// Domain records can include private fields. Select a presentation
+/// explicitly instead of serializing an entire relationship graph.
+@visibility@struct @model@WithParents {
+    @field_access@entries: Vec<@model@>,
+    @field_access@next: Option<@key_type@>,
+@maps@}
+
+/// Keep the transaction and its SQL failures inside the owner. Translate
+/// them to domain failures only after commit or rollback.
+priv fn load_@key@_parents(@subject_param@after: @key_type@) -> @model@WithParents needs { sql.Db } fails { sql.Error } {
+    let mode = if sql.Db.dialect() is .Postgres { sql.TxMode.Exclusive } else { sql.TxMode.ReadOnly }
+    sql.tx_with<@model@WithParents>(mode, { mut tx =>
+        provide { sql.InTx(tx.id()), sql.ReadOnly } { select_@key@_parents(@subject_arg@after)? }
+    })?
+}
+
+priv fn select_@key@_parents(@subject_param@after: @key_type@) -> @model@WithParents needs { sql.Db } fails { sql.Error } {
+    let entries = sql"SELECT @primary@, @columns@, version FROM @table@ WHERE @predicate@@primary@ > @sql_after@ ORDER BY @primary@ LIMIT @page_fetch@".query_as<@model@>()?
+    let next: Option<@key_type@> = .None
+    if entries.len() > @page_size@ {
+        let _ = entries.try_pop()
+        next = .Some(@next@)
+    }
+    let page = @model@WithParents { entries, next }
+@queries@    page
+}
+
+"#
+    let declarations = ""
+    let maps = ""
+    let queries = ""
+    for field in schema.fields {
+        if !f.preload.contains(field.name) { continue }
+        let .Some(target) = reference(field) else { continue }
+        for parent in p.features {
+            if parent.kind != "schema" || (parent.plural != target && sql_table(parent) != target) { continue }
+            let row = parent_row(p, f, field, parent, summary)
+            declarations.push(row.declaration)
+            maps.push("    @field_access@by_${field.name}: Map<@id_type@, ${row.name}> = Map.new(),\n")
+            queries.push(parent_read(p, field, parent, row))
+            break
+        }
+    }
+    let cursor = if binary_ids(p) { "parse_resource_id(entries[@page_last@].id) ?? fail sql.Error.Usage" } else { "entries[@page_last@].id" }
+    declarations.push(source)
+    declarations.replace("@maps@", maps).replace("@queries@", queries).replace("@next@", cursor)
+        .replace("@visibility@", if library(p) { "pub " } else { "priv " })
+        .replace("@field_access@", if library(p) { "pub " } else { "" })
+}
+
+priv fn parent_read(p: Project, field: Field, parent: Feature, row: ParentRow) -> str {
+    // One bounded list of bind parameters per selected foreign key.
+    // The IN predicate returns a shared parent only once per field.
+    let source = r#"    let ids_@field@: Vec<@id_type@> = []
+    for row in page.entries { @collect@ }
+    if !ids_@field@.is_empty() {
+        let related = sql"SELECT @selection@ FROM @from@ WHERE @owner@@target@ IN ${sql.list<@id_type@>(ids_@field@)} LIMIT @page_size@".query_as<@parent@>()?
+        for item in move related {
+            let key = item.id@copy@
+            page.by_@field@.insert(move key, move item)
+        }
+        for id in ids_@field@ {
+            if !page.by_@field@.contains(id) { fail sql.Error.Usage }
+        }
+    }
+"#
+    let collect = if optional_field(field) {
+        "if row.@field@ is .Some(value) { ids_@field@.push(value@copy@) }"
+    } else { "ids_@field@.push(row.@field@@copy@)" }
+    source.replace("@collect@", collect).replace("@copy@", if binary_ids(p) { ".clone()" } else { "" })
+        .replace("@field@", field.name).replace("@selection@", row.columns)
+        .replace("@from@", sql_table(parent)).replace("@owner@", owner_predicate(p, parent))
+        .replace("@target@", sql_primary(parent)).replace("@parent@", row.name)
+}
+
+
+priv fn association_tests(tests: str, f: Feature, schema: Feature) -> str {
+    let empty = "                assert @store@.list(@first_page@)?.is_empty()"
+    let check = r#"                let none = @store@.list_with_parents(@first_page@)?
+                assert none.entries.is_empty() && none.next.is_none()"#
+    let sample = "                assert @store@.list(@first_page@)? == [first.clone()]"
+    let loaded = r#"                let page = @store@.list_with_parents(@first_page@)?
+                assert page.entries == [first.clone()] && page.next.is_none()
+                assert @store@.list_with_parents(@first_key@)?.entries.is_empty()"#
+    for field in schema.fields {
+        let name = field.name
+        if !f.preload.contains(name) { continue }
+        check.push("\n                assert none.by_$name.is_empty()")
+        let key = if optional_field(field) { "first.$name ?? fail Failure.Unavailable" } else { "first.$name" }
+        loaded.push("\n                let parent_$name = $key")
+        loaded.push("\n                assert page.by_$name.len() == 1 && page.by_$name.get(parent_$name)?.id == parent_$name")
+    }
+    tests.replace(empty, "$empty\n$check").replace(sample, "$sample\n$loaded")
+}

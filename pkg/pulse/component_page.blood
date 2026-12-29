@@ -1,0 +1,208 @@
+/// Keep page-level state with one collection of addressable children. Ordinary
+/// session transitions still own changes affecting several regions at once.
+namespace pulse
+
+pub struct ComponentPage<M, P, S> {
+    pub model: M
+    pub components: Components<P, S>
+}
+
+/// Wrap an ordered stream with the rest of its page state. An item can own
+/// one rendered region directly without retaining a second copy of its HTML.
+pub struct StreamPage<M, T> {
+    pub model: M
+    pub items: Stream<T>
+}
+
+/// Finish all fallible work before committing a new body or changing the
+/// corresponding typed value. The key is unchanged and already budgeted.
+priv fn replace_body(mut frame: Frame, position: u64, key: str, move body: html.Html) -> Changes fails { Error } {
+    let previous = frame.regions.values_view()
+    let used = frame.bytes - previous[position].as_str().len()
+    let size = body.as_str().len()
+    if size > frame.limits.max_bytes - used { fail .FrameTooLarge }
+    let changes = Changes { write: [write(key, body)] }
+    let edits = frame.regions.values_view_mut()
+    edits[position] = move body
+    frame.bytes = used + size
+    changes
+}
+
+priv fn change_region(
+    mut frame: Frame, position: u64, key: str, move markup: html.Html, move slots: Split,
+) -> Changes fails { Error } {
+    let changes = if markup == frame.regions.values_view()[position] { Changes {} } else {
+        replace_body(mut frame, position, key, move markup)?
+    }
+    replace_slots(mut frame, key, move slots)
+    changes
+}
+
+/// Update a model and the one existing region that depends on its changes.
+/// Use dispatch for additions, removals or changes visible in other regions.
+/// The revision and membership checks run before the callback.
+pub fn Session.dispatch_region<S>(
+    mut session: Session<S>, expected: u64, key: str,
+    update: S -> Component<S> from {} fails E,
+    move commands: Vec<Command> = [],
+) -> Patch fails { Error, E } {
+    let position = region_position(session, expected, key)?
+    let next = update(session.state)?
+    let Component { state, markup, slots } = move next
+    let changes = change_region(mut session.frame, position, key, move markup, move slots)?
+    session.state = move state
+    session.version += 1
+    Patch { base: expected, version: session.version, changes, commands }
+}
+
+priv fn child_position<P, S>(
+    group: Components<P, S>, frame: Frame, key: str,
+) -> (u64, u64) fails { Error } {
+    let child = group.children.index_of_str_opt(key) ?? fail Error.MissingKey
+    let position = frame.regions.index_of_str_opt(key) ?? fail Error.MissingKey
+    let current = group.children.values_view()
+    let bodies = frame.regions.values_view()
+    if current[child].component.markup != bodies[position] { fail .InvalidPatch }
+    (child, position)
+}
+
+priv fn change_child<P, S>(
+    mut group: Components<P, S>, mut frame: Frame, child: u64, position: u64, key: str,
+    update: (P, S) -> Component<S> from {} fails E,
+) -> Changes fails { Error, E } {
+    let current = group.children.values_view()
+    let bodies = frame.regions.values_view()
+    let next = update(current[child].assign, current[child].component.state)?
+    let changes = if next.markup == bodies[position] { Changes {} } else {
+        replace_body(mut frame, position, key, next.markup.clone())?
+    }
+    replace_slots(mut frame, key, next.slots.clone())
+    let instances = group.children.values_view_mut()
+    instances[child].component = move next
+    changes
+}
+
+/// A flat collection and a recursive tree each give one component a
+/// complete keyed region. Share their rollback boundary.
+priv struct SavedChild<S> {
+    instance: Component<S>
+    markup: html.Html
+    slots: Split
+}
+
+priv fn stage_child<P, S: std.Storable>(
+    mut group: Components<P, S>, mut frame: Frame, child: u64, position: u64, key: str,
+    update: (P, S) -> Component<S> from {} fails E,
+) -> (Changes, SavedChild<S>) fails { Error, E } {
+    let current = group.children.values_view()
+    let next = update(current[child].assign, current[child].component.state)?
+    stage_replacement(mut group, mut frame, child, position, key, move next)?
+}
+
+priv fn stage_replacement<P, S: std.Storable>(
+    mut group: Components<P, S>, mut frame: Frame, child: u64, position: u64, key: str,
+    move next: Component<S>,
+) -> (Changes, SavedChild<S>) fails { Error } {
+    check_region_bytes(frame, position, next.markup)?
+    let changes = region_changes(frame, position, key, next.markup)
+    let (markup, slots) = exchange_body(mut frame, position, key, next.markup.clone(), next.slots.clone())
+    let instances = group.children.values_view_mut()
+    let instance = std.mem.replace(mut instances[child].component, move next)
+    (move changes, SavedChild<S> { instance, markup, slots })
+}
+
+priv fn restore_child<P, S: std.Storable>(
+    mut group: Components<P, S>, mut frame: Frame, child: u64, position: u64, key: str, move saved: SavedChild<S>,
+) {
+    let instances = group.children.values_view_mut()
+    instances[child].component = move saved.instance
+    let _ = exchange_body(mut frame, position, key, move saved.markup, move saved.slots)
+}
+
+/// Update one independent child without copying the page model, sibling state
+/// or the remainder of the frame. The child must own its entire keyed region.
+/// Use Session.dispatch for events that also change a parent or sibling.
+pub fn Session.dispatch_child<M, P, S>(
+    mut session: Session<ComponentPage<M, P, S>>, expected: u64, key: str,
+    update: (P, S) -> Component<S> from {} fails E,
+    move commands: Vec<Command> = [],
+) -> Patch fails { Error, E } {
+    check_version(session.version, expected)?
+    let (child, position) = child_position(session.state.components, session.frame, key)?
+    let changes = change_child(mut session.state.components, mut session.frame, child, position, key, update)?
+    session.version += 1
+    Patch { base: expected, version: session.version, changes, commands }
+}
+
+/// Encode a reply against the proposed child and frame. A failed encoder
+/// restores the original state, field ranges, byte accounting and revision.
+/// The encoder must finish all validation before publishing external changes.
+pub fn Session.dispatch_child_with<M, P, S: std.Storable, R>(
+    mut session: Session<ComponentPage<M, P, S>>, expected: u64, key: str,
+    update: (P, S) -> Component<S> from {} fails E,
+    encode: (Session<ComponentPage<M, P, S>>, Patch) -> R from {} fails E,
+    move commands: Vec<Command> = [],
+) -> R fails { Error, E } {
+    check_version(session.version, expected)?
+    let (child, position) = child_position(session.state.components, session.frame, key)?
+    let (changes, saved) = stage_child(mut session.state.components, mut session.frame, child, position, key, update)?
+    let patch = Patch { base: expected, version: expected + 1, changes, commands }
+    session.version = patch.version
+    errdefer {
+        restore_child(mut session.state.components, mut session.frame, child, position, key, move saved)
+        session.version = expected
+    }
+    encode(session, patch)?
+}
+
+priv fn stream_item_position<M, T>(
+    session: Session<StreamPage<M, T>>, expected: u64, key: str,
+) -> (u64, u64) fails { Error } {
+    let position = region_position(session, expected, key)?
+    let index = session.state.items.values.index_of_str_opt(key) ?? fail Error.MissingKey
+    (position, index)
+}
+
+priv fn stream_model_position<M, T>(
+    session: Session<StreamPage<M, T>>, expected: u64, key: str,
+) -> u64 fails { Error } {
+    let position = region_position(session, expected, key)?
+    if session.state.items.values.contains_str(key) { fail Error.InvalidPatch }
+    position
+}
+
+/// Change a visible stream item and its entire keyed body. The callback
+/// borrows the rest of the model and returns a new item with sealed markup.
+/// Use dispatch when a change affects visibility, order or another region.
+pub fn Session.dispatch_item<M, T>(
+    mut session: Session<StreamPage<M, T>>, expected: u64, key: str,
+    update: (M, T) -> Component<T> from {} fails E,
+    move commands: Vec<Command> = [],
+) -> Patch fails { Error, E } {
+    let (position, index) = stream_item_position(session, expected, key)?
+    let items = session.state.items.values.values_view()
+    let next = update(session.state.model, items[index])?
+    let Component { state, markup, slots } = move next
+    let changes = change_region(mut session.frame, position, key, move markup, move slots)?
+    let values = session.state.items.values.values_view_mut()
+    values[index] = move state
+    session.version += 1
+    Patch { base: expected, version: session.version, changes, commands }
+}
+
+/// Update a single page-owned region, such as an input's validation state,
+/// without copying the stream. The callback can inspect items but cannot
+/// replace them. A visible stream item must use dispatch_item instead.
+pub fn Session.dispatch_model<M, T>(
+    mut session: Session<StreamPage<M, T>>, expected: u64, key: str,
+    update: (M, Stream<T>) -> Component<M> from {} fails E,
+    move commands: Vec<Command> = [],
+) -> Patch fails { Error, E } {
+    let position = stream_model_position(session, expected, key)?
+    let next = update(session.state.model, session.state.items)?
+    let Component { state, markup, slots } = move next
+    let changes = change_region(mut session.frame, position, key, move markup, move slots)?
+    session.state.model = move state
+    session.version += 1
+    Patch { base: expected, version: session.version, changes, commands }
+}

@@ -1,0 +1,172 @@
+namespace channeltest
+
+priv fn selective_text(serializer: channels.Serializer) needs { channels.SocketHandler }
+    fails { channels.Access, Error } {
+    let h = custom_hub()
+    let p = Probe.connect(mut h, channels.Connect { target: "reader", serializer })?
+    if serializer == .Custom { p.use_codec(h, adapter())? }
+    let a = Body { value: "early" }
+    let b = Body { value: "late" }
+    let _ = p.join_as<Body, Body>(mut h, "資料", a)?
+    let first = p.heartbeat(mut h)?
+    let one = p.push<Body>(mut h, "資料", "edit", a)?
+    let two = p.push<Body>(mut h, "資料", "edit", b)?
+    let last = p.heartbeat(mut h)?
+    let before = h.mailbox_usage()
+    assert before.packets == 8
+    assert (try p.take_reply_as<Body>(mut h, "wrong", two)).err() == .Some(.Empty)
+    assert (try p.take_reply_as<Body>(mut h, "資料", "absent")).err() == .Some(.Empty)
+    assert (try p.take_reply_as<Body>(mut h, "資料", two, "error")).err() == .Some(.Empty)
+    assert (try p.take_event_as<Body>(mut h, "資料", "phx_reply")).err() == .Some(.Empty)
+    assert (try p.take_event_as<Body>(mut h, "wrong", "change")).err() == .Some(.Empty)
+    assert (try p.take_event_where<Body>(mut h, "資料", "change", { _ => false })).err() == .Some(.Empty)
+    assert (try p.take_event_as<ResultBody>(mut h, "資料", "change")).err() == .Some(.Payload)
+    assert (try p.take_reply_as<ResultBody>(mut h, "資料", two)).err() == .Some(.Payload)
+    if serializer == .V1 {
+        assert (try p.take_event_as<Body>(mut h, "資料", "change", .Private)).err() == .Some(.Version)
+        assert (try p.take_reply_binary(mut h, "資料", two)).err() == .Some(.Version)
+    }
+    assert h.mailbox_usage() == before
+    let _ = p.take_reply_as<Map<str, str>>(mut h, "phoenix", last)?
+    assert p.take_reply_as<Body>(mut h, "資料", two)?.value == b.value
+    assert !p.has_reply(h, "資料", two)? && p.has_reply(h, "資料", one)?
+    let source = if serializer == .V1 { Delivery.Either } else { Delivery.Broadcast }
+    let later = p.take_event_where<Body>(mut h, "資料", "change", { body => body.value == b.value }, source)?
+    assert later.value == b.value && h.mailbox_usage().packets == 5
+    let _ = p.reply(mut h, "phoenix", first)?
+    assert p.reply_as<Body>(mut h, "資料", one)?.value == a.value
+    for _ in 0..2 { assert p.event_as<Body>(mut h, "資料", "change")?.value == a.value }
+    let remaining = if serializer == .V1 { Delivery.Either } else { Delivery.Private }
+    assert p.event_as<Body>(mut h, "資料", "change", remaining)?.value == b.value
+    assert p.empty(h) && h.mailbox_usage() == channels.MailboxUsage {}
+    assert (try p.take_reply_as<Body>(mut h, "資料", two)).err() == .Some(.Empty)
+    assert p.close(mut h)
+}
+
+test "selective replies and guarded events leave unrelated JSON frames in arrival order" {
+    provide { Transfers } {
+        for serializer in [channels.Serializer.V1, channels.Serializer.V2, channels.Serializer.Custom] {
+            selective_text(serializer)?
+        }
+    }
+}
+
+test "selective binary receives retain shared packets until the last reader and distinguish JSON" {
+    provide { Transfers } {
+        for serializer in [channels.Serializer.V2, channels.Serializer.Custom] {
+            let h = custom_hub()
+            let a = Probe.connect(mut h, channels.Connect { target: "a", serializer, transport: .LongPoll })?
+            let b = Probe.connect(mut h, channels.Connect { target: "b", serializer, transport: .WebSocket })?
+            if serializer == .Custom {
+                a.use_codec(h, adapter())?
+                b.use_codec(h, adapter())?
+            }
+            let input = Body { value: "json" }
+            let _ = a.join_as<Body, Body>(mut h, "資料", input)?
+            let _ = b.join_as<Body, Body>(mut h, "資料", input)?
+            let first = a.heartbeat(mut h)?
+            let bytes = Vec.filled<u8>(1024, 255)
+            let ref = a.push_binary(mut h, "資料", "change", bytes)?
+            let tag = a.push<Body>(mut h, "資料", "edit", input)?
+            let key = h.shared_packet_key(b.id)
+            let size = h.measure_next(b.id, { packet => packet.bytes.len() }) ?? 0
+            assert size > 0
+            let before = h.mailbox_usage()
+            assert key.is_some() && before.shared_packets == 1
+            assert (try a.take_reply_binary(mut h, "資料", tag)).err() == .Some(.Empty)
+            assert (try a.take_reply_binary(mut h, "資料", ref, "error")).err() == .Some(.Empty)
+            assert (try a.take_event_binary(mut h, "wrong", "change")).err() == .Some(.Empty)
+            assert (try a.take_reply_as<Body>(mut h, "資料", ref)).err() == .Some(.Empty)
+            assert h.mailbox_usage() == before
+            assert a.take_event_binary(mut h, "資料", "change", .Broadcast)? == bytes
+            let once = h.mailbox_usage()
+            assert once.logical_bytes + size == before.logical_bytes && once.retained_bytes == before.retained_bytes
+            assert once.shared_packets == 1 && h.shared_packet_key(b.id) == key
+            assert b.take_event_binary(mut h, "資料", "change", .Broadcast)? == bytes
+            assert h.mailbox_usage().shared_packets == 0 && h.mailbox_usage().retained_bytes + size == once.retained_bytes
+            assert a.take_event_as<Body>(mut h, "資料", "change", .Private)?.value == input.value
+            assert a.take_reply_binary(mut h, "資料", ref)? == bytes
+            let _ = a.reply(mut h, "phoenix", first)?
+            assert a.event_binary(mut h, "資料", "change", .Private)? == bytes
+            assert a.reply_as<Body>(mut h, "資料", tag)?.value == input.value
+            assert a.event_as<Body>(mut h, "資料", "change", .Broadcast)?.value == input.value
+            assert b.event_as<Body>(mut h, "資料", "change", .Broadcast)?.value == input.value
+            assert a.empty(h) && b.empty(h) && a.close(mut h) && b.close(mut h)
+        }
+    }
+}
+
+test "selective reads free one slot until overflow and never claim from rejected peers" {
+    provide { Transfers } {
+        let h = channels.Hub.new(channels.Limits { queue_packets: 3 })
+        let p = Probe.connect(mut h, channels.Connect { target: "reader" })?
+        let one = p.heartbeat(mut h)?
+        let two = p.heartbeat(mut h)?
+        let three = p.heartbeat(mut h)?
+        assert !h.full(p.id)
+        let _ = p.take_reply_as<Map<str, str>>(mut h, "phoenix", two)?
+        let four = p.heartbeat(mut h)?
+        assert !h.full(p.id) && h.mailbox_usage().packets == 3
+        for tag in [one, three, four] { let _ = p.reply(mut h, "phoenix", tag)? }
+        assert p.empty(h)
+        assert (try p.take_event_binary(mut h, "資料", "blob")).err() == .Some(.Empty)
+        let first = p.heartbeat(mut h)?
+        for _ in 0..3 { let _ = try p.heartbeat(mut h) }
+        let usage = h.mailbox_usage()
+        assert h.full(p.id) && usage.packets == 3 && !h.discard_queued(p.id, 0)
+        assert (try p.take_reply_as<Map<str, str>>(mut h, "phoenix", first)).err() == .Some(.Rejected)
+        assert (try p.take_event_binary(mut h, "資料", "blob")).err() == .Some(.Rejected)
+        assert h.mailbox_usage() == usage && p.close(mut h)
+        assert (try p.take_event_as<Body>(mut h, "資料", "change")).err() == .Some(.Rejected)
+        assert (try p.take_reply_binary(mut h, "資料", first)).err() == .Some(.Rejected)
+        assert !h.discard_queued(p.id, 0) && h.mailbox_usage() == channels.MailboxUsage {}
+    }
+}
+
+test "selective private reads skip earlier joins and leave their queued data alone" {
+    provide { Transfers } {
+        let h = channels.Hub.new(channels.Limits {})
+        let p = Probe.connect(mut h, channels.Connect { target: "reader" })?
+        let a = Body { value: "before" }
+        let b = Body { value: "after" }
+        let _ = p.join_as<Body, Body>(mut h, "資料", a)?
+        let old = p.push<Body>(mut h, "資料", "edit", a)?
+        let prior = p.push_binary(mut h, "資料", "blob", [0u8])?
+        let left = p.leave(mut h, "資料")?
+        let joined = p.join<Body>(mut h, "資料", b)?
+        let fresh = p.push<Body>(mut h, "資料", "edit", b)?
+        let bytes: Vec<u8> = [255u8, 0u8]
+        let next = p.push_binary(mut h, "資料", "blob", bytes)?
+        let before = h.mailbox_usage()
+        assert (try p.take_reply_binary(mut h, "資料", prior)).err() == .Some(.Empty)
+        assert h.mailbox_usage() == before
+        assert p.take_reply_as<Body>(mut h, "資料", joined)?.value == b.value
+        assert p.take_event_as<Body>(mut h, "資料", "change", .Private)?.value == b.value
+        assert p.take_event_binary(mut h, "資料", "blob", .Private)? == bytes
+        assert p.take_reply_binary(mut h, "資料", next)? == bytes
+        assert p.has_reply(h, "資料", left)? && p.has_reply(h, "資料", fresh)?
+        assert p.reply_as<Body>(mut h, "資料", old)?.value == a.value
+        assert p.event_as<Body>(mut h, "資料", "change")?.value == a.value
+        assert p.event_as<Body>(mut h, "資料", "change", .Broadcast)?.value == a.value
+        assert p.has_reply(h, "資料", prior)?
+        assert p.close(mut h) && h.mailbox_usage() == channels.MailboxUsage {}
+    }
+}
+
+test "selective checks retain an undecodable application packet" {
+    provide { Transfers } {
+        let h = custom_hub()
+        let p = Probe.connect(mut h, channels.Connect { target: "reader", serializer: .Custom })?
+        let response = channels.Packet { binary: false, bytes: [] }
+        let _ = wrap(r#"[null,"x","phoenix","heartbeat",{}]"#, false, 512, mut response)
+        assert h.receive_packet(p.id, move response) == .Accepted
+        let before = h.mailbox_usage()
+        assert (try p.take_reply_as<Body>(mut h, "phoenix", "x")).err() == .Some(.Version)
+        let codec = adapter()
+        codec.bytes = 1
+        p.use_codec(h, codec)?
+        assert (try p.take_reply_as<Body>(mut h, "phoenix", "x")).err() == .Some(.Malformed)
+        assert (try p.take_event_binary(mut h, "other", "notice")).err() == .Some(.Malformed)
+        assert h.mailbox_usage() == before && p.close(mut h)
+    }
+}
