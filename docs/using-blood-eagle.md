@@ -6,7 +6,7 @@ Start with an empty directory and run `git init`. Git needs read access to the f
 
 ## Choose the packages
 
-Save this as `package.blood`. Replace FRAMEWORK_REVISION with the full commit ID from `git rev-parse HEAD` in the framework checkout. The application uses the HTTP request and response types directly. Blood brings in the pipeline through the endpoint package.
+Save this as `package.blood`. The example pins the [tested framework revision](https://github.com/ealdent/blood-eagle/commit/92d41bd679e2fd7aaddfe794479723a542302ad7). The application uses the HTTP request and response types directly. Blood brings in the pipeline through the endpoint package.
 
 ```blood
 Package {
@@ -18,7 +18,7 @@ Package {
             name: "endpoint"
             source: .Git {
                 url: "https://github.com/ealdent/blood-eagle.git"
-                rev: "FRAMEWORK_REVISION"
+                rev: "92d41bd679e2fd7aaddfe794479723a542302ad7"
                 path: "pkg/endpoint"
             }
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
@@ -27,7 +27,7 @@ Package {
             name: "routes"
             source: .Git {
                 url: "https://github.com/ealdent/blood-eagle.git"
-                rev: "FRAMEWORK_REVISION"
+                rev: "92d41bd679e2fd7aaddfe794479723a542302ad7"
                 path: "pkg/routes"
             }
             caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
