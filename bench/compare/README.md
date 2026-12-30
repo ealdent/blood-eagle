@@ -1,6 +1,6 @@
 # Run the same small app on Blood Eagle and Phoenix
 
-[Interactive report](../report/index.html) · [Verify saved results](../report/README.md) · [Analysis](../results/phoenix-2d9710d/) · [PostgreSQL measurements](../results/phoenix-2d9710d/postgres/tables.md) · [Original measurements](../results/phoenix-2d9710d/tables.md)
+[Interactive report](https://ealdent.github.io/blood-eagle/) · [Verify saved results](../report/README.md) · [Analysis](../results/phoenix-2d9710d/) · [PostgreSQL measurements](../results/phoenix-2d9710d/postgres/tables.md) · [Original measurements](../results/phoenix-2d9710d/tables.md)
 
 For matched PostgreSQL pools, pure reads and updates, and concurrent mixes,
 use the [shared database runner](postgres/README.md). The commands below

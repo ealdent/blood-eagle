@@ -1,10 +1,8 @@
 # Blood Eagle vs. Phoenix
 
-[Interactive report](report/index.html) · [Reproduce](report/README.md) · [Samples and notes](results/phoenix-2d9710d/)
+[Interactive report](https://ealdent.github.io/blood-eagle/) · [Reproduce](report/README.md) · [Samples and notes](results/phoenix-2d9710d/)
 
-[![JSON lookup throughput by client count](report/preview.svg)](report/index.html)
-
-Download the HTML file to use the charts offline.
+[![JSON lookup throughput by client count](report/preview.svg)](https://ealdent.github.io/blood-eagle/)
 
 [Web workloads](results/phoenix-2d9710d/tables.md) · [PostgreSQL](results/phoenix-2d9710d/postgres/tables.md) · [Row contention](results/phoenix-2d9710d/contention/) · [Worker counts](results/phoenix-2d9710d/workers.md)
 

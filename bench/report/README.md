@@ -1,12 +1,12 @@
 # Blood Eagle vs. Phoenix
 
-[Interactive report](index.html) · [Measurements](../results/phoenix-2d9710d/) · [Apps and runner](../compare/)
+[Interactive report](https://ealdent.github.io/blood-eagle/) · [Measurements](../results/phoenix-2d9710d/) · [Apps and runner](../compare/)
 
-Download `index.html` and open it locally. The file includes all charts, 60 tables, raw samples and a source archive. On GitHub use **Download raw file**.
+The report includes all charts, 60 tables, raw samples and a source archive. For offline use, open [index.html](index.html) on GitHub and choose **Download raw file**.
 
 Hover, tab to, or tap a dotted label for its definition. Press Escape or tap elsewhere to dismiss it.
 
-[![JSON lookups per second at four client counts](preview.svg)](index.html)
+[![JSON lookups per second at four client counts](preview.svg)](https://ealdent.github.io/blood-eagle/)
 
 ## Rebuild from recorded samples
 
@@ -22,6 +22,8 @@ The first command checks recorded source hashes, pairing, operation counts, data
 [assemble.py](assemble.py) reads the saved samples and the [analyzers](../compare/), builds the chart data, and inlines [artwork](artwork.py), [styles](style.css) and [chart code](charts.js) in [template.html](template.html). [preview.py](preview.py) generates the README graphic from the same six-run medians.
 
 For an optional browser check, run `python3 -B bench/report/check_browser.py` with Python Playwright and Chromium installed. The check covers the chart controls, tooltips, table browser, embedded files, themes and mobile navigation.
+
+GitHub Pages serves the root of the [`gh-pages` branch](https://github.com/ealdent/blood-eagle/tree/gh-pages). To publish an update, copy the verified `bench/report/index.html` from `main` to `index.html` on that branch, leave `.nojekyll` in place, and push.
 
 ## Repeat the measurements
 
