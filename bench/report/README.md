@@ -23,7 +23,7 @@ The first command checks recorded source hashes, pairing, operation counts, data
 
 For an optional browser check, run `python3 -B bench/report/check_browser.py` with Python Playwright and Chromium installed. The check covers the chart controls, tooltips, table browser, embedded files, themes and mobile navigation.
 
-GitHub Pages serves the root of the [`gh-pages` branch](https://github.com/ealdent/blood-eagle/tree/gh-pages). To publish an update, copy the verified `bench/report/index.html` from `main` to `index.html` on that branch, leave `.nojekyll` in place, and push.
+When `bench/report/index.html` changes on `main`, [Publish benchmark report](../../.github/workflows/benchmark-pages.yml) copies it to the root of `gh-pages` and requests a GitHub Pages build. You can also [run the workflow manually](https://github.com/ealdent/blood-eagle/actions/workflows/benchmark-pages.yml) on `main`. Rebuild and commit the HTML when changing the report sources.
 
 ## Repeat the measurements
 
