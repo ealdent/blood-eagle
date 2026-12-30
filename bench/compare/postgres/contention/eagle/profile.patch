@@ -1,0 +1,119 @@
+--- a/pkg/channels/socket/multiplex.blood
++++ b/pkg/channels/socket/multiplex.blood
+@@ -25,4 +25,5 @@
+ /// Return None to release the connection. Closed runs before wire close.
+ pub service Multiplex {
++    fn submitted_ns(now: http.Now) -> u64 { now.ms * 1_000_000 }
+     /// A codec with external events may claim a wake handle during registration.
+     /// Drain must be nonblocking. Detach runs after all clients close and only
+--- a/pkg/endpoint/channelhttp/receive.blood
++++ b/pkg/endpoint/channelhttp/receive.blood
+@@ -3,5 +3,6 @@
+ /// The socket listener calls this only for paths outside its own transport
+ /// mounts. Classification and inline application callbacks run on the owner.
+-priv layer Buffered: socket.Multiplex needs { socket.Multiplex, endpoint.Application } {
++priv layer Buffered: socket.Multiplex needs { socket.Multiplex, endpoint.Application, std.sys.Clock } {
++    fn submitted_ns(_now: http.Now) -> u64 { std.sys.Clock.now() }
+     fn ordinary(router: http.Router, move req: http.Request) -> socket.Ordinary {
+         if req.head.is_upgrade() || req.method() == .Connect { return .Reply(http.Response.status(501)) }
+--- a/pkg/channels/socket/workers.blood
++++ b/pkg/channels/socket/workers.blood
+@@ -41,5 +41,7 @@
+     // distinct request identity even though the completion token is shared.
+     let watch = Multiplex.watches(req.method())
+-    let meta = http.RequestMeta.from_request(req, conn, c.requests, now.ms * 1_000_000, .Worker {})
++    // Timestamp this request directly. A poll turn shares a millisecond clock.
++    let submitted = Multiplex.submitted_ns(now)
++    let meta = http.RequestMeta.from_request(req, conn, c.requests, submitted, .Worker {})
+     let body: http.CompletedBody = if req.body_bytes().len() == 0 { .Empty } else { .Buffered }
+     c.body_mode = if req.method() == .Head { .HeadOnly } else { .Full }
+--- a/pkg/endpoint/adapter.blood
++++ b/pkg/endpoint/adapter.blood
+@@ -4,4 +4,5 @@
+ /// transport. Use only static, public stage names in diagnostic events.
+ pub struct Exchange {
++    pub submitted_ns: u64 = 0,
+     pub request_id: u64,
+     /// Present only on linked workers. Ask the listener's Links for a
+@@ -105,5 +106,5 @@
+         Observer.now_ns()
+     } else { 0 }
+-    let tx = Exchange { request_id, client, stage: "routing", response: http.Response.empty(500) }
++    let tx = Exchange { request_id, client, submitted_ns: received_ns, stage: "routing", response: http.Response.empty(500) }
+     if http.unmatched_response(req) is .Some(answer) {
+         tx.failure = .Some(.Routing(answer.status))
+--- a/bench/compare/eagle/main.blood
++++ b/bench/compare/eagle/main.blood
+@@ -43,9 +43,10 @@
+ }
+
+-priv fn lookup(action: str, req: http.Request, database: repo.Sender<Command, Reply>) -> http.Response needs { std.tasks.Tasks } {
++priv fn lookup(action: str, req: http.Request, database: repo.Sender<Command, Timed>, submitted: u64) -> http.Response
++    needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+     let id = std.num.parse_i64(req.param(0) ?? "") ?? 0
+     if id < 1 { return invalid(400) }
+     if action == "read" || action == "bump" {
+-        return stored(database, Command { id, bump: action == "bump" })
++        return stored(database, Command { id, bump: action == "bump" }, submitted)
+     }
+     if action == "wait" { std.tasks.sleep(std.time.millis(5)) ?? return http.Response.empty(503) }
+@@ -63,5 +64,5 @@
+ }
+
+-priv layer Books(database: repo.Sender<Command, Reply>): endpoint.Site needs { std.tasks.Tasks } {
++priv layer Books(database: repo.Sender<Command, Timed>): endpoint.Site needs { std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } {
+     fn handle(route: routes.Route, req: http.Request, mut tx: endpoint.Exchange) {
+         tx.response = match route.handler {
+@@ -69,5 +70,5 @@
+             "quote" => quote(req),
+             "echo" => http.Response.bytes(200, req.body_bytes().to_vec()),
+-            _ => lookup(route.handler, req, database),
++            _ => lookup(route.handler, req, database, tx.submitted_ns),
+         }
+     }
+@@ -119,5 +120,5 @@
+         defer pool.close()
+         if pool.warmup()? != size { return 2 }
+-        let queue = repo.Queue.new<Command, Reply>(128)?
++        let queue = repo.Queue.new<Command, Timed>(128)?
+         defer queue.release()
+         let sender = queue.sender()
+@@ -133,5 +134,5 @@
+                 let owners = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+                 for _ in 0..size {
+-                    let task = fork { repo.run<Command, Reply>(queue, { command => execute(command) }) }
++                    let task = fork { repo.run<Command, Timed>(queue, { command => measured(command) }) }
+                     owners.push_linear(move task)
+                 }
+--- a/bench/compare/eagle/database.blood
++++ b/bench/compare/eagle/database.blood
+@@ -20,7 +20,26 @@
+ }
+
+-priv fn stored(database: repo.Sender<Command, Reply>, move command: Command) -> http.Response {
+-    let result = repo.call<Command, Reply>(database, move command) ?? return http.Response.empty(503)
+-    match result {
++priv struct Timed { reply: Reply, begin: u64, end: u64 }
++
++priv fn measured(command: Command) -> Timed needs { std.sys.Clock, sql.Db } {
++    let begin = std.sys.Clock.now()
++    let reply = execute(command)
++    let end = std.sys.Clock.now()
++    Timed { reply, begin, end }
++}
++
++priv fn stored(database: repo.Sender<Command, Timed>, move command: Command, submitted: u64) -> http.Response
++    needs { std.sys.Clock, std.sys.Stdio } {
++    let operation = if command.bump { "bump" } else { "read" }
++    let start = std.sys.Clock.now()
++    let result = repo.call<Command, Timed>(database, move command) ?? return http.Response.empty(503)
++    let stop = std.sys.Clock.now()
++    // Direct each request's line to a file. Log after timing the response handoff.
++    let total = (stop - start) / 1000
++    let queue = (result.begin - start) / 1000
++    let sql_us = (result.end - result.begin) / 1000
++    let worker = (start - submitted) / 1000
++    std.sys.Stdio.eprintln("$operation,$total,$queue,$sql_us,$worker")
++    match result.reply {
+         .Found(book) => http.Response.json(200, book),
+         .Bumped(row) => http.Response.json(200, row),

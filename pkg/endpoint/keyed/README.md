@@ -36,6 +36,23 @@ Up to four requests for one project enter the worker pool. Twelve more can wait 
 
 The total cap includes requests waiting on a key, work in the underlying queue, active handlers and uncollected replies. Choose `1 <= parallel <= workers` and `parallel <= max_in_flight <= total max_in_flight`. The [policy validator](queue.blood) runs before binding. As in the [regular listener](../README.md), use `serve_on_signals` with a watcher opened before the first task, or `run` with your own HTTP exchange, worker handler and server configuration.
 
+## Protect reads when updates compete for a row
+
+In the [PostgreSQL catalog](../../../bench/compare/postgres/contention/admission.blood),
+only the update route returns a key, the numeric book ID. Requests over
+the per-book limit wait at the listener, leaving HTTP workers and
+repository tasks available for reads and other books. To protect
+capacity, choose a limit below the number of connections competing
+for the same row. Distinct keys can still occupy the entire pool.
+
+The [contention study](../../../bench/results/phoenix-2d9710d/contention/README.md)
+shows why the choice belongs to the app. With 64 clients alternating
+reads and updates, four concurrent writers on a pool of eight reduced
+read p99 from 53 to 4 ms. Update p99 rose from 70 to 147 ms. Measure
+each operation separately. The cap applies to one listener and says
+nothing about other writers in the database. Keep the database's own
+concurrency and transaction checks.
+
 ## Order and shutdown
 
 Each completed worker reply frees its key's slot **on collection**. The [lane](lane.blood) promotes the oldest waiting request for that key with its original connection generation and start time. Results may finish out of order when multiple slots run together. A key disappears after its last completion. One map holds all waiting requests and another tracks submitted connections. Space scales with the overall admission cap.

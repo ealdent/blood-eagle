@@ -1,0 +1,129 @@
+namespace compareapp
+
+priv fn table() -> Vec<routes.Route> {
+    [
+        routes.Route { id: 1, method: .Get, pattern: "/health", handler: "health", inline_handler: true },
+        routes.Route { id: 2, method: .Get, pattern: "/api/books/{id}", handler: "book" },
+        routes.Route { id: 3, method: .Get, pattern: "/wait/{id}", handler: "wait" },
+        routes.Route { id: 4, method: .Get, pattern: "/books/{id}", handler: "page" },
+        routes.Route { id: 5, method: .Post, pattern: "/api/quote", handler: "quote", max_body: .Some(65536) },
+        routes.Route { id: 6, method: .Post, pattern: "/echo", handler: "echo", max_body: .Some(65536) },
+        routes.Route { id: 7, method: .Get, pattern: "/db/books/{id}", handler: "read" },
+        routes.Route { id: 8, method: .Post, pattern: "/db/books/{id}/bump", handler: "bump" },
+    ]
+}
+
+@derive(std.Json, sql.Row)
+priv struct Book { id: i64, title: str }
+
+@derive(std.Json)
+priv struct Problem { error: str }
+
+@derive(std.Json)
+priv struct Order { item: str, qty: i64, price: i64 }
+
+@derive(std.Json)
+priv struct Quote { item: str, total: i64 }
+
+priv fn invalid(status: u16) -> http.Response {
+    http.Response.json(status, Problem { error: "invalid" })
+}
+
+priv fn quote(req: http.Request) -> http.Response {
+    let order = controller.json_body<Order>(req) ?? return invalid(422)
+    if order.qty < 1 || order.qty > 10000 || order.price < 1 || order.price > 10000 { return invalid(422) }
+    http.Response.json(200, Quote { item: order.item, total: order.qty * order.price })
+}
+
+priv fn page(book: Book) -> html.Html fails { html.Error } {
+    let items = html.Buffer.with_capacity(20 * 40)
+    for _ in 0..20 { items.element("li", [], book.title) }
+    let list = items.finish_strict()?
+    html.strict"<!doctype html><html><body><h1>Book ${book.id}</h1><ul>$list</ul></body></html>"?
+}
+
+priv fn lookup(action: str, req: http.Request, database: repo.Sender<Command, Reply>) -> http.Response needs { std.tasks.Tasks } {
+    let id = std.num.parse_i64(req.param(0) ?? "") ?? 0
+    if id < 1 { return invalid(400) }
+    if action == "read" || action == "bump" {
+        return stored(database, Command { id, bump: action == "bump" })
+    }
+    if action == "wait" { std.tasks.sleep(std.time.millis(5)) ?? return http.Response.empty(503) }
+    let title = match id {
+        7 => "The Secret Garden",
+        42 => "Wind & Water <Vol 2>",
+        _ => return http.Response.json(404, Problem { error: "missing" }),
+    }
+    let book = Book { id, title }
+    if action == "page" {
+        let document = page(book) ?? return http.Response.empty(500)
+        return http.Response.html(200, move document)
+    }
+    http.Response.json(200, book)
+}
+
+priv layer Books(database: repo.Sender<Command, Reply>): endpoint.Site needs { std.tasks.Tasks } {
+    fn handle(route: routes.Route, req: http.Request, mut tx: endpoint.Exchange) {
+        tx.response = match route.handler {
+            "health" => http.Response.text(200, "ok"),
+            "quote" => quote(req),
+            "echo" => http.Response.bytes(200, req.body_bytes().to_vec()),
+            _ => lookup(route.handler, req, database),
+        }
+    }
+}
+
+@derive(std.Json)
+priv struct Post { body: str }
+
+priv layer Room: channels.SocketHandler {
+    fn connect(_request: channels.Connect) -> Option<str> { .Some("guest") }
+    fn join(_id: u64, _identity: str, message: channels.Message) -> channels.Join {
+        channels.Join { accept: message.topic == "room:books" }
+    }
+    fn handle(_id: u64, _identity: str, message: channels.Message) -> channels.Action {
+        if message.event == "message" && (try message.payload.get("body")) is .Ok(field) && field.as_str() is .Some(body) {
+            let payload = channels.Payload.json(Post { body: body.clone() })
+            return channels.Action {
+                reply: .Ok(channels.Payload.empty()),
+                broadcasts: [channels.Push { event: "message", payload }],
+            }
+        }
+        channels.Action { reply: .Error(channels.Payload.empty()) }
+    }
+    fn leave(_id: u64, _identity: str, _topic: str) {}
+}
+
+pub fn main() -> u8 fails {
+    std.sys.IoError, http.RouteConflict, http.WorkerLimitExceeded, endpoint.InvalidLimits, socket.Configuration,
+    repo.Error, sql.Error,
+} {
+    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.MemoryWith(stmt_cache: .Off) } {
+        let port = std.num.parse_u64(std.sys.Env.var("BLOOD_PORT") ?? "4130") ?? 0
+        if port == 0 || port > 65535 { return 2 }
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer signals.close() ?? ()
+        seed()?
+        let queue = repo.Queue.new<Command, Reply>(128)?
+        defer queue.release()
+        let sender = queue.sender()
+        defer sender.release()
+        let listener = http.listen(port.to_u16())?
+        defer std.sys.Net.close_quiet(move listener)
+        let wire = http.SocketTransport { listener: listener.borrow().raw_fd() }
+        let limits = endpoint.Limits { workers: 32, max_in_flight: 128 }
+        let options = socket.Options { http_requests: 1_000_000, longpoll: "" }
+        scope {
+            let owner = fork { repo.run<Command, Reply>(queue, { command => execute(command) }) }
+            defer {
+                queue.close()
+                std.tasks.Task.join_ok<()>(move owner)
+            }
+            provide { socket.Wire.Tcp(wire), socket.Attachment.None, Room, channels.Guard.Allow,
+                Books(sender), endpoint.Silent, endpoint.SharedSite(table()) } {
+                channelhttp.serve_using_on(listener, signals, options, limits)?
+            }
+        }
+        0
+    }
+}

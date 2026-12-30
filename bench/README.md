@@ -1,4 +1,17 @@
-# Measuring the prototype
+# Blood Eagle vs. Phoenix
+
+[Interactive report](report/index.html) · [Reproduce](report/README.md) · [Samples and notes](results/phoenix-2d9710d/)
+
+[![JSON lookup throughput by client count](report/preview.svg)](report/index.html)
+
+Download the HTML file to use the charts offline.
+
+[Web workloads](results/phoenix-2d9710d/tables.md) · [PostgreSQL](results/phoenix-2d9710d/postgres/tables.md) · [Row contention](results/phoenix-2d9710d/contention/) · [Worker counts](results/phoenix-2d9710d/workers.md)
+
+## Other benchmarks
+
+<details>
+<summary>Historical measurements</summary>
 
 Archived measurements and result directories retain their original revision IDs.
 Those revisions predate this repository. Use the current drivers for new measurements.
@@ -88,6 +101,11 @@ Those revisions predate this repository. Use the current drivers for new measure
 [Rerun with runtime widths, SQLite isolation, peer traffic and browser measurements](results/2de0a0b/README.md).
 
 See [HTTP/2, WebSocket and long-poll results](results/265d1c3/README.md), [worker counts and reservations](results/58fe13e/README.md), [the sustained HTTP and CPU comparison](results/a990435/README.md), [the bounded HTTP comparison](results/7773e87/README.md) and [the first local measurements](results/a4d92ef/README.md) for the initial runtime and compiler comparison.
+
+</details>
+
+<details>
+<summary>Run the individual framework benchmarks</summary>
 
 Run on an idle machine with the [workspace toolchain](../workspace.blood) and Python 3.10 or newer. Build both executables from the same revision before sampling. The Python scripts are external measurement tools. The server, worker and layer benchmarks are Blood programs.
 
@@ -328,3 +346,5 @@ of the selected branch. Leave the field empty to skip the comparison.
 CI uses `--split` to log each run on a separate line alongside the
 commit ID after the summary for that pair.
 Timing is informational. Incorrect responses or byte counts fail the job.
+
+</details>

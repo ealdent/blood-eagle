@@ -1,0 +1,80 @@
+--- a/bench/compare/eagle/package.blood
++++ b/bench/compare/eagle/package.blood
+@@ -11,5 +11,6 @@
+         Dep { name: "repo", caps: [] }
+         Dep { name: "sql", source: .Blood, caps: [.Clock] }
+-        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
++        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
++        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+         Dep { name: "html", source: .Blood, caps: [] }
+         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+--- a/bench/compare/eagle/database.blood
++++ b/bench/compare/eagle/database.blood
+@@ -8,11 +8,6 @@
+ priv enum Reply { Found(Book), Bumped(Version), Missing, Failed }
+
+-priv fn seed() needs { sql.Db } fails { sql.Error } {
+-    sql.exec_script("CREATE TABLE books (id INTEGER PRIMARY KEY, title TEXT NOT NULL, version INTEGER NOT NULL)")?
+-    sql.exec_script("INSERT INTO books VALUES (7, 'The Secret Garden', 0), (42, 'Wind & Water <Vol 2>', 0)")?
+-}
+-
+-// One owner, one statement per operation. A bump returns the version from
+-// its own committed update without a second round trip to the owner.
++// Static SQL shapes use the PostgreSQL driver's per-connection prepared
++// statement cache. $id binds a parameter, translated to $1 on the wire.
+ priv fn execute(command: Command) -> Reply needs { sql.Db } {
+     let id = command.id
+--- a/bench/compare/eagle/main.blood
++++ b/bench/compare/eagle/main.blood
+@@ -99,10 +99,24 @@
+     repo.Error, sql.Error,
+ } {
+-    provide { std.sys.Host, std.tasks.PoolTasks, sql.sqlite.MemoryWith(stmt_cache: .Off) } {
++    provide { std.sys.Host, std.tasks.PoolTasks } {
+         let port = std.num.parse_u64(std.sys.Env.var("BLOOD_PORT") ?? "4130") ?? 0
+         if port == 0 || port > 65535 { return 2 }
+         let signals = std.sys.Signals.open([.Int, .Term])?
+         defer signals.close() ?? ()
+-        seed()?
++        let size = std.num.parse_u64(std.sys.Env.var("PGPOOL") ?? "") ?? 0
++        if size == 0 {
++            std.sys.Stdio.eprintln("Set PGPOOL to a positive connection count.")
++            return 2
++        }
++        let db = pg.Config.from_url(std.sys.Env.var("PGURL") ?? "") ?? {
++            std.sys.Stdio.eprintln("Set PGURL to the benchmark PostgreSQL URL.")
++            return 2
++        }
++        let config = sql.pg.PoolConfig.from_pg(db)
++        config.min_idle = size
++        config.max_size = size
++        let pool = sql.pg.Pool.open(config)?
++        defer pool.close()
++        if pool.warmup()? != size { return 2 }
+         let queue = repo.Queue.new<Command, Reply>(128)?
+         defer queue.release()
+@@ -114,12 +128,16 @@
+         let limits = endpoint.Limits { workers: 32, max_in_flight: 128 }
+         let options = socket.Options { http_requests: 1_000_000, longpoll: "" }
+-        scope {
+-            let owner = fork { repo.run<Command, Reply>(queue, { command => execute(command) }) }
+-            defer {
+-                queue.close()
+-                std.tasks.Task.join_ok<()>(move owner)
+-            }
+-            provide { socket.Wire.Tcp(wire), socket.Attachment.None, Room, channels.Guard.Allow,
+-                Books(sender), endpoint.Silent, endpoint.SharedSite(table()) } {
++        provide { sql.pg.Pooled(pool), socket.Wire.Tcp(wire), socket.Attachment.None, Room,
++            channels.Guard.Allow, Books(sender), endpoint.Silent, endpoint.SharedSite(table()) } {
++            scope {
++                let owners = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
++                for _ in 0..size {
++                    let task = fork { repo.run<Command, Reply>(queue, { command => execute(command) }) }
++                    owners.push_linear(move task)
++                }
++                defer {
++                    queue.close()
++                    for task in move owners { std.tasks.Task.join_ok<()>(move task) }
++                }
+                 channelhttp.serve_using_on(listener, signals, options, limits)?
+             }

@@ -10,7 +10,8 @@
 <p align="center">
   <a href="#getting-started">Get started</a> ·
   <a href="docs/guide.md">Examples and packages</a> ·
-  <a href="bench/README.md">Benchmarks</a> ·
+  <a href="bench/report/index.html">Phoenix benchmarks</a> ·
+  <a href="bench/README.md">All benchmarks</a> ·
   <a href="https://github.com/ealdent/blood-eagle/actions/workflows/check.yml">Build status</a>
 </p>
 
@@ -83,6 +84,14 @@ blood build catalog.main -o build/catalog
 
 Open [book 42](http://127.0.0.1:4000/books/42) and change the edition.
 [Follow the request](docs/coverage.md#follow-one-request) from the router to the response.
+
+## Blood Eagle vs. Phoenix
+
+[Interactive benchmarks](bench/report/index.html) · [Reproduce the comparison](bench/report/README.md)
+
+[![JSON lookups per second at 1, 4, 16 and 64 clients on a shared Linux host](bench/report/preview.svg)](bench/report/index.html)
+
+On GitHub, download the HTML file and open it in a browser. All charts and data work offline.
 
 ## Documentation
 
