@@ -33,7 +33,7 @@ trip. The difference cannot be attributed to the timer heap alone.
 The Linux run pinned the server and client to CPU 1, which showed
 6 steal ticks out of 104. The shared control group
 reported throttling in 11 of 11 periods.
-Use [the raw samples](updates.json) to check the range on this host.
+Use [the raw samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/317dcb0/updates.json) to check the range on this host.
 
 ## Reproduce
 
@@ -44,5 +44,8 @@ export BLOOD_THREADS=2 BLOOD_RT_LOCKDEP=strict
 taskset -c 1 blood build publisher_chat.main --release --frozen -o build/publisher-replace
 taskset -c 1 python3 tests/cluster/timer_update.py build/publisher-replace > build/updates.json
 python3 tests/cluster/timer_update.py --check build/updates.json
+
+# Analyze the archived samples
+python3 bench/raw.py fetch
 python3 tests/cluster/timer_update.py --check bench/results/317dcb0/updates.json
 ```

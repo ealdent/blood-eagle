@@ -1,6 +1,6 @@
 # Owned captures and nested query allocations
 
-[The earlier run](../b1333f9/) and [the new report](routing.json)
+[The earlier run](../b1333f9/) and [the new report](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/ca91135/routing.json)
 use the same route fixtures on Linux x86-64 and Blood 0.0.25. The
 routing sources for the second run match `ca91135`. All 17 checksums
 were nonzero. The shared four-CPU host was also compiling other packages.
@@ -36,6 +36,7 @@ blood bench bench/layers --frozen -k route_ --samples 19 --min-ms 320 --warmup-m
 python3 bench/allocations.py --routes build/routing.json
 ```
 
-To check the saved report, pass `bench/results/ca91135/routing.json`
-instead. The two tighter budgets are intended to catch the previous
+To check the saved report, run `python3 bench/raw.py fetch` and pass
+[`bench/results/ca91135/routing.json`](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/ca91135/routing.json)
+to the allocation checker. The two tighter budgets are intended to catch the previous
 allocation sizes.

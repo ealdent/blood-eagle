@@ -7,6 +7,7 @@ import argparse
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -17,6 +18,15 @@ DATA = ROOT / "bench/results/phoenix-2d9710d"
 PG = DATA / "postgres"
 STUDY = DATA / "contention"
 MODES = ("pilot", "profile", "focus", "matrix", "web", "bookwide", "webcheck")
+STUDIES = [STUDY / f"{mode}.jsonl" for mode in MODES]
+SAMPLES = [DATA / "samples.jsonl", DATA / "workers.jsonl", DATA / "retention.jsonl",
+           PG / "samples.jsonl", PG / "repeat.jsonl", PG / "traffic.jsonl", *STUDIES]
+
+
+def require_samples():
+    for path in (STUDY / "blocked.json", *SAMPLES):
+        if not path.is_file():
+            raise SystemExit(f"Missing {path.relative_to(ROOT)}. Run python3 bench/raw.py fetch --report-only")
 
 
 def require(condition, message):
@@ -107,12 +117,10 @@ def check_blocked():
 
 
 def main(refresh=False):
+    require_samples()
     sources = check_blocked()
     primary = sha256((PG / "samples.jsonl").read_bytes()).hexdigest()
-    studies = [STUDY / f"{mode}.jsonl" for mode in MODES]
-    samples = [DATA / "samples.jsonl", DATA / "workers.jsonl", DATA / "retention.jsonl",
-               PG / "samples.jsonl", PG / "repeat.jsonl", PG / "traffic.jsonl", *studies]
-    for path in samples:
+    for path in SAMPLES:
         with path.open(encoding="utf-8") as stream:
             meta = json.loads(next(stream))
             sources.update(check_manifest(path, meta))
@@ -120,7 +128,7 @@ def main(refresh=False):
                 require(meta["primary_sha256"] == primary, f"{path.name}: wrong primary data")
             if path == DATA / "retention.jsonl":
                 check_retention(meta, list(map(json.loads, stream)))
-    print(f"Verified {len(sources)} source inputs, {len(samples)} manifests and the blocked-row check")
+    print(f"Verified {len(sources)} source inputs, {len(SAMPLES)} manifests and the blocked-row check")
 
     # The original analyzers validate run order, workload counts, latency
     # distributions, protocol counters and SQL totals before writing stdout.
@@ -132,14 +140,19 @@ def main(refresh=False):
     summaries[PG / "repeat.md"] = analyze("postgres/results.py", PG / "repeat.jsonl")
     for name in ("repeat", "traffic"):
         summaries[PG / f"{name}.csv"] = analyze("postgres/results.py", PG / f"{name}.jsonl", "--csv")
-    summaries[STUDY / "tables.md"] = analyze("postgres/contention/analyze.py", *studies)
-    summaries[STUDY / "summary.csv"] = analyze("postgres/contention/analyze.py", *studies, "--csv")
+    summaries[STUDY / "tables.md"] = analyze("postgres/contention/analyze.py", *STUDIES)
+    summaries[STUDY / "summary.csv"] = analyze("postgres/contention/analyze.py", *STUDIES, "--csv")
     schedule = analyze("postgres/contention/scheduling.py", STUDY)
     summaries[STUDY / "scheduling.csv"] = schedule
     summaries[STUDY / "scheduling.svg"] = analyze("postgres/contention/plot.py", stdin=schedule)
 
     # Wait until all analyzers succeed before replacing any tracked files.
     for output, content in summaries.items():
+        # Local analyzers link to neighboring files. Published tables link across branches.
+        if output.suffix == ".md":
+            prefix = "https://github.com/ealdent/blood-eagle/blob/benchmarks/"
+            content = re.sub(r"\]\(([\w.-]+\.jsonl?)\)",
+                             lambda m: f"]({prefix}{output.parent.relative_to(ROOT)}/{m[1]})", content)
         if refresh:
             output.write_text(content, encoding="utf-8")
             print(f"Generated {output.relative_to(DATA)}")

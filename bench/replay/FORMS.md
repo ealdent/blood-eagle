@@ -14,21 +14,21 @@ The labels identify three implementations. `before` uses the original element qu
 
 | Run | Blood benchmark | Allocations | Heap bytes | Buffer copies | Median µs | p95 µs |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| [Before](query-before.json) | `replay.bench_forms_count_forty` | 1,180 | 229,752 | 0 | 196.80 | 8635.79 |
-| [Before](query-before.json) | `replay.bench_forms_observe_forty` | 1,185 | 230,016 | 5 | 920.71 | 38179.86 |
-| [Before](query-before.json) | `replay.bench_forms_id_forty` | 1,194 | 232,640 | 0 | 191.78 | 53020.20 |
-| [After](query-after.json) | `replay.bench_forms_count_forty` | 1,080 | 192,640 | 0 | 191.88 | 981.24 |
-| [After](query-after.json) | `replay.bench_forms_observe_forty` | 32 | 5,080 | 5 | 5.63 | 6.68 |
-| [After](query-after.json) | `replay.bench_forms_id_forty` | 1,116 | 228,896 | 0 | 232.25 | 726.66 |
-| [After](query-after.json) | `replay.bench_forms_row_forty` | 1,143 | 233,712 | 0 | 266.66 | 1000.42 |
-| [After](query-wider.json) | `replay.bench_forms_attributes` | 17 | 3,992 | 5 | 4.33 | 6.78 |
-| [After](query-wider.json) | `replay.bench_forms_attributes_extra` | 22 | 12,616 | 5 | 11.48 | 13.30 |
-| [Buffered](query-small.json) | `replay.bench_forms_count_forty` | 280 | 43,840 | 0 | 242.53 | 451.95 |
-| [Buffered](query-small.json) | `replay.bench_forms_observe_forty` | 12 | 1,392 | 0 | 6.59 | 91.33 |
-| [Buffered](query-small.json) | `replay.bench_forms_id_forty` | 316 | 80,096 | 0 | 233.79 | 282.16 |
-| [Buffered](query-small.json) | `replay.bench_forms_row_forty` | 323 | 81,192 | 0 | 201.56 | 299.47 |
-| [Buffered](query-small.json) | `replay.bench_forms_attributes` | 10 | 2,656 | 0 | 5.27 | 7.55 |
-| [Buffered](query-small.json) | `replay.bench_forms_attributes_extra` | 17 | 7,664 | 0 | 16.17 | 32.80 |
+| [Before](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/query-before.json) | `replay.bench_forms_count_forty` | 1,180 | 229,752 | 0 | 196.80 | 8635.79 |
+| [Before](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/query-before.json) | `replay.bench_forms_observe_forty` | 1,185 | 230,016 | 5 | 920.71 | 38179.86 |
+| [Before](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/query-before.json) | `replay.bench_forms_id_forty` | 1,194 | 232,640 | 0 | 191.78 | 53020.20 |
+| [After](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/query-after.json) | `replay.bench_forms_count_forty` | 1,080 | 192,640 | 0 | 191.88 | 981.24 |
+| [After](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/query-after.json) | `replay.bench_forms_observe_forty` | 32 | 5,080 | 5 | 5.63 | 6.68 |
+| [After](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/query-after.json) | `replay.bench_forms_id_forty` | 1,116 | 228,896 | 0 | 232.25 | 726.66 |
+| [After](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/query-after.json) | `replay.bench_forms_row_forty` | 1,143 | 233,712 | 0 | 266.66 | 1000.42 |
+| [After](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/query-wider.json) | `replay.bench_forms_attributes` | 17 | 3,992 | 5 | 4.33 | 6.78 |
+| [After](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/query-wider.json) | `replay.bench_forms_attributes_extra` | 22 | 12,616 | 5 | 11.48 | 13.30 |
+| [Buffered](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/query-small.json) | `replay.bench_forms_count_forty` | 280 | 43,840 | 0 | 242.53 | 451.95 |
+| [Buffered](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/query-small.json) | `replay.bench_forms_observe_forty` | 12 | 1,392 | 0 | 6.59 | 91.33 |
+| [Buffered](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/query-small.json) | `replay.bench_forms_id_forty` | 316 | 80,096 | 0 | 233.79 | 282.16 |
+| [Buffered](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/query-small.json) | `replay.bench_forms_row_forty` | 323 | 81,192 | 0 | 201.56 | 299.47 |
+| [Buffered](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/query-small.json) | `replay.bench_forms_attributes` | 10 | 2,656 | 0 | 5.27 | 7.55 |
+| [Buffered](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/query-small.json) | `replay.bench_forms_attributes_extra` | 17 | 7,664 | 0 | 16.17 | 32.80 |
 
 A [small tag](../../pkg/pulse/phoenix/test_form_tags.blood) stores its attributes in one ordered buffer. Up to sixteen attributes the reader checks names with a short scan. On the seventeenth it builds an index to keep duplicate checks from growing quadratically on a long tag. [Tests](../../pkg/pulse/phoenix/test_attribute_tests.blood) include repeated names on both sides of that boundary, flag attributes and mixed-case duplicates.
 
@@ -59,7 +59,7 @@ taskset -c 0 nice -n 8 blood bench bench/replay --frozen -k forms_ --samples 9 -
 
 ## Fixed-work comparison
 
-The nine-sample runs used different batch sizes and the machine was particularly busy during the first run. To compare the last two implementations, a [fixed-work experiment](form-pairs.json) and [repeat](form-repeat.json) ran release executables with identical work per case. Both included the two file picker cases. The map reader is `wider` and the buffered reader is `small`.
+The nine-sample runs used different batch sizes and the machine was particularly busy during the first run. To compare the last two implementations, a [fixed-work experiment](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/form-pairs.json) and [repeat](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/form-repeat.json) ran release executables with identical work per case. Both included the two file picker cases. The map reader is `wider` and the buffered reader is `small`.
 
 Each pair ran once per executable, alternating the order across ten pairs per run. The repeat reversed which reader went first. Each executable warmed up for three batches and recorded eleven more. The times below are medians of the twenty per-process medians. The ratio is the median of buffered time divided by map time within each pair. A ratio below one favors the buffered reader.
 

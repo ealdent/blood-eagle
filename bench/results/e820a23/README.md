@@ -2,14 +2,14 @@
 
 The [previous run](../6175aac/) found a cleartext CPU penalty during
 concurrent uploads despite better memory use for bodies of unknown length.
-The [isolated repeat](controlled.json) measured 2.161 → 1.888 µs of listener
+The [isolated repeat](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/e820a23/controlled.json) measured 2.161 → 1.888 µs of listener
 time per 1 KiB write at 32 streams. The cleartext listener did less work
 in eight of ten paired rounds. The median rate changed by less than 1%.
 Median sibling health latency went from 0.107 to 0.111 ms.
 
 The improvement is specific to concurrent uploads. In the same run a
 single upload over negotiated TLS went from 4,174 to 3,831 writes/s.
-The [overlapping run](balanced.json) showed a slowdown on that path too.
+The [overlapping run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/e820a23/balanced.json) showed a slowdown on that path too.
 No one-stream case shows consistent progress across both runs.
 
 ## Changes under test
@@ -93,7 +93,7 @@ opposite directions.
 The [driver](../../interleave_series.py) balances the order of five builds
 over ten rounds. Each build occupies each position twice and each ordered
 pair occurs twice at adjacent positions within rounds. Every run has
-three adapters at two widths. The [client](../../../tests/http2/interleave.mjs)
+three adapters at two widths. The [original client](interleave.mjs.txt)
 warms each case once and measures 12 batches. It opens the uploads with a
 declared size of 64 KiB, awaits an initial health check, then sends
 64 groups of 1 KiB per stream. After each group it waits for a successful
@@ -110,11 +110,16 @@ the server process, peak upload throughput or performance over a WAN.
 Use Blood 0.0.25 and Node 24.22.3 on Linux x86-64. Choose available cores
 for the client and listener. The following builds archived revisions via
 [body_commits.build](../../body_commits.py) and runs one series. Reuse
-the same five binaries to repeat it. The [verifier](verify.py) needs only
-Python and the checkout to recompute the two saved summaries.
+the same five binaries to repeat it. The [current client](../../../tests/http2/interleave.mjs)
+has since added pending-byte controls. The [verifier](verify.py) checks the
+archived client's digest before recomputing both saved summaries.
 
 ```sh
+# Check the archived samples
+python3 bench/raw.py fetch
 python3 bench/results/e820a23/verify.py
+
+# Collect new measurements
 export BLOOD_THREADS=2
 unset BLOOD_RT_LOCKDEP
 mkdir -p build/reads

@@ -2,7 +2,7 @@
 
 [Interactive report](https://ealdent.github.io/blood-eagle/) · [Measurements](../results/phoenix-2d9710d/) · [Apps and runner](../compare/)
 
-The report includes all charts, 60 tables, raw samples and a source archive. For offline use, open [index.html](index.html) on GitHub and choose **Download raw file**.
+The HTML includes all charts, 60 tables, summaries and a source archive. The [raw samples](https://github.com/ealdent/blood-eagle/tree/benchmarks/bench/results/phoenix-2d9710d) open on GitHub. For offline viewing, open [index.html](index.html) on GitHub and choose **Download raw file**.
 
 Hover, tab to, or tap a dotted label for its definition. Press Escape or tap elsewhere to dismiss it.
 
@@ -10,7 +10,7 @@ Hover, tab to, or tap a dotted label for its definition. Press Escape or tap els
 
 ## Rebuild from recorded samples
 
-Use Git and Python 3.10+ in a Linux checkout with symlinks. Run these commands at the repository root. The rebuild works offline and never starts either app.
+Use Git and Python 3.10+ in a Linux checkout with symlinks. From the repository root, run `python3 -B bench/raw.py fetch --report-only` to restore the [pinned samples](../raw.md). The remaining commands work offline and never start either app.
 
 ```sh
 python3 -B bench/report/verify_data.py
@@ -25,7 +25,7 @@ For an optional browser check, run `python3 -B bench/report/check_browser.py` wi
 
 ## Automatic publishing
 
-Commit the report sources or [recorded samples](../results/phoenix-2d9710d/) to `main`. [Publish benchmark report](../../.github/workflows/benchmark-pages.yml) also watches the embedded comparison suite, artwork, workspace manifest, lockfile and license. It validates the samples, regenerates the tables, CSVs and scheduling plot, then builds the HTML and README preview. It never runs the benchmarks.
+Commit report sources or the [data revision](../raw-revision) to `main`. [Publish benchmark report](../../.github/workflows/benchmark-pages.yml) also watches the embedded comparison suite, artwork, workspace manifest, lockfile and license. It fetches the pinned samples from `benchmarks`, validates them, regenerates the tables, CSVs and scheduling plot, then builds the HTML and README preview. It never runs the benchmarks.
 
 The bot commits changed outputs to `main` and publishes the same HTML to `gh-pages` in one push. A failed validation leaves the live site unchanged. [Run the workflow manually](https://github.com/ealdent/blood-eagle/actions/workflows/benchmark-pages.yml) on `main` to retry.
 

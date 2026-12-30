@@ -8,7 +8,7 @@ Source · [Release binaries](sha256.txt) · [Blood 0.0.24](https://github.com/an
 
 ## Listener
 
-The [Node driver](../../../tests/http2/load.mjs) checked 886,208 application requests, 154,934 long-poll heartbeat pairs and 6,995 downloads of 1 MiB each in [90 samples](listener.json). Every measured request includes the round trip and client wait. The driver validates the resulting body, every heartbeat reference and the bytes in every finished download. Each trial starts a fresh application, warms it for 200 ms and measures 1,100 ms with one outstanding operation per client. Adapter order rotates across five rounds. Each entry below is a median of five trials, including the per-trial p95s.
+The [Node driver](../../../tests/http2/load.mjs) checked 886,208 application requests, 154,934 long-poll heartbeat pairs and 6,995 downloads of 1 MiB each in [90 samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/395aaa2/listener.json). Every measured request includes the round trip and client wait. The driver validates the resulting body, every heartbeat reference and the bytes in every finished download. Each trial starts a fresh application, warms it for 200 ms and measures 1,100 ms with one outstanding operation per client. Adapter order rotates across five rounds. Each entry below is a median of five trials, including the per-trial p95s.
 
 Health and lookup throughput use eight inline health clients or two lookup clients respectively. The remaining columns use one delayed client and one lookup client. The heartbeat client continuously issues paired GET and POST requests. Application requests, heartbeats and any HTTP/2 download share one TLS connection. HTTP/1.1 downloads each require a separate TLS connection. The long-poll server and exchange use the same listener throughout.
 
@@ -25,7 +25,7 @@ All clients here run in one Node 24.22.3 event loop on the same four-CPU Linux h
 
 ## Optional channel workers
 
-The [wire driver](../../../tests/chat/worker_bench.py) checked 15,750 operations in three independent [first](admission-1.json), [second](admission-2.json) and [third](admission-3.json) runs. Each case uses 250 timed operations after 12 warmups. Initial WebSocket and long-poll lookups cover both application-local decisions and the bounded task pool. A separate connection with a pending lookup tests whether established clients can still advance. Reported values are medians of per-case quantiles.
+The [wire driver](../../../tests/chat/worker_bench.py) checked 15,750 operations in three independent [first](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/395aaa2/admission-1.json), [second](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/395aaa2/admission-2.json) and [third](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/395aaa2/admission-3.json) runs. Each case uses 250 timed operations after 12 warmups. Initial WebSocket and long-poll lookups cover both application-local decisions and the bounded task pool. A separate connection with a pending lookup tests whether established clients can still advance. Reported values are medians of per-case quantiles.
 
 | Operation | Median µs | p95 µs |
 | --- | ---: | ---: |
@@ -42,7 +42,7 @@ Keep cheap decisions local. Moving a lookup into a bounded task costs queueing, 
 
 ## Encrypted peer routing
 
-The [route benchmark](../../../tests/cluster/routes_bench.py) sends 500 measured broadcasts after 32 warmups per case on three local TLS peers. It checks that a viewer receives each event, counts data sent to the unrelated third peer and rejects delivery gaps or overflow. The [12 cases](mesh.json) cover 6,000 measured deliveries. Counts include synchronization and presence traffic. The table gives medians of three trials for each size and policy.
+The [route benchmark](../../../tests/cluster/routes_bench.py) sends 500 measured broadcasts after 32 warmups per case on three local TLS peers. It checks that a viewer receives each event, counts data sent to the unrelated third peer and rejects delivery gaps or overflow. The [12 cases](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/395aaa2/mesh.json) cover 6,000 measured deliveries. Counts include synchronization and presence traffic. The table gives medians of three trials for each size and policy.
 
 | Body bytes | Topic filtering | Viewer median µs | Viewer p95 µs | Unrelated peer receives |
 | ---: | --- | ---: | ---: | ---: |

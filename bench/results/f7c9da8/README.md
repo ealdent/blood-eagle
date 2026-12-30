@@ -19,7 +19,7 @@ compare both paths for zero, one, two, 3,600 and the maximum unsigned delay.
 | 120 s | Replace | 1 | 64 | 2,629.0 | 5,080.7 |
 | 120 s | Append | 1 | 64 | 345.8 | 4,484.1 |
 
-[Source](../../layers/expiry.blood) and [samples summarized by Blood](headers.json).
+[Source](../../layers/expiry.blood) and [samples summarized by Blood](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/f7c9da8/headers.json).
 All responses have status 503, a standard body, `Retry-After` and
 `Cache-Control: no-store`. The benchmark consumes header length and
 keeps the delay opaque to the compiler.
@@ -38,7 +38,7 @@ a 256-slot queue separately.
 | Expiry, offer and remove | 0 | 0 | 148.3 | 12,713.4 |
 | Reserve 256 slots | 2 | 50,448 | 17,191.5 | 50,358.5 |
 
-[Full output](events.json). These are static fields. Arbitrary structured
+[Full output](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/f7c9da8/events.json). These are static fields. Arbitrary structured
 parameters can allocate. Formatting and writing happen in the consumer.
 A [separate stalled-writer test](../../../tests/monitor/logging_test.py)
 checks that the server keeps answering when the queue fills.

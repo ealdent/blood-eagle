@@ -43,7 +43,7 @@ The [browser driver](file_submit.mjs) counts HTTP body lengths,
 including multipart boundaries, or channel payloads. It excludes initial
 loads, handshakes, framing, HTTP headers, polling envelopes, idle checks
 and unrelated refreshes. Save time ends when Chromium shows the saved
-title. Selection time is separate in the [raw observations](results/file-submit-25.json).
+title. Selection time is separate in the [raw observations](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/file-submit-25.json).
 Individual timings overlap on this shared host. The reduced message
 count is the stronger result.
 

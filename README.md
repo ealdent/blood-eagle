@@ -43,7 +43,7 @@ and Clang 16 or newer. Clone this repository and build [Eagle](tools/eagle/READM
 the command-line tool. Git needs read access to this repository.
 
 ```sh
-git clone https://github.com/ealdent/blood-eagle.git
+git clone --single-branch --branch main https://github.com/ealdent/blood-eagle.git
 cd blood-eagle
 blood pkg fetch
 mkdir -p build
@@ -88,6 +88,8 @@ Open [book 42](http://127.0.0.1:4000/books/42) and change the edition.
 ## Blood Eagle vs. Phoenix
 
 [Open the interactive benchmarks](https://ealdent.github.io/blood-eagle/) · [Reproduce the comparison](bench/report/README.md)
+
+The [raw measurements](bench/raw.md) live on the separate `benchmarks` branch. The single-branch clone above skips them.
 
 [![JSON lookups per second at 1, 4, 16 and 64 clients on a shared Linux host](bench/report/preview.svg)](https://ealdent.github.io/blood-eagle/)
 

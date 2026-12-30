@@ -2,7 +2,7 @@
 
 HTTP/2 let every fast lookup finish before the delayed one. Grouping WebSocket writes reduced system calls across bursts. The smaller long-poll codec did **not** consistently improve HTTP latency on this host.
 
-[Measurements](network.json) include the individual round summaries and executable hashes. These are Python 3.12 and Node 24.22 loopback tests on shared Linux x86-64 with a four-CPU quota. Local compilers were paused. Servers were optimized builds with Blood 0.0.23 from focused workspaces during integration of [multiplexing](../../../pkg/endpoint/http2/), [channel workers](../../../pkg/channels/workers/) and [poll handling](../../../pkg/channels/socket/). The directory names the integrated source checkpoint. Builds from those workspaces need not match a clean checkout byte for byte.
+[Measurements](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/265d1c3/network.json) include the individual round summaries and executable hashes. These are Python 3.12 and Node 24.22 loopback tests on shared Linux x86-64 with a four-CPU quota. Local compilers were paused. Servers were optimized builds with Blood 0.0.23 from focused workspaces during integration of [multiplexing](../../../pkg/endpoint/http2/), [channel workers](../../../pkg/channels/workers/) and [poll handling](../../../pkg/channels/socket/). The directory names the integrated source checkpoint. Builds from those workspaces need not match a clean checkout byte for byte.
 
 Each row below takes the median of per-run statistics across three rounds. Clients awaited and validated replies. There is no simulated WAN, proxy or browser in these timings. Use the included drivers to measure on the intended host.
 

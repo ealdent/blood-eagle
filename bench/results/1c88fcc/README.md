@@ -5,7 +5,7 @@ starts with forty bird sightings. The round trip submits a form, runs a queued
 count on the benchmark thread, then delivers its completion to the live session.
 It includes both encoded updates. It excludes socket traffic and scheduling.
 
-| Cost per iteration | [Before](before.json) | [After](after.json) |
+| Cost per iteration | [Before](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/1c88fcc/before.json) | [After](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/1c88fcc/after.json) |
 |---|---:|---:|
 | Round trip allocations | 133 | 97 |
 | Round trip heap bytes | 58,417 | 44,896 |

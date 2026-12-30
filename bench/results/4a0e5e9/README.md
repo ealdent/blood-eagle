@@ -23,7 +23,7 @@ label and aggregate cases.
 | `cause_128` | Records a reported fallback | 48,128 |
 | `ignore_128` | Receives the same fallback with counting off | 96,256 |
 
-The [raw samples](completions.json) came from Blood 0.0.25 with one
+The [raw samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/4a0e5e9/completions.json) came from Blood 0.0.25 with one
 runtime thread on a shared Linux build host. Scheduling dominated
 several samples. Use this run for allocation counts only.
 

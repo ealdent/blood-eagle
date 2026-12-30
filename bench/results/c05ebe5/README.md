@@ -18,7 +18,7 @@ could have become available just after the heartbeat, so this count
 is a lower bound. After each timed pair, every reader requests and
 verifies all typing events in order.
 
-The [compact frame run](compact-split.json) used one release binary
+The [compact frame run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/c05ebe5/compact-split.json) used one release binary
 for both modes. Each row pools four rounds of 100 measured pairs,
 after 12 warmups per round. Latencies are in microseconds. The combined
 interval starts before the POST and ends once both replies have been
@@ -42,7 +42,7 @@ from 259–274 µs inline and 127–131 µs paced. Mean CPU ranged from
 event inline. Their single-event heartbeat medians for 32 readers
 overlapped at 71–76 µs and 70–81 µs.
 
-The [run before compact frames](dispatch-split.json) also found an
+The [run before compact frames](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/c05ebe5/dispatch-split.json) also found an
 earlier heartbeat in 390 of 400 paced pairs and none inline at 100
 events and 32 readers. Median latency fell from 249 to 131 µs.
 Mean CPU rose from 247 to 367 µs. The pooled p95 stayed near 478 µs,
@@ -64,9 +64,9 @@ The client used logical CPU 3 and the listener used CPU 4 on a shared
 five-CPU Linux host with a four-CPU quota. An unrelated compiler could
 run on either CPU. The control group was throttled in one of 218 periods
 for the compact run and zero of 214 periods in the earlier run.
-The CPU counters are recorded for [compact before](compact-split-before.txt),
-[compact after](compact-split-after.txt), [earlier before](dispatch-split-before.txt)
-and [earlier after](dispatch-split-after.txt).
+The CPU counters are recorded for [compact before](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/c05ebe5/compact-split-before.txt),
+[compact after](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/c05ebe5/compact-split-after.txt), [earlier before](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/c05ebe5/dispatch-split-before.txt)
+and [earlier after](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/c05ebe5/dispatch-split-after.txt).
 
 In exploratory runs sharing both CPUs between client and server,
 the compact inline heartbeat medians for 100 × 32 spanned 41–268 µs
@@ -78,7 +78,8 @@ latency on a remote network.
 
 ## Repeat
 
-To inspect both recorded runs, use `python3 summarize.py` in this directory.
+To inspect both recorded runs, run `python3 bench/raw.py fetch` from the
+repository root, then `python3 bench/results/c05ebe5/summarize.py`.
 
 Build the chat example with Blood 0.0.25 at each revision. Keep the
 three binaries in the same directory before running the current driver.

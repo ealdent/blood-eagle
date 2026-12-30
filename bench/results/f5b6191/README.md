@@ -8,9 +8,9 @@ and admits new work into the freed slots.
 
 | Implementation | Iterations | Heap allocations per batch | Heap bytes per batch |
 | --- | ---: | ---: | ---: |
-| [Initial full batch](retain-baseline.json) | 14,336 | 1 | 24 |
-| [Full batch](retention.json) | 3,584 | 0 | 0 |
-| [Sliding batch](retention.json) | 3,584 | 0 | 0 |
+| [Initial full batch](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/f5b6191/retain-baseline.json) | 14,336 | 1 | 24 |
+| [Full batch](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/f5b6191/retention.json) | 3,584 | 0 | 0 |
+| [Sliding batch](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/f5b6191/retention.json) | 3,584 | 0 | 0 |
 
 The initial version of [retirement](../../../pkg/work/job.blood) used
 `q.jobs.retain { id, _ => id > last }` after checking for live jobs.

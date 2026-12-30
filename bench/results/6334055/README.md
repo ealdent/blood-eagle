@@ -68,10 +68,13 @@ for n in 1 2 3 4; do
 done
 blood build chat.main -o build/chat
 python3 tests/chat/mount_bench.py build/chat --samples 300 >build/mount.json
+
+# Analyze the archived samples
+python3 bench/raw.py fetch
 python3 bench/results/6334055/summarize.py
 ```
 
-The [summary script](summarize.py) reads the checked-in JSON beside it. Each upload file records all per-request durations and process memory readings. The socket files contain all measured round trips. The named-path and metadata executables were built in parallel working copies of the changes integrated as 19298d5 and 7a3a1f3. Other listener changes landed independently between these integrations.
+The [summary script](summarize.py) reads the [archived JSON files](https://github.com/ealdent/blood-eagle/tree/benchmarks/bench/results/6334055) after you fetch them. Each upload file records all per-request durations and process memory readings. The socket files contain all measured round trips. The named-path and metadata executables were built in parallel working copies of the changes integrated as 19298d5 and 7a3a1f3. Other listener changes landed independently between these integrations.
 
 | File prefix | SHA-256 of executable |
 | --- | --- |

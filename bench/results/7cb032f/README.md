@@ -41,6 +41,8 @@ the actual values across reloads, including rejected updates.
 
 ## Reproduce
 
+The [three pinned samples](https://github.com/ealdent/blood-eagle/tree/benchmarks/bench/results/7cb032f) use filenames beginning with `pinned-`.
+
 Choose an allowed logical CPU. The recorded runs used CPU 4.
 
 ```sh
@@ -50,11 +52,14 @@ for n in 1 2 3; do
     --samples 24 --warmup-ms 80 --min-ms 200 --json > "build/pinned-$n.json"
 done
 python3 bench/settings.py build/pinned-{1,2,3}.json
+
+# Analyze the archived samples
+python3 bench/raw.py fetch
 python3 bench/settings.py bench/results/7cb032f/pinned-*.json
 ```
 
-An earlier [three-case run](small.json) had a slower small hit than
-encoding directly, 1,035.6 vs 765.6 ns. A first [expanded run](expanded.json)
+An earlier [three-case run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/7cb032f/small.json) had a slower small hit than
+encoding directly, 1,035.6 vs 765.6 ns. A first [expanded run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/7cb032f/expanded.json)
 measured 74.4 vs 368.1 ns for the same comparison. These exploratory
 measurements used 12 and 18 samples respectively, without fixed affinity.
 They are retained separately from the table. Read them with

@@ -56,8 +56,8 @@ measure peak or retained memory.
 | 16 streams × 12 × 256 bytes | 61.84 | 61.72 | 55.97 | 54.96 | 54.31 | 300,613 → 294,853 | 9/10 |
 | 32 streams × 24 × 64 bytes | 156.79 | 155.34 | 140.31 | 130.37 | 125.22 | 371,685 → 353,493 | 10/10 |
 
-These [measurements](receiver.json) had no CPU throttling. An [earlier
-run](shared.json) recorded three throttled periods. The two runs use
+These [measurements](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/5e99b0c/receiver.json) had no CPU throttling. An [earlier
+run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/5e99b0c/shared.json) recorded three throttled periods. The two runs use
 the same binaries. Neither run isolates the physical host. The runtime's
 buffer copy counter stayed zero even when the code explicitly copied
 slices. Treat the traffic, timings and heap totals as separate evidence.
@@ -81,7 +81,7 @@ Latencies are health checks. Rates include waiting for those replies.
 | TLS with channels | 1 | 43.70 → 39.13 | 0.656 → 0.616 | 2,997 → 3,605 | 6/8 |
 | TLS with channels | 32 | 3.03 → 3.11 | 0.706 → 0.674 | 59,387 → 57,557 | 4/8 |
 
-[Single-request results](contiguous.json) cover 19,008 replies in six
+[Single-request results](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/5e99b0c/contiguous.json) cover 19,008 replies in six
 alternating pairs. Every refused 131,073-byte request sent zero entity
 bytes. For accepted 128 KiB requests the negotiated listener took
 404 → 442 µs CPU and 1.344 → 1.178 ms median elapsed. The channel listener
@@ -89,7 +89,7 @@ took 388 → 392 µs CPU and 1.234 → 1.122 ms median elapsed. Small negotiated
 HTTP/2 requests took 35 → 42 µs CPU. The unchanged HTTP/1.1 refusal path
 also varied, from −20% on the channel listener to +11% on the negotiated
 listener. These are short runs on a shared host. Neither these results
-nor the [concurrent measurements](interleaved.json) recorded throttling.
+nor the [concurrent measurements](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/5e99b0c/interleaved.json) recorded throttling.
 
 ## Repeat
 
@@ -103,7 +103,11 @@ Set `BEFORE` and `AFTER` to their paths and select two available CPUs.
 We used Node 24.22.3 and two Blood runtime threads.
 
 ```sh
+# Check the archived samples
+python3 bench/raw.py fetch
 python3 bench/results/5e99b0c/verify.py
+
+# Collect new measurements
 export BLOOD_THREADS=2
 taskset -c 4 python3 bench/receiver.py ec2c20a8 be9908bf 4685e523 87d16554 5e99b0c5 \
   --rounds 10 --samples 7 --min-ms 10 > receiver.json

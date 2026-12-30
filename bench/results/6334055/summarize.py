@@ -8,7 +8,10 @@ root = Path(__file__).resolve().parent
 
 
 def rows(prefix):
-    for path in sorted(root.glob(prefix + "-*.json")):
+    paths = sorted(root.glob(prefix + "-*.json"))
+    if not paths:
+        raise SystemExit(f"Missing {prefix} samples. Run python3 bench/raw.py fetch from the repository root.")
+    for path in paths:
         yield from json.loads(path.read_text())
 
 

@@ -26,7 +26,7 @@ CLIENT = "db6c672539b4e5cfb722e35221b84a173e056dc1597aa5ada023bef27ba73f99"
 
 def check(name, throttled):
     data = json.loads((HERE / f"{name}.json").read_text())
-    assert data["client_sha256"] == CLIENT == sha256(series.TEST.read_bytes()).hexdigest()
+    assert data["client_sha256"] == CLIENT == sha256((HERE / "interleave.mjs.txt").read_bytes()).hexdigest()
     assert data["binaries"] == BUILDS and data["build_order"] == list(BUILDS)
     assert data["compiler"] == "blood 0.0.25 (store vintage #e480e909)"
     assert set(data["locks"]) == set(BUILDS) and len(set(data["locks"].values())) == 1

@@ -32,7 +32,7 @@ BLOOD_THREADS=1 BLOOD_RT_LOCKDEP=strict blood bench bench/layers \
   -k bench_telemetry_ --frozen --samples 47 --min-ms 225 --warmup-ms 80 --json
 ```
 
-For the [recorded run](events.json), a smaller workspace included the
+For the [recorded run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/72297f6/events.json), a smaller workspace included the
 same `pkg/telemetry` sources and just `bench/layers/telemetry.blood`
 in a package depending only on telemetry. Other builds were active.
 Use the counters for these comparisons. The timings include scheduling

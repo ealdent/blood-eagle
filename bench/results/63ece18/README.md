@@ -5,7 +5,7 @@ from **73.10 MiB to 8.16 MiB** across 128 rooms. The cost falls on
 one departure per room. The transition from 33 devices to 32 took
 **2.184 µs before compaction and 45.832 µs with it** at the median.
 
-Compaction change · Parent · [Release samples](full.json) · [Executable hashes and host counters](runs.txt)
+Compaction change · Parent · [Release samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/63ece18/full.json) · [Executable hashes and host counters](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/63ece18/runs.txt)
 
 ## What stayed live
 
@@ -96,7 +96,7 @@ All 81 native PubSub and Presence tests passed at the measured revision.
 
 ## Earlier runs
 
-The [original samples](recovered.json) and the [repeat](replay.json)
+The [original samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/63ece18/recovered.json) and the [repeat](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/63ece18/replay.json)
 each used three alternating pairs of the same two release binaries.
 Those binaries used a smaller entry point that called the fixture
 directly. Their workspaces contained only PubSub, Presence and the
@@ -144,5 +144,6 @@ python3 bench/results/63ece18/summarize.py "$dir/full.json"
 (cd "$dir/after" && taskset -c 1 blood test pkg/pubsub pkg/presence --engine native)
 ```
 
-Run [summarize.py](summarize.py) without arguments to verify the
-checked-in summaries and print the ranges for all three runs.
+Run `python3 bench/raw.py fetch` from the repository root, then run
+[summarize.py](summarize.py) without arguments to verify the archived
+summaries and print the ranges for all three runs.

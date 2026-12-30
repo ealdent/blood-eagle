@@ -38,7 +38,7 @@ After the fix, early processing used exactly the same allocation count, heap byt
 
 For the code change itself, the median independent processing time fell in both run orders at both sizes. Some group timings also shifted even though the group code was unchanged. Treat the copy counts and retention as the reliable difference and the observed time ratios as specific to this host.
 
-The [fixed driver and raw samples](consume-pairs.json) use a release executable for each version. We ran the two executables twice, first the original followed by the change, then the change followed by the original. Each process runs eight rounds, alternating the displayed benchmark order and its reverse. Each case uses three warmup batches and nine measured batches of 4,096 iterations at three files or 384 iterations at 32 files. Every measured batch processes 24 MiB of payload. The table reports the median of 16 per-round medians for each version. The separate initial runs are included in the record for comparison. Shared CPU load can affect wall time, especially at the upper tail. Compare allocation counts for the change in the borrowing callback. Compare timings for group and independent retirement within a run. A separate Blood benchmark used adaptive iteration counts and yielded the same allocation counts.
+The [fixed driver and raw samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/consume-pairs.json) use a release executable for each version. We ran the two executables twice, first the original followed by the change, then the change followed by the original. Each process runs eight rounds, alternating the displayed benchmark order and its reverse. Each case uses three warmup batches and nine measured batches of 4,096 iterations at three files or 384 iterations at 32 files. Every measured batch processes 24 MiB of payload. The table reports the median of 16 per-round medians for each version. The separate initial runs are included in the record for comparison. Shared CPU load can affect wall time, especially at the upper tail. Compare allocation counts for the change in the borrowing callback. Compare timings for group and independent retirement within a run. A separate Blood benchmark used adaptive iteration counts and yielded the same allocation counts.
 
 ## Reproduce
 
@@ -49,7 +49,7 @@ blood test bench/replay/consume.blood --engine native --frozen
 blood bench bench/replay --frozen -k consume_ --samples 15 --warmup-ms 20 --min-ms 75 --json
 ```
 
-For the fixed run, use the exact fixture and 96 direct framework source files described in the [record](consume-pairs.json). Create a separate directory with this structure.
+For the fixed run, use the exact fixture and 96 direct framework source files described in the [record](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/consume-pairs.json). Create a separate directory with this structure.
 
 - Copy `pkg/pulse/*.blood` directly from `560c2550b5727a6ea9a686ef87d745f68ceca36b`, including its package manifest. Leave out the separate `phoenix` package. For the second run, copy the same files from `1947456cb14c17a2ff98ed4c28372adceb9c7c50`. All 96 file hashes in each run matched these integrated revisions. Only `upload_entry.blood` and `upload_entry_tests.blood` changed.
 - Copy `bench/replay/consume.blood` from `675524fa7166d394de7f209b2d0ffdcf86683945` and verify its Git blob against `source.replay_blob`.

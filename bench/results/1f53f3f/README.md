@@ -34,7 +34,7 @@ With forty rows, the latest release removed 71% of the join and 37% of the edit 
 
 ## Server heap costs
 
-The native [saved star fixture](../../../examples/pulse/phoenix/review_mark_bench.blood) includes the hidden log, visible row and running total. The [earlier counters](../4985ca2/) and [final counters](phx-fused-work-all.json) report cumulative allocated bytes per iteration, including freed storage. We ran these focused workspaces concurrently with other work. The allocation counts are comparable. Timing was affected by other work.
+The native [saved star fixture](../../../examples/pulse/phoenix/review_mark_bench.blood) includes the hidden log, visible row and running total. The [earlier counters](../4985ca2/) and [final counters](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/1f53f3f/phx-fused-work-all.json) report cumulative allocated bytes per iteration, including freed storage. We ran these focused workspaces concurrently with other work. The allocation counts are comparable. Timing was affected by other work.
 
 | Per saved star | Allocation calls | Heap bytes |
 | --- | ---: | ---: |
@@ -47,7 +47,7 @@ This saves 17% of the original edit heap traffic. The final full join still uses
 
 ## Reproduce
 
-All four clean checkouts ran on the same Linux host with a four CPU quota on a Xeon Platinum 8573C and Blood 0.0.24. Other compilations and experiments were paused. The [measurements](boards.json) include full Git revisions, SHA-256 digests of the four executables, run order and individual event sizes and timings. Keep the output file outside the measured checkouts or under a Git-ignored build directory.
+All four clean checkouts ran on the same Linux host with a four CPU quota on a Xeon Platinum 8573C and Blood 0.0.24. Other compilations and experiments were paused. The [measurements](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/1f53f3f/boards.json) include full Git revisions, SHA-256 digests of the four executables, run order and individual event sizes and timings. Keep the output file outside the measured checkouts or under a Git-ignored build directory.
 
 From each checkout at the corresponding revision, install the example's client dependencies, fetch the locked packages and build the release.
 
@@ -62,5 +62,8 @@ Run the comparison from this checkout, substituting your four directories. The h
 
 ```sh
 python3 bench/pulse_compare.py build/boards.json ../3e8a89b ../4985ca2 ../f5ae5ea ../1f53f3f
+
+# Analyze the archived samples
+python3 bench/raw.py fetch
 python3 bench/pulse_compare.py bench/results/1f53f3f/boards.json
 ```

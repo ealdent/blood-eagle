@@ -4,7 +4,7 @@ The [index](../../../examples/pulse/phoenix/README.md#group-sightings-in-the-ind
 
 ## Bytes sent
 
-The [first build](plain.json) renders the detail as one field. The [second](fields.json) preserves the substitutions inside it with [`Rendered.nest`](../../../pkg/pulse/nested.blood). The table counts UTF-8 bytes in the initial HTTP document and in each WebSocket message payload. Script downloads and transport framing are separate.
+The [first build](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/3a1abfa/plain.json) renders the detail as one field. The [second](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/3a1abfa/fields.json) preserves the substitutions inside it with [`Rendered.nest`](../../../pkg/pulse/nested.blood). The table counts UTF-8 bytes in the initial HTTP document and in each WebSocket message payload. Script downloads and transport framing are separate.
 
 | Sightings | Initial document | First join | Join with nested fields | Mean first reply per toggle | Mean reply with nested fields |
 | ---: | ---: | ---: | ---: | ---: | ---: |

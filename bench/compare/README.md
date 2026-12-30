@@ -12,8 +12,9 @@ framework in this checkout. The [Elixir app](phoenix/lib/application.ex) uses
 Phoenix with Bandit. The external Go client and Python supervisor add no
 dependencies to Blood Eagle.
 
-Keep local runs under `build/`. Updating the [published samples](../results/phoenix-2d9710d/)
-on `main` triggers an [automatic report rebuild](../report/README.md#automatic-publishing).
+Keep local runs under `build/`. The [published samples](https://github.com/ealdent/blood-eagle/tree/benchmarks/bench/results/phoenix-2d9710d)
+live on `benchmarks`. [Updating the data revision](../raw.md) on `main` triggers an
+[automatic report rebuild](../report/README.md#automatic-publishing).
 
 ## Measured framework
 

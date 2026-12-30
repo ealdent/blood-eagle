@@ -12,7 +12,7 @@ show which result wins if a user edits or reconnects before it completes.
 | Immediate push | 15 | 3,024 | 0 | 2.36 | 3.01 |
 | Capture and complete | 15 | 3,024 | 0 | 2.11 | 2.27 |
 
-The [13 samples](completion-25.json) show no extra heap allocations for
+The [13 samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/completion-25.json) show no extra heap allocations for
 capturing this counter and short owner key. The immediate path had a
 faster best sample (1.56 µs versus 2.05 µs). Other builds shared the host
 and batch sizes differed. The timings do not establish which is faster.

@@ -1,6 +1,6 @@
 # Recovering HTTP/2 workers after stream cancellation
 
-[Raw data](linked.json) from one optimized Blood 0.0.25 binary, with
+[Raw data](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/48dc6de/linked.json) from one optimized Blood 0.0.25 binary, with
 and without [linked reads](../../../pkg/endpoint/LINKS.md). An independent
 Node 24 client checked **54,746 replies** under load. After each run it
 opened a new TLS connection to a fresh process and timed recovery from
@@ -75,6 +75,9 @@ blood pkg fetch --frozen
 BLOOD_THREADS=2 blood build multiplex.main --frozen -o build/multiplex
 BLOOD_THREADS=2 taskset -c 3,4 node tests/http2/load.mjs build/multiplex 1400 8 300 --linked > build/linked.json
 python3 bench/http2_links.py build/linked.json
+
+# Analyze the archived samples
+python3 bench/raw.py fetch
 python3 bench/http2_links.py bench/results/48dc6de/linked.json
 ```
 

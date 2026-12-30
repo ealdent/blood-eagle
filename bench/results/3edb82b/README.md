@@ -11,7 +11,7 @@ The [browser driver](../../../tests/pulse/phoenix-bench.mjs) used Chromium 156.0
 | 3 | 8,186 | 8,421 | 7,023 | 1,270.19 | 288.19 | 2.0 / 3.8 |
 | 40 | 48,588 | 53,482 | 18,231 | 1,270.19 | 288.19 | 1.6 / 3.2 |
 
-The [earlier build](before.json) used 9dbee5d in development mode. Only byte counts are compared across builds. [The new renderer](../../../pkg/pulse/phoenix/fields.blood) can share static segments across siblings and emit only changed fields. The cost is retained state. For 40 rows the projection held 41,054 HTML bytes and 846 pairs of 32-bit offsets. The frame also holds those offsets, for 54,590 bytes total before collections and allocator overhead. The script-free application skips this tracking. Initial HTML and separately fetched scripts stayed the same size.
+The [earlier build](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/3edb82b/before.json) used 9dbee5d in development mode. Only byte counts are compared across builds. [The new renderer](../../../pkg/pulse/phoenix/fields.blood) can share static segments across siblings and emit only changed fields. The cost is retained state. For 40 rows the projection held 41,054 HTML bytes and 846 pairs of 32-bit offsets. The frame also holds those offsets, for 54,590 bytes total before collections and allocator overhead. The script-free application skips this tracking. Initial HTML and separately fetched scripts stayed the same size.
 
 ## Reuse a compressed broadcast
 
@@ -81,4 +81,4 @@ python3 tests/chat/value_bench.py build/chat --samples 100
 CHROMIUM_PATH="$(command -v chromium)" node tests/pulse/phoenix-bench.mjs build/phxboard 100
 ```
 
-This directory includes every raw release sample in the files prefixed `echo-`, `fanout-`, `values-` and `fields-`. The earlier byte-only comparison uses the same browser driver against the earlier application executable.
+The [archive](https://github.com/ealdent/blood-eagle/tree/benchmarks/bench/results/3edb82b) includes every raw release sample in the files prefixed `echo-`, `fanout-`, `values-` and `fields-`. The earlier byte-only comparison uses the same browser driver against the earlier application executable.

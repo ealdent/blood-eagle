@@ -8,7 +8,7 @@
 
 The [driver](../../../tests/library/receipts.py) talks to a real HTTP/1.1 server over one persistent loopback connection. It compares 300 ordinary creates, 300 keyed creates and 300 valid replays in each of six rounds using all six possible orders once. Each replay block uses the previous round's keyed records, so the benchmark revisits 300 different books. It verifies the body, ETag, Location, replay marker, uniqueness of generated IDs and the final book and receipt counts. Each adapter starts empty, seeds 300 receipts and warms ten ordinary creates and ten replays before timing. No keys expire during this experiment.
 
-The [raw block summaries](creates.json) cover **10,800 timed requests**. Each entry below is a median across six blocks. The latency columns use within-block nearest-rank percentiles. The rate divides the count by summed measured durations per block. Times include client JSON work and response checks, with one request outstanding. No other builds or load tests ran during collection.
+The [raw block summaries](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/c961e18/creates.json) cover **10,800 timed requests**. Each entry below is a median across six blocks. The latency columns use within-block nearest-rank percentiles. The rate divides the count by summed measured durations per block. Times include client JSON work and response checks, with one request outstanding. No other builds or load tests ran during collection.
 
 | Storage | Operation | Median µs | p95 µs | p99 µs | Requests/s |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -43,4 +43,5 @@ python3 tests/library/listener.py build/library
 python3 tests/library/postgres.py build/library
 ```
 
-On this checkout `python3 bench/results/c961e18/summarize.py` checks the recorded counts, order, percentiles and rates.
+From the repository root, run `python3 bench/raw.py fetch` to restore the archived samples.
+`python3 bench/results/c961e18/summarize.py` checks the recorded counts, order, percentiles and rates.

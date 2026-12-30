@@ -16,7 +16,7 @@ or authorizing a request.
 | Service unavailable | 23 | 76,960 |
 | Dashboard frame and supplied content | 19 | 90,032 |
 
-[Blood 0.0.25 report](blood-25.json). These totals include temporary
+[Blood 0.0.25 report](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/rendering/blood-25.json). These totals include temporary
 allocations and unused string capacity. The wire sends only the bytes in the
 finished document. Preparing the welcome page once trades persistent memory
 and startup work for fewer allocations per request. Each response still owns

@@ -15,7 +15,7 @@ One iteration of the [fixture](stream.blood) applies two updates to row three of
 | 6 | Long | 46 → 42 | 5,936 → 5,680 | 12 → 12 |
 | 40 | Long | 114 → 110 | 16,720 → 16,464 | 12 → 12 |
 
-The [first run](row-fixed-pairs.json) alternated execution order for eight pairs. The [second run](row-fixed-repeat.json) reversed the starting order for eight more. Each process measured eleven batches of 1,024 iterations per case after three warmup batches. Median time columns summarize sixteen process medians. Ratios are medians of per-pair after divided by before on a shared build host.
+The [first run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/row-fixed-pairs.json) alternated execution order for eight pairs. The [second run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/row-fixed-repeat.json) reversed the starting order for eight more. Each process measured eleven batches of 1,024 iterations per case after three warmup batches. Median time columns summarize sixteen process medians. Ratios are medians of per-pair after divided by before on a shared build host.
 
 | Benchmark | Before µs | After µs | First ratio | Repeat ratio | Overall | After faster |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

@@ -10,7 +10,7 @@ With `BLOOD_LIBRARY_PER_BOOK=0` the reserved pool runs an edit whenever a worker
 
 The [driver](../../../tests/library/contended.py) takes a row lock, starts a conditional update, waits for PostgreSQL to report a lock wait and sends two more edits with the same ETag. It confirms that both database writers are waiting when the cap is disabled. With the cap enabled it waits for one HTTP refusal and verifies that only one database writer is waiting. It checks a GET on the contested book, then times a PATCH to a different book. The lock stays held for about 120 ms after the timer starts. The driver checks every response and reads back both values and versions.
 
-The servers each had one warmup. Order alternated across 20 paired trials per run. These are pooled observations from [run one](held-1.json), [two](held-2.json) and [three](held-3.json) with nearest-rank p95. The read is on the locked book and precedes the timed write to the independent book.
+The servers each had one warmup. Order alternated across 20 paired trials per run. These are pooled observations from [run one](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/a11b1fc/held-1.json), [two](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/a11b1fc/held-2.json) and [three](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/a11b1fc/held-3.json) with nearest-rank p95. The read is on the locked book and precedes the timed write to the independent book.
 
 | Per-book cap | Independent edits before release | Median hold ms | PATCH median / p95 / max ms | GET median / p95 / max ms |
 | --- | ---: | ---: | ---: | ---: |
@@ -21,7 +21,7 @@ The first edit succeeded in both cases. With the cap off, both duplicates eventu
 
 ## Independent edits
 
-The [independent load driver](../../../tests/library/write_load.py) gives each client its own book and a persistent HTTP connection. Each client warms up with ten updates, waits at a barrier and times 200 more, checking each reply, ETag and final stored version. Per-request times include client JSON work. Each pair reverses the server order and the client counts run in both directions. These are medians of six per-run rates and within-run percentiles from [21,600 timed updates](independent.json).
+The [independent load driver](../../../tests/library/write_load.py) gives each client its own book and a persistent HTTP connection. Each client warms up with ten updates, waits at a barrier and times 200 more, checking each reply, ETag and final stored version. Per-request times include client JSON work. Each pair reverses the server order and the client counts run in both directions. These are medians of six per-run rates and within-run percentiles from [21,600 timed updates](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/a11b1fc/independent.json).
 
 | Clients | Per-book cap | Updates/s | Median / p95 / p99 µs |
 | ---: | --- | ---: | ---: |
@@ -36,7 +36,7 @@ These short runs leave the steady-state cost unresolved. For six clients the med
 
 ## Longer runs without contention
 
-We repeated the same alternating schedule and executable with 1,000 timed edits per client after warmup. The [108,000 additional updates](longer.json) ran in a separate quiet window. Every response and stored version passed the same checks. These medians describe the second experiment alone.
+We repeated the same alternating schedule and executable with 1,000 timed edits per client after warmup. The [108,000 additional updates](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/a11b1fc/longer.json) ran in a separate quiet window. Every response and stored version passed the same checks. These medians describe the second experiment alone.
 
 | Clients | Per-book cap | Updates/s | Median / p95 / p99 µs |
 | ---: | --- | ---: | ---: |
@@ -66,4 +66,5 @@ python3 tests/library/write_load.py build/library --rounds 6 --count 1000 --comp
 BLOOD_RT_LOCKDEP=strict python3 tests/library/postgres.py build/library
 ```
 
-Run `python3 bench/results/a11b1fc/summarize.py` on this checkout for the recorded results. It verifies the common executable hash, paired order, response counts, rates and outcomes. The [integration tests](../../../tests/library/postgres.py) also check padded IDs, browser form overrides, simultaneous overload, recovery and shutdown with an edit still waiting.
+From the repository root, run `python3 bench/raw.py fetch` to restore the archived samples.
+Then run `python3 bench/results/a11b1fc/summarize.py` for the recorded results. It verifies the common executable hash, paired order, response counts, rates and outcomes. The [integration tests](../../../tests/library/postgres.py) also check padded IDs, browser form overrides, simultaneous overload, recovery and shutdown with an edit still waiting.

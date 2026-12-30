@@ -10,13 +10,13 @@ A connection can also notify the page about someone else's write. See the
 
 | Rows and raw observations | Client | Initial load, bytes | Mean bytes per trip | Median trip, ms |
 | --- | --- | ---: | ---: | ---: |
-| [1](results/pulse-history-1-25.json) | Documents | 2,379 | 11,368 | 894 |
+| [1](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/pulse-history-1-25.json) | Documents | 2,379 | 11,368 | 894 |
 | 1 | HTTP | 34,190 | 3,871 | 216 |
 | 1 | LiveSocket | 305,659 | 4,019 | 217 |
-| [20](results/pulse-history-20-25.json) | Documents | 7,355 | 31,283 | 1,358 |
+| [20](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/pulse-history-20-25.json) | Documents | 7,355 | 31,283 | 1,358 |
 | 20 | HTTP | 39,166 | 3,883 | 358 |
 | 20 | LiveSocket | 319,333 | 4,028 | 377 |
-| [40](results/pulse-history-40-25.json) | Documents | 12,635 | 52,407 | 1,507 |
+| [40](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/pulse-history-40-25.json) | Documents | 12,635 | 52,407 | 1,507 |
 | 40 | HTTP | 44,446 | 3,888 | 353 |
 | 40 | LiveSocket | 333,813 | 4,032 | 428 |
 

@@ -41,12 +41,13 @@ The release builds use Blood 0.0.25, store vintage `#e480e909`, on Linux 6.18.64
 
 Start with the direct Pulse package from `c323c99bac9ed054d880cd7e4eec1f37815f1a09`, the Print action revision. The second build replaces just `keyed_rows.blood` and `keyed_rows_tests.blood` from `fa2cc1e088ced92f58b92847e37841cbfa1978f7`. This keeps all unrelated changes out of the comparison.
 
-The [native data](nest-reports.json) includes the driver, fixture, package manifests, dependencies, executable hashes and raw batches. The two release executables differ only in the implementation and tests in `keyed_rows.blood` and `keyed_rows_tests.blood`. Each variant runs three warmup batches followed by nine timed batches of 2,048 iterations. The driver rotates and reverses candidate order across six rounds. Each time is the median of the six round medians. These are elapsed times on a busy shared host. Compare counts when deciding whether a rendering change is useful. The allocations and copies were stable across rounds. They describe work done per render and exclude retained client layout state.
+The [native data](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/nest-reports.json) includes the driver, fixture, package manifests, dependencies, executable hashes and raw batches. The two release executables differ only in the implementation and tests in `keyed_rows.blood` and `keyed_rows_tests.blood`. Each variant runs three warmup batches followed by nine timed batches of 2,048 iterations. The driver rotates and reverses candidate order across six rounds. Each time is the median of the six round medians. These are elapsed times on a busy shared host. Compare counts when deciding whether a rendering change is useful. The allocations and copies were stable across rounds. They describe work done per render and exclude retained client layout state.
 
 Use a checkout with the **Print action** commit and the updated keyed sources available in its history. These commands copy all 94 direct Pulse sources and the six files for the fixed benchmark to two new workspaces. Each uses the same locked HTML dependency as the application.
 
 ```sh
 set -eu
+python3 bench/raw.py fetch
 python3 - <<'PY'
 import json, hashlib, subprocess
 from pathlib import Path

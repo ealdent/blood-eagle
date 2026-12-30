@@ -12,7 +12,7 @@ allocations (736 bytes) per reply at both page sizes.
 | 40 | Empty sync and reply | 2,314 | 4 | 736 |
 | 40 | Query | 194 | 0 | 0 |
 
-[Source](query.blood) · [Raw samples](query-25.json)
+[Source](query.blood) · [Raw samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/query-25.json)
 
 Both paths decode the same previously built hook packet, check its
 target and name, read the frame length and encode a reply. Each iteration

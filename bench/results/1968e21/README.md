@@ -10,7 +10,7 @@ The [driver](../../../tests/library/writers.py) starts two application processes
 
 The client creates two books. Another transaction locks the first. The driver starts a conditional PATCH and waits for PostgreSQL to report a lock wait. A second client starts its timer and patches the other book. The driver holds the lock for another 120 ms, confirms the first request is still pending and releases the lock. It checks both responses and reads both books back with their new values and versions. The second edit must finish before release to count as independent progress.
 
-Each run warms up both servers once and alternates their order over 20 paired observations. These are pooled samples from [run one](paired-1.json), [two](paired-2.json) and [three](paired-3.json). The p95 uses the nearest rank.
+Each run warms up both servers once and alternates their order over 20 paired observations. These are pooled samples from [run one](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/1968e21/paired-1.json), [two](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/1968e21/paired-2.json) and [three](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/1968e21/paired-3.json). The p95 uses the nearest rank.
 
 | Writers | Finished before release | Median interval before release | Median PATCH | p95 | Max |
 | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -23,7 +23,7 @@ One writer serializes mutations even when a different row is free. With two, one
 
 Each of one, two or six clients gets a separate book and a persistent HTTP connection. It warms up with ten checked updates and waits at a barrier. It then sends 200 PATCH requests in sequence, each with the previous version in `If-Match`. The [driver](../../../tests/library/write_load.py) checks every reply, including the ETag and full JSON body. It reads the final versions back after timing. Throughput divides the number of responses by the interval from the first client start to the last finish. Latencies include client encoding and verification.
 
-[Six rounds](unlocked.json) reverse both the client order and which server runs first in each pair. Values are medians of the six rates and six within-run percentiles. There were 21,600 timed updates, excluding warmups.
+[Six rounds](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/1968e21/unlocked.json) reverse both the client order and which server runs first in each pair. Values are medians of the six rates and six within-run percentiles. There were 21,600 timed updates, excluding warmups.
 
 | Clients | Writers | Updates/s | Median / p95 / p99 µs |
 | ---: | ---: | ---: | ---: |
@@ -38,7 +38,7 @@ The differences in median rate were small compared with the effect of blocking o
 
 ## Allocations per operation
 
-The [initial channel fixtures](assign-origin.json) and [revised implementation](assign-budgets.json) exercise the same event inputs. The revisions are 4fe7444 and 1968e21. Synchronous callbacks can borrow state for the duration of an event. Updating membership state still needs owned data.
+The [initial channel fixtures](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/1968e21/assign-origin.json) and [revised implementation](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/1968e21/assign-budgets.json) exercise the same event inputs. The revisions are 4fe7444 and 1968e21. Synchronous callbacks can borrow state for the duration of an event. Updating membership state still needs owned data.
 
 | Work | Before, allocations / bytes | After, allocations / bytes |
 | --- | ---: | ---: |
@@ -46,15 +46,15 @@ The [initial channel fixtures](assign-origin.json) and [revised implementation](
 | Read membership state | 6 / 472 | 1 / 136 |
 | Replace membership state | 11 / 808 | 6 / 472 |
 
-The [server callback baseline](cast-alloc-origin.json) at c7e0ebf includes the new callback fixtures from 1466a9b. Reading two membership fields and a 1 KiB assignment in a call, a cast or a private message took 6 allocations and 1,880 bytes. [Borrowing the fields](cast-alloc-new.json) eliminated all six in these synchronous handlers. This excludes enqueueing, transmission and application work that retains a copy.
+The [server callback baseline](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/1968e21/cast-alloc-origin.json) at c7e0ebf includes the new callback fixtures from 1466a9b. Reading two membership fields and a 1 KiB assignment in a call, a cast or a private message took 6 allocations and 1,880 bytes. [Borrowing the fields](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/1968e21/cast-alloc-new.json) eliminated all six in these synchronous handlers. This excludes enqueueing, transmission and application work that retains a copy.
 
 Draining the same broadcast for 16 recipients still takes one shared encoding per JSON version. One version uses 1 allocation and 1,544 bytes, both versions use 2 and 3,088 bytes. Owning a separate frame per client uses 16 and 24,704 bytes. These figures cover encoding and draining only. Each client still receives its own bytes.
 
-The [controller cases](group.json) compare the same six form pairs. Parsing and selecting a title uses 2 allocations and 592 bytes. Building the nested book object, scrubbing blank fields and selecting its title takes 26 and 3,744 bytes. Choose the scalar path for a single field. The separate `controller_form_fields` fixture has fewer inputs.
+The [controller cases](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/1968e21/group.json) compare the same six form pairs. Parsing and selecting a title uses 2 allocations and 592 bytes. Building the nested book object, scrubbing blank fields and selecting its title takes 26 and 3,744 bytes. Choose the scalar path for a single field. The separate `controller_form_fields` fixture has fewer inputs.
 
-[Field log](phx-combined-bench.json) at 0c070a4 combines a changed component and a stream. Encoding directly uses 11 allocations and 6,526 bytes. Retaining an editable update takes 48 and 13,454 bytes. The three-file external uploader fell from [94 and 9,694](../6284087/phx-external-compare.json) to 58 and 6,278 by moving final grants and staging only the new file. An ordinary component upload uses 49 and 3,948. The asynchronous tally round trip fell from [167 and 61,784](../6284087/phx-async-tally.json) to 107 and 50,068.5.
+[Field log](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/1968e21/phx-combined-bench.json) at 0c070a4 combines a changed component and a stream. Encoding directly uses 11 allocations and 6,526 bytes. Retaining an editable update takes 48 and 13,454 bytes. The three-file external uploader fell from [94 and 9,694](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/6284087/phx-external-compare.json) to 58 and 6,278 by moving final grants and staging only the new file. An ordinary component upload uses 49 and 3,948. The asynchronous tally round trip fell from [167 and 61,784](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/6284087/phx-async-tally.json) to 107 and 50,068.5.
 
-In the [follow-up at a8b9347](phx-fields-template.json), a compiled four-field layout reuses literal offsets. Rendering takes 1 allocation and 200 bytes, down from 2 and 264. Keeping field boundaries for a sparse LiveView update takes 2 and 264. Recompiling for each render rose from 9 and 1,184 to 10 and 1,248. Reuse the layout to benefit.
+In the [follow-up at a8b9347](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/1968e21/phx-fields-template.json), a compiled four-field layout reuses literal offsets. Rendering takes 1 allocation and 200 bytes, down from 2 and 264. Keeping field boundaries for a sparse LiveView update takes 2 and 264. Recompiling for each render rose from 9 and 1,184 to 10 and 1,248. Reuse the layout to benefit.
 
 ## Reproduce
 
@@ -74,6 +74,9 @@ BLOOD_RT_LOCKDEP=strict blood bench bench/layers --samples 3 --warmup-ms 1 --min
 python3 tests/chat/allocations.py build/layers.json
 blood bench bench/layers -k controller_form --samples 15 --min-ms 100 --json > build/group.json
 blood bench examples/pulse/phoenix --samples 15 --min-ms 100 --json > build/fields.json
+
+# Analyze the archived samples
+python3 bench/raw.py fetch
 python3 bench/results/1968e21/summarize.py
 ```
 

@@ -236,12 +236,12 @@ a budget for an application.
 
 | Raw report | Rounds | Trials | Throttles | Stolen / total ticks |
 | --- | ---: | ---: | ---: | ---: |
-| [pilot-ws](pilot-ws.json) | 5 | 25 | 10 | 95 / 177 |
-| [pilot-poll](pilot-poll.json) | 3 | 15 | 9 | 36 / 80 |
-| [matrix-ws](matrix-ws.json) | 9 | 135 | 109 | 543 / 1127 |
-| [matrix-poll](matrix-poll.json) | 6 | 90 | 37 | 296 / 576 |
-| [default-ws](default-ws.json) | 3 | 45 | 11 | 75 / 149 |
-| [default-poll](default-poll.json) | 3 | 45 | 7 | 71 / 134 |
+| [pilot-ws](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/89ad724/pilot-ws.json) | 5 | 25 | 10 | 95 / 177 |
+| [pilot-poll](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/89ad724/pilot-poll.json) | 3 | 15 | 9 | 36 / 80 |
+| [matrix-ws](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/89ad724/matrix-ws.json) | 9 | 135 | 109 | 543 / 1127 |
+| [matrix-poll](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/89ad724/matrix-poll.json) | 6 | 90 | 37 | 296 / 576 |
+| [default-ws](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/89ad724/default-ws.json) | 3 | 45 | 11 | 75 / 149 |
+| [default-poll](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/89ad724/default-poll.json) | 3 | 45 | 7 | 71 / 134 |
 
 Both releases used Blood 0.0.25 (`e480e909`). The trial source was
 `9ebff6a8f5db0786dd5415c70225b966c1882e54`, producing SHA-256

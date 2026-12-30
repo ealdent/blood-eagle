@@ -29,7 +29,7 @@ checks the bytes, unrelated headers and final request ID.
 
 Each run starts its request IDs at 1. Header growth can differ
 for longer values. Host contention varied widely across the three cases,
-so the [raw batch timings](dispatch.json) cannot establish how much time
+so the [raw batch timings](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/a23cfb3/dispatch.json) cannot establish how much time
 the header setter took.
 
 ## Reproduce

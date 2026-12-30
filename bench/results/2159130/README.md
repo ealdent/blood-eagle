@@ -1,6 +1,6 @@
 # Rejecting oversized bodies before Continue
 
-[Raw measurements](admission.json) from two builds of the
+[Raw measurements](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/2159130/admission.json) from two builds of the
 [multiplex example](../../../examples/multiplex/). A client declared
 131,073 bytes for a route that accepts 131,072. It sent the body only
 after receiving `100 Continue`. The old server requested all 75,498,048

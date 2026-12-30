@@ -97,9 +97,9 @@ conclusion about small differences between releases.
 
 | Run | Raw samples | Host counters |
 | --- | --- | --- |
-| First | [Single](first-1.jsonl), [burst](first-8.jsonl) | [First](first-host.json) |
-| Second | [Single](second-1.jsonl), [burst](second-8.jsonl) | [Second](second-host.json) |
-| Third | [Burst](third-8.jsonl) | [Third](third-host.json) |
+| First | [Single](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/ed59258/first-1.jsonl), [burst](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/ed59258/first-8.jsonl) | [First](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/ed59258/first-host.json) |
+| Second | [Single](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/ed59258/second-1.jsonl), [burst](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/ed59258/second-8.jsonl) | [Second](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/ed59258/second-host.json) |
+| Third | [Burst](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/ed59258/third-8.jsonl) | [Third](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/ed59258/third-host.json) |
 
 ## Memory
 
@@ -107,7 +107,7 @@ The [warmed owner fixture](../../../examples/publisher_chat/bench_notify.blood)
 checked a 32 KiB binary and 64 recipients. Transferring the payload in
 one pass and advancing it eight recipients at a time both used one
 32,776-byte heap allocation, including creation of the input. Borrowing a
-new payload used two allocations and 65,552 bytes. See [the counters](owner.json)
+new payload used two allocations and 65,552 bytes. See [the counters](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/ed59258/owner.json)
 and [allocation checks](../../../tests/cluster/group_allocations.py).
 These values exclude the publisher queue, socket output and registration.
 A separate [queue test](../../../pkg/channels/publisher/group_delivery_tests.blood)

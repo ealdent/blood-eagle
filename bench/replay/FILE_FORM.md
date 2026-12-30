@@ -14,7 +14,7 @@ all selected files before handing any bytes to the application.
 
 The group adds no measured allocations per file in this run. Times
 include contention from other builds on this Linux host. Use the
-[raw samples](file-form-25.json) to inspect the spread. This fixture
+[raw samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/file-form-25.json) to inspect the spread. This fixture
 reuses decoded packets, an example ticket and initialized controls.
 It excludes decoding, secure ticket generation, rendering, transport,
 storage and the browser. The checksum checks the length and first byte

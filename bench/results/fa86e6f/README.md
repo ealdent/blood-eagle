@@ -51,7 +51,7 @@ simultaneous publisher throughput.
 
 ### A regular application post
 
-In [this experiment](ordinary.json) every process starts with only the
+In [this experiment](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/fa86e6f/ordinary.json) every process starts with only the
 alerts subscriptions.
 
 | Readers | Reply | HTTP | All alerts | Listener CPU | Server CPU |
@@ -68,7 +68,7 @@ The shared cgroup was throttled in 152 periods.
 
 ### A post on behalf of a channel
 
-For [this experiment](from.json) the first connection also joins
+For [this experiment](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/fa86e6f/from.json) the first connection also joins
 the books channel and saves its address. The owner skips this sender
 on direct delivery. Its sibling alerts subscription must still receive
 the post.
@@ -114,8 +114,8 @@ series of six rounds, yielding 3,072 measured posts. The time columns
 show the same median and p95 over all samples. The CPU columns take
 the median of 12 per-process averages.
 
-For a regular post, the [first](ordinary-first.json) and
-[second](ordinary-second.json) series gave the following results.
+For a regular post, the [first](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/fa86e6f/ordinary-first.json) and
+[second](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/fa86e6f/ordinary-second.json) series gave the following results.
 
 | Readers | Reply | HTTP | All alerts | Listener CPU | Server CPU |
 | ---: | --- | ---: | ---: | ---: | ---: |
@@ -129,8 +129,8 @@ For a regular post, the [first](ordinary-first.json) and
 For CPU 1, Linux reported 1,330 of 2,738 CPU scheduling ticks as stolen.
 The shared cgroup was throttled in 254 periods.
 
-For a post on behalf of a channel, the [first](from-first.json)
-and [second](from-second.json) series used the saved sender.
+For a post on behalf of a channel, the [first](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/fa86e6f/from-first.json)
+and [second](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/fa86e6f/from-second.json) series used the saved sender.
 
 | Readers | Reply | HTTP | All alerts | Listener CPU | Server CPU |
 | ---: | --- | ---: | ---: | ---: | ---: |

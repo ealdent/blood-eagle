@@ -73,5 +73,7 @@ def report(path):
 
 if __name__ == "__main__":
     paths = [Path(arg) for arg in sys.argv[1:]] or sorted(Path(__file__).resolve().parent.glob("*.json"))
+    if not paths:
+        raise SystemExit("Missing room samples. Run python3 bench/raw.py fetch from the repository root.")
     for path in paths:
         report(path)

@@ -14,7 +14,7 @@ as 21% in median CPU in the longer runs. Treat small differences and
 overlapping ranges as inconclusive. Test the application's payload mix,
 client timing and output budgets before opting in.
 
-[Wire driver](../../../tests/chat/poll_fanout.py) · [Baseline comparison](poll-fanout.json) · [Sustained samples](sustained.json) · [Release builds and host counters](runs.txt) · [Listener configuration](../../../pkg/channels/socket/#reusing-long-poll-broadcast-output)
+[Wire driver](../../../tests/chat/poll_fanout.py) · [Baseline comparison](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/7a079c9/poll-fanout.json) · [Sustained samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/7a079c9/sustained.json) · [Release builds and host counters](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/7a079c9/runs.txt) · [Listener configuration](../../../pkg/channels/socket/#reusing-long-poll-broadcast-output)
 
 ## What the listener can reuse
 
@@ -64,7 +64,7 @@ A second comparison timed 600 updates per run on the new binary to
 check the effect of noise. Each comparison alternated the setting
 order over four rounds.
 
-The [shared cgroup counters](runs.txt) reported one throttled period
+The [shared cgroup counters](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/7a079c9/runs.txt) reported one throttled period
 out of 452 during the 45-second comparison and 1.721 ms of aggregate
 throttled time. That is 0.0038% of the elapsed interval for scale.
 The counters cover all jobs and cannot identify which requests, if

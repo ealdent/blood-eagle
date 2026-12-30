@@ -26,7 +26,7 @@ tasks and the socket. The driver checks each payload, delivery count
 and HTTP status, including timeout after leave and closure after
 retirement.
 
-[Samples](readers.json) cover all six orders of earlier leave, revised
+[Samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/e5da181/readers.json) cover all six orders of earlier leave, revised
 leave and retire, with one warmup and five measured replacements per
 case. Entries show the median and p95 in milliseconds over 30 trials.
 The first column of measurements shows how long the worker request was
@@ -70,7 +70,7 @@ exercise actual readers, callbacks and concurrent publications.
 
 The [owner profile](../../../tests/cluster/handoff_profile.py) repeats
 the [existing handoff measurement](../../../examples/publisher_chat/handoff_profile.blood)
-with ordinary, idle inboxes. [Four alternating rounds](handoff.json)
+with ordinary, idle inboxes. [Four alternating rounds](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/e5da181/handoff.json)
 contain 256 switches per group. Entries give median and p95 in
 microseconds and mean allocated bytes per switch. The last group shares
 the body with a surviving task. The raw data also includes the manual

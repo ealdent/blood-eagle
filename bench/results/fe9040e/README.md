@@ -2,7 +2,7 @@
 
 A [previous benchmark](../395aaa2/) measured 6.55 ms p95 for a short lookup while downloading 1 MiB at a time over HTTP/1.1. **Moving download work to a second client thread reduced lookup p95 from 6.54 ms to 0.855 ms**, with almost the same download throughput. The application and wire mode stayed the same. The large delay in the first measurement depended on the shared client event loop.
 
-Source · [Binary checksum](sha256.txt) · [90 samples](isolate.json) · [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24)
+Source · [Binary checksum](sha256.txt) · [90 samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/fe9040e/isolate.json) · [Blood 0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24)
 
 ## Controlled comparison
 

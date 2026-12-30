@@ -2,7 +2,7 @@
 
 The [task broker](../../../pkg/pubsub/) uses an immutable handle for messages of at least 256 logical bytes when two or more eligible inboxes can receive them. The receiver can [read the publication](../../../pkg/pubsub/README.md#inspecting-a-delivery-in-place) during a callback or request an owned copy. The full logical size counts against each mailbox even while sharing the physical buffer.
 
-[Before](broker-origin.json) and [after](broker-final.json) use the same [owned delivery fixtures](../../layers/broker.blood) on Blood 0.0.24. The [new read fixture](../../layers/broker_read.blood) consumes every delivery in a callback. We ran the benchmark in focused workspaces on a shared Linux host. This measures cumulative allocations per iteration. Task scheduling and network latency need separate measurements.
+[Before](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/145711c/broker-origin.json) and [after](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/145711c/broker-final.json) use the same [owned delivery fixtures](../../layers/broker.blood) on Blood 0.0.24. The [new read fixture](../../layers/broker_read.blood) consumes every delivery in a callback. We ran the benchmark in focused workspaces on a shared Linux host. This measures cumulative allocations per iteration. Task scheduling and network latency need separate measurements.
 
 | Subscribers × body | Previous owned calls / bytes | Current owned calls / bytes | Current borrowed calls / bytes |
 | --- | ---: | ---: | ---: |

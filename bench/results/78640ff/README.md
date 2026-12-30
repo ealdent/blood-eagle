@@ -14,7 +14,7 @@ The 128 clients occupy separate rooms. After the memory probe, the first
 client repeatedly sends the same size of binary message and checks the
 entire response while the others are idle. The driver prepares independently
 masked frames ahead of timing. It checked **73,728 timed round trips**
-across [12 pairs per size](release.json) and [16 more](repeat.json).
+across [12 pairs per size](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/78640ff/release.json) and [16 more](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/78640ff/repeat.json).
 Each variant starts a fresh process. Order reverses on alternate pairs.
 
 | Payload and run | CPU µs per echo, before → reuse | Median paired CPU change | Median latency µs, before → reuse | p95 µs, before → reuse |
@@ -65,6 +65,9 @@ done
 export BLOOD_THREADS=1
 taskset --cpu-list 4 python3 tests/chat/compare_retention.py build/chat-1d8a24a/chat build/chat-78640ff/chat --clients 128 --pairs 12 --samples 512 > build/release.json
 taskset --cpu-list 4 python3 tests/chat/compare_retention.py build/chat-1d8a24a/chat build/chat-78640ff/chat --clients 128 --pairs 16 --samples 768 > build/repeat.json
+
+# Analyze the archived samples
+python3 bench/raw.py fetch
 python3 tests/chat/compare_retention.py --check bench/results/78640ff/release.json
 python3 tests/chat/compare_retention.py --check bench/results/78640ff/repeat.json
 ```

@@ -52,7 +52,7 @@ the next operation only after finishing these checks. This is a
 closed-loop latency comparison. The wait simulates external I/O. It
 does not exercise a database or a CPU-bound application.
 
-The [raw rows](inbox-paired.json) store request write time, delay
+The [raw rows](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/f9677ed/inbox-paired.json) store request write time, delay
 before the probe, heartbeat round trip and total time in nanoseconds.
 Linux scheduler counters cover the listener thread and the sum across
 all server threads whose membership stayed stable. Only one of the four
@@ -91,8 +91,8 @@ the input counter to zero.
 
 | Release | Decoded resident increase, MiB | Compact resident increase, MiB |
 | --- | ---: | ---: |
-| [Before inbox workers](work-before-memory.json) | 33.34, 33.88 | 3.12, 3.03 |
-| [With inbox support installed](work-after-memory.json) | 34.12, 33.21 | 3.21, 3.20 |
+| [Before inbox workers](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/f9677ed/work-before-memory.json) | 33.34, 33.88 | 3.12, 3.03 |
+| [With inbox support installed](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/f9677ed/work-after-memory.json) | 34.12, 33.21 | 3.21, 3.20 |
 
 These are fresh server processes on the regular client event path. The
 two runs per setting show the same large cost difference between retaining

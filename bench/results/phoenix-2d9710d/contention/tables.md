@@ -8,7 +8,7 @@ The 50/50 hot mix is mixed50, the 80/20 hot mix is mixed80, spread gives each cl
 
 ## Selecting a write limit
 
-4 rounds per configuration. [Samples](pilot.jsonl)
+4 rounds per configuration. [Samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/phoenix-2d9710d/contention/pilot.jsonl)
 
 | Work | Clients | Pool | Build | Ops/s | Rate ratio (range) | Rate wins | p95 ms | p99 ms | App µs/op | RSS MiB |
 | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -38,7 +38,7 @@ Ratios compare the indicated p99 to original Eagle in the same round. Below 1 fa
 
 ## Instrumented builds
 
-3 rounds per configuration. [Samples](profile.jsonl)
+3 rounds per configuration. [Samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/phoenix-2d9710d/contention/profile.jsonl)
 
 Median across runs of mean stage duration per operation, in milliseconds. The worker column includes time parked before dispatch. The queue and service boundaries differ between runtimes. Lock and WAL I/O are percentages of PostgreSQL session samples.
 
@@ -62,7 +62,7 @@ Median across runs of mean stage duration per operation, in milliseconds. The wo
 
 ## Three-way comparison
 
-6 rounds per configuration. [Samples](focus.jsonl)
+6 rounds per configuration. [Samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/phoenix-2d9710d/contention/focus.jsonl)
 
 | Work | Clients | Pool | Build | Ops/s | Rate ratio (range) | Rate wins | p95 ms | p99 ms | App µs/op | RSS MiB |
 | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -97,7 +97,7 @@ Ratios compare the indicated p99 to original Eagle in the same round. Below 1 fa
 
 ## PostgreSQL regression checks
 
-4 rounds per configuration. [Samples](matrix.jsonl)
+4 rounds per configuration. [Samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/phoenix-2d9710d/contention/matrix.jsonl)
 
 | Work | Clients | Pool | Build | Ops/s | Rate ratio (range) | Rate wins | p95 ms | p99 ms | App µs/op | RSS MiB |
 | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -199,7 +199,7 @@ Ratios compare the indicated p99 to original Eagle in the same round. Below 1 fa
 
 ## HTTP, SQLite and WebSocket regression checks
 
-4 rounds per configuration. [Samples](web.jsonl)
+4 rounds per configuration. [Samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/phoenix-2d9710d/contention/web.jsonl)
 
 | Work | Clients | Pool | Build | Ops/s | Rate ratio (range) | Rate wins | p95 ms | p99 ms | App µs/op | RSS MiB |
 | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -268,7 +268,7 @@ Ratios compare the indicated p99 to original Eagle in the same round. Below 1 fa
 
 ## Follow-up · limit both operations or updates alone
 
-6 rounds per configuration. [Samples](bookwide.jsonl)
+6 rounds per configuration. [Samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/phoenix-2d9710d/contention/bookwide.jsonl)
 
 | Work | Clients | Pool | Build | Ops/s | Rate ratio (range) | Rate wins | p95 ms | p99 ms | App µs/op | RSS MiB |
 | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -330,7 +330,7 @@ Ratios compare the indicated p99 to original Eagle in the same round. Below 1 fa
 
 ## Longer SQLite and HTTP checks
 
-6 rounds per configuration. [Samples](webcheck.jsonl)
+6 rounds per configuration. [Samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/phoenix-2d9710d/contention/webcheck.jsonl)
 
 | Work | Clients | Pool | Build | Ops/s | Rate ratio (range) | Rate wins | p95 ms | p99 ms | App µs/op | RSS MiB |
 | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

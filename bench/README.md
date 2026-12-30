@@ -6,6 +6,11 @@
 
 [Web workloads](results/phoenix-2d9710d/tables.md) · [PostgreSQL](results/phoenix-2d9710d/postgres/tables.md) · [Row contention](results/phoenix-2d9710d/contention/) · [Worker counts](results/phoenix-2d9710d/workers.md)
 
+[Raw samples](raw.md) live on the [benchmarks branch](https://github.com/ealdent/blood-eagle/tree/benchmarks/bench).
+To run the analysis scripts on saved data, run `python3 bench/raw.py fetch`
+from the repository root. It restores the original paths under `bench/`.
+New runs can write to `build/` without fetching the archive.
+
 ## Other benchmarks
 
 <details>

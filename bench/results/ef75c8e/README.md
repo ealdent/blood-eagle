@@ -40,12 +40,15 @@ allocations for the shared name.
 ## Reproduce
 
 Blood 0.0.25, store vintage `e480e909`, at `ef75c8e28a9d6a84aacf0964db6175ab112bd681`.
-Use [the raw comparison](topics.json) or build and rerun on Linux.
+Use [the raw comparison](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/ef75c8e/topics.json) or build and rerun on Linux.
 
 ```sh
 export BLOOD_THREADS=2 BLOOD_RT_LOCKDEP=strict
 taskset -c 1 blood build worker_chat.main --release --frozen -o build/worker-topics
 taskset -c 1 python3 tests/chat/topic_bench.py build/worker-topics > build/topic-comparison.json
 python3 tests/chat/topic_bench.py --check build/topic-comparison.json
+
+# Analyze the archived samples
+python3 bench/raw.py fetch
 python3 tests/chat/topic_bench.py --check bench/results/ef75c8e/topics.json
 ```

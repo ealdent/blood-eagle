@@ -11,7 +11,7 @@ Routing sources and these fixtures match `b1333f9`. Run from the repository root
 blood bench bench/layers --frozen -k route_ --samples 19 --min-ms 320 --warmup-ms 70 --json
 ```
 
-[Raw results](routing.json) include all matching benchmarks, timing
+[Raw results](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/b1333f9/routing.json) include all matching benchmarks, timing
 batches, iteration counts and checksums. Each fixture below had a
 nonzero checksum.
 

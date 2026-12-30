@@ -2,7 +2,7 @@
 
 [Owner directories, stores, jobs and uploads](../../../pkg/pulse/#admission-at-capacity) now remember the earliest time a session could expire. An admission before that point skips the sweep. Renewing or removing the oldest entry can leave a conservative estimate. At the cutoff one scan refreshes the bound and removes expired entries.
 
-The [fixtures](../../layers/pulse_owners.blood) fill each structure before timing. Every operation happens before expiry. We compared the [previous](owners-base.json) and [current](owners-check.json) code using 15 samples each, then ran 31 samples each in reverse order ([current](owners-check-repeat.json), [previous](owners-base-repeat.json)). The relevant change is c2f06bc on Blood 0.0.24. Other builds shared the machine.
+The [fixtures](../../layers/pulse_owners.blood) fill each structure before timing. Every operation happens before expiry. We compared the [previous](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/c2f06bc/owners-base.json) and [current](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/c2f06bc/owners-check.json) code using 15 samples each, then ran 31 samples each in reverse order ([current](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/c2f06bc/owners-check-repeat.json), [previous](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/c2f06bc/owners-base-repeat.json)). The relevant change is c2f06bc on Blood 0.0.24. Other builds shared the machine.
 
 | Operation | Entries | Previous allocations / heap bytes | Current allocations / heap bytes |
 | --- | ---: | ---: | ---: |
@@ -27,4 +27,7 @@ blood bench examples/pulse/phoenix --samples 15 --min-ms 100 --json > build/boar
 python3 tests/pulse/allocations.py build/owners.json build/board.json
 ```
 
-For an offline check replace the two JSON paths with `bench/results/c2f06bc/owners-check.json` and `bench/results/1f53f3f/phx-fused-work-all.json`.
+To check the archived samples, run `python3 bench/raw.py fetch` once from the repository root.
+Then substitute [`bench/results/c2f06bc/owners-check.json`](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/c2f06bc/owners-check.json)
+and [`bench/results/1f53f3f/phx-fused-work-all.json`](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/1f53f3f/phx-fused-work-all.json)
+for the two JSON paths. The check itself runs offline.

@@ -17,11 +17,11 @@ and where the abandoned request entered the application.
 
 | Comparison | Close | Configuration | Median | Worst | Finished first | Extra dispatch |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| [Previous release build](compare.json) | FIN | Linked before | 261.417 | 307.333 | 0 | 0 |
+| [Previous release build](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/5aa6a77/compare.json) | FIN | Linked before | 261.417 | 307.333 | 0 | 0 |
 | | FIN | Linked after | 3.093 | 23.842 | 16 | 0 |
 | | Reset | Linked before | 257.164 | 300.832 | 0 | 0 |
 | | Reset | Linked after | 8.559 | 38.904 | 16 | 0 |
-| [Same executable](release.json) | FIN | Ordinary | 253.923 | 403.798 | 0 | 16 |
+| [Same executable](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/5aa6a77/release.json) | FIN | Ordinary | 253.923 | 403.798 | 0 | 16 |
 | | FIN | Linked | 5.367 | 25.234 | 16 | 0 |
 | | Reset | Ordinary | 272.359 | 295.611 | 0 | 16 |
 | | Reset | Linked | 6.946 | 377.315 | 15 | 0 |

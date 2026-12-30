@@ -13,7 +13,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from artwork import artwork
 from preview import preview
-from verify_data import check_manifest
+from verify_data import check_manifest, require_samples
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -115,13 +115,22 @@ def archive(paths, base=ROOT, start=None):
 
 def download(name, payload, title):
     ext = name.rsplit(".", 1)[1]
-    mime = {"csv": "text/csv", "jsonl": "application/x-ndjson", "zip": "application/zip"}[ext]
+    mime = {"csv": "text/csv", "zip": "application/zip"}[ext]
     link = f'data:{mime};base64,' + base64.b64encode(payload).decode()
     return (f'<a download="{name}" href="{link}">{title}'
             f'<small>{ext.upper()} ↓</small></a>')
 
 
 def downloads():
+    revision = (ROOT / "bench/raw-revision").read_text().strip()
+    if not re.fullmatch("[0-9a-f]{40}", revision):
+        raise ValueError("Invalid benchmark data revision")
+
+    def samples(path, title):
+        kind = "tree" if path == STUDY else "blob"
+        url = f"https://github.com/ealdent/blood-eagle/{kind}/{revision}/{path.relative_to(ROOT)}"
+        return f'<a href="{url}" target="_blank" rel="noopener">{title}<small>GitHub ↗</small></a>'
+
     def file(path, title):
         prefix = {PG: "postgres-", STUDY: "contention-"}.get(path.parent, "")
         return download(prefix + path.name, path.read_bytes(), title)
@@ -137,15 +146,14 @@ def downloads():
     return "".join([
         download("benchmark-source.zip", source, "Apps & runners"),
         download("benchmark-notes.zip", notes, "Methods & reports"),
-        file(RES / "summary.csv", "Web workloads"), file(RES / "samples.jsonl", "Web samples"),
-        file(RES / "workers.jsonl", "Worker counts"), file(RES / "retention.jsonl", "Memory traces"),
-        file(PG / "summary.csv", "PostgreSQL"), file(PG / "samples.jsonl", "PostgreSQL samples"),
-        file(PG / "repeat.csv", "Longer repeat"), file(PG / "repeat.jsonl", "Repeat samples"),
-        file(PG / "traffic.csv", "Protocol traffic"), file(PG / "traffic.jsonl", "Traffic samples"),
+        file(RES / "summary.csv", "Web workloads"), samples(RES / "samples.jsonl", "Web samples"),
+        samples(RES / "workers.jsonl", "Worker counts"), samples(RES / "retention.jsonl", "Memory traces"),
+        file(PG / "summary.csv", "PostgreSQL"), samples(PG / "samples.jsonl", "PostgreSQL samples"),
+        file(PG / "repeat.csv", "Longer repeat"), samples(PG / "repeat.jsonl", "Repeat samples"),
+        file(PG / "traffic.csv", "Protocol traffic"), samples(PG / "traffic.jsonl", "Traffic samples"),
         file(STUDY / "summary.csv", "Contention & regressions"),
         file(STUDY / "scheduling.csv", "CPU scheduling"),
-        download("contention-data.zip", archive([p for p in reports if p.parent == STUDY], STUDY),
-                 "Contention samples"),
+        samples(STUDY, "Contention samples"),
     ])
 
 
@@ -183,6 +191,7 @@ def tables():
 
 
 def build():
+    require_samples()
     values = data()
     values["tables"] = tables()
     payload = json.dumps(values, separators=(",", ":"), allow_nan=False).replace("<", r"\u003c")

@@ -65,7 +65,7 @@ The initial implementation increased heap bytes for the forty-row review join by
 
 ## Compare the reports
 
-[Before](before.json), [initial](initial.json) and [optimized](final.json) are native Blood 0.0.25 reports on Linux. Allocation and copy counts are per iteration. Heap bytes measure allocation traffic, including temporary buffers, and say nothing about peak live memory. The host also ran compiler jobs. The sample timings fluctuate substantially even for unchanged code. An idle host is needed for a latency comparison.
+[Before](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/keyed/before.json), [initial](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/keyed/initial.json) and [optimized](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/keyed/final.json) are native Blood 0.0.25 reports on Linux. Allocation and copy counts are per iteration. Heap bytes measure allocation traffic, including temporary buffers, and say nothing about peak live memory. The host also ran compiler jobs. The sample timings fluctuate substantially even for unchanged code. An idle host is needed for a latency comparison.
 
 All three measured workspaces shared the same dependencies. Only the Pulse and Field log source and the benchmark fixtures varied. These revisions identify the corresponding source in the main repository. The optimized revision also contains a new regression test for resizing moved rows, added after timing.
 

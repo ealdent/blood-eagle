@@ -75,11 +75,12 @@ python3 -B "$dir/analyze.py" --check-source "$dest"/{pilot,profile,focus,matrix,
 python3 -B "$dir/analyze.py" --csv "$dest"/{pilot,profile,focus,matrix,web,bookwide,webcheck}.jsonl > "$dest/summary.csv"
 ```
 
-To regenerate the historical scheduling comparison from the recorded runs,
-use the following command. It expects the original sweep and repeat in the
+To regenerate the historical scheduling comparison, restore the archived
+samples first. The comparison reads the original sweep and repeat in the
 sibling `postgres/` directory.
 
 ```sh
+python3 -B bench/raw.py fetch --report-only
 python3 -B bench/compare/postgres/contention/scheduling.py bench/results/phoenix-2d9710d/contention > build/scheduling.csv
 python3 -B bench/compare/postgres/contention/plot.py < build/scheduling.csv > build/scheduling.svg
 ```

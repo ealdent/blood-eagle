@@ -57,7 +57,7 @@ Health always runs inline.
 | health | 8 | serve | 10,246.1 | 2.7483 | 29.10 |
 
 The [traffic driver](../../traffic.py) verified 732,302 measured
-responses across [105 samples](traffic.json). Each cell is the median
+responses across [105 samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/fd08ab9/traffic.json). Each cell is the median
 of five runs. Each run used a fresh process, a 150 ms warmup and
 1,100 ms of requests followed by the last outstanding replies.
 Modes ran in reverse order on alternate rounds. The JSON mix rotates
@@ -68,9 +68,9 @@ The listener tests also passed with one and three listeners.
 
 ## Repeat with less CPU contention
 
-The [second run](lighter.json) used the same executable, client count,
+The [second run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/fd08ab9/lighter.json) used the same executable, client count,
 order, timing, CPU affinity, runtime threads and configuration. We left
-two additional logical CPUs clear of compiler work. The [host counters](cpu.json) reported
+two additional logical CPUs clear of compiler work. The [host counters](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/fd08ab9/cpu.json) reported
 quota throttling in 18 of 1,403 accounting periods in the second run.
 The first run did not record those counters. The test still shared CPU
 time between the client and the server.
@@ -133,12 +133,12 @@ socket readability. CPU covers each server process, including startup.
 | four | serve | 7.574 → 10.497 | +2.495 | 10/24 | 1.349 → 2.868 | -0.051 | 12/24 | +0.089 | 11/24 | 40.384 → 40.755 |
 | four | linked | 8.898 → 8.694 | -0.313 | 12/24 | 0.831 → 1.315 | +0.078 | 11/24 | -0.331 | 13/24 | 31.717 → 33.310 |
 
-The [worker comparison](worker.json) brings the last stale reply forward
+The [worker comparison](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/fd08ab9/worker.json) brings the last stale reply forward
 in 40 of 48 pairs. The first probe took longer in the median pair on both
 listeners. Even while the slow handler slept, every first probe finished
 in under 90 ms, including both builds.
 
-The [second comparison](four.json) starts with four skips already enabled.
+The [second comparison](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/fd08ab9/four.json) starts with four skips already enabled.
 It shows no consistent latency advantage for the new headers. Ordinary
 drain was slower in 14 of 24 pairs. One linked follow-up on the candidate
 took 97 ms. A static default still avoids one allocation and 64 bytes per

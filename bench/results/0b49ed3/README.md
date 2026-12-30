@@ -10,7 +10,7 @@ The default 256-entry queue again reserves **50,448 bytes** on this Linux x86-64
 | Expanded, `b9520d95` | 62,736 | 2 | 0 and 0 | 192.0 | 246.0 |
 | Compact, `0b49ed36` | 50,448 | 2 | 0 and 0 | 210.0 | 262.5 |
 
-See the [three source revisions](samples/revisions), [raw samples](samples/) and [release CPU measurements](samples/cpu.json). The setup fetches no application dependencies. All variants use the [same benchmark functions](../../layers/telemetry.blood) from `0b49ed36` and one Blood runtime thread.
+See the [three source revisions](samples/revisions), [raw samples](https://github.com/ealdent/blood-eagle/tree/benchmarks/bench/results/0b49ed3/samples) and [release CPU measurements](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/0b49ed3/samples/cpu.json). The setup fetches no application dependencies. All variants use the [same benchmark functions](../../layers/telemetry.blood) from `0b49ed36` and one Blood runtime thread.
 
 ## Reproduce with Blood 0.0.25
 

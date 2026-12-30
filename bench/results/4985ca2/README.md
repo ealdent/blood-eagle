@@ -6,7 +6,7 @@ In a 40-row review, sharing repeated markup cut the join message by **71%** and 
 
 We built the plain rows and shared rows from clean checkouts on Blood 0.0.24. Both used Linux on a Xeon Platinum 8573C with a four CPU quota, four runtime threads, Node 24.22.3, Chromium 156.0.8078.79 and the example's pinned Phoenix 1.8.19 and LiveView 1.2.0 client. We paused other builds. The browser and server shared the host. Each of four paired trials reversed the previous order. A trial started a new server for each build, then a new browser context for each page size.
 
-The [browser driver](../../../tests/pulse/phoenix-bench.mjs) clicks the first row's star and waits for its state and the summary count to change together, with the pending indication cleared. It checks one join and one patch per click. This is a synthetic click to observed DOM change on loopback. It excludes painting. There were ten warmups and 100 timed clicks per page for **1,600 timed edits**. The table uses the median of four run medians, median of their nearest-rank p95s and the largest single wait. Raw samples are in the eight `summary-*.json` files alongside this report.
+The [browser driver](../../../tests/pulse/phoenix-bench.mjs) clicks the first row's star and waits for its state and the summary count to change together, with the pending indication cleared. It checks one join and one patch per click. This is a synthetic click to observed DOM change on loopback. It excludes painting. There were ten warmups and 100 timed clicks per page for **1,600 timed edits**. The table uses the median of four run medians, median of their nearest-rank p95s and the largest single wait. Raw samples are in the [eight `summary-*.json` files](https://github.com/ealdent/blood-eagle/tree/benchmarks/bench/results/4985ca2).
 
 | Rows | Revision | HTML bytes | Join bytes | Mean edit bytes | Median / p95 / max ms |
 | ---: | --- | ---: | ---: | ---: | ---: |
@@ -19,7 +19,7 @@ The [encoder](../../../pkg/pulse/phoenix/STREAMS.md#share-repeated-row-markup) e
 
 ## Server allocations
 
-Separate [native joins](../../../examples/pulse/phoenix/review_bench.blood) and [edit benchmarks](../../../examples/pulse/phoenix/review_mark_bench.blood) count allocation calls and cumulative heap bytes per operation, including freed storage. They ran alongside compilation in workspaces limited to the relevant packages. Treat the timings in these files as diagnostic only. These measurements use the corresponding example before sharing ([plain](phx-motion-work-review.json), source at `2231a6f`), [shared](phx-row-work-review.json) and [shared with bounded scratch](phx-scratch-work-review.json) on top of the same shared example. The scratch version uses the interpolation change. The browser results above precede that change.
+Separate [native joins](../../../examples/pulse/phoenix/review_bench.blood) and [edit benchmarks](../../../examples/pulse/phoenix/review_mark_bench.blood) count allocation calls and cumulative heap bytes per operation, including freed storage. They ran alongside compilation in workspaces limited to the relevant packages. Treat the timings in these files as diagnostic only. These measurements use the corresponding example before sharing ([plain](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/4985ca2/phx-motion-work-review.json), source at `2231a6f`), [shared](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/4985ca2/phx-row-work-review.json) and [shared with bounded scratch](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/4985ca2/phx-scratch-work-review.json) on top of the same shared example. The scratch version uses the interpolation change. The browser results above precede that change.
 
 | Operation | Plain calls / bytes | Shared calls / bytes | With scratch calls / bytes |
 | --- | ---: | ---: | ---: |
@@ -32,7 +32,7 @@ A short row can now use a fixed temporary buffer for up to 1,024 literal bytes a
 
 ## Presence snapshots
 
-[Presence](../../../pkg/presence/) groups devices by key before sending JSON. Writing adjacent records directly and reserving extra buffers for keys that reappear changed costs even for the same public result. The [fixture](../../../bench/layers/presence_writer.blood) uses a 1 MiB output ceiling. These samples compare the [original writer](presence-matched.json) at `76e31d4` to the [new writer](presence-final.json) at `3e8a89b`.
+[Presence](../../../pkg/presence/) groups devices by key before sending JSON. Writing adjacent records directly and reserving extra buffers for keys that reappear changed costs even for the same public result. The [fixture](../../../bench/layers/presence_writer.blood) uses a 1 MiB output ceiling. These samples compare the [original writer](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/4985ca2/presence-matched.json) at `76e31d4` to the [new writer](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/4985ca2/presence-final.json) at `3e8a89b`.
 
 | Occupancy | Earlier calls / bytes | Direct calls / bytes |
 | --- | ---: | ---: |
@@ -58,4 +58,5 @@ blood bench examples/pulse/phoenix -k review_ --samples 15 --min-ms 100 --json
 BLOOD_RT_LOCKDEP=strict blood bench bench/layers -k presence_ --samples 3 --warmup-ms 1 --min-ms 1 --json
 ```
 
-On this checkout, run `python3 bench/results/4985ca2/summarize.py` to verify the browser samples and print all three comparisons. Run `python3 tests/cluster/presence_allocations.py bench/results/4985ca2/presence-final.json` to check the Presence budgets.
+From the repository root, run `python3 bench/raw.py fetch` to restore the archived samples.
+Then run `python3 bench/results/4985ca2/summarize.py` to verify the browser samples and print all three comparisons. Run `python3 tests/cluster/presence_allocations.py bench/results/4985ca2/presence-final.json` to check the Presence budgets.

@@ -8,7 +8,7 @@ requests per second. Cheap JSON cost more to hand to a worker. Use the
 inline policy only for known short, nonblocking operations.
 
 The [0.0.25 fixes](https://github.com/anomalyco/blood/releases/tag/v0.0.25)
-include compiler performance work. The two [optimized catalog builds](builds.json)
+include compiler performance work. The two [optimized catalog builds](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/97b0a86/builds.json)
 used separate empty compiler caches and had **identical executable bytes**
 on this Linux x86-64 host. The HTTP numbers below measure the choice of
 dispatch policy. They provide no evidence for a runtime speedup or slowdown
@@ -16,7 +16,7 @@ caused by this compiler upgrade.
 
 ## Eight persistent clients
 
-The [paired runs](traffic.json) include 4,249,478 checked replies across
+The [paired runs](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/97b0a86/traffic.json) include 4,249,478 checked replies across
 96 fresh server processes. Each entry is the median of four sample rates
 or four per-run percentiles. For mixed traffic both columns refer to the
 unrelated fast path alone. Other rows cover every reply in that workload.
@@ -44,7 +44,7 @@ also overlapped other work and should not be used to rank compilers.
 
 ## Saturation
 
-All of these [per-key](keys.json) and [reservation](reserve.json) samples
+All of these [per-key](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/97b0a86/keys.json) and [reservation](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/97b0a86/reserve.json) samples
 used 0.0.25. The two experiments checked another 346,315 replies.
 
 | Traffic | Worker limit | Fast req/s | Fast p95 ms | Delayed req/s |
@@ -62,7 +62,7 @@ class across all keys.
 
 ## Compiler checks
 
-Each of the [three pairs](checks.json) used the same source as the HTTP
+Each of the [three pairs](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/97b0a86/checks.json) used the same source as the HTTP
 builds. Each invocation of a new compiler got a fresh local checkout
 and an empty compiler cache. Both used cached package downloads. A cold
 `blood check --frozen` was followed immediately by a warm check. The
@@ -110,7 +110,8 @@ python3 bench/traffic.py --catalog "$candidate" --clients 9 --scenarios reservat
 Each sample used the default runtime width, 200 ms warmup and 1,150 ms
 measurement. The driver reverses variant order on alternate rounds and
 checks status and expected body content. Local builds were paused during
-traffic. Run `python3 bench/results/97b0a86/summarize.py` to validate
-the committed counts, rates, percentile ordering and executable hashes
+traffic. From the repository root, run `python3 bench/raw.py fetch`,
+then `python3 bench/results/97b0a86/summarize.py` to validate
+the archived counts, rates, percentile ordering and executable hashes
 and print the medians and paired differences. Across all 112 runs the
 driver checked **4,595,793 timed replies**.

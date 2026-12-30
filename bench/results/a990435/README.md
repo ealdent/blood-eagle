@@ -6,7 +6,7 @@ Worker handoff has a large cost for trivial work. A mix of in-memory JSON reques
 
 ## Sustained requests
 
-[The event-loop client](../../traffic.py) kept one request outstanding per connection for 1.2 seconds following a 150 ms warmup. Each number below is the median of three rounds. All 1,251,079 measured responses passed status, body marker and length checks. [Raw samples](traffic.json) include per-path timings. The machine ran no concurrent builds.
+[The event-loop client](../../traffic.py) kept one request outstanding per connection for 1.2 seconds following a 150 ms warmup. Each number below is the median of three rounds. All 1,251,079 measured responses passed status, body marker and length checks. [Raw samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/a990435/traffic.json) include per-path timings. The machine ran no concurrent builds.
 
 | Workload, eight clients | Synchronous requests/s | Worker requests/s | Synchronous p95 ms | Worker p95 ms |
 | --- | ---: | ---: | ---: | ---: |
@@ -29,7 +29,7 @@ CPU figures divide process user and kernel time by completed requests. This incl
 
 ## Comparison with the earlier experiment
 
-[The original threaded driver](../../requests.py) completed another 28,800 checked requests with zero errors, including HTML and a competing background job. [Raw data](requests.json) covers one and eight clients. Its rate for tiny responses is much lower than the selector client's. The drivers do different work and coordinate clients differently. Compare within each driver. The same two modes, eight clients and a 10 ms wait again show the benefit seen in [the first worker experiment](../7773e87/README.md).
+[The original threaded driver](../../requests.py) completed another 28,800 checked requests with zero errors, including HTML and a competing background job. [Raw data](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/a990435/requests.json) covers one and eight clients. Its rate for tiny responses is much lower than the selector client's. The drivers do different work and coordinate clients differently. Compare within each driver. The same two modes, eight clients and a 10 ms wait again show the benefit seen in [the first worker experiment](../7773e87/README.md).
 
 | Workload, eight clients | Synchronous requests/s | Worker requests/s | Synchronous p95 ms | Worker p95 ms |
 | --- | ---: | ---: | ---: | ---: |

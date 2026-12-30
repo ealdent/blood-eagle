@@ -52,7 +52,7 @@ Other builds shared the host. Linux attributed 290 of 746 ticks
 on CPU 1 to steal time and recorded 75 throttled cgroup periods.
 Elapsed time includes scheduling delays.
 
-[Raw paired measurements](pairs.json) ·
+[Raw paired measurements](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/3eb734a/pairs.json) ·
 [Benchmark](../../../examples/cluster_chat/bench_chapter.blood) ·
 [Runner](../../../tests/cluster/chapter_runner.blood) ·
 [Verifier](../../../tests/cluster/chapter_pairs.py)
@@ -83,7 +83,7 @@ The range spans gains and losses in both controls. CPU 1 reported
 CPU numbers here as observations on this busy host. The repeatable
 benefit is lower allocation for private JSON replacements.
 
-[Raw forwarding controls](ordinary.json)
+[Raw forwarding controls](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/3eb734a/ordinary.json)
 
 ## Reproduce
 

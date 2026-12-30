@@ -75,10 +75,10 @@ blood bench bench/layers -k linked_ --samples 12 --min-ms 75 --json > build/allo
 python3 bench/disconnect.py --check build/disconnect.json
 ```
 
-Run `python3 bench/results/88a8d91/summarize.py` on the checkout
-containing this report to validate the archived [disconnect](disconnect.json),
-[traffic](traffic.json) and [allocation](allocations.json) samples.
-The earlier [disconnect](busy-disconnect.json) and [traffic](busy-traffic.json)
+From the repository root, run `python3 bench/raw.py fetch`, then
+`python3 bench/results/88a8d91/summarize.py` to validate the archived [disconnect](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/88a8d91/disconnect.json),
+[traffic](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/88a8d91/traffic.json) and [allocation](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/88a8d91/allocations.json) samples.
+The earlier [disconnect](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/88a8d91/busy-disconnect.json) and [traffic](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/88a8d91/busy-traffic.json)
 trials ran while compilers shared the benchmark CPUs. Their metadata
 identifies the pre-commit tree. The executable digest matches the clean
 run. Under that load the corresponding reset and close medians were

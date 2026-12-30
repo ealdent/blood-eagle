@@ -6,9 +6,9 @@ The [benchmark](paths.blood) starts with a decoded form event, verifies its bind
 
 ## Why change the parser
 
-On a shared build host the first [fifteen-sample run](path-cost.json) put the nested case at 736 ns, with a 2,710 ns p95. Different cases also measured very different amounts of work per sample. We repeated the measurement with equal batch sizes and both execution orders. The original nested case checked for four punctuation characters in separate string searches. The revised parser checks for all four in one pass. Both reject multiple fields and decode escapes once.
+On a shared build host the first [fifteen-sample run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/path-cost.json) put the nested case at 736 ns, with a 2,710 ns p95. Different cases also measured very different amounts of work per sample. We repeated the measurement with equal batch sizes and both execution orders. The original nested case checked for four punctuation characters in separate string searches. The revised parser checks for all four in one pass. Both reject multiple fields and decode escapes once.
 
-The [first run](path-fixed-pairs.json) alternated the order for eight pairs. The [second](path-fixed-repeat.json) started in the opposite order for another eight. Each process measured eleven batches of 65,536 reads per case after three warmup batches. The time columns report the median of sixteen process medians. Ratios use the median of per-pair after divided by before.
+The [first run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/path-fixed-pairs.json) alternated the order for eight pairs. The [second](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/path-fixed-repeat.json) started in the opposite order for another eight. Each process measured eleven batches of 65,536 reads per case after three warmup batches. The time columns report the median of sixteen process medians. Ratios use the median of per-pair after divided by before.
 
 | Benchmark | Before ns | After ns | First ratio | Repeat ratio | Overall | After faster |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
