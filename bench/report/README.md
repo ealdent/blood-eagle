@@ -23,7 +23,13 @@ The first command checks recorded source hashes, pairing, operation counts, data
 
 For an optional browser check, run `python3 -B bench/report/check_browser.py` with Python Playwright and Chromium installed. The check covers the chart controls, tooltips, table browser, embedded files, themes and mobile navigation.
 
-When `bench/report/index.html` changes on `main`, [Publish benchmark report](../../.github/workflows/benchmark-pages.yml) copies it to the root of `gh-pages` and requests a GitHub Pages build. You can also [run the workflow manually](https://github.com/ealdent/blood-eagle/actions/workflows/benchmark-pages.yml) on `main`. Rebuild and commit the HTML when changing the report sources.
+## Automatic publishing
+
+Commit the report sources or [recorded samples](../results/phoenix-2d9710d/) to `main`. [Publish benchmark report](../../.github/workflows/benchmark-pages.yml) also watches the embedded comparison suite, artwork, workspace manifest, lockfile and license. It validates the samples, regenerates the tables, CSVs and scheduling plot, then builds the HTML and README preview. It never runs the benchmarks.
+
+The bot commits changed outputs to `main` and publishes the same HTML to `gh-pages` in one push. A failed validation leaves the live site unchanged. [Run the workflow manually](https://github.com/ealdent/blood-eagle/actions/workflows/benchmark-pages.yml) on `main` to retry.
+
+Edit the inputs directly. The next build replaces edits to generated files. To preview the full rebuild locally, run `python3 -B bench/report/verify_data.py --refresh` followed by `python3 -B bench/report/assemble.py`.
 
 ## Repeat the measurements
 

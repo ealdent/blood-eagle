@@ -1,8 +1,9 @@
-"""Check the saved comparison in place with Python 3.10+. Never launch a benchmark.
+"""Check or refresh the saved comparison with Python 3.10+. Never launch a benchmark.
 
 Run from any working directory. Only the source inputs recorded in each sample
 manifest are hashed. The original machines' binaries are not required.
 """
+import argparse
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -49,17 +50,21 @@ def check_manifest(path, meta):
     return inputs
 
 
-def compare(output, tool, *args, stdin=""):
-    """Run a read-only analyzer, comparing its stdout without temporary files."""
+def analyze(tool, *args, stdin=""):
+    """Run a read-only analyzer and return its output without temporary files."""
     proc = subprocess.run([sys.executable, "-B", "-X", "utf8", SUITE / tool, *args],
                           cwd=ROOT, input=stdin, capture_output=True, encoding="utf-8")
-    require(proc.returncode == 0, f"{tool} failed for {output.name}\n{proc.stderr}")
+    require(proc.returncode == 0, f"{tool} failed\n{proc.stderr}")
+    return proc.stdout
+
+
+def compare(output, generated):
     saved = output.read_text(encoding="utf-8")
-    if proc.stdout != saved:
+    if generated != saved:
         line = next((i for i, (a, b) in enumerate(zip(saved.splitlines(True),
-                                                     proc.stdout.splitlines(True)), 1) if a != b),
-                    min(len(saved.splitlines()), len(proc.stdout.splitlines())) + 1)
-        raise ValueError(f"{output.relative_to(DATA)} differs from {tool} at line {line}")
+                                                     generated.splitlines(True)), 1) if a != b),
+                    min(len(saved.splitlines()), len(generated.splitlines())) + 1)
+        raise ValueError(f"{output.relative_to(DATA)} differs from regenerated data at line {line}")
     print(f"Verified {output.relative_to(DATA)}")
 
 
@@ -101,7 +106,7 @@ def check_blocked():
     return check_manifest(path, data)
 
 
-def main():
+def main(refresh=False):
     sources = check_blocked()
     primary = sha256((PG / "samples.jsonl").read_bytes()).hexdigest()
     studies = [STUDY / f"{mode}.jsonl" for mode in MODES]
@@ -119,22 +124,35 @@ def main():
 
     # The original analyzers validate run order, workload counts, latency
     # distributions, protocol counters and SQL totals before writing stdout.
+    summaries = {}
     for directory, analyzer in ((DATA, "summarize.py"), (PG, "postgres/results.py")):
-        compare(directory / "tables.md", analyzer, directory / "samples.jsonl")
-        compare(directory / "summary.csv", analyzer, directory / "samples.jsonl", "--csv")
-    compare(DATA / "workers.md", "summarize.py", DATA / "workers.jsonl")
-    compare(PG / "repeat.md", "postgres/results.py", PG / "repeat.jsonl")
+        summaries[directory / "tables.md"] = analyze(analyzer, directory / "samples.jsonl")
+        summaries[directory / "summary.csv"] = analyze(analyzer, directory / "samples.jsonl", "--csv")
+    summaries[DATA / "workers.md"] = analyze("summarize.py", DATA / "workers.jsonl")
+    summaries[PG / "repeat.md"] = analyze("postgres/results.py", PG / "repeat.jsonl")
     for name in ("repeat", "traffic"):
-        compare(PG / f"{name}.csv", "postgres/results.py", PG / f"{name}.jsonl", "--csv")
-    compare(STUDY / "tables.md", "postgres/contention/analyze.py", *studies)
-    compare(STUDY / "summary.csv", "postgres/contention/analyze.py", *studies, "--csv")
-    compare(STUDY / "scheduling.csv", "postgres/contention/scheduling.py", STUDY)
-    compare(STUDY / "scheduling.svg", "postgres/contention/plot.py",
-            stdin=(STUDY / "scheduling.csv").read_text(encoding="utf-8"))
+        summaries[PG / f"{name}.csv"] = analyze("postgres/results.py", PG / f"{name}.jsonl", "--csv")
+    summaries[STUDY / "tables.md"] = analyze("postgres/contention/analyze.py", *studies)
+    summaries[STUDY / "summary.csv"] = analyze("postgres/contention/analyze.py", *studies, "--csv")
+    schedule = analyze("postgres/contention/scheduling.py", STUDY)
+    summaries[STUDY / "scheduling.csv"] = schedule
+    summaries[STUDY / "scheduling.svg"] = analyze("postgres/contention/plot.py", stdin=schedule)
+
+    # Wait until all analyzers succeed before replacing any tracked files.
+    for output, content in summaries.items():
+        if refresh:
+            output.write_text(content, encoding="utf-8")
+            print(f"Generated {output.relative_to(DATA)}")
+        else:
+            compare(output, content)
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--refresh", action="store_true",
+                        help="write derived tables, CSVs and scheduling plot after validating the samples")
+    args = parser.parse_args()
     try:
-        main()
+        main(args.refresh)
     except (KeyError, OSError, StopIteration, ValueError) as exc:
         sys.exit(f"Benchmark verification failed: {exc}")
