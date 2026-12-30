@@ -15,7 +15,7 @@ per-stream limits, shared byte allowance and deadline independently.
 
 ## Concurrent uploads
 
-[The unthrottled run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/d5db3b5/interleaved.json) compares `4826341` to `d5db3b5`.
+[The unthrottled run](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/d5db3b5/interleaved.json) compares `4826341` to `d5db3b5`.
 Every pair shows the parent first. Health latency is in milliseconds.
 CPU is microseconds of main listener time per application write, including
 its share of the health checks. The last column counts rounds with lower
@@ -45,7 +45,7 @@ Each configuration has a discarded warmup and six measured batches per
 round. Across both releases the run checked 36,864 health replies,
 9,504 binary echoes and 608,256 writes (594 MiB).
 
-[A first run during other builds](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/d5db3b5/shared.json) used the same binaries and
+[A first run during other builds](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/d5db3b5/shared.json) used the same binaries and
 counts. Its CPU group hit its quota in 37 of 254 periods. With 32 uploads,
 the negotiated listener went from 2.08 to 2.18 µs per write and the shared
 listener from 2.56 to 2.33. The repeat hit its quota in zero of 253
@@ -55,8 +55,8 @@ periods. Host load can outweigh small changes in the receiver.
 
 The [serial workload](../../../tests/http2/body_cost.mjs) covers two
 independent changes, each compared with its own parent. The earlier
-[contiguous DATA change](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/d5db3b5/contiguous.json) also batches flow-control
-updates. The [in-place change](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/d5db3b5/in-place.json) retains that behavior.
+[contiguous DATA change](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/d5db3b5/contiguous.json) also batches flow-control
+updates. The [in-place change](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/d5db3b5/in-place.json) retains that behavior.
 These are full 128 KiB echo round trips over an established TLS connection.
 Each round checked 24 full responses per listener per build. CPU is in
 microseconds per request and excludes the application worker.

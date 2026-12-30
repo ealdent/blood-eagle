@@ -28,7 +28,7 @@ Every run must produce exactly one alert for every connection and
 nothing else. In particular, the first socket must receive its own
 alert without receiving the ordinary books post.
 
-Both the [first run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/3fe590e/broadcasts.json) and [longer repeat](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/3fe590e/repeat.json)
+Both the [first run](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/3fe590e/broadcasts.json) and [longer repeat](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/3fe590e/repeat.json)
 cover all six orders of earlier direct, revised direct and revised
 saved-sender requests for each reader count. Each case starts a fresh
 process with six warmups and 32 or 256 samples. The driver checks

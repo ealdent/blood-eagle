@@ -14,7 +14,7 @@ For each round, compare the two unchanged apps on the same PostgreSQL instance a
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | [Original sweep](../postgres/tables.md) | 30 | 149.66 | 116.22 | 5/6 | 3/6 | 3/6 |
 | [Earlier repeat](../postgres/repeat.md) | 120 | 51.97 | 45.33 | 4/6 | 4/6 | 4/6 |
-| [Fresh comparison](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/phoenix-2d9710d/contention/focus.jsonl) | 120 | 63.46 | 75.73 | 2/6 | 1/6 | 1/6 |
+| [Fresh comparison](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/phoenix-2d9710d/contention/focus.jsonl) | 120 | 63.46 | 75.73 | 2/6 | 1/6 | 1/6 |
 
 **The app running with less database CPU steal won throughput in all 18 pairs and p99 in 15.** The virtual machine records CPU steal when the hypervisor withholds time from its virtual CPUs. Here the fraction is averaged across the two CPUs assigned to PostgreSQL over each measurement window. The relationship held in the six fresh pairs after it was first noticed in the earlier twelve. The [pair data](scheduling.csv) also show that lower driver CPU steal aligned with higher throughput in 17 pairs. The entire host was affected.
 
@@ -49,7 +49,7 @@ To see where requests accumulated, multiply the mean time in each stage by its o
 
 ### Evidence from PostgreSQL
 
-Across the 27 [diagnostic batches](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/phoenix-2d9710d/contention/profile.jsonl), a separate admin session collected 13,121 snapshots of the eight app sessions. The sampler requested a 4 ms interval, started asynchronously and could miss the beginning of a batch. Each percentage is a median over three runs, counting all observed app sessions including idle ones.
+Across the 27 [diagnostic batches](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/phoenix-2d9710d/contention/profile.jsonl), a separate admin session collected 13,121 snapshots of the eight app sessions. The sampler requested a 4 ms interval, started asynchronously and could miss the beginning of a batch. Each percentage is a median over three runs, counting all observed app sessions including idle ones.
 
 | Mixed workload | Eagle lock waits | Phoenix lock waits | Four writers lock waits |
 | --- | ---: | ---: | ---: |
@@ -60,7 +60,7 @@ Every sampled heavyweight lock wait in the shared-book mix was on a transaction 
 
 ### Blocking one row on purpose
 
-A [functional test](../../../compare/postgres/contention/blocked.py) held a lock on book 42 in a separate transaction and issued 16 updates to it. Once the sessions were blocked, two more clients requested a normal read of 42 and an update to book 1001. Both were legal while the lock was held. The [result](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/phoenix-2d9710d/contention/blocked.json) repeated in reverse order.
+A [functional test](../../../compare/postgres/contention/blocked.py) held a lock on book 42 in a separate transaction and issued 16 updates to it. Once the sessions were blocked, two more clients requested a normal read of 42 and an update to book 1001. Both were legal while the lock was held. The [result](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/phoenix-2d9710d/contention/blocked.json) repeated in reverse order.
 
 | Build | Sessions waiting on the lock chain | Read 42 finished within 1 s | Update 1001 finished within 1 s |
 | --- | ---: | --- | --- |
@@ -74,7 +74,7 @@ This isolates the capacity problem. Both original apps could spend every databas
 
 The [new catalog option](../../../compare/postgres/contention/admission.blood) uses Blood Eagle’s existing [keyed worker lane](../../../../pkg/endpoint/keyed/README.md). The listener parses the numeric book ID on the update route. It permits four calls on that book to enter the shared workers, holds excess calls in arrival order and promotes the next when it collects a worker reply. Reads bypass this extra limit. Other books have separate allowances. All arms keep eight PostgreSQL sessions. Both Eagle builds have 32 workers and at most 128 outstanding admissions.
 
-A [four-round pilot](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/phoenix-2d9710d/contention/pilot.jsonl) compared the original build with one, two and four concurrent updates per book. Four gave the highest median request rate among the caps on both test workloads and the lowest capped update-only p99. The pilot is separate from the six-round comparison below. The original, Phoenix and capped apps each ran first, second and third twice, one app at a time. The three-way comparison checked 322,560 requests.
+A [four-round pilot](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/phoenix-2d9710d/contention/pilot.jsonl) compared the original build with one, two and four concurrent updates per book. Four gave the highest median request rate among the caps on both test workloads and the lowest capped update-only p99. The pilot is separate from the six-round comparison below. The original, Phoenix and capped apps each ran first, second and third twice, one app at a time. The three-way comparison checked 322,560 requests.
 
 | Workload | Build | Requests/s | Read p99 ms | Update p99 ms | All p99 ms | App CPU µs/request | App RSS MiB |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -98,7 +98,7 @@ The regression screen compares the original Blood Eagle catalog directly to the 
 
 ### PostgreSQL
 
-[All 20 configurations](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/phoenix-2d9710d/contention/matrix.jsonl) ran in four alternating pairs each. The same requests, warm-ups, session counts, schema and durability settings as the original sweep produced 413,120 timed responses. The variant had higher median paired throughput in 13 configurations. It won every pair in four and lost every pair in two. Two examples illustrate why the pool size matters. A limit of four leaves no spare connection when the pool has four sessions, but can free four when it has eight.
+[All 20 configurations](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/phoenix-2d9710d/contention/matrix.jsonl) ran in four alternating pairs each. The same requests, warm-ups, session counts, schema and durability settings as the original sweep produced 413,120 timed responses. The variant had higher median paired throughput in 13 configurations. It won every pair in four and lost every pair in two. Two examples illustrate why the pool size matters. A limit of four leaves no spare connection when the pool has four sessions, but can free four when it has eight.
 
 | Case | Requests/s | Paired rate | Rate wins | p99 ms | Lower p99 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -112,7 +112,7 @@ The first two rows lost both throughput and p99 in all four pairs. In the separa
 
 ### HTTP, SQLite and WebSockets
 
-The [web pass](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/phoenix-2d9710d/contention/web.jsonl) checked 5,660,253 timed operations with both SQLite builds, plus eight idle-room tests of 512 joined sockets. All 28 configurations ran four times per build. The screen used a 200 ms warm-up and 750 ms timed window to cover the whole matrix. No timed configuration lost throughput in all four pairs. Quoting one rate for the entire suite would hide the differences between workloads.
+The [web pass](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/phoenix-2d9710d/contention/web.jsonl) checked 5,660,253 timed operations with both SQLite builds, plus eight idle-room tests of 512 joined sockets. All 28 configurations ran four times per build. The screen used a 200 ms warm-up and 750 ms timed window to cover the whole matrix. No timed configuration lost throughput in all four pairs. Quoting one rate for the entire suite would hide the differences between workloads.
 
 | Case | Requests/s | Paired rate | Rate wins | p99 ms | Lower p99 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -128,7 +128,7 @@ Across the 27 timed web configurations, the median of the within-configuration C
 
 ### Longer checks on possible regressions
 
-The [longer web pass](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/phoenix-2d9710d/contention/webcheck.jsonl) repeated all four cases where the short screen showed a median paired rate below 0.90×. It added the 16-client JSON route and a paced JSON control. The warm-up and measurement returned to 350 ms and 1.25 s, with six alternating pairs. The last two columns list original Eagle followed by four writers. The paced case fixes the offered rate, so its latency matters more than its throughput.
+The [longer web pass](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/phoenix-2d9710d/contention/webcheck.jsonl) repeated all four cases where the short screen showed a median paired rate below 0.90×. It added the 16-client JSON route and a paced JSON control. The warm-up and measurement returned to 350 ms and 1.25 s, with six alternating pairs. The last two columns list original Eagle followed by four writers. The paced case fixes the offered rate, so its latency matters more than its throughput.
 
 | Case | Short rate ratio | Longer rate ratio | Longer wins | Longer p99 ms | Longer CPU µs/op |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -145,7 +145,7 @@ The single-client read and quote losses reversed. The 16-client JSON rate split 
 
 ## Should both operations share a limit?
 
-The write-only cap protects a read by allowing it past queued writes. For a more even wait, I tested a second policy that queues reads and updates to the same book together, admitting four at a time. This [follow-up](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/phoenix-2d9710d/contention/bookwide.jsonl) compares both options to the original on the same fresh database for six rounds. It includes 783,360 requests. The results below list **original / four writers / four total**. The first number in each row label is the client count and the second is the pool size. Ratios are reads/updates. Separate always means 50/50 on independent books.
+The write-only cap protects a read by allowing it past queued writes. For a more even wait, I tested a second policy that queues reads and updates to the same book together, admitting four at a time. This [follow-up](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/phoenix-2d9710d/contention/bookwide.jsonl) compares both options to the original on the same fresh database for six rounds. It includes 783,360 requests. The results below list **original / four writers / four total**. The first number in each row label is the client count and the second is the pool size. Ratios are reads/updates. Separate always means 50/50 on independent books.
 
 | Clients · pool · mix | Requests/s | Read p99 ms | Update p99 ms | Total p99 ms |
 | --- | ---: | ---: | ---: | ---: |

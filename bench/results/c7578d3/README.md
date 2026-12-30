@@ -2,7 +2,7 @@
 
 The [worker body limit](../../../pkg/endpoint/#limit-admitted-body-bytes)
 adds no per-request allocation in these seven warmed cases. The
-[recorded run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/c7578d3/payload.json) covered **914,432 measured operations**
+[recorded run](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/c7578d3/payload.json) covered **914,432 measured operations**
 on Blood 0.0.25, Linux x86-64. All cases recorded zero buffer copies.
 
 | Offered body | Result | Allocations per offer | Heap bytes per offer |

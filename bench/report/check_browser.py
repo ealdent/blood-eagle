@@ -16,7 +16,7 @@ def downloads(page):
     files = page.locator("a[download]").all()
     assert len(files) == 8
     revision = (ROOT / "bench/raw-revision").read_text().strip()
-    base_url = "https://github.com/ealdent/blood-eagle"
+    base_url = "https://github.com/ealdent/blood-eagle-benchmarks"
     raw = ["samples.jsonl", "workers.jsonl", "retention.jsonl", "postgres/samples.jsonl",
            "postgres/repeat.jsonl", "postgres/traffic.jsonl", "contention"]
     links = page.locator("#files a:not([download])").all()

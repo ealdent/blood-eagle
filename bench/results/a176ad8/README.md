@@ -41,7 +41,7 @@ inside the lock.
 ## Repeating the measurement
 
 Use Blood 0.0.25. Compare the driver and package sources at `c150ddf3`
-and `a176ad8a`. The [raw reports](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/a176ad8/vitals.json) use the order ABBA BAAB
+and `a176ad8a`. The [raw reports](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/a176ad8/vitals.json) use the order ABBA BAAB
 on CPU 3 with `BLOOD_THREADS=2` and `BLOOD_RT_LOCKDEP=strict`. Each
 run built only the Vitals driver in a workspace containing its four
 local dependencies, `vitals`, `endpoint`, `flow` and `routes`. To select

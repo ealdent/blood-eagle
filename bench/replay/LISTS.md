@@ -41,7 +41,7 @@ Elapsed times on this shared host include scheduler delays. The raw batches let 
 
 ## Reproduce
 
-The [record](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/list-storage.json) includes the exact source of both binding probes and all new raw runs. The probes use a development build with three batches of 256 iterations after one warmup batch. The first records Blood's default and compares fixed reservations in a benchmark-only method. The second uses the ordinary first-bind behavior and the public hint. The separate release driver uses the [same source, warmups and iteration counts](NEST.md#reproduce-the-allocation-comparison) in all three release builds.
+The [record](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/list-storage.json) includes the exact source of both binding probes and all new raw runs. The probes use a development build with three batches of 256 iterations after one warmup batch. The first records Blood's default and compares fixed reservations in a benchmark-only method. The second uses the ordinary first-bind behavior and the public hint. The separate release driver uses the [same source, warmups and iteration counts](NEST.md#reproduce-the-allocation-comparison) in all three release builds.
 
 Prepare `build/group-1` with the earlier release sources using [the previous instructions](NEST.md#reproduce-the-allocation-comparison). The following commands copy those sources into four benchmark directories. The final candidate differs in two direct Pulse files. The intermediate release build applies just its `matching_field` change. The binding workspaces also receive their respective drivers and test-only storage probes.
 

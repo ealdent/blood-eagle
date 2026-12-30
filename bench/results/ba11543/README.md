@@ -4,7 +4,7 @@ With eight clients, four of them making requests that wait 10 ms, the median p95
 
 ## Same executable, same clients
 
-The [48 samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/ba11543/latest.json) cover 2,437,582 checked replies. Each cell is the median of four per-run measurements. CPU is server process CPU time per checked reply. The client is separate. The delay applies only to book 42 for the mixed test. Fast throughput and p95 in that test cover only book 7. The CPU column covers both. A faster client sends more requests, so the two modes see different proportions of fast and delayed work.
+The [48 samples](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/ba11543/latest.json) cover 2,437,582 checked replies. Each cell is the median of four per-run measurements. CPU is server process CPU time per checked reply. The client is separate. The delay applies only to book 42 for the mixed test. Fast throughput and p95 in that test cover only book 7. The CPU column covers both. A faster client sends more requests, so the two modes see different proportions of fast and delayed work.
 
 | Scenario | Path | Requests/s | p95 ms | Server CPU µs/reply |
 | --- | --- | ---: | ---: | ---: |
@@ -25,7 +25,7 @@ In the mixed test, the median rate for the **delayed** path rose from 95/s to 37
 
 ## When the delayed work can occupy every worker
 
-The [per-key tests](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/ba11543/keys.json) split 32 clients evenly between books 7 and 42. The total was always eight workers and 32 permits. A [per-book limit](../../../pkg/endpoint/keyed/) restricted how many workers could be servicing a single ID simultaneously. Each book could still queue up to the global capacity. These are medians of four runs, with 692,267 timed replies in total.
+The [per-key tests](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/ba11543/keys.json) split 32 clients evenly between books 7 and 42. The total was always eight workers and 32 permits. A [per-book limit](../../../pkg/endpoint/keyed/) restricted how many workers could be servicing a single ID simultaneously. Each book could still queue up to the global capacity. These are medians of four runs, with 692,267 timed replies in total.
 
 | Workers per book | Fast lookup requests/s | Fast p95 ms | Delayed lookup requests/s |
 | --- | ---: | ---: | ---: |
@@ -36,13 +36,13 @@ The [per-key tests](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench
 
 The cap trades some of the hot key's service rate for capacity available to other keys. Many independent slow keys can still fill the pool.
 
-For a different workload, [eight callers](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/ba11543/reserve.json) requested a delayed JSON book while a ninth requested an unrelated HTML page. Reserving one worker for HTML brought that page's median p95 from 9.049 ms to 0.369 ms. The median delayed JSON rate went from 686/s to 671/s. The eight samples checked 34,578 timed replies. Reserved capacity is unavailable to the other class even when idle.
+For a different workload, [eight callers](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/ba11543/reserve.json) requested a delayed JSON book while a ninth requested an unrelated HTML page. Reserving one worker for HTML brought that page's median p95 from 9.049 ms to 0.369 ms. The median delayed JSON rate went from 686/s to 671/s. The eight samples checked 34,578 timed replies. Reserved capacity is unavailable to the other class even when idle.
 
 ## An optimization we left out
 
 The optional compact adapter shares the reactor wake handle when it needs to signal the first result in a batch. We tried [keeping a reference in each worker](cache.patch) for the rest of that worker's lifetime and skipping the wake mutex on a poll drain. The Blood [poll and io_uring handles](https://github.com/anomalyco/blood/blob/v0.0.24/pkg/http/server/offload.blood#L265-L314) have different drain semantics. The experiment kept explicit drains for io_uring. The candidate passed all seven native dispatch tests and the listener tests at one and three runtime threads.
 
-The [60 alternating samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/ba11543/notify.json) cover 2,058,878 checked replies in six pairs per workload. The rates are medians across six runs. The change columns are medians of **within-pair** percentage changes. The mixed latency is for book 7. Rates and CPU include both books.
+The [60 alternating samples](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/ba11543/notify.json) cover 2,058,878 checked replies in six pairs per workload. The rates are medians across six runs. The change columns are medians of **within-pair** percentage changes. The mixed latency is for book 7. Rates and CPU include both books.
 
 | Clients | Scenario | Current / trial requests/s | Rate change | p95 change | CPU change |
 | ---: | --- | ---: | ---: | ---: | ---: |
@@ -56,7 +56,7 @@ All six eight-client JSON pairs had lower throughput and higher p95 and CPU in t
 
 ## Listener count
 
-[The remaining 24 samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/ba11543/many.json) shared eight workers and 32 admission slots across the listed listener count. They checked 826,677 replies. On the JSON workload, two compact listeners served 72,154/s versus 55,552/s with the default pool and 50,357/s with one compact listener. Server CPU was 26.62, 24.89 and 26.71 µs/reply respectively. A second listener did little for fast requests when 16 clients submitted delays. In this run fast p95 was 17.11 ms with the default pool, 17.69 ms with one compact listener and 18.24 ms with two. A listener cannot supply a free worker when all eight are occupied.
+[The remaining 24 samples](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/ba11543/many.json) shared eight workers and 32 admission slots across the listed listener count. They checked 826,677 replies. On the JSON workload, two compact listeners served 72,154/s versus 55,552/s with the default pool and 50,357/s with one compact listener. Server CPU was 26.62, 24.89 and 26.71 µs/reply respectively. A second listener did little for fast requests when 16 clients submitted delays. In this run fast p95 was 17.11 ms with the default pool, 17.69 ms with one compact listener and 18.24 ms with two. A listener cannot supply a free worker when all eight are occupied.
 
 ## Reproduction
 

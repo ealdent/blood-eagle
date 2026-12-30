@@ -20,7 +20,7 @@ writing the log line happen separately in the consumer.
 | Filter structured parameters | 3 | 168 | 341.2 | 56,232.8 |
 | Create and release 256 slots | 2 | 50,448 | 1,681.9 | 120,161.8 |
 
-[Full output](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/3abaf0d/events.json) and [previous measurements](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/f7c9da8/events.json).
+[Full output](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/3abaf0d/events.json) and [previous measurements](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/f7c9da8/events.json).
 The first three rows use a warm 32-slot buffer. The filter row exercises
 an independent parameter selection. CPU preemption on a busy shared host
 caused large swings, including for unchanged functions. Use these runs

@@ -73,5 +73,5 @@ blood build receiptbench.main -o build/statements
 for i in 1 2 3; do build/statements > "build/queries-$i.txt"; done
 ```
 
-From the repository root, run `python3 bench/raw.py fetch` to restore the [archived samples](https://github.com/ealdent/blood-eagle/tree/benchmarks/bench/results/ffdeced).
+From the repository root, run `python3 bench/raw.py fetch` to restore the [archived samples](https://github.com/ealdent/blood-eagle-benchmarks/tree/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/ffdeced).
 Then run `python3 bench/results/ffdeced/summarize.py` to verify the recorded executable digests, request counts and order, recompute the fixed-size percentiles and summarize the statements. The JSON files cover 43,200 SQLite and 21,600 PostgreSQL mixed requests plus 1,536 SQLite cleanup requests, totaling **66,336 timed HTTP requests**. Warmups and migrations are excluded.

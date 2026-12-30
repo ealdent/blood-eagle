@@ -6,7 +6,7 @@ The [normal event](selection.blood) offers three lists totaling 6,144 bytes to a
 
 ## Optional report
 
-Each row comes from [15 samples of the indexed reader](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/selection-indexed-errors.json) in one optimized build with adaptive iteration counts. The last two cases replay the same invalid event. Only the last requests a report. Component setup and JSON parsing lie outside the timed loop. These are server-side costs per group, including fixture checks. The shared host can affect timings and especially the upper tail.
+Each row comes from [15 samples of the indexed reader](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/selection-indexed-errors.json) in one optimized build with adaptive iteration counts. The last two cases replay the same invalid event. Only the last requests a report. Component setup and JSON parsing lie outside the timed loop. These are server-side costs per group, including fixture checks. The shared host can affect timings and especially the upper tail.
 
 | Case | Allocations | Heap bytes | Buffer copies | Median µs | p95 µs |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -20,11 +20,11 @@ Requesting both entry errors after a rejection added 12 allocations and 1,264 he
 
 ## Costs when the caller skips the report
 
-All builds use the same four input fixtures. The first version of the shared decoder returned a new optional tuple with owned metadata for each file. Compared with the previous admission code, median paired time increased by 5.4% on an ordinary selection, 9.5% with a validator, 10.3% on application rejection and 11.4% on a built-in type rejection. The [initial comparison](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/selection-fixed-pairs.json), [reversed run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/selection-fixed-repeat.json) and [adaptive samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/selection-errors.json) preserve that experiment.
+All builds use the same four input fixtures. The first version of the shared decoder returned a new optional tuple with owned metadata for each file. Compared with the previous admission code, median paired time increased by 5.4% on an ordinary selection, 9.5% with a validator, 10.3% on application rejection and 11.4% on a built-in type rejection. The [initial comparison](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/selection-fixed-pairs.json), [reversed run](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/selection-fixed-repeat.json) and [adaptive samples](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/selection-errors.json) preserve that experiment.
 
 The indexed variant keeps owned metadata in the caller. A helper borrows the key and file to check active entries. The duplicate table now returns each insertion position in one operation. Every existing position falls before the previous table length. This also preserves the index required to read the original browser metadata during application validation.
 
-The following tables compare that variant with the same earlier baseline. [Paired run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/selection-fixed-indexed-pairs.json) and [reverse-order run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/selection-fixed-indexed-repeat.json) each execute eight pairs. Within each process, three warmup batches precede eleven recorded batches of 4,096 iterations per case. Every pair uses the same counts and checksums. Time columns are medians of sixteen process medians in µs. Ratios are medians of the per-pair ratio of after over before.
+The following tables compare that variant with the same earlier baseline. [Paired run](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/selection-fixed-indexed-pairs.json) and [reverse-order run](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/selection-fixed-indexed-repeat.json) each execute eight pairs. Within each process, three warmup batches precede eleven recorded batches of 4,096 iterations per case. Every pair uses the same counts and checksums. Time columns are medians of sixteen process medians in µs. Ratios are medians of the per-pair ratio of after over before.
 
 | Benchmark | Before µs | After µs | First ratio | Repeat ratio | Overall | After faster |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -44,7 +44,7 @@ The ordinary path took 2.2% longer by the paired median. With an application val
 
 ## Aggregate CPU time
 
-The individual wall times varied across runs on this shared host. To help distinguish scheduling delays from work done, we repeated the four fixed cases together in one process per build. We ran all six possible executable orders once and again in reverse sequence. [The raw process data](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/selection-cpu.json) records user and kernel CPU time, elapsed time, execution order, checksums and executable hashes for each of the 12 rounds.
+The individual wall times varied across runs on this shared host. To help distinguish scheduling delays from work done, we repeated the four fixed cases together in one process per build. We ran all six possible executable orders once and again in reverse sequence. [The raw process data](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/selection-cpu.json) records user and kernel CPU time, elapsed time, execution order, checksums and executable hashes for each of the 12 rounds.
 
 | Build | Median process CPU ms | Paired CPU ratio vs before | Less CPU |
 | --- | ---: | ---: | ---: |

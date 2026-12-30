@@ -4,7 +4,7 @@ The bounded listener kept a fast lookup's p95 at **1.86 ms** with four other con
 
 ## Request isolation
 
-[36 samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/2de0a0b/traffic.json) produced 1,075,327 checked responses. Each sample started one fresh release process. Eight persistent clients waited for the preceding reply before sending another request. Each result below is the median across three rounds of 1,280 ms after 200 ms of warmup. The pooled server admitted up to 32 requests and ran up to eight workers. The synchronous and pooled adapters shared the same declarations and middleware. The reference used the direct Blood handler.
+[36 samples](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/2de0a0b/traffic.json) produced 1,075,327 checked responses. Each sample started one fresh release process. Eight persistent clients waited for the preceding reply before sending another request. Each result below is the median across three rounds of 1,280 ms after 200 ms of warmup. The pooled server admitted up to 32 requests and ran up to eight workers. The synchronous and pooled adapters shared the same declarations and middleware. The reference used the direct Blood handler.
 
 | Workload | Listener | Requests/s | p95 ms | p99 ms | Server CPU µs/reply |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -24,7 +24,7 @@ The table includes **all replies**. In the mixed test, four clients repeatedly r
 
 ## Varying runtime parallelism
 
-[60 samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/2de0a0b/threads.json) produced 623,121 checked replies. Four rounds rotated the width order forward and back, with 200 ms of warmup and 1,300 ms of timed requests. Keep the eight HTTP workers and 32 admission slots fixed. `BLOOD_THREADS` changes the Blood runtime's parallelism independently of those limits. It is not a cap on the number of operating system threads.
+[60 samples](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/2de0a0b/threads.json) produced 623,121 checked replies. Four rounds rotated the width order forward and back, with 200 ms of warmup and 1,300 ms of timed requests. Keep the eight HTTP workers and 32 admission slots fixed. `BLOOD_THREADS` changes the Blood runtime's parallelism independently of those limits. It is not a cap on the number of operating system threads.
 
 | Runtime width | Cheap JSON/s | JSON server CPU µs/reply | Mixed requests/s | Fast lookup p95 ms | All delayed/s | All delayed p95 ms |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -40,10 +40,10 @@ The table includes **all replies**. In the mixed test, four clients repeatedly r
 
 [Common Shelf](../../../examples/library/) used a **development** build here. This exercise separates two sources of blocking. These results do not predict optimized database throughput.
 
-1. [A single PATCH](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/2de0a0b/locks.json) waits for an independent SQLite writer. The new GET starts about 75 ms after sending the edit. The other client holds its lock another 450 ms. With one queue shared by reads and writes the GET completed after release in all three runs, with a median of 460.44 ms. With one, two and four reader connections, it completed **before** release in all nine trials at 1.65, 2.80 and 4.71 ms respectively. The GET saw the old version. After the PATCH the driver checked the new version in both SQLite and HTTP.
-2. [Twelve concurrent PATCH requests](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/2de0a0b/saturation.json) with the same entity tag can still occupy every HTTP worker even with two reader connections. With shared HTTP admission the median GET took 473.22 ms, always after release. Reserving two HTTP workers and eight of the 32 admission slots for writes kept six workers available for reads. The three GETs completed in 49.47, 3.36 and 2.30 ms, all before release. On every run the split returned four early 503s with a retry indication, one successful edit and seven 412s. With shared admission eleven edits failed their precondition and one succeeded.
+1. [A single PATCH](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/2de0a0b/locks.json) waits for an independent SQLite writer. The new GET starts about 75 ms after sending the edit. The other client holds its lock another 450 ms. With one queue shared by reads and writes the GET completed after release in all three runs, with a median of 460.44 ms. With one, two and four reader connections, it completed **before** release in all nine trials at 1.65, 2.80 and 4.71 ms respectively. The GET saw the old version. After the PATCH the driver checked the new version in both SQLite and HTTP.
+2. [Twelve concurrent PATCH requests](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/2de0a0b/saturation.json) with the same entity tag can still occupy every HTTP worker even with two reader connections. With shared HTTP admission the median GET took 473.22 ms, always after release. Reserving two HTTP workers and eight of the 32 admission slots for writes kept six workers available for reads. The three GETs completed in 49.47, 3.36 and 2.30 ms, all before release. On every run the split returned four early 503s with a retry indication, one successful edit and seven 412s. With shared admission eleven edits failed their precondition and one succeeded.
 
-Extra connections had a cost. [6,720 checked operations](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/2de0a0b/database.json) used a shared HTTP pool and a fixed mix of six detail, one list and one update connection. Each issued 70 requests against a 16-row database. Each row reports medians across three rounds. No external write lock was held.
+Extra connections had a cost. [6,720 checked operations](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/2de0a0b/database.json) used a shared HTTP pool and a fixed mix of six detail, one list and one update connection. Each issued 70 requests against a 16-row database. Each row reports medians across three rounds. No external write lock was held.
 
 | Readers | Requests/s | Detail p95 ms | Page p95 ms | Update p95 ms |
 | ---: | ---: | ---: | ---: | ---: |
@@ -54,7 +54,7 @@ Extra connections had a cost. [6,720 checked operations](https://github.com/eald
 
 ## Broadcasts and visible updates
 
-[Peer delivery](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/2de0a0b/peers.json) measured 300 messages after 100 warmups per case. The observer waited for the WebSocket message in a second local client. Times include masking, loopback, dispatch and decoding. The two-process cases differ in protection **between servers**. Session setup is outside the measured loop.
+[Peer delivery](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/2de0a0b/peers.json) measured 300 messages after 100 warmups per case. The observer waited for the WebSocket message in a second local client. Times include masking, loopback, dispatch and decoding. The two-process cases differ in protection **between servers**. Session setup is outside the measured loop.
 
 | Message body | One process p50 / p95 µs | Two processes p50 / p95 µs | Two processes with TLS 1.3 p50 / p95 µs |
 | --- | ---: | ---: | ---: |
@@ -63,16 +63,16 @@ Extra connections had a cost. [6,720 checked operations](https://github.com/eald
 
 The protected and clear results changed order between message sizes. The comparison shows the cost of the extra hop on this host. It cannot isolate the cost of encryption.
 
-[Reading list](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/2de0a0b/search.json) used a Chromium client to alternate 100 pairs of full-form and one-card responses after ten warmup pairs. At 40 rows the full response averaged 19,099 bytes versus 662 for one card. Median request-to-body times were 5.6 and 5.7 ms respectively. Reducing the reply size produced little change in local latency. This probe excludes applying the result to the page.
+[Reading list](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/2de0a0b/search.json) used a Chromium client to alternate 100 pairs of full-form and one-card responses after ten warmup pairs. At 40 rows the full response averaged 19,099 bytes versus 662 for one card. Median request-to-body times were 5.6 and 5.7 ms respectively. Reducing the reply size produced little change in local latency. This probe excludes applying the result to the page.
 
-[Field log](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/2de0a0b/stock.json) measured a different path, from a synthetic click to the changed DOM using the published Phoenix 1.8.19 and LiveView 1.2.0 client over WebSocket. This includes patching the page, excluding initial load and paint. Each case measured 100 toggles after ten warmups. Client scripts totaled 299,885 decoded bytes. A smaller update does not eliminate the initial cost.
+[Field log](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/2de0a0b/stock.json) measured a different path, from a synthetic click to the changed DOM using the published Phoenix 1.8.19 and LiveView 1.2.0 client over WebSocket. This includes patching the page, excluding initial load and paint. Each case measured 100 toggles after ten warmups. Client scripts totaled 299,885 decoded bytes. A smaller update does not eliminate the initial cost.
 
 | Rows | Initial document bytes | Join bytes | Mean reply bytes | Click to DOM p50 / p95 ms |
 | ---: | ---: | ---: | ---: | ---: |
 | 3 | 5,580 | 5,820 | 1,272 | 4.4 / 11.1 |
 | 40 | 45,389 | 50,356 | 1,272 | 3.9 / 11.3 |
 
-[Native measurements](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/2de0a0b/projection.json) exposed a larger cost behind the fixed reply size. Toggling one of 40 rows and producing a LiveView reply allocated 63,511 bytes in 81 allocations. A direct Blood patch allocated 60,212 bytes in 68 allocations. The three-row projected toggle allocated 12,111 bytes. Most of the extra allocation with 40 rows is present before the adapter. This separate run shared the host with builds, so use its allocation counts only.
+[Native measurements](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/2de0a0b/projection.json) exposed a larger cost behind the fixed reply size. Toggling one of 40 rows and producing a LiveView reply allocated 63,511 bytes in 81 allocations. A direct Blood patch allocated 60,212 bytes in 68 allocations. The three-row projected toggle allocated 12,111 bytes. Most of the extra allocation with 40 rows is present before the adapter. This separate run shared the host with builds, so use its allocation counts only.
 
 ## Reproduction
 

@@ -1,35 +1,38 @@
 # Benchmark run data
 
-The independent [benchmarks branch](https://github.com/ealdent/blood-eagle/tree/benchmarks/bench) holds the raw JSON, JSONL and text logs. Paths match the original locations under `bench/`. Reports, charts, summaries, checksums, source code and the [interactive HTML](https://ealdent.github.io/blood-eagle/) stay on `main`.
-
-A normal clone fetches other branches too. To skip the raw data and its history, clone just the framework.
-
-```sh
-git clone --single-branch --branch main https://github.com/ealdent/blood-eagle.git
-```
+[Blood Eagle Benchmarks](https://github.com/ealdent/blood-eagle-benchmarks) stores raw JSON, JSONL and text logs under the same `bench/` paths used by the analysis scripts. A normal framework clone includes the reports, charts, checksums, source code and [interactive HTML](report/index.html). You can view them without downloading the runs.
 
 ## Analyze saved runs
 
-Run `python3 bench/raw.py fetch` at the repository root. Use `python3 bench/raw.py fetch --report-only` to restore only the Phoenix comparison files. Git may download the whole pinned data snapshot. The script reads the exact commit in [raw-revision](raw-revision) from local Git objects or fetches it from `origin`. It restores ignored files in place and refuses to overwrite different local data. Move any conflicting files aside before retrying.
+Run these commands from the framework repository root. Choose one fetch command.
 
-For the comparison, follow the [offline verification steps](report/README.md#rebuild-from-recorded-samples) after fetching. Viewing the HTML and reading the reports require no data checkout.
+```sh
+python3 bench/raw.py fetch --report-only  # Phoenix comparison
+python3 bench/raw.py fetch                # All measurements
+```
+
+The script reads [raw-revision](raw-revision), fetches that exact commit from `ealdent/blood-eagle-benchmarks` and restores ignored files under `bench/`. Both commands cache the snapshot in `build/benchmark-data.git`. You can delete this cache without affecting either repository. The script stops before overwriting different local data. Move conflicting files aside before retrying.
+
+Follow the [offline verification steps](report/README.md#rebuild-from-recorded-samples) to rebuild the comparison.
 
 ## Publish new measurements
 
-1. Write new runs under `build/`. Give a separate directory to each new experiment. Keep the input manifests and all original samples.
-2. From a clean `main` checkout, create a sibling data worktree. If an older clone still has `origin/benchmarks/phoenix`, run `git fetch --prune origin` first.
+1. Record each experiment in its own directory under `build/`. Save the input manifests and original measurements.
+2. Clone the archive alongside the framework once, then pull before each update.
 
    ```sh
-   git fetch origin refs/heads/benchmarks:refs/remotes/origin/benchmarks
-   git worktree add -b benchmarks ../blood-eagle-data origin/benchmarks
+   git clone https://github.com/ealdent/blood-eagle-benchmarks.git ../blood-eagle-benchmarks
+   git -C ../blood-eagle-benchmarks pull --ff-only
    ```
 
-3. Copy just the run files into the data worktree under the matching `bench/` paths. Commit in that worktree and run `git -C ../blood-eagle-data push origin HEAD:refs/heads/benchmarks` from the main checkout. Never merge this branch with `main`.
-4. In the main checkout, pin the published snapshot and commit that file alongside any report or analyzer changes.
+3. Copy the raw files into matching `bench/` paths in the archive. Preserve earlier runs. Review the files for sensitive data, commit them there and push to its `main` branch.
+4. From the framework checkout, pin the published archive commit.
 
    ```sh
-   git -C ../blood-eagle-data rev-parse HEAD > bench/raw-revision
+   git -C ../blood-eagle-benchmarks rev-parse HEAD > bench/raw-revision
    git add bench/raw-revision
    ```
 
-Use `https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/…` for raw file links in Markdown. The [report workflow](../.github/workflows/benchmark-pages.yml) rebuilds when the pin changes on `main`. The [data check](../.github/workflows/benchmark-data.yml) rejects raw paths anywhere in the proposed history, including files removed in a later commit.
+5. Link new samples using `https://github.com/ealdent/blood-eagle-benchmarks/blob/<commit>/bench/…`. Commit the pin with your report or analyzer changes here. Pushing the pin to `main` triggers the [report rebuild](../.github/workflows/benchmark-pages.yml). Publishing data alone leaves the live report unchanged.
+
+The [data check](../.github/workflows/benchmark-data.yml) rejects raw benchmark paths anywhere in the proposed framework history, including files deleted in a later commit.

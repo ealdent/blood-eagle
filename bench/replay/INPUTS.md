@@ -6,7 +6,7 @@ The [benchmark](inputs.blood) renders an editor with a hidden token. A separate 
 
 ## Results
 
-The [initial run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/source-input-results.json) used fifteen samples on a shared machine. The query and name lookup have identical allocation costs for the same number of rows.
+The [initial run](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/source-input-results.json) used fifteen samples on a shared machine. The query and name lookup have identical allocation costs for the same number of rows.
 
 | Benchmark | Allocations | Heap bytes | Buffer copies | Median µs | p95 µs |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -15,7 +15,7 @@ The [initial run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/r
 | `replay.bench_input_name_forty` | 131 | 66,160 | 2 | 61.633 | 96.456 |
 | `replay.bench_input_query_forty` | 131 | 66,160 | 2 | 78.933 | 231.687 |
 
-The query took 28% longer with forty inputs in this run. The driver chose different iteration counts for the two methods and the p95 for the query was nearly three times its median. We [repeated the comparison](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/input-replay.json) with identical work for the two methods and alternated their order within each process. The first two time columns are medians of per-run medians. Each ratio is the query time divided by the name time for the same size in one pair. The table reports the median ratio for each order and overall.
+The query took 28% longer with forty inputs in this run. The driver chose different iteration counts for the two methods and the p95 for the query was nearly three times its median. We [repeated the comparison](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/input-replay.json) with identical work for the two methods and alternated their order within each process. The first two time columns are medians of per-run medians. Each ratio is the query time divided by the name time for the same size in one pair. The table reports the median ratio for each order and overall.
 
 | Inputs | Iterations per batch | Name µs | Query µs | Name first | Query first | Overall | Query faster |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -26,7 +26,7 @@ In the paired comparison the query cost 0.7% more with one input and 2.6% more w
 
 ## Cost for existing forms
 
-We also ran the six [fixed form workloads](FORMS.md#reproduce-the-fixed-work-runs) on the prior and revised readers. Every pair had matching checksums, allocated bytes, allocation counts and buffer copies. The [first run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/source-fixed-pairs.json) alternated the order for twelve pairs. The [repeat](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/source-fixed-repeat.json) reversed the initial order for another twelve. Each time column is the median of 24 per-process medians. Each ratio column is the median of after divided by before within a pair. The two submission paths took 1.2% and 1.7% longer by this measure.
+We also ran the six [fixed form workloads](FORMS.md#reproduce-the-fixed-work-runs) on the prior and revised readers. Every pair had matching checksums, allocated bytes, allocation counts and buffer copies. The [first run](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/source-fixed-pairs.json) alternated the order for twelve pairs. The [repeat](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/source-fixed-repeat.json) reversed the initial order for another twelve. Each time column is the median of 24 per-process medians. Each ratio column is the median of after divided by before within a pair. The two submission paths took 1.2% and 1.7% longer by this measure.
 
 | Benchmark | Before µs | After µs | First ratio | Repeat ratio | Overall | After faster |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -138,4 +138,4 @@ The native [reset helper](../../pkg/pulse/phoenix/test_reset.blood) must find th
 | `replay.bench_forms_attributes` | 3.733 | 3.585 | 0.977 | 0.993 | 0.977 | 13/24 |
 | `replay.bench_forms_attributes_extra` | 7.439 | 7.297 | 1.021 | 0.955 | 0.966 | 16/24 |
 
-Repeat the [first run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/reset-fixed-pairs.json) and [reverse-order run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/reset-fixed-repeat.json) using the same instructions, replacing the labels `pre` and `post` with `post` and `reset` respectively. The before executable is the same `source-fixed-post` identified above. The after executable, `source-fixed-reset`, has SHA-256 `c3eca0e568794fa1c7ff534c48f350373525d30159e36f1fe1c35c5c31cb1a3c`. Its 381 direct Blood files came from `e5bf5b804f7c2824f3f3ef681fd0d182cdd372aa` and match the integrated `d4a91f524ecbce6107316d0a61d7d8a77ec2eb96` with the same exclusions, leaving out `bench/replay/inputs.blood` so the benchmark source matches the before build.
+Repeat the [first run](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/reset-fixed-pairs.json) and [reverse-order run](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/reset-fixed-repeat.json) using the same instructions, replacing the labels `pre` and `post` with `post` and `reset` respectively. The before executable is the same `source-fixed-post` identified above. The after executable, `source-fixed-reset`, has SHA-256 `c3eca0e568794fa1c7ff534c48f350373525d30159e36f1fe1c35c5c31cb1a3c`. Its 381 direct Blood files came from `e5bf5b804f7c2824f3f3ef681fd0d182cdd372aa` and match the integrated `d4a91f524ecbce6107316d0a61d7d8a77ec2eb96` with the same exclusions, leaving out `bench/replay/inputs.blood` so the benchmark source matches the before build.

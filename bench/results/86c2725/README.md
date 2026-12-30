@@ -17,7 +17,7 @@ switches the subscription set and resets the counters under the same
 lock that orders publication. The trade-off is a bounded scratch vector.
 Both approaches require a trusted application to retire the old reader.
 
-The following [paired run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/86c2725/paired.json) shows the final build's time per
+The following [paired run](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/86c2725/paired.json) shows the final build's time per
 switch and average allocations. The manual loop allocated zero bytes in
 all cases. Other inboxes stay live. Both paths include releasing the old
 inbox's share of each body.
@@ -38,7 +38,7 @@ for one measured thread, excluding broker setup and queue filling.
 
 ## Why reserve the whole backlog
 
-The [initial](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/86c2725/before.json) and [reserved](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/86c2725/reserved.json) checks recorded
+The [initial](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/86c2725/before.json) and [reserved](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/86c2725/reserved.json) checks recorded
 the same allocation totals as the paired run. At 32 queued messages the
 first version allocated 7,712 bytes across four allocations. The new
 version allocates 4,104 bytes once. The [test](../../../pkg/pubsub/handoff_tests.blood)

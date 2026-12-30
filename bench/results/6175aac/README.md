@@ -50,7 +50,7 @@ no comparable allocation change for known lengths. These counters sum
 heap bytes allocated within an iteration. They do not measure peak memory
 or the time spent in ordinary byte copies.
 
-We also repeated the [original burst cases](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/6175aac/bursts.json) for six rounds.
+We also repeated the [original burst cases](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/6175aac/bursts.json) for six rounds.
 A 48 KiB request without a declaration cost 220,068 → 153,925 → 154,005
 bytes. The two buffer growths added 80 bytes where there was already
 enough spare capacity. The 32-stream burst went from 736 to 640 allocations
@@ -77,13 +77,13 @@ byte-exact echoes and 1,368,576 writes (1,401,421,824 bytes).
 | Channels TLS | 1 | .112 → .111 | .527 → .527 | 42.40 → 42.75 | 4,053 → 4,045 | 6/12 |
 | Channels TLS | 32 | .141 → .153 | .542 → .618 | 2.80 → 2.83 | 75,140 → 74,992 | 5/12 |
 
-These [listener measurements](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/6175aac/shared.json) compare the original and
+These [listener measurements](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/6175aac/shared.json) compare the original and
 final builds. The earlier study also found greater cleartext CPU cost.
 The two TLS modes disagree on direction. The measured uploads all declare
 a length, so this comparison cannot establish the effect of the extra
 space reserved for unknown lengths.
 
-The [individual request workload](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/6175aac/bodies.json) completed 38,016 replies
+The [individual request workload](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/6175aac/bodies.json) completed 38,016 replies
 over eight pairs, with no entity bytes sent on refused requests. Median
 full upload time on Channels TLS fell from 1.141 to 1.078 ms, while on
 negotiated TLS it rose from 1.183 to 1.380 ms. CPU varied even for the
@@ -119,6 +119,6 @@ taskset -c 1 python3 bench/interleave.py "$BEFORE" "$AFTER" \
 ```
 
 The [verification script](verify.py) reads the four saved reports,
-including the [paced cases](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/6175aac/paced.json), and recomputes the summaries.
+including the [paced cases](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/6175aac/paced.json), and recomputes the summaries.
 The listener reports include the source commit IDs alongside the measured
 binary hashes and thread count.

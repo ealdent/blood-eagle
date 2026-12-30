@@ -1,6 +1,6 @@
 # Recovering HTTP/2 workers after stream cancellation
 
-[Raw data](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/48dc6de/linked.json) from one optimized Blood 0.0.25 binary, with
+[Raw data](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/48dc6de/linked.json) from one optimized Blood 0.0.25 binary, with
 and without [linked reads](../../../pkg/endpoint/LINKS.md). An independent
 Node 24 client checked **54,746 replies** under load. After each run it
 opened a new TLS connection to a fresh process and timed recovery from

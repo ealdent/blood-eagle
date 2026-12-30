@@ -4,7 +4,7 @@
 
 ## Presence profiles
 
-[Recorded samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/d3b2bba/profiles.json) in nanoseconds. The table gives the median of six per-run medians and the median of six per-run p95s, in microseconds. The final column counts listener thread CPU for the three operations together.
+[Recorded samples](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/d3b2bba/profiles.json) in nanoseconds. The table gives the median of six per-run medians and the median of six per-run p95s, in microseconds. The final column counts listener thread CPU for the three operations together.
 
 | Publisher configuration | WebSocket median / p95 | Long poll median / p95 | Health median / p95 | CPU µs |
 | --- | ---: | ---: | ---: | ---: |
@@ -19,7 +19,7 @@ These figures measure the time to serve unrelated clients. They exclude the cost
 
 ## Polling a second listener
 
-[Round summaries](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/d3b2bba/relay.json) for two listeners on loopback with an authenticated TLS peer link. The driver opens two new HTTP connections per sample. It checks the response to a heartbeat POST and the message returned by the next GET. Each listener pair is fresh for a configuration and round. After 25 warmup pairs the driver measures 750 pairs, including connection setup, Python parsing and both replies. Each row summarizes 4,500 checked pairs. The CPU columns count only time on the corresponding main threads, from Linux `/proc/PID/schedstat`.
+[Round summaries](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/d3b2bba/relay.json) for two listeners on loopback with an authenticated TLS peer link. The driver opens two new HTTP connections per sample. It checks the response to a heartbeat POST and the message returned by the next GET. Each listener pair is fresh for a configuration and round. After 25 warmup pairs the driver measures 750 pairs, including connection setup, Python parsing and both replies. Each row summarizes 4,500 checked pairs. The CPU columns count only time on the corresponding main threads, from Linux `/proc/PID/schedstat`.
 
 | Cluster build | Destination | Median µs | p95 µs | Owner CPU µs | Second listener CPU µs |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -33,7 +33,7 @@ These figures measure the time to serve unrelated clients. They exclude the cost
 
 When the owner receives the request directly, the other listener does almost no work. Forwarding buys the ability to use a different listener on every HTTP request. It adds a round trip through the owner for **each** request. Median pair latency rose from 741 to 1,089 µs in the updated build. The extra listener CPU is visible even on loopback. Prefer directing polls to the owner when possible.
 
-Earlier comparisons used the first implementation with [one runtime thread](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/d3b2bba/initial-one.json) and [two runtime threads](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/d3b2bba/initial-two.json). The respective owner and forwarded medians with routing on were 524 and 799 µs, then 631 and 1,062 µs. The original pre-routing median and the routing-disabled median were 514 and 604 µs on one thread, then 661 and 682 µs on two. The data leave open the size of the disabled cost. No sample measures a long-lived empty GET. The change to skip guards on parked remote readers needs a separate workload.
+Earlier comparisons used the first implementation with [one runtime thread](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/d3b2bba/initial-one.json) and [two runtime threads](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/d3b2bba/initial-two.json). The respective owner and forwarded medians with routing on were 524 and 799 µs, then 631 and 1,062 µs. The original pre-routing median and the routing-disabled median were 514 and 604 µs on one thread, then 661 and 682 µs on two. The data leave open the size of the disabled cost. No sample measures a long-lived empty GET. The change to skip guards on parked remote readers needs a separate workload.
 
 ## Reproduction
 

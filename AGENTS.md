@@ -12,6 +12,6 @@ When evidence changes a design decision, keep a short account of what we learned
 
 ## Benchmark data
 
-Write temporary runs under `build/`. Commit raw benchmark JSON, JSONL and run logs only to the independent `benchmarks` branch, under their original `bench/` paths. Use a separate worktree. Never merge the two branches or force-add ignored samples to `main`, even in an intermediate commit.
+Write temporary runs under `build/`. Commit raw benchmark JSON, JSONL and run logs only to [blood-eagle-benchmarks](https://github.com/ealdent/blood-eagle-benchmarks) under the matching `bench/` paths. Use a separate clone. Never add raw files to this repository, even on another branch or in an intermediate commit.
 
-Keep reports, HTML, derived tables, charts and code on `main`. Follow [the data guide](bench/raw.md) to publish raw files first and update `bench/raw-revision` on `main`. Link saved samples to the `benchmarks` branch on GitHub. For local analysis run `python3 bench/raw.py fetch` or add `--report-only` for the Phoenix comparison.
+Keep reports, HTML, derived tables, charts and code here. Follow [the data guide](bench/raw.md) to publish raw files first, then update `bench/raw-revision` and link samples to that exact archive commit. For local analysis run `python3 bench/raw.py fetch` or add `--report-only` for the Phoenix comparison.

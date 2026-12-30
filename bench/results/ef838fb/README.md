@@ -18,7 +18,7 @@ producer queue, peer traffic or application I/O are involved.
 
 ## One decoded input
 
-[Earlier](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/ef838fb/before.json) and [revised](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/ef838fb/after.json) results show allocations
+[Earlier](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/ef838fb/before.json) and [revised](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/ef838fb/after.json) results show allocations
 and cumulative heap bytes per iteration, then median and p95 microseconds
 from 11 samples. Fixtures build inputs and join channels before the loop.
 They verify the exact delivery counts on each iteration. Heap bytes

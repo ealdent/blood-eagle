@@ -20,14 +20,14 @@ enforce the two budgets.
 
 | Run | Admission only, median ns | With occupancy, median ns |
 | --- | ---: | ---: |
-| [All Vitals operations](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/2551ddd/all.json) | 137.68 | 154.02 |
-| [1](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/2551ddd/collect-1.json) | 929.69 | 631.66 |
-| [2](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/2551ddd/collect-2.json) | 2,090.89 | 1,466.67 |
-| [3](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/2551ddd/collect-3.json) | 2,244.60 | 227.89 |
-| [4](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/2551ddd/collect-4.json) | 1,984.22 | 1,924.78 |
-| [5](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/2551ddd/collect-5.json) | 200.39 | 3,544.91 |
-| [6](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/2551ddd/collect-6.json) | 3,951.33 | 2,438.69 |
-| [7](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/2551ddd/collect-7.json) | 2,296.56 | 2,380.32 |
+| [All Vitals operations](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/2551ddd/all.json) | 137.68 | 154.02 |
+| [1](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/2551ddd/collect-1.json) | 929.69 | 631.66 |
+| [2](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/2551ddd/collect-2.json) | 2,090.89 | 1,466.67 |
+| [3](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/2551ddd/collect-3.json) | 2,244.60 | 227.89 |
+| [4](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/2551ddd/collect-4.json) | 1,984.22 | 1,924.78 |
+| [5](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/2551ddd/collect-5.json) | 200.39 | 3,544.91 |
+| [6](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/2551ddd/collect-6.json) | 3,951.33 | 2,438.69 |
+| [7](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/2551ddd/collect-7.json) | 2,296.56 | 2,380.32 |
 
 Concurrent builds on this shared host dominated elapsed time. We cannot
 estimate the added time from these runs. Use [the listener check](../../../tests/monitor/occupancy.py)

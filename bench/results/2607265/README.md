@@ -6,7 +6,7 @@ An initial run stopped on a 504 for a delayed lookup. The timeout was 200 ms for
 
 ## Eight workers and 32 admission slots
 
-[Medians of five interleaved rounds](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/2607265/variants.json), 1,050,559 responses. Each pair shows the standard pool followed by compact. The isolation test assigns four connections to book 42 with a 10 ms lookup and four to book 7 with no wait. The p95 column uses **only the fast path** on that row. Requests/s and server CPU include both paths. Clients check the previous response before sending the next request.
+[Medians of five interleaved rounds](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/2607265/variants.json), 1,050,559 responses. Each pair shows the standard pool followed by compact. The isolation test assigns four connections to book 42 with a 10 ms lookup and four to book 7 with no wait. The p95 column uses **only the fast path** on that row. Requests/s and server CPU include both paths. Clients check the previous response before sending the next request.
 
 | Workload | Connections | Requests/s | p95 ms | Server CPU µs/reply |
 | --- | ---: | ---: | ---: | ---: |
@@ -20,7 +20,7 @@ There was substantial run-to-run variation. Even the health route, which skips t
 
 ## Changing the number of workers
 
-[Three rounds](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/2607265/workers.json), 456,824 checked responses, eight connections requesting cheap JSON. The eight-worker point repeats the earlier configuration with shorter samples, and the ranking flips. A single worker had the best median throughput for this short operation. A worker tied up in a slow operation cannot serve another request, so that result is a poor sizing rule for applications with blocking I/O.
+[Three rounds](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/2607265/workers.json), 456,824 checked responses, eight connections requesting cheap JSON. The eight-worker point repeats the earlier configuration with shorter samples, and the ranking flips. A single worker had the best median throughput for this short operation. A worker tied up in a slow operation cannot serve another request, so that result is a poor sizing rule for applications with blocking I/O.
 
 | Workers | Pool requests/s | Compact requests/s | Pool p95 ms | Compact p95 ms |
 | ---: | ---: | ---: | ---: | ---: |

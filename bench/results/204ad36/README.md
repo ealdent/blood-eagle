@@ -25,7 +25,7 @@ Memory measures growth from readiness to the warmed group across the
 whole process. The two KiB difference is close to the resolution of
 the measurement. No timer expired in the active runs. Server CPU is
 the main thread's scheduler time only. Round trips include the client.
-The [individual passes](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/204ad36/controls.json) vary considerably. For example,
+The [individual passes](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/204ad36/controls.json) vary considerably. For example,
 the new default's heartbeat p95 ranged from 39 to 153 µs. These runs
 suggest similar typical costs, with insufficient evidence of a speedup
 or a stable tail difference.

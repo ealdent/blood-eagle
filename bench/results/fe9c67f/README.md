@@ -42,6 +42,6 @@ BLOOD_THREADS=2 BLOOD_RT_LOCKDEP=strict taskset -c 3 blood bench bench/layers/vi
   --frozen --samples 31 --warmup-ms 20 --min-ms 85 --json >run1.json
 ```
 
-[Run 1](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/fe9c67f/run1.json) · [Run 2](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/fe9c67f/run2.json) · [Run 3](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/fe9c67f/run3.json) · [Run 4](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/fe9c67f/run4.json) · [Run 5](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/fe9c67f/run5.json).
+[Run 1](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/fe9c67f/run1.json) · [Run 2](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/fe9c67f/run2.json) · [Run 3](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/fe9c67f/run3.json) · [Run 4](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/fe9c67f/run4.json) · [Run 5](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/fe9c67f/run5.json).
 Each table cell uses the medians in the corresponding `complete_` cases.
 The `accept_` and `refuse_` cases independently exercise worker admission.

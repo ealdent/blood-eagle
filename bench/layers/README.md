@@ -70,7 +70,7 @@ grow the buffer as needed.
 | Forwarded URL | 5 → 2 | 336 → 136 |
 
 The forwarded URL retains the child's separate checked buffer. See the
-[original](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/layers/results/links-before.json) and [combined](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/layers/results/links-after.json)
+[original](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/layers/results/links-before.json) and [combined](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/layers/results/links-after.json)
 samples. Both used the two route benchmark files in an isolated package.
 Other builds shared the machine. The elapsed measurements varied widely
 and do not establish a latency improvement.

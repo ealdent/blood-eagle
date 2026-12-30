@@ -40,7 +40,7 @@ the median across runs. Elapsed median and nearest-rank p95 pool all
 64 requests. Timing starts before the HTTP write and ends after reading
 the acknowledgement and all admitted updates.
 
-Results from the [repeat recording](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/4d8c207/repeat.json)
+Results from the [repeat recording](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/4d8c207/repeat.json)
 
 | Body | Readers | Baseline CPU | Revised CPU | Baseline median / p95 | Revised median / p95 |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -55,7 +55,7 @@ Results from the [repeat recording](https://github.com/ealdent/blood-eagle/blob/
 
 The per-run CPU means for the 64-reader array ranged from
 48.71–61.42 ms initially and 1.99–3.58 ms after the change.
-The [initial recording](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/4d8c207/initial.json) gave CPU medians of
+The [initial recording](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/4d8c207/initial.json) gave CPU medians of
 51.52 and 2.26 ms for the same case.
 
 ## Limits of this experiment

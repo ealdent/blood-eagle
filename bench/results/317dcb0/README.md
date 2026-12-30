@@ -33,7 +33,7 @@ trip. The difference cannot be attributed to the timer heap alone.
 The Linux run pinned the server and client to CPU 1, which showed
 6 steal ticks out of 104. The shared control group
 reported throttling in 11 of 11 periods.
-Use [the raw samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/317dcb0/updates.json) to check the range on this host.
+Use [the raw samples](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/317dcb0/updates.json) to check the range on this host.
 
 ## Reproduce
 

@@ -2,14 +2,14 @@
 
 The [previous run](../6175aac/) found a cleartext CPU penalty during
 concurrent uploads despite better memory use for bodies of unknown length.
-The [isolated repeat](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/e820a23/controlled.json) measured 2.161 → 1.888 µs of listener
+The [isolated repeat](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/e820a23/controlled.json) measured 2.161 → 1.888 µs of listener
 time per 1 KiB write at 32 streams. The cleartext listener did less work
 in eight of ten paired rounds. The median rate changed by less than 1%.
 Median sibling health latency went from 0.107 to 0.111 ms.
 
 The improvement is specific to concurrent uploads. In the same run a
 single upload over negotiated TLS went from 4,174 to 3,831 writes/s.
-The [overlapping run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/e820a23/balanced.json) showed a slowdown on that path too.
+The [overlapping run](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/e820a23/balanced.json) showed a slowdown on that path too.
 No one-stream case shows consistent progress across both runs.
 
 ## Changes under test

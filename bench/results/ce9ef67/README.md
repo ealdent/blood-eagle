@@ -1,7 +1,7 @@
 # Outgoing rules for 32 readers
 
 A channel can now count accepted messages independently for each reader.
-In a [six-round run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/ce9ef67/paired.json), the new summary rule took **391 µs**
+In a [six-round run](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/ce9ef67/paired.json), the new summary rule took **391 µs**
 at the median to acknowledge a message and deliver all 32 counts.
 Unchanged rules had overlapping round medians across releases. The
 shared host was heavily throttled, so these runs cannot establish a
@@ -44,9 +44,9 @@ also include driver CPU, binary hashes and host CPU counters. Shared
 cgroup throttling appeared in 115 of 116 recorded periods across the
 timed runs. The driver and owner shared one core.
 
-The [pilot](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/ce9ef67/pilot.json) used four rounds of 200 samples. Its current
+The [pilot](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/ce9ef67/pilot.json) used four rounds of 200 samples. Its current
 private-rule round medians ranged from 222 to 402 µs. A
-[longer check](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/ce9ef67/longer.json) used the same six rounds of 512 as the
+[longer check](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/ce9ef67/longer.json) used the same six rounds of 512 as the
 final run. Normal-rule medians were 346.5 and 346.7 µs and private-rule
 medians were 380.3 and 380.7 µs. These first two comparisons used the
 example before its small result type derived `Copy`. The paired file

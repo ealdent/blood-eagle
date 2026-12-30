@@ -24,7 +24,7 @@ containing an index and either 16 or 8,192 text bytes. The callback
 returns this data under a `query` key. The driver checks all response
 bodies, queue counts, cancellations and final heartbeats on both sockets.
 
-The [recording](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/14ae76c/calls.json) starts with four ordering checks outside
+The [recording](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/14ae76c/calls.json) starts with four ordering checks outside
 the timed runs. The producer waits until the worker reports one active
 update before asking the channel for its state. Both baseline queries returned
 the old state with one change pending. Both revised queries included
@@ -99,7 +99,7 @@ microseconds per request.
 | Decoded, 4,096 numbers | 313.90 / 3,786.38 | 326.71 / 3,425.63 | 727.50 | 615.43 |
 | Compact, 4,096 numbers | 613.80 / 5,629.47 | 568.99 / 4,163.66 | 1,021.85 | 934.40 |
 
-[Before 1](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/14ae76c/before1.json) · [After 1](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/14ae76c/after1.json) · [After 2](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/14ae76c/after2.json) · [Before 2](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/14ae76c/before2.json)
+[Before 1](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/14ae76c/before1.json) · [After 1](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/14ae76c/after1.json) · [After 2](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/14ae76c/after2.json) · [Before 2](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/14ae76c/before2.json)
 
 The [resident memory check](../../../tests/chat/worker_memory.py)
 holds one worker and queues 48 frames of 24,077 bytes behind it.
@@ -109,7 +109,7 @@ of decoded and compact inputs. Values show the range of increases in
 process resident memory, in MiB, between the running head alone and the
 occupied queue.
 
-| Event inputs | [Previous](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/14ae76c/memory-before.json) | [Revised](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/14ae76c/memory-after.json) |
+| Event inputs | [Previous](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/14ae76c/memory-before.json) | [Revised](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/14ae76c/memory-after.json) |
 | --- | ---: | ---: |
 | Decoded | 34.18–35.27 | 33.87–34.05 |
 | Compact | 3.20–3.31 | 3.23–3.28 |

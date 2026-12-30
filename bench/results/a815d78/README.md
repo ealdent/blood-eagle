@@ -8,7 +8,7 @@ timing and reads the cursor as text. It excludes routing, SQL and rendering.
 
 Each cell reports allocations and heap bytes per iteration.
 
-| Operation | [Original](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/a815d78/before.json) | [Scalar selection](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/a815d78/unreserved.json) | [With bounded reservation](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/a815d78/after.json) |
+| Operation | [Original](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/a815d78/before.json) | [Scalar selection](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/a815d78/unreserved.json) | [With bounded reservation](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/a815d78/after.json) |
 | --- | ---: | ---: | ---: |
 | Select the format | 3 / 696 | 1 / 104 | 1 / 104 |
 | Select the format then decode the query again for pagination | 6 / 1,392 | 4 / 800 | 3 / 600 |

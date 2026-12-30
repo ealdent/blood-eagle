@@ -34,6 +34,14 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def sample_url(path):
+    """Link published tables and report downloads to the same archived run."""
+    revision = (ROOT / "bench/raw-revision").read_text().strip()
+    require(re.fullmatch("[0-9a-f]{40}", revision), "Invalid benchmark data revision")
+    kind = "tree" if path == STUDY else "blob"
+    return f"https://github.com/ealdent/blood-eagle-benchmarks/{kind}/{revision}/{path.relative_to(ROOT)}"
+
+
 def check_manifest(path, meta):
     cpus = [cpu for group in meta["cpus"].values() for cpu in group]
     require(cpus and len(cpus) == len(set(cpus)), f"{path.name}: overlapping CPU sets")
@@ -148,11 +156,10 @@ def main(refresh=False):
 
     # Wait until all analyzers succeed before replacing any tracked files.
     for output, content in summaries.items():
-        # Local analyzers link to neighboring files. Published tables link across branches.
+        # Keep local analyzer output portable. Only published tables link to the archive.
         if output.suffix == ".md":
-            prefix = "https://github.com/ealdent/blood-eagle/blob/benchmarks/"
             content = re.sub(r"\]\(([\w.-]+\.jsonl?)\)",
-                             lambda m: f"]({prefix}{output.parent.relative_to(ROOT)}/{m[1]})", content)
+                             lambda m: f"]({sample_url(output.parent / m[1])})", content)
         if refresh:
             output.write_text(content, encoding="utf-8")
             print(f"Generated {output.relative_to(DATA)}")

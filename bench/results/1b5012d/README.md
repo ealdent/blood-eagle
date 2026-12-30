@@ -6,7 +6,7 @@ Source at 1b5012d, [executable checksums](sha256.txt), [Blood 0.0.24](https://gi
 
 ## How much parallel HTTP work helps
 
-The [client](../../traffic.py) checked 6,182,617 measured responses across [96 runs](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/1b5012d/many.json) and [16 delayed runs](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/1b5012d/slow.json). It cycled the order forward and backward over four rounds. Each cell below is a median of four per-run values, except the range of rates. Each run reused connections for 200 ms of warmup and 1,150 ms of measurement. The final response on each connection counts toward elapsed time. All configurations used eight workers and 32 total permits.
+The [client](../../traffic.py) checked 6,182,617 measured responses across [96 runs](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/1b5012d/many.json) and [16 delayed runs](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/1b5012d/slow.json). It cycled the order forward and backward over four rounds. Each cell below is a median of four per-run values, except the range of rates. Each run reused connections for 200 ms of warmup and 1,150 ms of measurement. The final response on each connection counts toward elapsed time. All configurations used eight workers and 32 total permits.
 
 - `serve` uses the standard worker pool. `compact` uses the [optional dispatch package](../../../pkg/endpoint/dispatch/). Multiple compact listeners share one worker queue. The kernel chooses a listener once per connection.
 - `json` mixes book lookups, missing books and bad IDs. `health` runs inline. `slow` waits 10 ms on every request.
@@ -49,7 +49,7 @@ Sixteen delayed clients can occupy all eight workers. Adding reactors left the f
 
 ## Backpressure on a file transfer
 
-The [file client](../../../tests/assets/file_bench.py) compared a regular buffered asset and a [bounded file reader](../../../pkg/streams/files/) returning chunked output for the same bytes. Each run started a new process. The [four rounds](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/1b5012d/files.json) alternated delivery order. A transfer uses a fresh connection and verifies the response bytes. In the stalled cases two readers took one byte each and stopped. The timed route was then an unrelated small download. The memory sample there was taken while the readers were stalled, before those small downloads.
+The [file client](../../../tests/assets/file_bench.py) compared a regular buffered asset and a [bounded file reader](../../../pkg/streams/files/) returning chunked output for the same bytes. Each run started a new process. The [four rounds](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/1b5012d/files.json) alternated delivery order. A transfer uses a fresh connection and verifies the response bytes. In the stalled cases two readers took one byte each and stopped. The timed route was then an unrelated small download. The memory sample there was taken while the readers were stalled, before those small downloads.
 
 | Size |Stalled readers | Delivery | Median ms | p95 ms | Peak increase KiB |
 | --- | ---: | --- | ---: | ---: | ---: |
@@ -64,7 +64,7 @@ Times are medians of four per-run statistics with 15 timed requests each. The pe
 
 ## PubSub deliveries to application tasks
 
-Each [trial](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/1b5012d/subscriptions.jsonl) sent 32 warmups then 300 authenticated HTTP publications to a local [socket owner](../../../pkg/channels/publisher/). A WebSocket client verified every payload. The [driver](../../../tests/cluster/publisher.py) also drained and verified the indicated number of independent task inboxes outside the timed interval every 32 messages. The two intervals share the same start. Payload bytes below count the variable text field only.
+Each [trial](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/1b5012d/subscriptions.jsonl) sent 32 warmups then 300 authenticated HTTP publications to a local [socket owner](../../../pkg/channels/publisher/). A WebSocket client verified every payload. The [driver](../../../tests/cluster/publisher.py) also drained and verified the indicated number of independent task inboxes outside the timed interval every 32 messages. The two intervals share the same start. Payload bytes below count the variable text field only.
 
 | Text bytes | Task inboxes | HTTP 202 median µs | Socket median µs | Socket p95 µs |
 | ---: | ---: | ---: | ---: | ---: |
@@ -75,7 +75,7 @@ Each [trial](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/result
 | 1024 | 1 | 181.2 | 197.4 | 564.5 |
 | 1024 | 2 | 122.1 | 132.2 | 299.9 |
 
-The trials ran in a fixed order. Later ones were faster even with extra receivers. That confounds the cost of adding receivers. The useful result here is the verified delivery at each fanout. The [timer check](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/1b5012d/timers.jsonl) separately ran 175 five-millisecond notifications with zero and 128 other timers parked. Median time beyond the requested delay was 444 and 359 µs respectively. Both intervals include local HTTP and socket transport.
+The trials ran in a fixed order. Later ones were faster even with extra receivers. That confounds the cost of adding receivers. The useful result here is the verified delivery at each fanout. The [timer check](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/1b5012d/timers.jsonl) separately ran 175 five-millisecond notifications with zero and 128 other timers parked. Median time beyond the requested delay was 444 and 359 µs respectively. Both intervals include local HTTP and socket transport.
 
 ## Reproduce
 

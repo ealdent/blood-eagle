@@ -13,7 +13,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from artwork import artwork
 from preview import preview
-from verify_data import check_manifest, require_samples
+from verify_data import check_manifest, require_samples, sample_url
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -122,14 +122,8 @@ def download(name, payload, title):
 
 
 def downloads():
-    revision = (ROOT / "bench/raw-revision").read_text().strip()
-    if not re.fullmatch("[0-9a-f]{40}", revision):
-        raise ValueError("Invalid benchmark data revision")
-
     def samples(path, title):
-        kind = "tree" if path == STUDY else "blob"
-        url = f"https://github.com/ealdent/blood-eagle/{kind}/{revision}/{path.relative_to(ROOT)}"
-        return f'<a href="{url}" target="_blank" rel="noopener">{title}<small>GitHub ↗</small></a>'
+        return f'<a href="{sample_url(path)}" target="_blank" rel="noopener">{title}<small>GitHub ↗</small></a>'
 
     def file(path, title):
         prefix = {PG: "postgres-", STUDY: "contention-"}.get(path.parent, "")

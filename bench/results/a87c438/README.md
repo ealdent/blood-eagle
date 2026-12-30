@@ -16,7 +16,7 @@ The test waits for a full drain between publications.
 | Rotating | 2 | 1, 1, 1, 1, 1, 1, 1, 1 | 8 | 56 |
 
 Each accepted callback slept for 120 ms to keep its slot through all
-four pages. The [recorded outcomes](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/a87c438/inbox-rotation.json) show a peak
+four pages. The [recorded outcomes](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/a87c438/inbox-rotation.json) show a peak
 of one accepted job and 49,201 input bytes on all four runs. The test
 reads each private refresh counter, then a heartbeat to delimit the
 reader's output.
@@ -40,7 +40,7 @@ and membership checks. They exclude transport and worker scheduling.
 | Membership | 8.31 | 7.97–17.34 | 0 | 0 |
 | Rotating | 8.71 | 7.96–10.29 | 0 | 0 |
 
-The [native samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/a87c438/owner.json) overlap substantially. Other builds
+The [native samples](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/a87c438/owner.json) overlap substantially. Other builds
 shared the host, so the median difference does not establish a stable
 cost. The warmed allocation result omits initial setup. Rotation can
 retain one map key and position per active multi-member private group.

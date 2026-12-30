@@ -37,9 +37,9 @@ columns are medians across runs of each run's median or p95.
 | 1,023 | 140.29 / 70.09 | 7/8 | 400.47 / 233.82 | 7.23 / 4.24 |
 
 The driver and server shared CPUs 3 and 4 on a host also running
-compilers. The tail includes scheduling delay. [Raw optimized runs](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/a9f8ba0/sessions-release.json)
+compilers. The tail includes scheduling delay. [Raw optimized runs](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/a9f8ba0/sessions-release.json)
 include all elapsed times and executable digests. A separate earlier
-[development run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/a9f8ba0/sessions-dev.json) used six pairs with a different
+[development run](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/a9f8ba0/sessions-dev.json) used six pairs with a different
 schedule, alternating executables across whole size sweeps. At 1,023
 idle sessions median main-thread CPU fell from 464 to 287 µs while
 median wall time increased from 2.18 to 2.98 ms. Keep these builds

@@ -40,7 +40,7 @@ allocations for the shared name.
 ## Reproduce
 
 Blood 0.0.25, store vintage `e480e909`, at `ef75c8e28a9d6a84aacf0964db6175ab112bd681`.
-Use [the raw comparison](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/ef75c8e/topics.json) or build and rerun on Linux.
+Use [the raw comparison](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/ef75c8e/topics.json) or build and rerun on Linux.
 
 ```sh
 export BLOOD_THREADS=2 BLOOD_RT_LOCKDEP=strict

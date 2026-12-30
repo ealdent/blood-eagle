@@ -23,7 +23,7 @@ byte. The final two cases use a borrowed publication, bypassing feed
 capture. All task inboxes and subscriptions already exist when timing
 starts. The measurements include the initial copy into the feed.
 
-[Earlier](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/5b8de0a/before.json) and [revised](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/5b8de0a/after.json) allocation columns show
+[Earlier](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/5b8de0a/before.json) and [revised](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/5b8de0a/after.json) allocation columns show
 mean allocation count and heap bytes per iteration. Timings are median
 and p95 microseconds per iteration over 11 Blood samples.
 

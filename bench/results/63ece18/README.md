@@ -5,7 +5,7 @@ from **73.10 MiB to 8.16 MiB** across 128 rooms. The cost falls on
 one departure per room. The transition from 33 devices to 32 took
 **2.184 µs before compaction and 45.832 µs with it** at the median.
 
-Compaction change · Parent · [Release samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/63ece18/full.json) · [Executable hashes and host counters](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/63ece18/runs.txt)
+Compaction change · Parent · [Release samples](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/63ece18/full.json) · [Executable hashes and host counters](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/63ece18/runs.txt)
 
 ## What stayed live
 
@@ -96,7 +96,7 @@ All 81 native PubSub and Presence tests passed at the measured revision.
 
 ## Earlier runs
 
-The [original samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/63ece18/recovered.json) and the [repeat](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/63ece18/replay.json)
+The [original samples](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/63ece18/recovered.json) and the [repeat](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/63ece18/replay.json)
 each used three alternating pairs of the same two release binaries.
 Those binaries used a smaller entry point that called the fixture
 directly. Their workspaces contained only PubSub, Presence and the

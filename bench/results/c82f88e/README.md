@@ -6,7 +6,7 @@ Source · [Load driver](../../../tests/http2/load.mjs) · [Streaming policy](../
 
 ## Pull and event streams
 
-The [75 trials](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/c82f88e/streams.json) returned 1,099,928 checked application responses and 2,730 separately verified 1 MiB downloads. Each row is the median of five trials. All rates use measured time including the last completion. Ranges cover the minimum and maximum fast rate. CPU includes other activity in the server process, divided by the number of ordinary application replies. The download and heartbeat columns measure separate traffic excluded from that denominator.
+The [75 trials](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/c82f88e/streams.json) returned 1,099,928 checked application responses and 2,730 separately verified 1 MiB downloads. Each row is the median of five trials. All rates use measured time including the last completion. Ranges cover the minimum and maximum fast rate. CPU includes other activity in the server process, divided by the number of ordinary application replies. The download and heartbeat columns measure separate traffic excluded from that denominator.
 
 - `h2` runs the regular HTTP/2 listener. `streams` also registers the [streaming exchange](../../../examples/multiplex/reports.blood) with no active streams.
 - `stalled` starts four 8 MiB downloads and pauses reads on each after headers. The driver checks all are still open at the end and cancels them.
@@ -33,7 +33,7 @@ The [75 trials](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/res
 
 ## Negotiation and simultaneous long polling
 
-The [48 trials](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/c82f88e/channels.json) returned 725,159 checked application responses and 47,794 separately checked heartbeat pairs. Each row is the median of four trials. `negotiate` allows HTTP/1.1 or HTTP/2 on a TLS port. `channels` also serves WebSocket and long-poll routes. All measured requests use HTTP/2. The `heartbeat` variant adds a loop of paired long-poll GET and POST requests carrying Phoenix V2 heartbeats. This deliberately saturated loop is much busier than an ordinary idle client.
+The [48 trials](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/c82f88e/channels.json) returned 725,159 checked application responses and 47,794 separately checked heartbeat pairs. Each row is the median of four trials. `negotiate` allows HTTP/1.1 or HTTP/2 on a TLS port. `channels` also serves WebSocket and long-poll routes. All measured requests use HTTP/2. The `heartbeat` variant adds a loop of paired long-poll GET and POST requests carrying Phoenix V2 heartbeats. This deliberately saturated loop is much busier than an ordinary idle client.
 
 During lookup, enabling channels alone produced p95 of 0.342 ms. Running 3,723 heartbeat pairs/s raised lookup p95 to 0.493 ms. Median trial p95 for the pair was 0.453 ms. In the mixed case the 20 ms route still completed 47.5 replies/s. A single latency number for all paths would hide which work slowed down.
 

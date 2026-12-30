@@ -47,7 +47,7 @@ separate medians in the opposite direction to the paired result.
 - **Server CPU** includes startup, all requests, tracing and shutdown.
   The changes here vary in both directions.
 
-Raw pairs in table order are [worker → 32](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/679fc71/worker-32.json), [worker → 8](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/679fc71/worker-8.json), [worker → 4](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/679fc71/worker-4.json), [32 → 8](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/679fc71/32-8.json), [8 → 4](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/679fc71/8-4.json).
+Raw pairs in table order are [worker → 32](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/679fc71/worker-32.json), [worker → 8](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/679fc71/worker-8.json), [worker → 4](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/679fc71/worker-4.json), [32 → 8](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/679fc71/32-8.json), [8 → 4](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/679fc71/8-4.json).
 
 ### Earlier trial on two shared CPUs
 
@@ -61,7 +61,7 @@ An earlier 400 ms attempt failed the setup deadline and yielded no sample.
 | worker → 32 | serve | 276.019 → 9.338 | -260.801 | 12/12 | 4.926 → 5.192 | -0.360 | 6/12 | -15.071 | 67.122 → 36.585 |
 | worker → 32 | linked | 114.543 → 18.542 | -83.648 | 10/12 | 3.963 → 13.350 | +7.130 | 5/12 | +21.391 | 42.922 → 46.350 |
 
-Raw pairs for the shared run [worker → 32](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/679fc71/worker-32-shared.json).
+Raw pairs for the shared run [worker → 32](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/679fc71/worker-32-shared.json).
 
 ## Reproduce
 

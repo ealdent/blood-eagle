@@ -8,16 +8,16 @@ All timings are per group of three files on a shared host with concurrent builds
 
 | Input | Blood benchmark | Allocations | Heap bytes | Buffer copies | Median µs | p95 µs |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| [Before](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/selection-before.json) | `replay.bench_selection_three` | 12 | 1,392 | 0 | 1.07 | 1.72 |
-| [Initial](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/selection-initial.json) | `replay.bench_selection_three` | 12 | 1,448 | 0 | 7.53 | 11.79 |
-| [Initial](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/selection-initial.json) | `replay.bench_selection_validated` | 12 | 1,448 | 0 | 4.16 | 190.52 |
-| [Initial](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/selection-initial.json) | `replay.bench_selection_declined` | 12 | 1,448 | 0 | 6.28 | 14.77 |
-| [Final](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/selection-final.json) | `replay.bench_selection_three` | 12 | 1,392 | 0 | 3.12 | 4.34 |
-| [Final](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/selection-final.json) | `replay.bench_selection_validated` | 12 | 1,392 | 0 | 3.06 | 4.03 |
-| [Final](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/selection-final.json) | `replay.bench_selection_declined` | 12 | 1,392 | 0 | 3.72 | 10.51 |
-| [Fast](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/selection-fast.json) | `replay.bench_selection_three` | 12 | 1,392 | 0 | 1.41 | 1.47 |
-| [Fast](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/selection-fast.json) | `replay.bench_selection_validated` | 12 | 1,392 | 0 | 1.77 | 2.30 |
-| [Fast](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/selection-fast.json) | `replay.bench_selection_declined` | 12 | 1,392 | 0 | 1.64 | 2.40 |
+| [Before](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/selection-before.json) | `replay.bench_selection_three` | 12 | 1,392 | 0 | 1.07 | 1.72 |
+| [Initial](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/selection-initial.json) | `replay.bench_selection_three` | 12 | 1,448 | 0 | 7.53 | 11.79 |
+| [Initial](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/selection-initial.json) | `replay.bench_selection_validated` | 12 | 1,448 | 0 | 4.16 | 190.52 |
+| [Initial](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/selection-initial.json) | `replay.bench_selection_declined` | 12 | 1,448 | 0 | 6.28 | 14.77 |
+| [Final](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/selection-final.json) | `replay.bench_selection_three` | 12 | 1,392 | 0 | 3.12 | 4.34 |
+| [Final](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/selection-final.json) | `replay.bench_selection_validated` | 12 | 1,392 | 0 | 3.06 | 4.03 |
+| [Final](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/selection-final.json) | `replay.bench_selection_declined` | 12 | 1,392 | 0 | 3.72 | 10.51 |
+| [Fast](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/selection-fast.json) | `replay.bench_selection_three` | 12 | 1,392 | 0 | 1.41 | 1.47 |
+| [Fast](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/selection-fast.json) | `replay.bench_selection_validated` | 12 | 1,392 | 0 | 1.77 | 2.30 |
+| [Fast](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/selection-fast.json) | `replay.bench_selection_declined` | 12 | 1,392 | 0 | 1.64 | 2.40 |
 
 The first implementation kept an extra index for each entry, even if the application supplied no validator. In this fixture the index added 56 heap bytes to every batch. The final implementation uses the position already recorded by the [duplicate check](../../pkg/pulse/phoenix/file_set.blood). Every entry appears once in browser order, and no removal occurs until validation ends. This recovers the 56 bytes while keeping the correct metadata when [earlier entries are repeated](../../pkg/pulse/phoenix/file_validation_tests.blood). With and without the fast path, all three cases use 12 allocations, 1,392 heap bytes and zero buffer copies. Application policy code can allocate independently.
 
@@ -48,7 +48,7 @@ taskset -c 0 nice -n 8 blood bench bench/replay --frozen -k selection --samples 
 
 In the initial adaptive run the validated path appeared faster at the median than selecting files with the default policy. The compiler was sharing the host with other builds. To compare the ordinary path under similar conditions, we ran `replay.bench_selection_three` in a separate release executable per revision. Each process performs four warm-up batches and seventeen recorded batches of 4,096 iterations. Each round runs three binaries sequentially on CPU 0. All six possible orders run twice.
 
-The [first comparison](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/selection-pairs.json) includes `before`, `initial` and `final`. We retained those labels for reproducibility. The [follow-up](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/selection-default.json) includes `before`, `final` and `fast`. Both runs reused the same `before` and `final` executables. Each timing is the median of the twelve process medians in µs. The ratio is the median of the time relative to `before` within the same round.
+The [first comparison](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/selection-pairs.json) includes `before`, `initial` and `final`. We retained those labels for reproducibility. The [follow-up](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/selection-default.json) includes `before`, `final` and `fast`. Both runs reused the same `before` and `final` executables. Each timing is the median of the twelve process medians in µs. The ratio is the median of the time relative to `before` within the same round.
 
 | Input | First µs | First ratio | Follow-up µs | Follow-up ratio |
 | --- | ---: | ---: | ---: | ---: |

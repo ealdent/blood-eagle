@@ -16,7 +16,7 @@ For the cost of validating and borrowing the current stream row ID, see [the fix
 
 The [fixture](stream.blood) mounts a paged weather list and applies two decoded edits to its third row. It changes the reading to **Clear**, then **Sunny**. It reads the current component ID and checks the final length and reading. Only the two edits and ID lookup run inside the timed loop. Rendering, JSON decoding, transport, scrolling and final assertions are outside the loop.
 
-Each cell shows [before](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/before.json) → [after](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/after.json) per pair of edits. The new path includes viewport metadata. Heap bytes include temporary allocations. Times are medians on a shared host with concurrent builds. Use the allocation counts to compare these native test costs. Neither run measures server latency or a browser.
+Each cell shows [before](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/before.json) → [after](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/after.json) per pair of edits. The new path includes viewport metadata. Heap bytes include temporary allocations. Times are medians on a shared host with concurrent builds. Use the allocation counts to compare these native test costs. Neither run measures server latency or a browser.
 
 | Rows | Blood benchmark | Allocations | Heap bytes | Buffer copies | Median µs |
 | ---: | --- | ---: | ---: | ---: | ---: |

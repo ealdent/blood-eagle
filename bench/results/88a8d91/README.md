@@ -76,9 +76,9 @@ python3 bench/disconnect.py --check build/disconnect.json
 ```
 
 From the repository root, run `python3 bench/raw.py fetch`, then
-`python3 bench/results/88a8d91/summarize.py` to validate the archived [disconnect](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/88a8d91/disconnect.json),
-[traffic](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/88a8d91/traffic.json) and [allocation](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/88a8d91/allocations.json) samples.
-The earlier [disconnect](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/88a8d91/busy-disconnect.json) and [traffic](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/88a8d91/busy-traffic.json)
+`python3 bench/results/88a8d91/summarize.py` to validate the archived [disconnect](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/88a8d91/disconnect.json),
+[traffic](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/88a8d91/traffic.json) and [allocation](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/88a8d91/allocations.json) samples.
+The earlier [disconnect](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/88a8d91/busy-disconnect.json) and [traffic](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/88a8d91/busy-traffic.json)
 trials ran while compilers shared the benchmark CPUs. Their metadata
 identifies the pre-commit tree. The executable digest matches the clean
 run. Under that load the corresponding reset and close medians were

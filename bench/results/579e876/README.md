@@ -123,7 +123,7 @@ reads the clock much less often.
 
 The [driver](../../../tests/cluster/room_window.py) alternated the two
 binaries, each with two runtime threads and strict lock checking, on
-logical CPU 1 of a shared Linux host. [Counters and binary hashes](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/579e876/counters.json)
+logical CPU 1 of a shared Linux host. [Counters and binary hashes](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/579e876/counters.json)
 record the host and each group. Timings include scheduling delays.
 Across the measured runs the group was throttled in 2 of
 445 periods and CPU 1 recorded 1,499 steal ticks out of
@@ -179,7 +179,7 @@ measure_quiet_rooms room-quiet-4096-0-0 --rounds 3 --peak 4096
 python3 bench/results/579e876/summarize.py "$dir"/*.json
 ```
 
-The [measurements](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/579e876/measurements.json) retain process totals, per-room
+The [measurements](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/579e876/measurements.json) retain process totals, per-room
 maximum distributions and the p50, p95 and highest value of each
 counter at every survivor count from 80 through 16. The driver writes
 all individual observations. [summarize.py](summarize.py) verifies the

@@ -8,7 +8,7 @@ These tests used the same Linux x86-64 host as the [previous run](../1b5012d/). 
 
 ## A queue per book
 
-The [client](../../traffic.py) ran four rounds at each setting. It warmed up for 200 ms, ran for 1,200 ms, then finished the last request on every connection. The [80 trials](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/824ba98/keyed.json) produced 4,196,162 checked replies. Each run had four runtime threads, eight workers and 32 total permits. Every key could use the full admission budget so a slow job waited for a worker instead of getting a 503. This deliberately differs from the example server's default per-book admission cap.
+The [client](../../traffic.py) ran four rounds at each setting. It warmed up for 200 ms, ran for 1,200 ms, then finished the last request on every connection. The [80 trials](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/824ba98/keyed.json) produced 4,196,162 checked replies. Each run had four runtime threads, eight workers and 32 total permits. Every key could use the full admission budget so a slow job waited for a worker instead of getting a 503. This deliberately differs from the example server's default per-book admission cap.
 
 In the mixed workload half the clients continuously requested book 42, with a 10 ms delay. Half requested book 7 without a delay. Every connection waited for its last reply before sending the next request. A fast connection could complete many more requests than a slow one. The separate path throughput columns show how traffic shifted. CPU cost per reply changes along with the mix of completed work.
 
@@ -46,7 +46,7 @@ These JSON requests mixed successful, missing and invalid book IDs with no artif
 
 ## Verify wake handling and listener counts
 
-The [32 additional trials](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/824ba98/listeners.json) produced 2,224,392 checked replies after moving wake signals and handle releases outside tracked mutexes. The [compact adapter](../../../pkg/endpoint/dispatch/) shares one worker budget across all its listeners. Two listeners improved JSON throughput here and in the [earlier run](../1b5012d/). Connections stay on their accepting listener. Host contention and the single client thread limit how well this models other deployments.
+The [32 additional trials](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/824ba98/listeners.json) produced 2,224,392 checked replies after moving wake signals and handle releases outside tracked mutexes. The [compact adapter](../../../pkg/endpoint/dispatch/) shares one worker budget across all its listeners. Two listeners improved JSON throughput here and in the [earlier run](../1b5012d/). Connections stay on their accepting listener. Host contention and the single client thread limit how well this models other deployments.
 
 | Clients | Pool | Listeners | Replies/s | Range | p95 ms | Server µs/reply |
 | ---: | --- | ---: | ---: | ---: | ---: | ---: |
@@ -63,7 +63,7 @@ These are normal release timings. Separately, the listener tests exercised real 
 
 ## Event delivery and presence
 
-The [publisher driver](../../../tests/cluster/publisher.py) sent 14,400 measured messages across [six alternating rounds](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/824ba98/inboxes.jsonl). Each row represents six fresh listeners, each with 32 warmups followed by 400 authenticated HTTP requests. The client measured time from request start to acceptance and to delivery through WebSocket. It drained and checked extra task inboxes outside these times. The variable text field length excludes the rest of the JSON envelope.
+The [publisher driver](../../../tests/cluster/publisher.py) sent 14,400 measured messages across [six alternating rounds](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/824ba98/inboxes.jsonl). Each row represents six fresh listeners, each with 32 warmups followed by 400 authenticated HTTP requests. The client measured time from request start to acceptance and to delivery through WebSocket. It drained and checked extra task inboxes outside these times. The variable text field length excludes the rest of the JSON envelope.
 
 | Text bytes | Task inboxes | HTTP median µs | p95 µs | Socket median µs | p95 µs |
 | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -76,14 +76,14 @@ The [publisher driver](../../../tests/cluster/publisher.py) sent 14,400 measured
 
 The [earlier fixed-order measurements](../1b5012d/#pubsub-deliveries-to-application-tasks) showed faster runs as more inboxes were added. Alternating the order gave much closer timings. Two task inboxes added 8.2 µs to the median for the small payload here. The larger payload showed no consistent penalty.
 
-The [timer runs](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/824ba98/timers.jsonl) verified 1,000 delayed messages across four rounds. The final columns subtract the requested 5 ms delay from total time through the WebSocket response.
+The [timer runs](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/824ba98/timers.jsonl) verified 1,000 delayed messages across four rounds. The final columns subtract the requested 5 ms delay from total time through the WebSocket response.
 
 | Idle timers | HTTP median µs | p95 µs | Excess median µs | p95 µs |
 | ---: | ---: | ---: | ---: | ---: |
 | 0 | 303.2 | 902.0 | 364.4 | 1404.1 |
 | 128 | 294.9 | 711.1 | 357.9 | 1195.9 |
 
-The [lease client](../../../tests/cluster/lease_bench.py) timed 4,000 renewals and 4,000 metadata updates over [four rounds](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/824ba98/leases.jsonl). A renewal extends the task's lifetime without sending a diff. Each update included checking the observer's change. The idle leases give a comparison point for lookup and deadline costs at this scale.
+The [lease client](../../../tests/cluster/lease_bench.py) timed 4,000 renewals and 4,000 metadata updates over [four rounds](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/824ba98/leases.jsonl). A renewal extends the task's lifetime without sending a diff. Each update included checking the observer's change. The idle leases give a comparison point for lookup and deadline costs at this scale.
 
 | Other leases | Renew median µs | p95 µs | Update HTTP median µs | p95 µs | Update socket median µs | p95 µs |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |

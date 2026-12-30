@@ -19,7 +19,7 @@ panel belonging to the author.
 The ordinary case allocates equally under either setting. With panels,
 delivering the extra notification costs one allocation and 136 more
 allocated bytes per publication. A room packet carries 39 bytes and a
-panel packet carries 40. The four checksums in [the raw data](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/d4b3ac5/sender.json)
+panel packet carries 40. The four checksums in [the raw data](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/d4b3ac5/sender.json)
 are positive multiples of the resulting 585, 585, 1,185 and 1,225 bytes.
 They also include warm-up iterations.
 

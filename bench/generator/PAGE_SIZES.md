@@ -26,7 +26,7 @@ only. The driver verified every page, including the last partial page.
 | HTML | 12288 | 0.92 | 2.07 | 9.90 | 2.96 | 1762 | 3739 |
 | Pulse | 12288 | 0.94 | 2.15 | 10.37 | 3.21 | 2032 | 7200 |
 
-The [raw report](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/page-sizes.json) includes 24 first-page samples
+The [raw report](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/page-sizes.json) includes 24 first-page samples
 and six complete walks per case. The two resources alternate order after two
 warmups. A persistent HTTP/1.1 client timed each request through reading
 the response body. Checks and JSON parsing ran outside those intervals.
@@ -64,7 +64,7 @@ kept returning full records including file contents.
 | Pulse | 12,288 | 8.184 | 5.167 | 12.148 | 7.923 | 7,200 |
 | JSON control | 12,288 | 11.974 | 11.905 | 12.982 | 13.418 | 821,964 |
 
-Each cell is the median of [six run medians](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/summary-lists.json).
+Each cell is the median of [six run medians](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/summary-lists.json).
 Each run used fresh listeners, databases and the same alternating order,
 warmups and sample counts as the page-size experiment. Both models took
 two requests to visit 51 records. The driver checked every title, the
@@ -121,7 +121,7 @@ database.
 | HTML | 12,288 | 10.122 | 8.057 | 18.310 | 16.492 | 7,982 |
 | Pulse | 12,288 | 14.089 | 11.816 | 22.963 | 15.352 | 11,993 |
 
-These are medians of [six run medians](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/parent-labels.json).
+These are medians of [six run medians](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/parent-labels.json).
 Each run starts with a new listener and SQLite database for each width.
 The [driver](page_sizes.py) skips two warmups, alternates which model
 goes first and measures 24 first pages and six complete walks per model.
@@ -131,7 +131,7 @@ JSON response includes the author ID. A separate request verifies that
 the full author records still contain their photos. In the raw data
 `Wide` reads the full parent and `Thin` reads the name and ID.
 
-An [earlier set of six](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/parent-labels-shared.json) ran alongside
+An [earlier set of six](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/parent-labels-shared.json) ran alongside
 a browser exercise on the same CPU. With 12 KiB photos the paired
 first-page reduction was 27.7% for Pulse. HTML ranged from 7.8% slower
 to 25.2% faster. The table uses the repeat after the browser exited.

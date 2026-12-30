@@ -13,7 +13,7 @@ Four persistent connections requested `/api/books/42` with a 20 ms storage delay
 | Shared | HTML | 162.3 | 3.15 | 19.04 | 21.19 |
 | Reserved | HTML | 1,286.8 | 0.32 | 2.48 | 3.99 |
 
-[All 8,877 measured responses](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/58fe13e/reservation.json) passed. Numbers are medians of three rounds per mode. Throughput is per path. These clients self-pace, so the number of HTML requests changes with latency. See [the admission and shutdown contract](../../../pkg/endpoint/README.md) and [the listener test](../../../tests/listener.py) for the behavior when each class exhausts all its slots.
+[All 8,877 measured responses](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/58fe13e/reservation.json) passed. Numbers are medians of three rounds per mode. Throughput is per path. These clients self-pace, so the number of HTML requests changes with latency. See [the admission and shutdown contract](../../../pkg/endpoint/README.md) and [the listener test](../../../tests/listener.py) for the behavior when each class exhausts all its slots.
 
 ## Reproduce
 
@@ -30,7 +30,7 @@ BLOOD_MAX_IN_FLIGHT=32 python3 bench/traffic.py --clients 8 --scenarios isolatio
 
 ## Worker count
 
-[The pool size experiment](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/58fe13e/workers.json) checked 290,675 responses at eight clients, 32 admission slots and 10 ms simulated storage latency for the delayed workload. The JSON mix has no storage delay. Every route in this comparison used a worker.
+[The pool size experiment](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/58fe13e/workers.json) checked 290,675 responses at eight clients, 32 admission slots and 10 ms simulated storage latency for the delayed workload. The JSON mix has no storage delay. Every route in this comparison used a worker.
 
 | Workers | Delayed requests/s | Delayed p95 ms | JSON requests/s | JSON server CPU µs per response |
 | ---: | ---: | ---: | ---: | ---: |
@@ -46,4 +46,4 @@ With no delay, the single-worker process used considerably less CPU than the mul
 
 ## Independent requests in the default pool
 
-[The repeat isolation test](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/58fe13e/isolation.json) checked 39,191 responses from four clients repeatedly requesting book 42 with 10 ms added latency and four clients requesting book 7 with no delay on the same JSON route. The 95th percentile for book 7 measured 73.80 ms with the plain Blood handler, 72.27 ms with the synchronous adapter and 2.14 ms with the default bounded adapter. The slow path's p95 was 64.84, 64.07 and 14.08 ms respectively. This run used no reservations.
+[The repeat isolation test](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/58fe13e/isolation.json) checked 39,191 responses from four clients repeatedly requesting book 42 with 10 ms added latency and four clients requesting book 7 with no delay on the same JSON route. The 95th percentile for book 7 measured 73.80 ms with the plain Blood handler, 72.27 ms with the synchronous adapter and 2.14 ms with the default bounded adapter. The slow path's p95 was 64.84, 64.07 and 14.08 ms respectively. This run used no reservations.

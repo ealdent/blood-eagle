@@ -13,7 +13,7 @@ The [stock client benchmark](../../tests/pulse/phoenix-bench.mjs) saves a star a
 | 40 | CSS selector | 49,603 | 16,305 | 1,515 |
 | 40 | Component ID | 42,243 | 16,121 | 1,331 |
 
-The first document saved 184 bytes per sighting. LiveView already shares static markup across the list, so the join saved just 184 bytes at either size. Each star reply was 184 bytes smaller on average. These sizes exclude transport framing. The driver checks for two changed components on every edit. The [before](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/target-before.json), [after](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/target-after.json) and [eight alternating pairs](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/target-pairs.json) agreed on all twelve sizes.
+The first document saved 184 bytes per sighting. LiveView already shares static markup across the list, so the join saved just 184 bytes at either size. Each star reply was 184 bytes smaller on average. These sizes exclude transport framing. The driver checks for two changed components on every edit. The [before](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/target-before.json), [after](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/target-after.json) and [eight alternating pairs](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/target-pairs.json) agreed on all twelve sizes.
 
 ## Timing
 
@@ -30,7 +30,7 @@ The pooled columns combine 160 measured clicks per build and size, using nearest
 
 ## Native allocation counters
 
-These [before](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/target-before-bench.json) and [after](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/replay/target-after-bench.json) Blood runs executed all 153 Field log cases. Each used three short samples to check memory costs. Concurrent work makes their timing unsuitable for speed comparisons. Counts are per iteration.
+These [before](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/target-before-bench.json) and [after](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/replay/target-after-bench.json) Blood runs executed all 153 Field log cases. Each used three short samples to check memory costs. Concurrent work makes their timing unsuitable for speed comparisons. Counts are per iteration.
 
 | Blood benchmark | Allocations, both | Heap bytes with CSS selector | Heap bytes with component ID | Buffer copies, both |
 | --- | ---: | ---: | ---: | ---: |

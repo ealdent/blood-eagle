@@ -4,7 +4,7 @@ These samples describe a4d92ef on a shared Linux x86-64 host with a four-core CP
 
 ## HTTP
 
-[32 samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/a4d92ef/requests.json) covered 4,800 measured requests after warmup. No unexpected responses occurred. Each cell shows the two rounds' median latencies in milliseconds. The driver reversed the order of the two server variants in round two.
+[32 samples](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/a4d92ef/requests.json) covered 4,800 measured requests after warmup. No unexpected responses occurred. Each cell shows the two rounds' median latencies in milliseconds. The driver reversed the order of the two server variants in round two.
 
 | Scenario | Server | One client | Eight clients |
 | --- | --- | ---: | ---: |
@@ -21,10 +21,10 @@ Slow lookup throughput stayed near 90–94 requests per second across both clien
 
 ## Individual operations
 
-[Six benchmarks](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/a4d92ef/layers.json) each produced 15 samples with nonzero checksums. Matching a precompiled route took a median 44 ns including capture extraction. Compiling a four-route table cost about 2.26 microseconds and 42 allocations. These operations use different tables. Compile once at startup and reuse the matcher. Blood's [in-memory test helper](https://github.com/anomalyco/blood/blob/v0.0.23/pkg/http/app/app.blood#L456-L464) compiles per call, so use the network driver to measure whole requests.
+[Six benchmarks](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/a4d92ef/layers.json) each produced 15 samples with nonzero checksums. Matching a precompiled route took a median 44 ns including capture extraction. Compiling a four-route table cost about 2.26 microseconds and 42 allocations. These operations use different tables. Compile once at startup and reuse the matcher. Blood's [in-memory test helper](https://github.com/anomalyco/blood/blob/v0.0.23/pkg/http/app/app.blood#L456-L464) compiles per call, so use the network driver to measure whole requests.
 
 The remaining benchmarks exercise two simple middleware steps, encoding and decoding a book as JSON and escaping a small HTML snippet. The HTML microbenchmark covers only the snippet. The HTTP edition measurement includes the complete edition fragment and transport.
 
 ## Feedback loop
 
-[One fresh checkout](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/a4d92ef/feedback.json) built the catalog in 46.25 seconds excluding package fetch. All 11 catalog tests passed in 12.10 seconds. After one equivalent parser edit they passed in 1.73 seconds, with ten executed and one cached. Other builds and browser work overlapped part of the run. Compare like-for-like environments before attributing a change to the compiler or application.
+[One fresh checkout](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/a4d92ef/feedback.json) built the catalog in 46.25 seconds excluding package fetch. All 11 catalog tests passed in 12.10 seconds. After one equivalent parser edit they passed in 1.73 seconds, with ten executed and one cached. Other builds and browser work overlapped part of the run. Compare like-for-like environments before attributing a change to the compiler or application.

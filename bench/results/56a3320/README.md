@@ -28,7 +28,7 @@ Per-process CPU is Linux main thread scheduled time divided by the
 number of timed publications. Its window includes one trailing control
 broadcast. Timing excludes setup, join and teardown.
 
-The [main run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/56a3320/ordered.json) uses all six orders of the three cases,
+The [main run](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/56a3320/ordered.json) uses all six orders of the three cases,
 2,000 publications per case per order. Each row reports medians of six
 runs. Brackets show the lowest and highest value across those runs.
 
@@ -38,7 +38,7 @@ runs. Brackets show the lowest and highest value across those runs.
 | Default | 56.28 [42.78, 80.78] | 85.55 [53.83, 135.25] | 332.78 [235.98, 343.68] | 671.92 [505.16, 943.06] |
 | Recovery enabled | 58.66 [46.14, 87.70] | 82.48 [60.32, 144.09] | 311.22 [258.57, 373.10] | 654.60 [543.49, 933.18] |
 
-The [pilot](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/56a3320/pilot.json) used four orders and 1,000 publications per
+The [pilot](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/56a3320/pilot.json) used four orders and 1,000 publications per
 case per order. It produced 57.12, 57.45 and 56.66 µs of receiver CPU
 respectively. Both schedules and every sample are retained. Comparing
 within each of the six main orders, the default build used less receiver
@@ -54,9 +54,9 @@ not measure saturation, recovery latency or rejoin storms.
 
 ## Repeat with fewer competing builds
 
-A [repeat](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/56a3320/repeat.json) used the same executables, six orders, 36,000
+A [repeat](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/56a3320/repeat.json) used the same executables, six orders, 36,000
 publications and CPU placement. One other Blood process was on CPU 0 at
-both boundaries. The [host counters](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/56a3320/host.txt) show zero throttled
+both boundaries. The [host counters](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/56a3320/host.txt) show zero throttled
 periods out of 162. Linux still reported 259 of 1,624 CPU 1 ticks
 as steal time while the host served other work.
 

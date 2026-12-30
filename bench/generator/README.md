@@ -73,14 +73,14 @@ Blood 0.0.23 in a workspace containing these three packages, ran the
 command above in the following order and kept the full output for
 each pass.
 
-1. [Before, first pass](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/before-1.json)
-2. [After, first pass](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/after-1.json)
-3. [After, second pass](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/after-2.json)
-4. [Before, second pass](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/before-2.json)
+1. [Before, first pass](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/before-1.json)
+2. [After, first pass](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/after-1.json)
+3. [After, second pass](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/after-2.json)
+4. [Before, second pass](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/before-2.json)
 
 ## UUIDv7 project planning
 
-In a [Blood 0.0.24 run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/uuid-24.json), extending a 32-resource
+In a [Blood 0.0.24 run](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/uuid-24.json), extending a 32-resource
 typed project allocated 3,259.0 KiB for integer IDs and 3,590.3 KiB
 for UUIDv7 IDs. The UUIDv7 plan allocated 10.2% more bytes and made
 42 more allocations (3,596 vs 3,554). Both plans write the same number
@@ -132,7 +132,7 @@ on the same row.
 
 ### Held-write run on Blood 0.0.24
 
-The [raw observations](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/owners-24.json) used a development build
+The [raw observations](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/owners-24.json) used a development build
 against 701a981,
 PostgreSQL 17.12 and a shared Linux machine with a four-CPU quota.
 The application used four HTTP workers, 16 in-flight slots and four
@@ -153,7 +153,7 @@ workers can still wait on conflicting locks.
 
 ## Generating several resources in one command
 
-The [Blood 0.0.24 samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/batch-24.json) compare 17 invocations
+The [Blood 0.0.24 samples](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/batch-24.json) compare 17 invocations
 of the development CLI (one project and 16 resource commands) with a single
 `eagle batch` invocation using the same arguments. Each resource adds a unique
 code and an enum. Resources after the first reference their predecessor.
@@ -222,7 +222,7 @@ The test checks that every timed-out insert eventually committed once.
 A client receiving an unconfirmed write outcome should check its result
 before retrying.
 
-[Raw observations and environment](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/wal-24.json) include the
+[Raw observations and environment](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/wal-24.json) include the
 pinned framework revision, binary hashes, client SQLite version,
 percentiles, and each command's time to return an unconfirmed outcome.
 
@@ -249,7 +249,7 @@ An earlier shared-host run stopped on an unexpected HTTP status.
 That assertion did not capture the status code, so the cause is unknown.
 The driver now reports the path, status, command outcome, elapsed
 time, worker count and trial on a failed read. It still fails the run.
-The [shared](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/wal-25-shared.json) and [quiet](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/wal-25.json)
+The [shared](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/wal-25-shared.json) and [quiet](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/wal-25.json)
 samples include the binary hashes, client timing offsets and framework
 revision. The compiler, framework revision and host load changed from
 the 0.0.24 experiment, so these timings cannot isolate a compiler effect.
@@ -289,10 +289,10 @@ case. The two smaller cases used less memory in every run, with mixed
 timings. The 837 valid HTML and JSON pairs exercise collision detection
 on a shared path outside the timed loop.
 
-The raw [before 1](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/actions-before-1.json),
-[after 1](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/actions-after-1.json),
-[after 2](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/actions-after-2.json) and
-[before 2](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/actions-before-2.json) reports include all samples,
+The raw [before 1](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/actions-before-1.json),
+[after 1](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/actions-after-1.json),
+[after 2](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/actions-after-2.json) and
+[before 2](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/actions-before-2.json) reports include all samples,
 allocation counts and checksums. The earlier implementations of
 `pkg/generator/actions.blood` and `pkg/generator/mounts.blood` match
 a273fd0.
@@ -314,7 +314,7 @@ The script checks the keys in each patch. An independent JSON read
 confirms that each save increments the row version only once.
 
 These are response body bytes and loopback milliseconds from
-[30 samples after three warmups](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/pulse-editors-25.json)
+[30 samples after three warmups](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/pulse-editors-25.json)
 on Blood 0.0.25. The original report names the mount case `live_mount`.
 The current driver uses `pulse_mount` for the same operation. Every request
 opens a fresh HTTP/1.1 connection.
@@ -365,7 +365,7 @@ private to verify that invalid projections still fail at the ledger limit.
 blood bench bench/generator -k parent_labels --samples 15 --min-ms 500 --warmup-ms 50 --json
 ```
 
-[Blood 0.0.25 samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/labels-25.json) on shared Linux include
+[Blood 0.0.25 samples](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/labels-25.json) on shared Linux include
 the complete validation pass on a project already in memory. Reading
 the ledger, rendering templates and building the app happen elsewhere.
 
@@ -415,9 +415,9 @@ python3 bench/generator/disconnect.py build/eagle --workers 2 > linked-two.json
 python3 bench/generator/disconnect.py build/eagle --workers 2 --deadline-only > deadline-two.json
 ```
 
-The raw results cover the ordinary deadline with [one](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/deadline-25.json)
-and [two](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/deadline-two-25.json) workers and linked reads with
-[one](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/disconnect-25.json) and [two](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/disconnect-two-25.json)
+The raw results cover the ordinary deadline with [one](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/deadline-25.json)
+and [two](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/deadline-two-25.json) workers and linked reads with
+[one](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/disconnect-25.json) and [two](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/disconnect-two-25.json)
 workers. These dev builds used Blood 0.0.25, PostgreSQL 17.12 and
 framework revision 7cb032f.
 Each run discards
@@ -496,11 +496,11 @@ in the listener wiring and its dependencies. Neither CLI generated artwork.
 
 | Listener | Reader | Health p50 / p95 (ms) | Health before unlock | Home p50 / p95 (ms) | Home before unlock |
 | --- | --- | ---: | ---: | ---: | ---: |
-| [All worker](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/channel-workers-25.json) | Connected | 195.80 / 243.32 | 0/20 | 201.52 / 244.71 | 0/20 |
+| [All worker](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/channel-workers-25.json) | Connected | 195.80 / 243.32 | 0/20 | 201.52 / 244.71 | 0/20 |
 | All worker | Closed | 192.42 / 530.92 | 0/20 | 195.56 / 547.95 | 0/20 |
-| [Per route](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/channel-routes-25.json) | Connected | 1.79 / 4.78 | 20/20 | 197.27 / 388.34 | 0/20 |
+| [Per route](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/channel-routes-25.json) | Connected | 1.79 / 4.78 | 20/20 | 197.27 / 388.34 | 0/20 |
 | Per route | Closed | 1.39 / 28.29 | 20/20 | 189.19 / 256.40 | 0/20 |
-| [Per route + linked reads](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/channel-linked-25.json) | Connected | 3.53 / 15.05 | 20/20 | 192.47 / 355.96 | 0/20 |
+| [Per route + linked reads](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/channel-linked-25.json) | Connected | 3.53 / 15.05 | 20/20 | 192.47 / 355.96 | 0/20 |
 | Per route + linked reads | Closed | 2.08 / 10.48 | 20/20 | 9.42 / 35.90 | 20/20 |
 
 The host was compiling other programs. Some waits exceeded the requested
@@ -540,8 +540,8 @@ the one-time preparation of the public pages.
 The application now holds three public pages in memory. Handlers copy one
 selected page into the response and still choose HTML or text per request.
 See [the individual rendering costs](../rendering/) for the copy alone.
-The [original](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/welcome-render-25.json) and
-[prepared](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/welcome-prepared-25.json) reports used Blood 0.0.25 and
+The [original](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/welcome-render-25.json) and
+[prepared](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/welcome-prepared-25.json) reports used Blood 0.0.25 and
 the same dependencies. Concurrent builds affected elapsed time, including
 the unchanged text control. Use these samples for allocations and run on
 an idle host before comparing latency.
@@ -571,7 +571,7 @@ Each iteration checks the status, declared length and actual payload size.
 | HTML 404 | 36 | 19,632 |
 | Text GET | 36 | 3,344 |
 
-In the [15-sample run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/welcome-document-25.json), selecting gzip
+In the [15-sample run](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/welcome-document-25.json), selecting gzip
 reduced per-request heap traffic by 74% compared with returning the same
 HTML uncompressed. HEAD and 304 copy no payload. The original HTML path
 cost 96 extra heap bytes compared with the earlier prepared starter.
@@ -608,7 +608,7 @@ blood bench bench/generator -k project_map --samples 15 --min-ms 500 --warmup-ms
 | 4,096 | 66.063 | 190.370 | 23,999.6 |
 | 4 | 32.365 | 274.496 | 9,961.7 |
 
-[Blood 0.0.25 results](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/project-map-25.json) came from a
+[Blood 0.0.25 results](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/project-map-25.json) came from a
 shared Linux host. The filtered report uses the last model in the
 ledger. Its feature positions and parent paths match the full report.
 
@@ -642,7 +642,7 @@ operation, share one SQLite database and run on one listener.
 | HTTP reads during 16 measured writes | 16 | 17 |
 | HTTP body and socket payload bytes during those writes | 5,256 | 6,522 |
 
-The [quieter run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/pulse-push-25.json) still shared the host with
+The [quieter run](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/pulse-push-25.json) still shared the host with
 other work. At rest, the connected page saved 12 reads at the cost of
 one open connection and four heartbeat exchanges. It also opens a socket
 and reads once on join before the idle interval. With a write roughly
@@ -651,7 +651,7 @@ bytes. Faster display is the reason to choose push for this workload.
 The empty hints never contain records. A busy editor keeps at most one
 read waiting behind its pending work.
 
-An [earlier run with several competing builds](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/pulse-push-25-shared.json)
+An [earlier run with several competing builds](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/pulse-push-25-shared.json)
 measured 186.3 ms versus 2,401.4 ms at the median. Both writes in a single
 pair there took more than a second just to receive an HTTP response.
 The slowest push update took 2,406.4 ms. The follow-up build includes
@@ -707,9 +707,9 @@ browser's acknowledgement of the new row.
 
 | Run and client | Median ms | p95 ms | HTTP refreshes | Socket messages | Message bytes |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| [Form run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/pulse-phoenix-form-25.json), HTTP | 124.9 | 203.5 | 25 | 32 | 9,341 |
+| [Form run](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/pulse-phoenix-form-25.json), HTTP | 124.9 | 203.5 | 25 | 32 | 9,341 |
 | Form run, LiveSocket | 126.3 | 180.2 | 0 | 78 | 16,343 |
-| [Hook run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/pulse-phoenix-hook-25.json), HTTP | 107.5 | 201.6 | 25 | 32 | 9,341 |
+| [Hook run](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/pulse-phoenix-hook-25.json), HTTP | 107.5 | 201.6 | 25 | 32 | 9,341 |
 | Hook run, LiveSocket | 109.2 | 193.5 | 0 | 78 | 13,368 |
 
 Message bytes include both directions of reader HTTP bodies and WebSocket
@@ -753,7 +753,7 @@ On Linux, choose CPUs allowed by your environment. For example, use
 to pin both listeners to CPU 4 and the client to CPU 3. Omitting
 `--client-cpu` lets the client inherit the driver's affinity.
 
-The [Blood 0.0.25 summaries](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/https-25-summary.json) cover 344,745
+The [Blood 0.0.25 summaries](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/https-25-summary.json) cover 344,745
 responses with separate CPUs and 399,860 with all processes sharing
 CPUs 3 and 4. Both used the same two release binaries and
 runtime revision.
@@ -779,7 +779,7 @@ connections for health and 22 for the page on separate CPUs.
 These are end-to-end loopback measurements. Scheduling affects both
 ends. On shared CPUs plain HTTP served 7,460 illustrated pages/s and
 HTTP/2 served 6,311, reversing their order. Inspect the individual rounds
-and executable digests for [separate CPUs](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/https-25.json) and
-[shared CPUs](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/generator/results/https-25-shared.json). The earlier shared run
+and executable digests for [separate CPUs](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/https-25.json) and
+[shared CPUs](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/generator/results/https-25-shared.json). The earlier shared run
 predates recording affinity in the driver. The summary includes that
 launch setting and the CPU throttling counters for each run.

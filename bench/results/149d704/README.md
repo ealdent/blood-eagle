@@ -8,7 +8,7 @@ This count includes pulling every packet out as an owned value with
 `Hub.pop`. Network transports can borrow the common packet.
 
 [Fixture](../../../examples/cluster_chat/bench_chapter.blood) ·
-[Earlier build](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/149d704/before.json) · [With outgoing decisions](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/149d704/after.json)
+[Earlier build](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/149d704/before.json) · [With outgoing decisions](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/149d704/after.json)
 
 ## Measured owner work
 
@@ -106,7 +106,7 @@ out of 929 on CPU 1 and two throttled cgroup periods. Other builds
 were active on separate cores. Do not read the elapsed ranges as a
 bound on network latency.
 
-[Full paired data](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/149d704/pairs.json) ·
+[Full paired data](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/149d704/pairs.json) ·
 [Runner and checks](../../../tests/cluster/chapter_pairs.py)
 
 To reproduce, use the checkout with the paired runner present. Both

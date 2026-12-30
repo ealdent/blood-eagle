@@ -2,7 +2,7 @@
 
 [Interactive report](https://ealdent.github.io/blood-eagle/) · [Measurements](../results/phoenix-2d9710d/) · [Apps and runner](../compare/)
 
-The HTML includes all charts, 60 tables, summaries and a source archive. The [raw samples](https://github.com/ealdent/blood-eagle/tree/benchmarks/bench/results/phoenix-2d9710d) open on GitHub. For offline viewing, open [index.html](index.html) on GitHub and choose **Download raw file**.
+The HTML includes all charts, 60 tables, summaries and a source archive. The [raw samples](https://github.com/ealdent/blood-eagle-benchmarks/tree/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/phoenix-2d9710d) open in the public benchmark repository. For offline viewing, open [index.html](index.html) on GitHub and choose **Download raw file**.
 
 Hover, tab to, or tap a dotted label for its definition. Press Escape or tap elsewhere to dismiss it.
 
@@ -25,7 +25,7 @@ For an optional browser check, run `python3 -B bench/report/check_browser.py` wi
 
 ## Automatic publishing
 
-Commit report sources or the [data revision](../raw-revision) to `main`. [Publish benchmark report](../../.github/workflows/benchmark-pages.yml) also watches the embedded comparison suite, artwork, workspace manifest, lockfile and license. It fetches the pinned samples from `benchmarks`, validates them, regenerates the tables, CSVs and scheduling plot, then builds the HTML and README preview. It never runs the benchmarks.
+Commit report sources or the [data revision](../raw-revision) to `main`. [Publish benchmark report](../../.github/workflows/benchmark-pages.yml) also watches the embedded comparison suite, artwork, workspace manifest, lockfile and license. It fetches the pinned samples from [blood-eagle-benchmarks](https://github.com/ealdent/blood-eagle-benchmarks), validates them, regenerates the tables, CSVs and scheduling plot, then builds the HTML and README preview. It never runs the benchmarks.
 
 The bot commits changed outputs to `main` and publishes the same HTML to `gh-pages` in one push. A failed validation leaves the live site unchanged. [Run the workflow manually](https://github.com/ealdent/blood-eagle/actions/workflows/benchmark-pages.yml) on `main` to retry.
 

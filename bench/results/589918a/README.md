@@ -8,7 +8,7 @@ selectors. Measure your own files before choosing additional formats.
 
 ## Cost of preparing the entire example site
 
-Medians over 20 rounds in [the repeat](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/589918a/repeat.jsonl). Each first build
+Medians over 20 rounds in [the repeat](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/589918a/repeat.jsonl). Each first build
 starts in a fresh directory. Each repeat starts a new CLI process over the
 same files and manifest. Directory totals include sources, fingerprints,
 encoded variants and the manifest. CPU includes the CLI process startup.
@@ -43,7 +43,7 @@ counters and divides by the response count.
 
 The new default used less CPU in 10 of 20 identity pairs and 11 of 20
 gzip pairs. The paired median changes were −0.36 and −2.28 µs respectively.
-The [busier run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/589918a/busy.jsonl) had the opposite sign, +9.11 and +7.49 µs.
+The [busier run](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/589918a/busy.jsonl) had the opposite sign, +9.11 and +7.49 µs.
 These measurements give no clear evidence of a default-path speed change.
 The smaller representation is the most reliable difference here.
 
@@ -59,9 +59,9 @@ standard decoders. All compressors in the build are pure Blood.
 
 Each group uses one persistent connection and 12 warmups, then measures
 400 sequential replies. The driver rotates five build policies and reverses
-the rotation every five rounds. The [first run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/589918a/busy-host.txt) verified
+the rotation every five rounds. The [first run](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/589918a/busy-host.txt) verified
 40,000 timed responses under CPU quota throttling in 204 of 233 periods.
-The [repeat](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/589918a/repeat-host.txt) verified 80,000 with no throttling in 402
+The [repeat](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/589918a/repeat-host.txt) verified 80,000 with no throttling in 402
 periods. Other virtual machines still competed for CPU. Both processes
 share a CPU, so client contention affects timings. These results describe
 loopback reads with a warm filesystem cache. They say little about network

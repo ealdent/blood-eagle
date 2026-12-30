@@ -1,6 +1,6 @@
 # PostgreSQL longer 64-client repeat
 
-[Report](../README.md) · [Reproduction](../../../compare/postgres/README.md) · [Medians CSV](repeat.csv) · [Raw samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/phoenix-2d9710d/postgres/repeat.jsonl)
+[Report](../README.md) · [Reproduction](../../../compare/postgres/README.md) · [Medians CSV](repeat.csv) · [Raw samples](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/phoenix-2d9710d/postgres/repeat.jsonl)
 
 24 runs, 92,160 reads and 92,160 updates, excluding 30,720 warm-up requests. Both apps completed the same request counts. Each reported value is the median of 6 samples per app unless marked otherwise. E means Blood Eagle and P means Phoenix. In every column with two numbers, Blood Eagle comes first.
 

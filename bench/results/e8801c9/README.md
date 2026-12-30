@@ -15,7 +15,7 @@ from public names. Device changes can still queue a later refresh.
 | Default | Yes | No | 1,843.72 ms |
 | Follow public names | No | Yes | 924.68 ms |
 
-[Raw observations](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/e8801c9/key-churn.json) · [Two-owner test](../../../tests/cluster/profiles.py) ·
+[Raw observations](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/e8801c9/key-churn.json) · [Two-owner test](../../../tests/cluster/profiles.py) ·
 [Browser check](../../../tests/chat/profiles_client.mjs)
 
 The test verifies each increase and decrease in device count before

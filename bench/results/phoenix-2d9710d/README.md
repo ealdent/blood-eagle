@@ -14,7 +14,7 @@ Limiting each book to four active updates cut Blood Eagle’s read p99 from 53.1
 
 The 20-configuration sweep and longer repeat cover **804,000 timed requests**. A separate pass measured traffic on both the HTTP and PostgreSQL connections. Both apps ran against the same local PostgreSQL 17.12 server within each experiment, with the same table, role, parameterized statements and connection counts. The earlier SQLite, HTTP and WebSocket results remain below.
 
-[PostgreSQL tables](postgres/tables.md) · [CSV](postgres/summary.csv) · [Raw samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/phoenix-2d9710d/postgres/samples.jsonl) · [Longer repeat](postgres/repeat.md) · [Build and run](../../compare/postgres/README.md)
+[PostgreSQL tables](postgres/tables.md) · [CSV](postgres/summary.csv) · [Raw samples](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/phoenix-2d9710d/postgres/samples.jsonl) · [Longer repeat](postgres/repeat.md) · [Build and run](../../compare/postgres/README.md)
 
 ## Shared PostgreSQL at 16 clients
 
@@ -91,7 +91,7 @@ A [separate pass](../../compare/postgres/traffic.py) counted PostgreSQL protocol
 | 50/50 hot | 36.0 / 49.0 | 50.6 / 56.0 | 306.3 / 408.1 |
 | 50/50 separate | 38.0 / 49.0 | 51.1 / 56.0 | 311.6 / 410.6 |
 
-The columns give Blood Eagle / Phoenix bytes per completed request. The total counts both directions on each logical link once. For the 50/50 hot mix, Blood Eagle sent and received about 25% fewer bytes overall. Of the 101.8-byte gap, 83.4 bytes came from HTTP and 18.4 from PostgreSQL. Matching SQL still allows different protocol encodings. These [measurements](postgres/traffic.csv) exclude handshakes, warm-up, TCP/IP headers and retransmissions. The [raw counts](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/phoenix-2d9710d/postgres/traffic.jsonl) include HTTP totals from the same pass.
+The columns give Blood Eagle / Phoenix bytes per completed request. The total counts both directions on each logical link once. For the 50/50 hot mix, Blood Eagle sent and received about 25% fewer bytes overall. Of the 101.8-byte gap, 83.4 bytes came from HTTP and 18.4 from PostgreSQL. Matching SQL still allows different protocol encodings. These [measurements](postgres/traffic.csv) exclude handshakes, warm-up, TCP/IP headers and retransmissions. The [raw counts](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/phoenix-2d9710d/postgres/traffic.jsonl) include HTTP totals from the same pass.
 
 ### What makes the database tests comparable
 
@@ -108,7 +108,7 @@ The columns give Blood Eagle / Phoenix bytes per completed request. The total co
 
 The original comparison covers 9,285,860 checked operations in 324 timed runs, plus 12 idle-room tests. Two follow-ups tested worker capacity and memory growth. Both release builds ran on the same shared Linux host, one server at a time. The results cover loopback traffic and in-memory storage. The original runs excluded production network latency, persistent storage and browser interactions.
 
-[Original tables](tables.md) · [CSV](summary.csv) · [Raw samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/phoenix-2d9710d/samples.jsonl) · [Build and run](../../compare/README.md)
+[Original tables](tables.md) · [CSV](summary.csv) · [Raw samples](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/phoenix-2d9710d/samples.jsonl) · [Build and run](../../compare/README.md)
 
 ### At 16 connections
 
@@ -157,7 +157,7 @@ These differences include the database engines and the cost of communicating wit
 
 A 32-worker pool can complete at most 6,400 five-millisecond waits per second if the waits occupy those workers for the full interval. At 64 clients, the primary test approached that ceiling. The median Blood Eagle response took 10.341 ms, consistent with waiting through two batches. Phoenix sustained 10,154/s with a 6.032 ms median.
 
-The [follow-up](workers.md) changed only the Blood Eagle worker count to 64, kept its admission limit at 128, and repeated the three wait cases against the same Phoenix binary. The [36 additional samples](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/phoenix-2d9710d/workers.jsonl) cover 173,771 timed responses.
+The [follow-up](workers.md) changed only the Blood Eagle worker count to 64, kept its admission limit at 128, and repeated the three wait cases against the same Phoenix binary. The [36 additional samples](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/phoenix-2d9710d/workers.jsonl) cover 173,771 timed responses.
 
 | 64 simultaneous clients | Eagle/s | Phoenix/s | Eagle p95 ms | Phoenix p95 ms | Eagle RSS MiB |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -183,7 +183,7 @@ These six pairs isolate a joined room. The increase is the median within-process
 
 The two methods of comparing echo speed disagree. Blood Eagle had the higher median at 16 connections, but Phoenix led in four of six pairs. The paired Blood Eagle / Phoenix ratio ranged from 0.77× to 1.20×. With one connection Phoenix led in five pairs. Both stacks accept and return 64 KiB per operation. Blood Eagle explicitly copies the request bytes into a vector, while Phoenix hands the received binary to the response API. The benchmark does not isolate the cost of that copy.
 
-Blood Eagle’s resident memory increased during all six short 16-client echoes. A [separate trace](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/phoenix-2d9710d/retention.jsonl) followed 1,306,383 more echoes in four 20-second runs, reversing server order. Values below are MiB of server RSS with the original builds. The last sample was one second after all connections closed.
+Blood Eagle’s resident memory increased during all six short 16-client echoes. A [separate trace](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/phoenix-2d9710d/retention.jsonl) followed 1,306,383 more echoes in four 20-second runs, reversing server order. Values below are MiB of server RSS with the original builds. The last sample was one second after all connections closed.
 
 | Server and run | Warm | ~5 s | ~10 s | ~15 s | 20 s | Closed |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

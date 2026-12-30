@@ -1,4 +1,4 @@
-"""Restore the pinned run files to their ignored paths, without switching branches."""
+"""Restore pinned run files from blood-eagle-benchmarks to their ignored paths."""
 import argparse
 from io import BytesIO
 from pathlib import Path
@@ -9,23 +9,28 @@ import tarfile
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 REPORT = "bench/results/phoenix-2d9710d"
+ARCHIVE = "https://github.com/ealdent/blood-eagle-benchmarks.git"
+CACHE = ROOT / "build" / "benchmark-data.git"
 
 
-def git(*args):
-    return subprocess.check_output(["git", *args], cwd=ROOT)
+def snapshot(revision, prefix):
+    # Keep archive objects and shallow history out of the framework's Git database.
+    subprocess.run(["git", "init", "--bare", "--quiet", CACHE], check=True)
+    git = ["git", "--git-dir", CACHE]
+    if subprocess.run([*git, "cat-file", "-e", revision]).returncode:
+        subprocess.run([*git, "fetch", "--no-tags", "--depth=1", ARCHIVE, revision], check=True)
+    return subprocess.check_output([*git, "archive", revision, "--", prefix])
 
 
 def fetch(report_only):
     revision = (HERE / "raw-revision").read_text().strip()
     if not re.fullmatch("[0-9a-f]{40}", revision):
-        raise SystemExit("Expected a full benchmarks commit ID in bench/raw-revision")
-    if subprocess.run(["git", "cat-file", "-e", revision], cwd=ROOT).returncode:
-        git("fetch", "--no-tags", "--depth=1", "origin", revision)
+        raise SystemExit("Expected a full blood-eagle-benchmarks commit ID in bench/raw-revision")
 
     # Never extract symlinks, source files or paths outside the ignored data locations.
     prefix = REPORT if report_only else "bench"
     pending = {}
-    with tarfile.open(fileobj=BytesIO(git("archive", revision, "--", prefix))) as archive:
+    with tarfile.open(fileobj=BytesIO(snapshot(revision, prefix))) as archive:
         for entry in archive:
             if entry.isdir():
                 continue

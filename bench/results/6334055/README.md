@@ -74,7 +74,7 @@ python3 bench/raw.py fetch
 python3 bench/results/6334055/summarize.py
 ```
 
-The [summary script](summarize.py) reads the [archived JSON files](https://github.com/ealdent/blood-eagle/tree/benchmarks/bench/results/6334055) after you fetch them. Each upload file records all per-request durations and process memory readings. The socket files contain all measured round trips. The named-path and metadata executables were built in parallel working copies of the changes integrated as 19298d5 and 7a3a1f3. Other listener changes landed independently between these integrations.
+The [summary script](summarize.py) reads the [archived JSON files](https://github.com/ealdent/blood-eagle-benchmarks/tree/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/6334055) after you fetch them. Each upload file records all per-request durations and process memory readings. The socket files contain all measured round trips. The named-path and metadata executables were built in parallel working copies of the changes integrated as 19298d5 and 7a3a1f3. Other listener changes landed independently between these integrations.
 
 | File prefix | SHA-256 of executable |
 | --- | --- |

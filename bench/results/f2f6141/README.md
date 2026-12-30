@@ -36,9 +36,9 @@ pairs in which enabling the limit reduced each value.
 | Repeat, TLS with channels | 2.570 → 2.613 | 6.507 → 6.881 | 31,020 → 28,686 | 5/12 | 8/12 |
 
 The host CPU quota intervened in 197 of 554 scheduling periods in
-[the first run](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/f2f6141/concurrent.json). We moved other builds off another
+[the first run](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/f2f6141/concurrent.json). We moved other builds off another
 core and repeated with twice as many pairs. Quota throttling fell to
-15 of 926 periods in [the repeat](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/f2f6141/repeat-concurrent.json). Other work
+15 of 926 periods in [the repeat](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/f2f6141/repeat-concurrent.json). Other work
 continued in both runs. The client and the server ran on separate
 cores. Channels were available without background channel traffic.
 
@@ -51,7 +51,7 @@ why we would check both interactive latency and write throughput.
 
 ## One request at a time
 
-[First pass](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/f2f6141/serial.json) and [repeat](https://github.com/ealdent/blood-eagle/blob/benchmarks/bench/results/f2f6141/repeat-serial.json) alternate
+[First pass](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/f2f6141/serial.json) and [repeat](https://github.com/ealdent/blood-eagle-benchmarks/blob/0fd17fd743dcd3985ff48f95d43888d3f766d209/bench/results/f2f6141/repeat-serial.json) alternate
 the same executable with the limit off and set to 1 MiB. The repeat's
 median HTTP/2 response times in milliseconds were as follows.
 
