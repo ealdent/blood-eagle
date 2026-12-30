@@ -13,6 +13,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from artwork import artwork
 from preview import preview
+from verify_data import check_manifest
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -53,7 +54,8 @@ def data():
     pg_pairs = []
     for path in [PG / "samples.jsonl", PG / "repeat.jsonl"]:
         header, rows = json_lines(path)
-        pg.validate(header, rows, check_source=True)
+        check_manifest(path, header)
+        pg.validate(header, rows)
         for pair in pg.paired(header, rows):
             for row in pair:
                 row["repeat"] = path.stem == "repeat"
@@ -124,10 +126,10 @@ def downloads():
         prefix = {PG: "postgres-", STUDY: "contention-"}.get(path.parent, "")
         return download(prefix + path.name, path.read_bytes(), title)
 
-    rev = json_lines(RES / "samples.jsonl")[0]["head"]
     source = archive(
         tracked("bench/compare", "workspace.blood", "package.lock", "LICENSE"),
-        start=f"Extract into a clean Blood Eagle checkout at {rev}. See bench/compare/README.md.\n")
+        start="Extract into a clean Blood Eagle checkout at 9a41e87b78532e8fd3802e42b2ecfb2e76ab3ac7.\n"
+              "Follow the measured framework instructions in bench/compare/README.md before building.\n")
     reports = tracked("bench/results/phoenix-2d9710d")
     notes = archive([p for p in reports if p.suffix in (".md", ".svg")] +
                     tracked("bench/compare/README.md", "bench/compare/postgres/README.md",

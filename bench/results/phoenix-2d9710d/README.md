@@ -235,7 +235,7 @@ Both programs serve a catalog, a quote calculator, a binary echo and a chat room
 
 | Layer | Blood Eagle | Phoenix |
 | --- | --- | --- |
-| Build | [2d9710d](https://github.com/ealdent/blood-eagle/tree/2d9710d1134b107912a878cbae88c2001158783a), Blood 0.0.25 release, Clang 19.1.7 | [Phoenix 1.8.19, Bandit 1.16.0, Plug 1.21.0, Jason 1.4.5](../../compare/phoenix/mix.lock), Elixir 1.18.3, Erlang/OTP 27.3.4.1, production Mix release |
+| Build | [2d9710d](../../compare/README.md#measured-framework), Blood 0.0.25 release, Clang 19.1.7 | [Phoenix 1.8.19, Bandit 1.16.0, Plug 1.21.0, Jason 1.4.5](../../compare/phoenix/mix.lock), Elixir 1.18.3, Erlang/OTP 27.3.4.1, production Mix release |
 | Request path | [Shared listener](../../compare/eagle/main.blood), inline health, 32 workers for other routes, 128 in flight | [Endpoint and router](../../compare/phoenix/lib/application.ex), Plug request ID and JSON parsing, [controller actions](../../compare/phoenix/lib/books_controller.ex) |
 | Rendering | Blood HTML buffer and strict template | Phoenix.HTML escaping and iodata |
 | Storage | [Single owner](../../compare/eagle/database.blood) with [bsqlite](https://github.com/anomalyco/blood/tree/v0.0.25/pkg/bsqlite) | [Single GenServer](../../compare/phoenix/lib/store.ex) with Exqlite 0.44.0 and its bundled SQLite 3.55.0 |

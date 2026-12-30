@@ -32,7 +32,9 @@ def check_manifest(path, meta):
             continue
         require(name in ("package.lock", "workspace.blood") or name.startswith("bench/compare/"),
                 f"unexpected source {name}")
-        source = (ROOT / name).resolve()
+        # The measured workspace predates the public repository's gallery package.
+        source = (SUITE / "baseline/workspace.blood.txt" if name == "workspace.blood"
+                  else ROOT / name).resolve()
         require(source.is_relative_to(ROOT), f"source outside checkout: {name}")
         content = source.read_bytes()
         if path == DATA / "workers.jsonl" and name == "bench/compare/eagle/main.blood":

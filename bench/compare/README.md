@@ -12,6 +12,29 @@ framework in this checkout. The [Elixir app](phoenix/lib/application.ex) uses
 Phoenix with Bandit. The external Go client and Python supervisor add no
 dependencies to Blood Eagle.
 
+## Measured framework
+
+The recorded revision `2d9710d` predates the public Git history. To benchmark
+the current framework, go straight to [Build](#build). For the measured
+framework, start in a separate worktree at the [public base](https://github.com/ealdent/blood-eagle/commit/9a41e87b78532e8fd3802e42b2ecfb2e76ab3ac7)
+and bring over the comparison suite.
+
+```sh
+git worktree add --detach ../eagle-replay 9a41e87b78532e8fd3802e42b2ecfb2e76ab3ac7
+git -C ../eagle-replay restore --source="$(git rev-parse HEAD)" --staged --worktree -- bench/compare
+cd ../eagle-replay
+```
+
+If you extracted the report’s source ZIP into that public base, start here.
+In the disposable checkout, restore the original Blood package sources
+and workspace manifest before building. Keep the staged changes in place
+so the variant build scripts see the measured file list.
+
+```sh
+gzip -dc bench/compare/baseline/framework.patch.gz | git apply --index
+cp bench/compare/baseline/workspace.blood.txt workspace.blood
+```
+
 ## Build
 
 Use Linux with cgroup v2 at `/sys/fs/cgroup`, a readable `/proc`, `taskset`,

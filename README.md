@@ -91,7 +91,7 @@ Open [book 42](http://127.0.0.1:4000/books/42) and change the edition.
 
 [![JSON lookups per second at 1, 4, 16 and 64 clients on a shared Linux host](bench/report/preview.svg)](bench/report/index.html)
 
-On GitHub, download the HTML file and open it in a browser. All charts and data work offline.
+On GitHub, choose **Download raw file** and open the HTML in a browser. Hover, tab to, or tap a dotted label for its definition. All charts and data work offline.
 
 ## Documentation
 
