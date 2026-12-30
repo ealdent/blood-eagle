@@ -26,9 +26,118 @@ const format = (value, digits = 0) => Number(value).toLocaleString('en-US', {
 const value = (v, key) => format(v, metrics[key][2]);
 const direction = key => key === 'ops_s' ? '↑ Higher' : '↓ Lower';
 const unit = key => metrics[key][1] + ' · ' + direction(key);
-const legend = (order = [0, 1]) => order.map(i =>
-  `<span class="${colors[i]}"><i></i>${names[i]}</span>`).join('');
+
+const percentileTip = pct => `The latency at or below which ${pct}% of requests finished in a run. The chart shows the median across runs.`;
+const tips = {
+  baseline: 'No per-book limit. Requests for one book can use the entire PostgreSQL connection pool.',
+  cap1: 'Blood Eagle lets one update per book reach a worker at a time. Reads bypass the limit.',
+  cap2: 'Blood Eagle lets two updates per book reach workers at a time. Reads bypass the limit.',
+  cap4: 'Blood Eagle allows up to four updates at a time per book. Reads bypass this limit. A fifth update waits without taking a worker or database connection.',
+  book4: 'Reads and updates share four slots per book in Blood Eagle. Three reads and one update fill all four. The next request for that book waits.',
+  pool: 'The number of PostgreSQL connections each app can use at once. Per-book limits leave this pool size unchanged.',
+  mix: 'Reads first, updates second. An 80 / 20 mix sends four reads for every update.',
+  separate: 'Each client uses its own book. Clients never compete for the same row.',
+  shared: 'All clients target the same book. If two updates overlap, PostgreSQL makes one wait for the other.',
+  original: 'The first test measured 30 requests per client in each round.',
+  longer: 'The repeat measured 120 requests per client, four times as many as the first test.',
+  fresh: 'A fresh set of six rounds at 120 requests per client checked whether the earlier result held up.',
+  steal: 'Time the host withheld from the virtual CPUs assigned to PostgreSQL, averaged across those CPUs.',
+  lock_pct: 'Share of sampled PostgreSQL sessions waiting for a lock. The total includes idle connections.',
+  p50_ms: percentileTip(50), p95_ms: percentileTip(95), p99_ms: percentileTip(99),
+  scheduled: 'Start the clock when the client was due to send the request. Any delay before sending counts.',
+  sent: 'Start the clock when the client sends the request. Stop when it finishes checking the reply.',
+  cpu_us: 'Microseconds of app CPU time per request, summed across threads. Time spent waiting adds no CPU time.',
+  rss_MiB: 'Resident set size in mebibytes. This counts physical memory mapped by the app, including shared pages, at the end of the run.',
+  down_B: 'Bytes received per reply, including HTTP headers and body. Network packet headers are excluded.',
+  rounds: 'Each marker shows who led that round for the selected metric. A hollow marker means a tie.'
+};
+const term = (key, label) => `<button type="button" aria-describedby="tip-${key}">${label}</button>`;
+const buildName = i => term(['baseline', 'baseline', 'cap4', 'book4'][i], names[i]);
+const legend = (order = [0, 1], label = i => names[i]) => order.map(i =>
+  `<span class="${colors[i]}"><i></i>${label(i)}</span>`).join('');
 document.querySelectorAll('.legend').forEach(el => el.innerHTML = legend());
+
+// Keep descriptions available to assistive technology before focus, even after a chart redraw.
+function setupTooltips() {
+  for (const [key, text] of Object.entries(tips)) {
+    const node = document.createElement('div');
+    node.id = 'tip-' + key;
+    node.setAttribute('role', 'tooltip');
+    node.hidden = true;
+    node.textContent = text;
+    document.body.append(node);
+  }
+  let anchor, tip, leaveTimer;
+  const trigger = event => event.target.closest('button[aria-describedby^="tip-"]');
+  function hide() {
+    clearTimeout(leaveTimer);
+    if (tip) {
+      tip.hidden = true;
+      if (tip.parentNode !== document.body) document.body.append(tip);
+    }
+    tip = anchor = null;
+  }
+  function position() {
+    if (!anchor) return;
+    const rect = anchor.getBoundingClientRect();
+    const top = document.querySelector('header').getBoundingClientRect().bottom;
+    if (!anchor.isConnected || rect.bottom < top || rect.top > innerHeight) return hide();
+    const gap = 9, w = tip.offsetWidth, h = tip.offsetHeight;
+    const center = rect.left + rect.width / 2;
+    const x = Math.max(gap, Math.min(center - w / 2, root.clientWidth - w - gap));
+    const y = rect.top - gap - h;
+    tip.style.left = x + 'px';
+    tip.style.top = (y >= top ? y : Math.min(rect.bottom + gap, innerHeight - h - gap)) + 'px';
+    tip.style.setProperty('--point', (center - x) + 'px');
+    tip.classList.toggle('below', y < top);
+  }
+  function show(button) {
+    hide();
+    anchor = button;
+    tip = $(button.getAttribute('aria-describedby'));
+    // A modal dialog sits above the rest of the page and makes it inert.
+    button.closest('dialog')?.append(tip);
+    tip.hidden = false;
+    position();
+  }
+  document.addEventListener('pointerover', event => {
+    if (event.pointerType === 'touch') return;
+    if (event.target === tip) clearTimeout(leaveTimer);
+    const button = trigger(event);
+    if (button) show(button);
+  });
+  document.addEventListener('pointerout', event => {
+    if (event.pointerType === 'touch') return;
+    // Give the pointer time to cross the gap and hover over the explanation.
+    if (tip && (event.target === tip || event.target === anchor)) leaveTimer = setTimeout(hide, 160);
+  });
+  document.addEventListener('focusin', event => {
+    const button = trigger(event);
+    if (button && button.matches(':focus-visible')) show(button);
+  });
+  document.addEventListener('focusout', event => {
+    if (event.target === anchor) hide();
+  });
+  document.addEventListener('click', event => {
+    const button = trigger(event);
+    if (button && (button !== anchor || event.pointerType !== 'touch')) show(button);
+    else if (event.target !== tip) hide();
+  });
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && tip) {
+      event.preventDefault();
+      hide();
+    }
+  });
+  document.addEventListener('change', hide, true);
+  document.addEventListener('scroll', () => {
+    // Tab can scroll a newly focused label into view.
+    if (anchor?.matches(':focus-visible')) position();
+    else hide();
+  }, true);
+  window.addEventListener('resize', hide);
+}
+setupTooltips();
 
 function toggle(id, callback) {
   const group = $(id);
@@ -148,7 +257,7 @@ function drawLookup() {
   $('load-name').textContent = selected === 1 ? '1 client' : selected + ' clients';
   const fields = [metric, throughput ? 'p95_ms' : 'ops_s', 'cpu_us', 'rss_MiB', 'down_B'];
   const row = (key, label) => `<div class="score-row">
-    <span>${label}</span>${pair.map((v, i) =>
+    <span>${tips[key] ? term(key, label) : label}</span>${pair.map((v, i) =>
       `<b class="${colors[i]}">${value(v[key], key)}</b>`).join('')}</div>`;
   $('score').innerHTML = `<div class="score-row key-row"><span></span>${legend()}</div>` +
     fields.map(k => row(k, {ops_s:'Requests/s', p95_ms:'p95 · ms', p99_ms:'p99 · ms',
@@ -208,7 +317,7 @@ function drawPaced(group) {
   const max = Math.max(...pair.map(r => r.p99_ms));
   $('paced').innerHTML = keys.map(k => {
     const [a, b] = pair.map(r => r[k] * 100 / max);
-    return `<div class="quantile"><strong>${k.slice(0,3)}</strong>
+    return `<div class="quantile"><strong>${term(k, k.slice(0,3))}</strong>
       <b class="eagle">${value(pair[0][k],k)}</b>
       <div class="link-line"><i style="left:${Math.min(a,b)}%;width:${Math.abs(a-b)}%"></i>
       <span class="eagle" style="left:${a}%"></span><span class="phx" style="left:${b}%"></span></div>
@@ -268,7 +377,7 @@ watch(['pg-load', 'pg-group', 'pg-metric'], () => {
     const rows = pools.map(pool => cells.find(([a]) => a.case === name && a.pool === pool));
     if (!rows[0]) return '';
     const max = Math.max(...rows.flatMap(pair => pair.map(r => r[key])));
-    const title = name === 'spread' ? 'Separate rows' : 'One row';
+    const title = name === 'spread' ? term('separate', 'Separate rows') : term('shared', 'One row');
     const label = `<div class="mix">${pgNames[name]}<small>${title}</small></div>`;
     return label + rows.map(pair => {
       const diff = (pair[0][key] - pair[1][key]) * (key === 'ops_s' ? 1 : -1);
@@ -278,8 +387,8 @@ watch(['pg-load', 'pg-group', 'pg-metric'], () => {
   }).join('');
   const matrix = $('matrix');
   matrix.style.setProperty('--pools', pools.length);
-  matrix.innerHTML = '<div class="pool">Mix</div>' +
-    pools.map(n => `<div class="pool">Pool ${n}</div>`).join('') + body;
+  matrix.innerHTML = `<div class="pool">${term('mix', 'Mix')}</div>` +
+    pools.map(n => `<div class="pool">${term('pool', 'Pool ' + n)}</div>`).join('') + body;
   $('pg-unit').textContent = unit(key) + ' · Tint marks the better median';
 });
 
@@ -290,16 +399,16 @@ const attempts = ['original', 'longer', 'fresh'].map((batch,i) => {
     const sorted = runs.map(r => r.p99_ms).sort((x,y) => x-y);
     return {runs, p99_ms:(sorted[2]+sorted[3])/2};
   });
-  return [['First', 'Longer', 'Retest'][i], results];
+  return [term(batch, ['First', 'Longer', 'Retest'][i]), results];
 });
 grouped('repeats', attempts, 'p99_ms', 2, true);
 const aligned = data.schedule.filter(s => s.better_ops_s === s.better_db_steal_pct).length;
-$('steal').innerHTML = `<b>${aligned}/${data.schedule.length}</b> higher-throughput runs had less DB CPU steal. Cause uncertain.`;
+$('steal').innerHTML = `<b>${aligned}/${data.schedule.length}</b> higher-throughput runs had less ${term('steal','DB CPU steal')}. Cause uncertain.`;
 const builds = ['eagle', 'phoenix', 'cap4'];
 $('locks').innerHTML = builds.map((server, i) => {
   const {blocked} = data.blocked.find(r => r.server === server);
   const marks = Array.from({length:8}, (_, n) => `<i class="${n < blocked ? 'filled' : ''}"></i>`).join('');
-  return `<div class="lock-row ${colors[i]}"><b>${names[i]}</b><span>${marks}</span><b>${blocked} / 8</b></div>`;
+  return `<div class="lock-row ${colors[i]}"><b>${buildName(i)}</b><span>${marks}</span><b>${blocked} / 8</b></div>`;
 }).join('');
 
 options('policy-metric', ['p99_ms','p95_ms','p50_ms','ops_s','app_us','pg_us','rss_MiB','lock_pct']);
@@ -314,8 +423,9 @@ watch(['policy-load','policy-metric'], () => {
   const order = [0,2,count ? 3 : 1], lines = ['eagle','cap4',count ? 'book4' : 'phoenix'];
   const groups = key.endsWith('_ms') && !['read','bump'].includes(name) ? ['read','bump','all'] : ['all'];
   const max = Math.max(...rows.filter(r => groups.includes(r.group)).map(r => Number(r[key])));
-  $('policy-key').innerHTML = legend(order);
-  $('policy-unit').textContent = 'Pool ' + rows[0].pool + ' · ' + (profile ? '3 profile runs · ' : '') + unit(key);
+  $('policy-key').innerHTML = legend(order, buildName);
+  $('policy-unit').innerHTML = term('pool', 'Pool ' + rows[0].pool) + ' · ' +
+    (profile ? '3 profile runs · ' + term(key, metrics[key][1]) + ' · ' + direction(key) : unit(key));
   $('policies').innerHTML = groups.map(g => {
     const chunk = lines.map(s => rows.find(r => r.group === g && r.server === s));
     const label = {read:'Reads', bump:'Updates', all:'All requests'}[g];
@@ -351,7 +461,7 @@ function pairedPlot([title, label, pair, key]) {
   return `<article><h3>${title}</h3><p>${label}</p>
     <div class="win-numbers">${pair.map((v,i) =>
       `<b class="${colors[i]}">${fmt(v[key])}</b>`).join(' <small>vs.</small> ')}</div>
-    <div class="hint">${rate ? 'Throughput' : 'p99 latency'} · ${unit} · ${direction(key)}</div>
+    <div class="hint">${rate ? 'Throughput' : term('p99_ms', 'p99 latency')} · ${unit} · ${direction(key)}</div>
     <div class="link-plot">${links}</div>
     <div class="scale"><span>0</span><span>${format(max/2,max%2?1:0)}</span><span>${format(max)}</span></div>
     <div class="count phx">Phoenix led ${wins}/6 rounds</div></article>`;
@@ -382,6 +492,10 @@ dialog.onclick = event => {
 data.tables.forEach(({group,name}, i) => {
   $('table-list').add(new Option(`${i+1} · ${group} · ${name}`, i));
 });
+const tableTerms = new Map([
+  ['cap1', 'cap1'], ['cap2', 'cap2'], ['cap4', 'cap4'], ['book4', 'book4'],
+  ['Four writers per book', 'cap4'], ['Four writers', 'cap4'], ['Pool', 'pool']
+]);
 watch(['table-list'], () => {
   const wrapper = dialog.querySelector('.scroller');
   const table = document.createElement('table');
@@ -389,7 +503,8 @@ watch(['table-list'], () => {
     const row = table.insertRow();
     for (const text of cells) {
       const cell = document.createElement(index === 0 ? 'th' : 'td');
-      cell.textContent = text;
+      if (tableTerms.has(text)) cell.innerHTML = term(tableTerms.get(text), text);
+      else cell.textContent = text;
       row.append(cell);
     }
   });

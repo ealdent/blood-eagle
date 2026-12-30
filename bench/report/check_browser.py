@@ -75,8 +75,64 @@ def charts(page):
     }""")
 
 
+def tooltips(page, touch):
+    tip = page.get_by_role("tooltip")
+
+    def inspect(button, phrase):
+        if touch:
+            button.tap()
+        else:
+            button.hover()
+        tip.wait_for()
+        assert tip.get_attribute("id") == button.get_attribute("aria-describedby")
+        assert phrase in tip.inner_text()
+        assert tip.evaluate("""node => {
+            const r = node.getBoundingClientRect();
+            return r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight;
+        }""")
+
+    writers = "Eagle · 4 writers"
+    inspect(page.locator("#locks").get_by_role("button", name=writers), "Reads bypass")
+    if touch:
+        page.locator("#locks").get_by_role("button", name=writers).tap()
+    else:
+        tip.hover()
+        page.mouse.move(0, 0)
+    tip.wait_for(state="hidden")
+    key = page.locator("#policy-key")
+    inspect(key.get_by_role("button", name=writers), "per book")
+    if not touch:
+        page.hover("#policy-load")
+    page.select_option("#policy-load", "mixed50/64")
+    tip.wait_for(state="hidden")
+    total = key.get_by_role("button", name="Eagle · 4 total")
+    inspect(total, "Reads and updates share")
+    page.keyboard.press("Escape")
+    assert not tip.is_visible()
+    page.locator("#policy-metric").focus()
+    page.keyboard.press("Tab")
+    page.keyboard.press("Tab")
+    assert "Reads bypass" in tip.inner_text()
+    page.keyboard.press("Tab")
+    assert total.evaluate("b => b === document.activeElement")
+    assert "Reads and updates share" in tip.inner_text()
+    page.keyboard.press("Tab")
+    assert "PostgreSQL connections" in tip.inner_text()
+    page.locator("#policy-metric").focus()
+    assert not tip.is_visible()
+
+    page.click("#open-tables")
+    book_table = page.evaluate("data.tables.findIndex(t => t.rows.some(r => r.includes('book4')))")
+    page.select_option("#table-list", str(book_table))
+    inspect(page.get_by_role("button", name="book4", exact=True).first, "Reads and updates share")
+    page.keyboard.press("Escape")
+    assert not tip.is_visible() and page.locator("#data").is_visible()
+    page.keyboard.press("Escape")
+
+
 def check(browser, width, theme):
-    page = browser.new_page(viewport={"width": width, "height": 960}, color_scheme=theme)
+    page = browser.new_page(viewport={"width": width, "height": 960}, color_scheme=theme,
+                            has_touch=width < 800)
     errors = []
     page.on("pageerror", lambda e: errors.append(str(e)))
     page.on("request", lambda r: errors.append(r.url[:60]) if r.url.startswith("http") else None)
@@ -112,6 +168,7 @@ def check(browser, width, theme):
     assert page.locator("#tables").is_visible()
     page.keyboard.press("Escape")
     assert not page.locator("#data").is_visible()
+    tooltips(page, width < 800)
     charts(page)
     for w in (320, 375, 390, 560, 800, 960, 1100, 1360, 1600):
         page.set_viewport_size({"width": w, "height": 930})
@@ -126,5 +183,5 @@ if __name__ == "__main__":
         browser = pw.chromium.launch(executable_path=shutil.which("chromium"))
         for size, scheme in [(1360, "light"), (390, "dark")]:
             check(browser, size, scheme)
-            print(f"Verified {size}px · {scheme} · charts, navigation, 60 tables and 15 downloads")
+            print(f"Verified {size}px · {scheme} · charts, tooltips, navigation, 60 tables and 15 downloads")
         browser.close()
