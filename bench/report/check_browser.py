@@ -1,5 +1,5 @@
 """Optional offline interaction tests. Requires Playwright and Chromium."""
-from base64 import b64decode
+from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 import shutil
@@ -7,37 +7,48 @@ from zipfile import ZipFile
 
 from playwright.sync_api import sync_playwright
 
+from assemble import archives
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 RES = ROOT / "bench/results/phoenix-2d9710d"
 
 
 def downloads(page):
-    files = page.locator("a[download]").all()
-    assert len(files) == 8
+    assert page.locator('a[href^="data:application/zip"]').count() == 0
+    csvs = {"summary.csv", "postgres-summary.csv", "postgres-repeat.csv",
+            "postgres-traffic.csv", "contention-summary.csv", "contention-scheduling.csv"}
+    for link in page.locator("#files a[download]").all():
+        name = link.get_attribute("download")
+        csvs.remove(name)
+        assert link.get_attribute("href").startswith("data:text/csv;base64,")
+        with page.expect_download() as event:
+            link.click()
+        saved = event.value
+        assert saved.suggested_filename == name
+        assert saved.path().read_bytes() == (RES / name.replace("-", "/", 1)).read_bytes(), name
+    assert not csvs
+
+    links = page.locator("#files a:not([download])").all()
+    release = "https://github.com/ealdent/blood-eagle/releases/download/benchmark-downloads"
+    for kind, payload in archives().items():
+        name = f"benchmark-{kind}-{sha256(payload).hexdigest()}.zip"
+        assert links.pop(0).get_attribute("href") == f"{release}/{name}"
+        with ZipFile(BytesIO(payload)) as archive:
+            assert archive.testzip() is None and len(archive.namelist()) > 5
+            for entry in archive.namelist():
+                assert not entry.endswith((".json", ".jsonl"))
+                if entry != "START.md":
+                    assert archive.read(entry) == (ROOT / entry).read_bytes(), entry
+
     revision = (ROOT / "bench/raw-revision").read_text().strip()
     base_url = "https://github.com/ealdent/blood-eagle-benchmarks"
     raw = ["samples.jsonl", "workers.jsonl", "retention.jsonl", "postgres/samples.jsonl",
            "postgres/repeat.jsonl", "postgres/traffic.jsonl", "contention"]
-    links = page.locator("#files a:not([download])").all()
     assert len(links) == len(raw)
     for link, path in zip(links, raw):
         kind = "tree" if path == "contention" else "blob"
         assert link.get_attribute("href") == f"{base_url}/{kind}/{revision}/{RES.relative_to(ROOT)}/{path}"
-    for link in files:
-        name = link.get_attribute("download")
-        assert name.endswith((".zip", ".csv"))
-        blob = b64decode(link.get_attribute("href").split(",", 1)[1], validate=True)
-        base = RES / "contention" if name.startswith("contention-") else ROOT
-        if name.endswith(".zip"):
-            with ZipFile(BytesIO(blob)) as archive:
-                assert archive.testzip() is None and len(archive.namelist()) > 5
-                for entry in archive.namelist():
-                    assert not entry.endswith((".json", ".jsonl"))
-                    if entry != "START.md":
-                        assert archive.read(entry) == (base / entry).read_bytes(), entry
-        else:
-            assert blob == (RES / name.replace("-", "/", 1)).read_bytes(), name
 
 
 def charts(page):
@@ -143,7 +154,7 @@ def tooltips(page, touch):
 
 def check(browser, width, theme):
     page = browser.new_page(viewport={"width": width, "height": 960}, color_scheme=theme,
-                            has_touch=width < 800)
+                            has_touch=width < 800, offline=True)
     errors = []
     page.on("pageerror", lambda e: errors.append(str(e)))
     page.on("request", lambda r: errors.append(r.url[:60]) if r.url.startswith("http") else None)
@@ -194,5 +205,5 @@ if __name__ == "__main__":
         browser = pw.chromium.launch(executable_path=shutil.which("chromium"))
         for size, scheme in [(1360, "light"), (390, "dark")]:
             check(browser, size, scheme)
-            print(f"Verified {size}px · {scheme} · charts, tooltips, navigation, 60 tables, 8 downloads and 7 archive links")
+            print(f"Verified {size}px · {scheme} · charts, tooltips, navigation, 60 tables, 6 offline CSVs, 2 ZIP links and 7 sample links")
         browser.close()

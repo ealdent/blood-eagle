@@ -2,6 +2,7 @@
 import argparse
 import base64
 import csv
+from hashlib import sha256
 from io import BytesIO
 import json
 from pathlib import Path
@@ -113,22 +114,7 @@ def archive(paths, base=ROOT, start=None):
     return output.getvalue()
 
 
-def download(name, payload, title):
-    ext = name.rsplit(".", 1)[1]
-    mime = {"csv": "text/csv", "zip": "application/zip"}[ext]
-    link = f'data:{mime};base64,' + base64.b64encode(payload).decode()
-    return (f'<a download="{name}" href="{link}">{title}'
-            f'<small>{ext.upper()} ↓</small></a>')
-
-
-def downloads():
-    def samples(path, title):
-        return f'<a href="{sample_url(path)}" target="_blank" rel="noopener">{title}<small>GitHub ↗</small></a>'
-
-    def file(path, title):
-        prefix = {PG: "postgres-", STUDY: "contention-"}.get(path.parent, "")
-        return download(prefix + path.name, path.read_bytes(), title)
-
+def archives():
     source = archive(
         tracked("bench/compare", "workspace.blood", "package.lock", "LICENSE"),
         start="Extract into a clean Blood Eagle checkout at 9a41e87b78532e8fd3802e42b2ecfb2e76ab3ac7.\n"
@@ -137,9 +123,36 @@ def downloads():
     notes = archive([p for p in reports if p.suffix in (".md", ".svg")] +
                     tracked("bench/compare/README.md", "bench/compare/postgres/README.md",
                             "bench/compare/postgres/contention/README.md"))
+    return {"source": source, "notes": notes}
+
+
+def archive_name(kind, payload):
+    # Saved copies of the HTML must keep downloading the matching archives.
+    return f"benchmark-{kind}-{sha256(payload).hexdigest()}.zip"
+
+
+def downloads(zips):
+    def external(url, title, label):
+        return (f'<a href="{url}" target="_blank" rel="noopener">{title}'
+                f'<small>{label} ↗</small></a>')
+
+    def bundle(kind, title):
+        name = archive_name(kind, zips[kind])
+        base = "https://github.com/ealdent/blood-eagle/releases/download/benchmark-downloads"
+        return external(f"{base}/{name}", title, "ZIP")
+
+    def samples(path, title):
+        return external(sample_url(path), title, "GitHub")
+
+    def file(path, title):
+        prefix = {PG: "postgres-", STUDY: "contention-"}.get(path.parent, "")
+        link = "data:text/csv;base64," + base64.b64encode(path.read_bytes()).decode()
+        return (f'<a download="{prefix}{path.name}" href="{link}">{title}'
+                f'<small>CSV ↓</small></a>')
+
     return "".join([
-        download("benchmark-source.zip", source, "Apps & runners"),
-        download("benchmark-notes.zip", notes, "Methods & reports"),
+        bundle("source", "Apps &amp; runners"),
+        bundle("notes", "Methods &amp; reports"),
         file(RES / "summary.csv", "Web workloads"), samples(RES / "samples.jsonl", "Web samples"),
         samples(RES / "workers.jsonl", "Worker counts"), samples(RES / "retention.jsonl", "Memory traces"),
         file(PG / "summary.csv", "PostgreSQL"), samples(PG / "samples.jsonl", "PostgreSQL samples"),
@@ -184,7 +197,7 @@ def tables():
     return result
 
 
-def build():
+def build(zips):
     require_samples()
     values = data()
     values["tables"] = tables()
@@ -195,7 +208,7 @@ def build():
         ("/*STYLE*/", (HERE / "style.css").read_text()),
         ("/*CHARTS*/", (HERE / "charts.js").read_text()),
         ("<!--SCHEDULING-->", (STUDY / "scheduling.svg").read_text()),
-        ("/*DATA*/", payload), ("<!--FILES-->", downloads()), ("<!--PREVIEW-->", snapshot),
+        ("/*DATA*/", payload), ("<!--FILES-->", downloads(zips)), ("<!--PREVIEW-->", snapshot),
     ]:
         if template.count(marker) != 1:
             raise ValueError(f"Expected one {marker}")
@@ -206,12 +219,19 @@ def build():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="compare without writing")
+    parser.add_argument("--zip-dir", type=Path, help="also write or check the two release assets here")
     args = parser.parse_args()
-    for name, content in build().items():
-        path = HERE / name
+    zips = archives()
+    outputs = {HERE / name: text.encode() for name, text in build(zips).items()}
+    if args.zip_dir:
+        if not args.check:
+            args.zip_dir.mkdir(parents=True, exist_ok=True)
+        for kind, payload in zips.items():
+            outputs[args.zip_dir / archive_name(kind, payload)] = payload
+    for path, content in outputs.items():
         if args.check:
-            if path.read_bytes() != content.encode():
-                raise SystemExit(f"Stale {name}. Run python3 -B bench/report/assemble.py")
+            if not path.is_file() or path.read_bytes() != content:
+                raise SystemExit(f"Stale or missing {path}. Rebuild without --check.")
         else:
-            path.write_bytes(content.encode())
-        print(f"{name} · {len(content.encode()):,} bytes")
+            path.write_bytes(content)
+        print(f"{path.name} · {len(content):,} bytes")
